@@ -325,21 +325,25 @@ pub(crate) fn read_board_text(path: &Path) -> Result<String> {
     }
 }
 
-/// Checks off the first open to-do called `title` on the board at `path`.
-/// The avatar's "Right now" list uses this; the To-Do tab has its own rows.
-pub(crate) fn check_off(path: &Path, title: &str) -> Result<()> {
+/// Checks off the Today row the avatar displayed, if it is still open.
+pub(crate) fn check_off(path: &Path, line: usize, raw: &str) -> Result<()> {
     let _serialised = BOARD_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let text = read_board_text(path)?;
     let board = parse_board(&text);
-    let item = board
+    let in_today = board
         .sections
         .iter()
-        .flat_map(|section| section.items.iter())
-        .find(|item| !item.done && item.title == title)
-        .with_context(|| format!("no open to-do called {title:?}"))?;
-    let updated = toggle_line(&text, item.line, &item.raw)?;
+        .find(|section| section.name.eq_ignore_ascii_case("today"))
+        .is_some_and(|section| {
+            section
+                .items
+                .iter()
+                .any(|item| item.line == line && !item.done)
+        });
+    anyhow::ensure!(in_today, STALE_BOARD);
+    let updated = toggle_line(&text, line, raw)?;
     write_board_text(path, &updated)
 }
 
@@ -2429,19 +2433,21 @@ mod check_off_tests {
     use super::*;
 
     #[test]
-    fn check_off_ticks_the_first_open_item_with_that_title() {
+    fn check_off_only_completes_the_displayed_today_row_once() {
         let dir = std::env::temp_dir().join(format!("brainz-check-off-{}", std::process::id()));
         let path = dir.join("TODO.md");
-        write_board_text(
-            &path,
-            "# TODO\n\n## Today\n\n- [ ] Call Ada\n- [ ] Send the deck\n\n## Done\n\n_(nothing yet)_\n",
-        )
-        .unwrap();
-        check_off(&path, "Send the deck").unwrap();
-        let text = read_board_text(&path).unwrap();
-        assert!(text.contains("- [ ] Call Ada"));
-        assert!(text.contains("- [x] Send the deck ("));
-        assert!(check_off(&path, "Send the deck").is_err());
+        let text =
+            "## Waiting\n- [ ] Send the deck\n## Today\n- [ ] Send the deck\n- [ ] Send the deck\n";
+        write_board_text(&path, text).unwrap();
+        let raw = "- [ ] Send the deck";
+        assert!(check_off(&path, 1, raw).is_err());
+        assert!(check_off(&path, 4, "- [ ] Another task").is_err());
+        check_off(&path, 4, raw).unwrap();
+        assert!(check_off(&path, 4, raw).is_err());
+        let saved = read_board_text(&path).unwrap();
+        assert!(saved.starts_with(
+            "## Waiting\n- [ ] Send the deck\n## Today\n- [ ] Send the deck\n- [x] Send the deck ("
+        ));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

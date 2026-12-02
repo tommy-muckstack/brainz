@@ -69,6 +69,7 @@ const DETAIL_GAP: f32 = 12.;
 /// `reveal_path` alone selects the item but leaves the current app in front.
 pub fn reveal_in_finder(path: &std::path::Path, cx: &mut App) {
     cx.reveal_path(path);
+    #[cfg(target_os = "macos")]
     cx.background_spawn(async move {
         smol::process::Command::new("/usr/bin/osascript")
             .args(["-e", "tell application \"Finder\" to activate"])

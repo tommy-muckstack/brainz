@@ -1038,25 +1038,42 @@ impl MenuView {
                 }
             }
             StepAction::Claude { prompt } => Some(prompt),
-            StepAction::CheckOff { board, title } => {
-                // The write runs off the UI thread; the list is rebuilt once
-                // the board has changed, so the next to-do takes its place.
+            StepAction::CheckOff { board, line, raw } => {
                 cx.spawn(async move |this, cx| {
-                    let result = cx
-                        .background_spawn(async move { crate::todo::check_off(&board, &title) })
+                    let (board, result, today) = cx
+                        .background_spawn(async move {
+                            let result = crate::todo::check_off(&board, line, &raw);
+                            let today = crate::todo::read_board_text(&board).map(|text| {
+                                avatar_help::today_items(&crate::todo::parse_board(&text))
+                            });
+                            (board, result, today)
+                        })
                         .await;
-                    if let Err(error) = result {
-                        log::error!("brainz avatar: could not check off to-do: {error:#}");
-                    }
-                    this.update(cx, |this, cx| {
-                        this.steps = next_steps(cx);
-                        cx.notify();
-                    })
-                    .ok();
+                    cx.update(|cx| {
+                        let state = cx.default_global::<MenuState>();
+                        if state.snapshot.board.as_ref() != Some(&board) {
+                            return;
+                        }
+                        if let Ok(today) = today {
+                            state.top_today = today.first().map(|item| item.title.clone());
+                            state.snapshot.top_today = state.top_today.clone();
+                            state.snapshot.today = today;
+                        }
+                        match result {
+                            Ok(()) => quick_capture::react(cx, Reaction::Cheer),
+                            Err(error) => {
+                                log::error!("brainz avatar: could not check off to-do: {error:#}")
+                            }
+                        }
+                        quick_capture::refresh_avatar(cx);
+                        this.update(cx, |this, cx| {
+                            this.steps = next_steps(cx);
+                            cx.notify();
+                        })
+                        .ok();
+                    });
                 })
                 .detach();
-                // Stay open: the list refreshes to show the next to-do.
-                quick_capture::react(cx, Reaction::Cheer);
                 return;
             }
             StepAction::OpenTodo => {

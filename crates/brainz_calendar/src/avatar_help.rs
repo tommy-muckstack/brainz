@@ -49,7 +49,8 @@ pub enum StepAction {
     /// Checks the to-do off on the board at `board` without leaving the menu.
     CheckOff {
         board: PathBuf,
-        title: String,
+        line: usize,
+        raw: String,
     },
 }
 
@@ -68,6 +69,8 @@ pub struct NextStep {
 /// An open item from the board's Today section.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TodayItem {
+    pub line: usize,
+    pub raw: String,
     pub title: String,
     pub high: bool,
 }
@@ -134,6 +137,8 @@ pub(crate) fn today_items(board: &todo::TodoBoard) -> Vec<TodayItem> {
     items
         .into_iter()
         .map(|item| TodayItem {
+            line: item.line,
+            raw: item.raw.clone(),
             title: item.title.clone(),
             high: item.priority == Some(todo::Priority::High),
         })
@@ -313,7 +318,8 @@ pub fn next_steps(
                 action: match &snapshot.board {
                     Some(board) => StepAction::CheckOff {
                         board: board.clone(),
-                        title: item.title.clone(),
+                        line: item.line,
+                        raw: item.raw.clone(),
                     },
                     None => StepAction::OpenTodo,
                 },
@@ -516,7 +522,10 @@ mod tests {
             board: None,
             today: today
                 .iter()
-                .map(|title| TodayItem {
+                .enumerate()
+                .map(|(line, title)| TodayItem {
+                    line,
+                    raw: format!("- [ ] {title}"),
                     title: (*title).to_owned(),
                     high: false,
                 })
