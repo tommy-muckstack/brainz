@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.81 (2026-12-01)
+
 ### Changed
 
 - Themes highlight recurring subjects and projects across shared notes. Repeated mentions of a person's name alone no longer create a topic.
