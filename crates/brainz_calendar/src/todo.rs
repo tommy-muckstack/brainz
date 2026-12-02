@@ -325,6 +325,24 @@ pub(crate) fn read_board_text(path: &Path) -> Result<String> {
     }
 }
 
+/// Checks off the first open to-do called `title` on the board at `path`.
+/// The avatar's "Right now" list uses this; the To-Do tab has its own rows.
+pub(crate) fn check_off(path: &Path, title: &str) -> Result<()> {
+    let _serialised = BOARD_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let text = read_board_text(path)?;
+    let board = parse_board(&text);
+    let item = board
+        .sections
+        .iter()
+        .flat_map(|section| section.items.iter())
+        .find(|item| !item.done && item.title == title)
+        .with_context(|| format!("no open to-do called {title:?}"))?;
+    let updated = toggle_line(&text, item.line, &item.raw)?;
+    write_board_text(path, &updated)
+}
+
 pub(crate) fn write_board_text(path: &Path, text: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -2007,6 +2025,19 @@ impl Render for TodoView {
                 .collect();
             self.sort.sort(&mut visible);
             let hidden = section.items.len() - visible.len();
+            // An empty group shows nothing at all, unless a to-do or a group
+            // name is being typed into it right now.
+            let editing_here = match &self.input {
+                Some(InlineInput::Add { heading: at, .. }) => *at == heading,
+                Some(InlineInput::Section {
+                    section: Some((at, _)),
+                    ..
+                }) => *at == heading,
+                _ => false,
+            };
+            if visible.is_empty() && !editing_here {
+                continue;
+            }
             let mut block =
                 v_flex().w_full().gap_0p5().child(
                     h_flex()
@@ -2390,5 +2421,27 @@ mod tests {
         assert!(dentist.done);
         let unchecked = toggle_line(&checked, dentist.line, &dentist.raw).unwrap();
         assert!(!item(&unchecked, "Call the dentist").done);
+    }
+}
+
+#[cfg(test)]
+mod check_off_tests {
+    use super::*;
+
+    #[test]
+    fn check_off_ticks_the_first_open_item_with_that_title() {
+        let dir = std::env::temp_dir().join(format!("brainz-check-off-{}", std::process::id()));
+        let path = dir.join("TODO.md");
+        write_board_text(
+            &path,
+            "# TODO\n\n## Today\n\n- [ ] Call Ada\n- [ ] Send the deck\n\n## Done\n\n_(nothing yet)_\n",
+        )
+        .unwrap();
+        check_off(&path, "Send the deck").unwrap();
+        let text = read_board_text(&path).unwrap();
+        assert!(text.contains("- [ ] Call Ada"));
+        assert!(text.contains("- [x] Send the deck ("));
+        assert!(check_off(&path, "Send the deck").is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

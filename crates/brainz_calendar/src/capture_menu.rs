@@ -1038,6 +1038,27 @@ impl MenuView {
                 }
             }
             StepAction::Claude { prompt } => Some(prompt),
+            StepAction::CheckOff { board, title } => {
+                // The write runs off the UI thread; the list is rebuilt once
+                // the board has changed, so the next to-do takes its place.
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_spawn(async move { crate::todo::check_off(&board, &title) })
+                        .await;
+                    if let Err(error) = result {
+                        log::error!("brainz avatar: could not check off to-do: {error:#}");
+                    }
+                    this.update(cx, |this, cx| {
+                        this.steps = next_steps(cx);
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+                // Stay open: the list refreshes to show the next to-do.
+                quick_capture::react(cx, Reaction::Cheer);
+                return;
+            }
             StepAction::OpenTodo => {
                 in_workspace(cx, |window, cx| {
                     window.dispatch_action(Box::new(crate::todo::OpenTodo), cx)
@@ -1313,7 +1334,9 @@ impl Render for MenuView {
                                 Icon::new(match step.action {
                                     StepAction::Prep { .. } => IconName::BrainzCalendar,
                                     StepAction::Claude { .. } => IconName::Sparkle,
-                                    StepAction::OpenTodo => IconName::BrainzCheckboxEmpty,
+                                    StepAction::OpenTodo | StepAction::CheckOff { .. } => {
+                                        IconName::BrainzCheckboxEmpty
+                                    }
                                 })
                                 .size(IconSize::Small)
                                 .color(Color::Accent),
@@ -1574,7 +1597,9 @@ impl Render for MenuView {
                                             )
                                             .icon_size(IconSize::Small)
                                             .tooltip(ui::Tooltip::text("Show in Finder"))
-                                            .on_click(move |_, _, cx| cx.reveal_path(&file)),
+                                            .on_click(
+                                                move |_, _, cx| crate::reveal_in_finder(&file, cx),
+                                            ),
                                         ),
                                 )
                         })),

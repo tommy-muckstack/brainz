@@ -1699,7 +1699,7 @@ impl McpView {
                                 Button::new("brainz-backup-reveal", "Show in Finder")
                                     .label_size(LabelSize::Small)
                                     .disabled(!vault.is_dir())
-                                    .on_click(move |_, _, cx| cx.reveal_path(&vault)),
+                                    .on_click(move |_, _, cx| crate::reveal_in_finder(&vault, cx)),
                             ),
                     );
             }

@@ -65,6 +65,19 @@ const DETAIL_SLIDE_MS: u64 = 260;
 const DETAIL_WIDTH: f32 = 300.;
 const DETAIL_GAP: f32 = 12.;
 
+/// Shows `path` selected in Finder and brings Finder to the front.
+/// `reveal_path` alone selects the item but leaves the current app in front.
+pub fn reveal_in_finder(path: &std::path::Path, cx: &mut App) {
+    cx.reveal_path(path);
+    cx.background_spawn(async move {
+        smol::process::Command::new("/usr/bin/osascript")
+            .args(["-e", "tell application \"Finder\" to activate"])
+            .status()
+            .await
+    })
+    .detach();
+}
+
 pub fn init(cx: &mut App) {
     mcp::init(cx);
     todo::init(cx);

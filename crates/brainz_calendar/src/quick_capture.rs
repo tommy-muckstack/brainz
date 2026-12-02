@@ -1234,32 +1234,49 @@ mod native {
                 .items_center()
                 .child(character)
                 .child(
-                    h_flex()
+                    v_flex()
                         .w(px(86.))
-                        .flex_wrap()
+                        .items_center()
                         .gap_1()
                         .when(!self.palette_open, |this| this.invisible())
-                        .children(
-                            AVATAR_COLORS
-                                .iter()
-                                .enumerate()
-                                .map(|(index, (_, swatch))| {
-                                    div()
-                                        .id(("brainz-avatar-color", index))
-                                        .size(px(11.))
-                                        .rounded_full()
-                                        .bg(rgb(*swatch))
-                                        .border_1()
-                                        .border_color(if index == selected {
-                                            rgb(0xffffff)
-                                        } else {
-                                            rgb(0x55554f)
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.pick_color(index, cx)
-                                        }))
-                                }),
+                        .child(
+                            h_flex().w_full().flex_wrap().gap_1().children(
+                                AVATAR_COLORS
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, (_, swatch))| {
+                                        div()
+                                            .id(("brainz-avatar-color", index))
+                                            .size(px(11.))
+                                            .rounded_full()
+                                            .bg(rgb(*swatch))
+                                            .border_1()
+                                            .border_color(if index == selected {
+                                                rgb(0xffffff)
+                                            } else {
+                                                rgb(0x55554f)
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.pick_color(index, cx)
+                                            }))
+                                    }),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .id("brainz-avatar-hide")
+                                .text_size(px(10.))
+                                .text_color(rgb(0x9a9a92))
+                                .cursor_pointer()
+                                .child("Hide avatar")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.palette_open = false;
+                                    // Hiding closes this window, so do it once
+                                    // the current update has finished.
+                                    cx.defer(|cx| toggle_avatar(cx));
+                                    cx.notify();
+                                })),
                         ),
                 )
         }
