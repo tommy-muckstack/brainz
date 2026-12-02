@@ -3,7 +3,7 @@
 //! meeting's call link, and the "Right now" steps: what to do next given the
 //! schedule, the Today list and what the notes say is owed.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, Timelike as _};
 
@@ -46,6 +46,11 @@ pub enum StepAction {
         prompt: String,
     },
     OpenTodo,
+    /// Checks the to-do off on the board at `board` without leaving the menu.
+    CheckOff {
+        board: PathBuf,
+        title: String,
+    },
 }
 
 /// One thing worth doing now, picked from the schedule, the Today list and
@@ -71,6 +76,8 @@ pub struct TodayItem {
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub top_today: Option<String>,
+    /// The to-do board file, so a step can check items off.
+    pub board: Option<PathBuf>,
     /// Open Today items, the one to do first first.
     pub today: Vec<TodayItem>,
     /// ⏰ lines: what the notes say the owner still owes, oldest first.
@@ -97,6 +104,7 @@ pub fn snapshot(brain: &Path) -> Snapshot {
         .unwrap_or_default();
     Snapshot {
         top_today: today.first().map(|item| item.title.clone()),
+        board: Some(brain.join(&config.todo)),
         today,
         owed,
     }
@@ -304,8 +312,14 @@ pub fn next_steps(
                 } else {
                     why
                 },
-                button: "Open",
-                action: StepAction::OpenTodo,
+                button: "Check off",
+                action: match &snapshot.board {
+                    Some(board) => StepAction::CheckOff {
+                        board: board.clone(),
+                        title: item.title.clone(),
+                    },
+                    None => StepAction::OpenTodo,
+                },
             }
         });
     let big_chunk = current.is_none() && window.is_none_or(|window| window >= BIG_CHUNK_MINUTES);
@@ -502,6 +516,7 @@ mod tests {
     fn snapshot_with(today: &[&str], owed_loops: Vec<OpenLoop>) -> Snapshot {
         Snapshot {
             top_today: today.first().map(|title| (*title).to_owned()),
+            board: None,
             today: today
                 .iter()
                 .map(|title| TodayItem {

@@ -18,7 +18,6 @@ pub mod mcp;
 pub mod memory_share;
 pub mod myman;
 pub mod nav;
-pub mod sidebar_hide;
 pub mod new_note;
 pub mod note_history;
 pub mod ocr;
@@ -29,6 +28,7 @@ pub mod permissions;
 pub mod prep;
 mod quick_capture;
 pub mod rich_note;
+pub mod sidebar_hide;
 mod slash;
 pub mod status_decay;
 mod sync_review;
@@ -63,6 +63,19 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const DETAIL_SLIDE_MS: u64 = 260;
 const DETAIL_WIDTH: f32 = 300.;
 const DETAIL_GAP: f32 = 12.;
+
+/// Shows `path` selected in Finder and brings Finder to the front.
+/// `reveal_path` alone selects the item but leaves the current app in front.
+pub fn reveal_in_finder(path: &std::path::Path, cx: &mut App) {
+    cx.reveal_path(path);
+    cx.background_spawn(async move {
+        smol::process::Command::new("/usr/bin/osascript")
+            .args(["-e", "tell application \"Finder\" to activate"])
+            .status()
+            .await
+    })
+    .detach();
+}
 
 pub fn init(cx: &mut App) {
     mcp::init(cx);
