@@ -33,7 +33,6 @@ const SYSTEM_PROMPT: &str = "You write concise, useful insights for Brainz, a pe
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Feature {
-    Brief,
     Themes,
     Todo,
 }
@@ -41,13 +40,9 @@ pub enum Feature {
 impl Feature {
     fn instruction(self) -> &'static str {
         match self {
-            Self::Brief => {
-                "Write today's brief: the main priorities, upcoming meetings to prepare for, \
-                outstanding decisions, and overlooked commitments. Explain what deserves attention first."
-            }
             Self::Themes => {
                 "Explain the most meaningful themes and shifts in attention. Group related \
-                topics where the evidence supports it, connect them to open loops, and suggest one \
+                topics where the evidence supports it, use shared folders for context, and suggest one \
                 useful next step. Focus on subjects, projects, recurring problems, and priorities; \
                 people's names and transcript speaker labels are not themes. Mention counts measure \
                 note activity, not progress or importance."
@@ -62,7 +57,6 @@ impl Feature {
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::Brief => "Today's focus",
             Self::Themes => "What connects these themes",
             Self::Todo => "Suggested next steps",
         }
@@ -534,7 +528,7 @@ mod tests {
         cx.update(language_model::init);
         let directory = tempfile::tempdir().expect("test cache");
         let insight =
-            cx.new(|cx| Insight::new(Feature::Brief, directory.path().join("brief.json"), cx));
+            cx.new(|cx| Insight::new(Feature::Todo, directory.path().join("todo.json"), cx));
         insight.update(cx, |insight, cx| {
             insight.set_context("{\"tasks\":[\"Prepare demo\"]}".into(), cx)
         });
@@ -647,7 +641,7 @@ mod tests {
         let provider = register(ANTHROPIC_PROVIDER_ID, cx);
         let directory = tempfile::tempdir().expect("test cache");
         let insight =
-            cx.new(|cx| Insight::new(Feature::Brief, directory.path().join("brief.json"), cx));
+            cx.new(|cx| Insight::new(Feature::Todo, directory.path().join("todo.json"), cx));
         insight.update(cx, |insight, cx| {
             insight.set_context("old snapshot".into(), cx)
         });

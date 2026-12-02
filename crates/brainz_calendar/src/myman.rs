@@ -1,8 +1,8 @@
 //! Brainz: the My Man brain. My Man (screenshots, dictation, meeting
 //! recordings, notes) exports everything it captures as Markdown into one
 //! folder, `~/MyManBrain` by default, with a `catalog.json` allowlist and a
-//! bundled MCP companion. Brainz reads that folder for the Brief, the prep
-//! banner, and the To-Do tab, feeds the brain's proper nouns into My Man's
+//! bundled MCP companion. Brainz reads that folder for the prep banner
+//! and the To-Do tab, feeds the brain's proper nouns into My Man's
 //! dictation vocabulary, and keeps the agent credential My Man issues so
 //! the connectors can act on the app.
 //!

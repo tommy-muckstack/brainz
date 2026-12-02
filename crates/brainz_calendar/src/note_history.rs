@@ -460,7 +460,7 @@ impl Render for NoteHistoryView {
             })
             .child(MarkdownElement::new(
                 self.preview.clone(),
-                crate::brief::BriefView::narrative_style(window, cx),
+                crate::narrative_style(window, cx),
             ));
         h_flex()
             .key_context("BrainzNoteHistory")

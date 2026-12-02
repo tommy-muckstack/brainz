@@ -646,8 +646,8 @@ mod native {
     /// the character's top-left. `dance` fades them in and out with the pop.
     pub(super) fn sparkles(elapsed: f32, dance: f32) -> [(f32, f32, f32); 3] {
         std::array::from_fn(|index| {
-            let phase = elapsed * std::f32::consts::TAU * 0.9
-                + index as f32 * std::f32::consts::TAU / 3.;
+            let phase =
+                elapsed * std::f32::consts::TAU * 0.9 + index as f32 * std::f32::consts::TAU / 3.;
             let flicker =
                 0.5 + 0.5 * (elapsed * std::f32::consts::TAU * 3. + index as f32 * 2.).sin();
             (
@@ -1064,7 +1064,8 @@ mod native {
                             if reaction == super::Reaction::Cheer && elapsed < 1.3 {
                                 cheer_hop = (elapsed / 1.3 * std::f32::consts::PI).sin() * 7.;
                             }
-                            if matches!(reaction, super::Reaction::PopIn | super::Reaction::PopOut) {
+                            if matches!(reaction, super::Reaction::PopIn | super::Reaction::PopOut)
+                            {
                                 arm = arm_reach(elapsed);
                                 puff = puff_progress(elapsed);
                                 wave = (elapsed * DANCE_BEATS * std::f32::consts::TAU).sin();
@@ -1405,7 +1406,11 @@ mod tests {
             assert!((0. ..=84.).contains(&x) && (0. ..=74.).contains(&y));
             assert!((0. ..=1.).contains(&opacity));
         }
-        assert!(sparkles(0.4, 0.).iter().all(|(_, _, opacity)| *opacity == 0.));
+        assert!(
+            sparkles(0.4, 0.)
+                .iter()
+                .all(|(_, _, opacity)| *opacity == 0.)
+        );
     }
 
     #[cfg(target_os = "macos")]

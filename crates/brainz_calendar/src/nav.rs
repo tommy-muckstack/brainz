@@ -1,5 +1,5 @@
 //! Brainz: the sidebar navigation. One short list at the top of the file
-//! tree (Brief, Calendar, To-Do, Canvas, Themes, Connectors) replaces the row of
+//! tree (Calendar, To-Do, Canvas, Themes, Connectors) replaces the row of
 //! status-bar icons, so every place in the app is reachable from one spot
 //! and carries a name.
 
@@ -16,13 +16,6 @@ pub(super) struct NavItem {
 }
 
 pub(super) const ITEMS: &[NavItem] = &[
-    NavItem {
-        key: "brief",
-        label: "Brief",
-        icon: IconName::BrainzBrief,
-        action: || Box::new(crate::brief::OpenBrief),
-        is_active: |item, _| item.downcast::<crate::brief::BriefView>().is_some(),
-    },
     NavItem {
         key: "calendar",
         label: "Calendar",

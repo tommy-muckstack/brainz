@@ -399,6 +399,14 @@ fn commit_local_changes(repo: &Path) -> Result<()> {
     if run(repo, "git", &["branch", "--show-current"])? != "main" {
         bail!("The active branch changed. Local work was kept; return to main before syncing.");
     }
+    let config = crate::brain_config::BrainConfig::load(repo);
+    if config
+        .themes_path(repo, crate::themes_signals::SIGNALS_NAME)
+        .is_file()
+        && crate::themes_signals::load_signals(repo, &config).is_err()
+    {
+        crate::themes_signals::run_pass(repo).context("refreshing shared themes before sync")?;
+    }
     run(repo, "git", &["add", "-A"])?;
     let reviewed = crate::sync_review::staged_tree(repo)?;
     if reviewed.branch != "refs/heads/main" {
@@ -1274,6 +1282,30 @@ mod tests {
                 .expect("status")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn sync_refreshes_theme_files_received_from_a_collaborator() -> Result<()> {
+        let repos = Repositories::new();
+        let other = &repos.remote_writer;
+        std::fs::write(other.join("meeting.md"), "- ⏳ Private meeting follow-up\n")?;
+        commit_local_changes(other)?;
+        let report = crate::themes_signals::run_pass(other)?;
+        assert_eq!(report.open_loops.len(), 1);
+        commit_local_changes(other)?;
+        run(other, "git", &["push", "origin", "main"])?;
+
+        let repo = &repos.local;
+        pull_repo(repo, &mut |_| {})?;
+        std::fs::write(repo.join(".git/info/exclude"), "meeting.md\n")?;
+        std::fs::write(repo.join("note.md"), "Shared edit\n")?;
+        commit_local_changes(repo)?;
+        for path in ["HEAD:themes/signals.json", "HEAD:themes/themes.md"] {
+            let outgoing = run(repo, "git", &["show", path])?;
+            assert!(!outgoing.contains("Private meeting follow-up"));
+            assert!(!outgoing.contains("meeting.md"));
+        }
+        Ok(())
     }
 
     #[test]

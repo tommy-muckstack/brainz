@@ -121,7 +121,12 @@ fn sync_after(cx: &mut App, delay: std::time::Duration) {
 /// Copies a sticky's text into a new note just beside it.
 pub fn duplicate(id: u64, cx: &mut App) {
     mutate(cx, |saved| {
-        let Some(original) = saved.stickies.iter().find(|sticky| sticky.id == id).cloned() else {
+        let Some(original) = saved
+            .stickies
+            .iter()
+            .find(|sticky| sticky.id == id)
+            .cloned()
+        else {
             return;
         };
         saved.next_id += 1;
@@ -390,10 +395,7 @@ mod windows {
     use ui::prelude::*;
     use util::ResultExt as _;
 
-    use std::{
-        cell::Cell,
-        rc::Rc,
-    };
+    use std::{cell::Cell, rc::Rc};
 
     use editor::{MultiBufferOffset, display_map::HighlightKey};
     use gpui::{HighlightStyle, KeyDownEvent, SharedString, StrikethroughStyle};
@@ -648,7 +650,12 @@ mod windows {
             self.grip_pressed_at = Some(event.position);
         }
 
-        fn grip_drag(&mut self, event: &MouseMoveEvent, window: &mut Window, _: &mut Context<Self>) {
+        fn grip_drag(
+            &mut self,
+            event: &MouseMoveEvent,
+            window: &mut Window,
+            _: &mut Context<Self>,
+        ) {
             let Some(pressed_at) = self.grip_pressed_at else {
                 return;
             };
@@ -662,13 +669,23 @@ mod windows {
             }
         }
 
-        fn resize_press(&mut self, event: &MouseDownEvent, window: &mut Window, _: &mut Context<Self>) {
+        fn resize_press(
+            &mut self,
+            event: &MouseDownEvent,
+            window: &mut Window,
+            _: &mut Context<Self>,
+        ) {
             self.resize_from = Some((event.position, window.bounds().size));
         }
 
         /// gpui has no native resize on macOS, so the note is resized here as
         /// the corner is dragged.
-        fn resize_drag(&mut self, event: &MouseMoveEvent, window: &mut Window, _: &mut Context<Self>) {
+        fn resize_drag(
+            &mut self,
+            event: &MouseMoveEvent,
+            window: &mut Window,
+            _: &mut Context<Self>,
+        ) {
             let Some((pressed_at, start_size)) = self.resize_from else {
                 return;
             };

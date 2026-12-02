@@ -49,7 +49,7 @@ Run `script/brainz-smoke APP DMG` to verify signatures, notarization, and bundle
 helpers. Before promotion, also check:
 
 - Open the existing brain and a Markdown note; verify its folders remain intact.
-- Open a PDF, Calendar, Brief, Themes, and Connectors.
+- Open a PDF, Calendar, Themes, and Connectors.
 - Open a saved canvas; drag, edit, connect, copy PNG, and cancel a folder move.
 - Type in a disposable chat draft, including a slash canvas reference, without
   sending it. Verify existing drafts are preserved.

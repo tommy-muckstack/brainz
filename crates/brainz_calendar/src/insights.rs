@@ -49,39 +49,6 @@ impl Insight {
     }
 }
 
-pub(crate) fn brief_context(brief: &crate::brief::Brief) -> String {
-    use serde_json::json;
-    snapshot(json!({
-        "date": Local::now().date_naive().to_string(),
-        "as_of_hour": brief.generated_at.map(|time| time.format("%Y-%m-%d %H:00 %:z").to_string()),
-        "owner": bounded(&brief.owner, 120),
-        "calendar_unavailable": brief.calendar_problem.is_some(),
-        "events": brief.events.iter().take(16).map(|event| json!({
-            "title": bounded(&event.title, 300), "start": event.start.to_rfc3339(),
-            "all_day": event.all_day, "folder": event.folder.as_deref().map(|v| bounded(v, 200)),
-            "prep_file": event.prep_file.as_deref().map(|v| bounded(v, 200)),
-        })).collect::<Vec<_>>(),
-        "open_tasks": brief.owes.iter().take(24).map(|task| json!({
-            "section": bounded(&task.section, 100), "task": bounded(&task.title, 350),
-            "tag": task.tag.as_deref().map(|v| bounded(v, 100)),
-        })).collect::<Vec<_>>(),
-        "tasks_source": bounded(&brief.todo_file, 200),
-        "tasks_updated": brief.owes_updated.as_deref().map(|v| bounded(v, 120)),
-        "blocked": brief.blocked.iter().take(8).map(|v| bounded(v, 350)).collect::<Vec<_>>(),
-        "decisions": brief.decisions.iter().take(8).map(|v| bounded(v, 350)).collect::<Vec<_>>(),
-        "ops_updated": brief.ops_updated.as_deref().map(|v| bounded(v, 120)),
-        "open_loops": loop_context(&brief.loops),
-        "stale_folders": brief.stale.iter().take(8).map(|entry| json!({
-            "folder": bounded(&entry.folder, 200), "status_date": entry.status_date.to_string(),
-            "newest_note_date": entry.newest_date.to_string(),
-        })).collect::<Vec<_>>(),
-        "unlogged_recordings": brief.recordings.iter().take(6).map(|meeting| json!({
-            "title": bounded(&meeting.title, 200), "started": meeting.started.to_rfc3339(),
-        })).collect::<Vec<_>>(),
-        "scope": "A limited snapshot; omitted items may exist. No meeting transcripts or note bodies included."
-    }))
-}
-
 pub(crate) fn themes_context(signals: &crate::themes_signals::Signals) -> String {
     use serde_json::json;
     let mut themes = signals
@@ -108,7 +75,6 @@ pub(crate) fn themes_context(signals: &crate::themes_signals::Signals) -> String
             "folders": theme.folders.iter().take(3).map(|folder| bounded(&folder.name, 200)).collect::<Vec<_>>(),
             "source_files": theme.files.iter().take(2).map(|file| bounded(&file.name, 200)).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
-        "open_loops": loop_context(&signals.open_loops),
         "scope": "Up to 24 topics ranked by pins and recent activity. Recent and prior are weighted note mentions, not measures of success. Hidden themes, people, and places are excluded."
     }))
 }
@@ -162,7 +128,7 @@ impl Render for Insight {
                 backend.cached.clone(),
             )
         };
-        if !enabled || (feature == Feature::Themes && error.is_some() && cached.is_none()) {
+        if !enabled || (feature == Feature::Themes && (outdated || error.is_some())) {
             return div().into_any_element();
         }
         let cached = cached.as_ref();
@@ -223,7 +189,7 @@ impl Render for Insight {
             .when_some(self.markdown.clone(), |this, markdown| {
                 this.child(MarkdownElement::new(
                     markdown,
-                    crate::brief::BriefView::narrative_style(window, cx),
+                    crate::narrative_style(window, cx),
                 ))
             })
             .when_some(
@@ -297,17 +263,6 @@ mod tests {
         assert!(context.contains("Visible topic"));
         assert!(!context.contains("Hidden topic"));
         assert!(!context.contains("Ada Lovelace"));
-        let mut brief = crate::brief::Brief::default();
-        for _ in 0..500 {
-            brief.owes.push(crate::brief::Owe {
-                section: "Today".into(),
-                title: "🧠".repeat(500),
-                tag: None,
-            });
-        }
-        brief.blocked = vec!["x".repeat(400); 50];
-        brief.decisions = vec!["y".repeat(400); 50];
-        let context = brief_context(&brief);
         assert!(context.len() <= MAX_CONTEXT_BYTES);
         assert!(serde_json::from_str::<serde_json::Value>(&context).is_ok());
         assert_eq!(bounded("🧠🧠", 5), "🧠");

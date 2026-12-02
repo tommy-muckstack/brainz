@@ -4,8 +4,6 @@
 //! ```toml
 //! # brainz.toml at the brain's root; every key is optional
 //! todo = "TODO.md"
-//! brief = "BRIEF.md"        # the Brief tab's narrative block (written by a bot)
-//! ops = "OPS.md"            # optional desk file with "## Blocked" and "## Decisions" lists
 //! themes_dir = "themes"
 //! people_dir = "people"
 //! places_dir = "places"
@@ -33,7 +31,6 @@
 //!
 //! [myman]
 //! root = "~/MyManBrain"       # My Man's export folder; the default when it exists
-//! log_after_days = 14         # how far back the Brief looks for unlogged recordings
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -47,12 +44,6 @@ pub const CONFIG_FILE: &str = "brainz.toml";
 pub struct BrainConfig {
     /// The check-off board the To-Do tab edits.
     pub todo: String,
-    /// The file whose `<!-- narrative:start -->` block the Brief tab shows
-    /// at the top; a bot writes it, Brainz only renders it.
-    pub brief: String,
-    /// Optional desk file whose "## Blocked" and "## Decisions …" sections
-    /// the Brief tab lists.
-    pub ops: Option<String>,
     /// Where the themes pass writes `signals.json`, `themes.md`, `pins.md`,
     /// and `vocabulary.md`.
     pub themes_dir: String,
@@ -81,22 +72,11 @@ pub struct BrainConfig {
     pub templates: brainz_templates::TemplatesConfig,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct MyManConfig {
     /// `~/MyManBrain` when unset; `~` expands to the home folder.
     pub root: Option<String>,
-    /// Recordings older than this never show as "to log" in the Brief.
-    pub log_after_days: u32,
-}
-
-impl Default for MyManConfig {
-    fn default() -> Self {
-        Self {
-            root: None,
-            log_after_days: 14,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -144,8 +124,6 @@ impl Default for BrainConfig {
     fn default() -> Self {
         Self {
             todo: "TODO.md".into(),
-            brief: "BRIEF.md".into(),
-            ops: None,
             themes_dir: "themes".into(),
             people_dir: "people".into(),
             places_dir: "places".into(),
@@ -240,7 +218,6 @@ mod tests {
         assert_eq!(config.people_dir, "people");
         assert_eq!(config.calendar.prep_lead_minutes, 10);
         assert_eq!(config.themes.window_weeks, 12);
-        assert_eq!(config.myman.log_after_days, 14);
         assert!(config.myman.root.is_none());
         assert_eq!(config.match_dirs(), config.vocabulary_folders);
     }

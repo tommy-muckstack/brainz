@@ -1395,7 +1395,7 @@ impl Render for NotePicker {
                                     .overflow_y_scroll()
                                     .child(MarkdownElement::new(
                                         self.preview.clone(),
-                                        super::brief::BriefView::narrative_style(window, cx),
+                                        super::narrative_style(window, cx),
                                     )),
                             ),
                     ),

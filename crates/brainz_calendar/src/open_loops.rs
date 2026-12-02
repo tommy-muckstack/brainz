@@ -1,6 +1,6 @@
 //! Brainz: open loops are the ⏳ (waiting on someone else) and ⏰ (owed by
 //! the brain's owner) lines the signals pass finds at the start of bullets
-//! in notes. They have no tab of their own: the To-Do tab and the Brief show
+//! in notes. The To-Do tab shows
 //! them as "Flagged in notes", where each one can be moved onto the To-Do
 //! board or dismissed. Both edits tick the note's marker to ✅, so the note
 //! records that the board now owns it (or that it was let go).

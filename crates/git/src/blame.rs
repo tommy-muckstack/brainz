@@ -448,7 +448,7 @@ impl GitBlameParser {
     }
 }
 
-fn unquote_git_path(value: &str) -> String {
+pub fn unquote_git_path(value: &str) -> String {
     let Some(quoted) = value
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))

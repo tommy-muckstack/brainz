@@ -600,7 +600,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         });
 
         let search_button = cx.new(|_| search::search_status_button::SearchButton::new());
-        // Brainz: Brief, Calendar, To-Do, Themes, and Connectors live in the
+        // Brainz: Calendar, To-Do, Themes, and Connectors live in the
         // sidebar navigation now, not the status bar.
         let brainz_launch_button = cx.new(|_| brainz_calendar::launcher::LaunchButton::new());
         let brainz_avatar_button = cx.new(|_| brainz_calendar::launcher::AvatarButton);

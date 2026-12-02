@@ -270,7 +270,7 @@ pub struct ThemesView {
     error: Option<String>,
     /// Passes re-run after a failed load before the error is shown.
     reload_attempts: u32,
-    themes_md_modified: Option<SystemTime>,
+    signals_modified: Option<SystemTime>,
     expanded: HashSet<String>,
     renaming: Option<(String, Entity<Editor>)>,
     merging: Option<String>,
@@ -321,17 +321,43 @@ impl ThemesView {
         let disk_poll = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(DISK_POLL).await;
-                let changed = this.update(cx, |this, cx| {
-                    let modified = signals::themes_md_modified(&this.repo, &this.config);
-                    if modified != this.themes_md_modified {
-                        this.themes_md_modified = modified;
-                        this.reload(cx);
-                        true
-                    } else {
-                        false
-                    }
-                });
-                if changed.is_err() {
+                let Ok(state) = this.read_with(cx, |view, _| {
+                    view.has_repo.then(|| {
+                        (
+                            view.repo.clone(),
+                            view.signals.as_ref().map(|s| s.source_fingerprint.clone()),
+                        )
+                    })
+                }) else {
+                    break;
+                };
+                let Some((repo, previous_scope)) = state else {
+                    continue;
+                };
+                let (config, modified, scope_changed) = cx
+                    .background_spawn(async move {
+                        let config = BrainConfig::load(&repo);
+                        let modified = signals::signals_modified(&repo, &config);
+                        let scope_changed = previous_scope.is_some_and(|previous| {
+                            signals::source_fingerprint(&repo, &config).ok().as_ref()
+                                != Some(&previous)
+                        });
+                        (config, modified, scope_changed)
+                    })
+                    .await;
+                if this
+                    .update(cx, |this, cx| {
+                        if scope_changed
+                            || modified != this.signals_modified
+                            || config != this.config
+                        {
+                            this.config = config;
+                            this.signals_modified = modified;
+                            this.reload(cx);
+                        }
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -340,7 +366,7 @@ impl ThemesView {
         let mut this = Self {
             focus_handle: cx.focus_handle(),
             workspace,
-            themes_md_modified: signals::themes_md_modified(&repo, &config),
+            signals_modified: signals::signals_modified(&repo, &config),
             insight: has_repo.then(|| Insight::for_repo(&repo, Feature::Themes, cx)),
             repo,
             has_repo,
@@ -369,7 +395,7 @@ impl ThemesView {
             return;
         }
         self.config = BrainConfig::load(&repo);
-        self.themes_md_modified = signals::themes_md_modified(&repo, &self.config);
+        self.signals_modified = signals::signals_modified(&repo, &self.config);
         self.repo = repo;
         self.insight = Some(Insight::for_repo(&self.repo, Feature::Themes, cx));
         self.has_repo = true;
@@ -390,11 +416,6 @@ impl ThemesView {
             this.update(cx, |this, cx| {
                 match result {
                     Ok(signals) => {
-                        // A file from an older Brainz lacks the newer fields;
-                        // refresh it once rather than show stale shapes.
-                        if signals.schema < signals::SCHEMA {
-                            this.run_now(cx);
-                        }
                         if let Some(insight) = &this.insight {
                             let context = crate::insights::themes_context(&signals);
                             insight.update(cx, |insight, cx| insight.set_context(context, cx));
@@ -407,17 +428,20 @@ impl ThemesView {
                         // A file another Brainz wrote, or a half-written one,
                         // is cured by re-running the pass; only a repeat
                         // failure is worth showing.
-                        if this.signals.is_none() {
-                            if this.reload_attempts < MAX_RELOAD_ATTEMPTS {
-                                this.reload_attempts += 1;
-                                log::warn!(
-                                    "signals reload failed (attempt {}): {error:#}",
-                                    this.reload_attempts
-                                );
-                                this.run_now(cx);
-                            } else {
-                                this.error = Some(format!("{error:#}"));
-                            }
+                        this.signals = None;
+                        if let Some(insight) = &this.insight {
+                            insight
+                                .update(cx, |insight, cx| insight.set_context(String::new(), cx));
+                        }
+                        if this.reload_attempts < MAX_RELOAD_ATTEMPTS {
+                            this.reload_attempts += 1;
+                            log::warn!(
+                                "signals reload failed (attempt {}): {error:#}",
+                                this.reload_attempts
+                            );
+                            this.run_now(cx);
+                        } else {
+                            this.error = Some(format!("{error:#}"));
                         }
                     }
                 }
@@ -1035,7 +1059,9 @@ impl Render for ThemesView {
             );
 
         let mut body: Vec<AnyElement> = Vec::new();
-        if let Some(insight) = &self.insight {
+        if self.signals.is_some()
+            && let Some(insight) = &self.insight
+        {
             body.push(insight.clone().into_any_element());
         }
         if !self.has_repo {

@@ -5,7 +5,6 @@ mod avatar_help;
 pub mod backup;
 pub mod brain_config;
 pub mod brain_match;
-pub mod brief;
 mod canvas_folder_picker;
 #[cfg(target_os = "macos")]
 mod capture_menu;
@@ -18,7 +17,6 @@ pub mod mcp;
 pub mod memory_share;
 pub mod myman;
 pub mod nav;
-pub mod sidebar_hide;
 pub mod new_note;
 pub mod note_history;
 pub mod ocr;
@@ -29,9 +27,10 @@ pub mod permissions;
 pub mod prep;
 mod quick_capture;
 pub mod rich_note;
-mod sticky;
+pub mod sidebar_hide;
 mod slash;
 pub mod status_decay;
+mod sticky;
 mod sync_review;
 pub mod themes;
 pub mod themes_signals;
@@ -43,9 +42,10 @@ use std::{path::PathBuf, time::Duration};
 use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Local, Timelike};
 use gpui::{
-    Animation, AnimationExt, App, EventEmitter, FocusHandle, Focusable, Hsla, Task, Window,
-    actions, ease_out_quint,
+    Animation, AnimationExt, App, EventEmitter, FocusHandle, Focusable, Hsla, Task,
+    TextStyleRefinement, UnderlineStyle, Window, actions, ease_out_quint,
 };
+use markdown::MarkdownStyle;
 use serde::Deserialize;
 use ui::{Tooltip, prelude::*};
 use workspace::{Item, Workspace};
@@ -75,7 +75,6 @@ pub fn init(cx: &mut App) {
     sticky::init(cx);
     quick_capture::init(cx);
     prep::init(cx);
-    brief::init(cx);
     status_decay::init(cx);
     pdf::init(cx);
     whiteboard::init(cx);
@@ -91,6 +90,30 @@ pub fn init(cx: &mut App) {
         });
     })
     .detach();
+}
+
+pub(crate) fn narrative_style(window: &Window, cx: &App) -> MarkdownStyle {
+    let colors = cx.theme().colors();
+    let mut text_style = window.text_style();
+    text_style.refine(&TextStyleRefinement {
+        font_size: Some(TextSize::Small.rems(cx).into()),
+        color: Some(colors.text),
+        ..Default::default()
+    });
+    MarkdownStyle {
+        base_text_style: text_style,
+        selection_background_color: colors.element_selection_background,
+        link: TextStyleRefinement {
+            color: Some(colors.text_accent),
+            underline: Some(UnderlineStyle {
+                color: Some(colors.text_accent.opacity(0.5)),
+                thickness: px(1.),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

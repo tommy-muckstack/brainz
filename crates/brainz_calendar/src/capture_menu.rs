@@ -1587,7 +1587,11 @@ impl Render for MenuView {
                     .justify_between()
                     .items_end()
                     .pb_1()
-                    .child(Label::new("Stickies").size(LabelSize::Small).color(Color::Muted))
+                    .child(
+                        Label::new("Stickies")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
                     .child(
                         IconButton::new("brainz-sticky-new", IconName::Plus)
                             .icon_size(IconSize::Small)
@@ -1655,13 +1659,19 @@ impl Render for MenuView {
                     .child(
                         IconButton::new(
                             ("brainz-sticky-toggle", id),
-                            if shown { IconName::Eye } else { IconName::EyeOff },
+                            if shown {
+                                IconName::Eye
+                            } else {
+                                IconName::EyeOff
+                            },
                         )
                         .icon_size(IconSize::Small)
                         .tooltip(ui::Tooltip::text(if shown { "Hide" } else { "Show" }))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            crate::sticky::set_shown(id, !shown, cx)
-                        })),
+                        .on_click(
+                            cx.listener(move |_, _, _, cx| {
+                                crate::sticky::set_shown(id, !shown, cx)
+                            }),
+                        ),
                     )
             }))
             .when_some(self.error.clone(), |this, error| {

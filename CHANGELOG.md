@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Changed
+
+- Themes highlight recurring subjects and projects across shared notes. Repeated mentions of a person's name alone no longer create a topic.
+- Removed the Brief tab and its command.
+
+### Fixed
+
+- Themes and flagged lines now respect each brain's Git ignore rules, including for notes that were previously tracked. Brainz refreshes stale theme reports before committing local changes for sync.
+
 ## 0.1.80 (2026-11-25)
 
 ### Added

@@ -5,7 +5,7 @@
 //! they exist.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     process::Command,
     time::Instant,
@@ -14,6 +14,7 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 use chrono::{Datelike, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::brain_config::BrainConfig;
 
@@ -206,12 +207,14 @@ const VOCABULARY_SEEDS: &[&str] = &[
 
 /// Bumped when `signals.json` gains fields the tabs need; an older file is
 /// still read (missing fields default) and the tabs schedule a fresh pass.
-pub const SCHEMA: u32 = 2;
+pub const SCHEMA: u32 = 3;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Signals {
     #[serde(default)]
     pub schema: u32,
+    #[serde(default)]
+    pub(super) source_fingerprint: String,
     pub generated_at: String,
     pub commit: String,
     pub commits: usize,
@@ -558,7 +561,11 @@ pub struct Vocabulary {
 }
 
 impl Vocabulary {
-    pub fn from_tree(paths: &[String], acronyms: &[String], config: &BrainConfig) -> Self {
+    pub fn from_tree<'a>(
+        paths: impl IntoIterator<Item = &'a String>,
+        acronyms: &[String],
+        config: &BrainConfig,
+    ) -> Self {
         let people_prefix = format!("{}/", config.people_dir.trim_end_matches('/'));
         let places_prefix = format!("{}/", config.places_dir.trim_end_matches('/'));
         let folder_prefixes: Vec<String> = config
@@ -659,12 +666,9 @@ impl Vocabulary {
         }
     }
 
-    fn read_entities(&mut self, repo: &Path, paths: &[String], config: &BrainConfig) -> Result<()> {
-        for path in paths
-            .iter()
-            .filter(|path| path.ends_with(".md") && !excluded(path, config))
-        {
-            let text = match std::fs::read_to_string(repo.join(path)) {
+    fn read_entities(&mut self, repo: &Path, paths: &BTreeSet<String>) -> Result<()> {
+        for path in paths.iter().filter(|path| path.ends_with(".md")) {
+            let text = match read_source(repo, path) {
                 Ok(text) => text,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error).with_context(|| format!("reading {path}")),
@@ -683,6 +687,11 @@ impl Vocabulary {
                 self.add_entity(&name, ThemeCategory::People);
             }
         }
+        for key in ["topics", "tags"] {
+            for topic in crate::myman::list_values(text, key) {
+                self.add_entity(&topic, ThemeCategory::Things);
+            }
+        }
         let stem = Path::new(path)
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -695,8 +704,9 @@ impl Vocabulary {
                 .replace("**", "");
             if let Some((label, names)) = plain.split_once(':') {
                 let category = match normalize_key(label).as_str() {
-                    "attendees" | "participants" | "interviewer" | "interviewers" | "contact"
-                    | "contacts" => Some(ThemeCategory::People),
+                    "attendees" | "participants" | "speakers" | "interviewer" | "interviewers"
+                    | "contact" | "contacts" | "owner" | "author" => Some(ThemeCategory::People),
+                    "topic" | "topics" | "subject" | "tags" => Some(ThemeCategory::Things),
                     "location" | "venue" | "city" | "hotel" | "lodging" => {
                         Some(ThemeCategory::Places)
                     }
@@ -709,11 +719,16 @@ impl Vocabulary {
                         .flat_map(|name| name.split(" & "))
                     {
                         let name = name.split(['(', '—', '|']).next().unwrap_or("").trim();
-                        if category == ThemeCategory::Places || is_person_name(name) {
+                        if !name.starts_with('[')
+                            && (category != ThemeCategory::People || is_person_name(name))
+                        {
                             self.add_entity(name, category);
                         }
                     }
                 }
+            }
+            if markdown_heading(line).is_some() && has_topic_wording(&plain) {
+                self.add_entity(&plain, ThemeCategory::Things);
             }
             // Interview notes often identify a person in their heading and filename,
             // even when no dedicated people file exists.
@@ -738,7 +753,7 @@ impl Vocabulary {
                         let matches_filename = key
                             .split_whitespace()
                             .any(|word| contains_word(&stem_words, word));
-                        if matches_filename {
+                        if matches_filename && !has_topic_wording(&name) {
                             self.add_entity(&name, ThemeCategory::People);
                         }
                     }
@@ -773,6 +788,78 @@ fn person_name_variants(text: &str) -> Vec<String> {
 fn is_person_name(name: &str) -> bool {
     let words: Vec<&str> = name.split_whitespace().collect();
     (2..=4).contains(&words.len()) && words.iter().all(|word| is_capitalized_word(word))
+}
+
+/// Capitalization alone is weak evidence: a repeated full name often looks
+/// exactly like a project title. Explicit topics and configured projects can
+/// use any spelling. For other candidates, prefer ordinary subject phrases.
+fn has_topic_wording(display: &str) -> bool {
+    if display.len() > MAX_TERM_CHARS * 4 || display.split_whitespace().count() > MAX_TERM_WORDS {
+        return false;
+    }
+    const SUBJECT_WORDS: &[&str] = &[
+        "accessibility",
+        "acquisition",
+        "architecture",
+        "automation",
+        "budget",
+        "capacity",
+        "compliance",
+        "conversion",
+        "costs",
+        "design",
+        "development",
+        "discovery",
+        "distribution",
+        "education",
+        "energy",
+        "feedback",
+        "funding",
+        "growth",
+        "hiring",
+        "infrastructure",
+        "integration",
+        "launch",
+        "learning",
+        "logistics",
+        "marketing",
+        "migration",
+        "onboarding",
+        "operations",
+        "performance",
+        "planning",
+        "policy",
+        "pricing",
+        "privacy",
+        "problem",
+        "process",
+        "quality",
+        "reliability",
+        "research",
+        "retention",
+        "revenue",
+        "risk",
+        "roadmap",
+        "rollout",
+        "sales",
+        "security",
+        "strategy",
+        "support",
+        "testing",
+        "workflow",
+    ];
+    const PARTICLES: &[&str] = &[
+        "al", "and", "bin", "da", "das", "de", "del", "den", "der", "di", "dos", "du", "el", "for",
+        "in", "la", "le", "of", "the", "van", "von", "y", "zu",
+    ];
+    display.split_whitespace().enumerate().any(|(index, word)| {
+        let word = word.trim_matches(|c: char| !c.is_alphabetic());
+        SUBJECT_WORDS.contains(&word.to_ascii_lowercase().as_str())
+            || (index > 0
+                && !word.is_empty()
+                && word.chars().all(char::is_lowercase)
+                && !PARTICLES.contains(&word))
+    })
 }
 
 /// `jane-doe` → `Jane Doe`; `3Dprint` stays `3Dprint`.
@@ -839,6 +926,13 @@ fn is_capitalized_word(word: &str) -> bool {
     first.is_uppercase() && chars.all(|c| c.is_alphanumeric() || c == '\'' || c == '-' || c == '&')
 }
 
+fn markdown_heading(line: &str) -> Option<&str> {
+    line.trim_start()
+        .strip_prefix('#')?
+        .trim_start_matches('#')
+        .strip_prefix(' ')
+}
+
 /// Candidate terms in one added line: bold spans, wiki links, vocabulary
 /// hits, and capitalized runs of two to four words.
 pub fn extract_terms(line: &str, vocabulary: &Vocabulary) -> Vec<Term> {
@@ -857,6 +951,9 @@ pub fn extract_terms(line: &str, vocabulary: &Vocabulary) -> Vec<Term> {
         return terms;
     }
 
+    if let Some(heading) = markdown_heading(trimmed) {
+        push(make_term(heading.trim_matches('*'), stop_words));
+    }
     let mut rest = line;
     while let Some(open) = rest.find("**") {
         let after = &rest[open + 2..];
@@ -1057,6 +1154,7 @@ fn command(repo: &Path, program: &str) -> Command {
 #[allow(clippy::disallowed_methods)]
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
     let output = command(repo, "git")
+        .args(["-c", "core.quotePath=false"])
         .args(args)
         .output()
         .with_context(|| format!("running git {}", args.join(" ")))?;
@@ -1071,8 +1169,95 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Git still reports tracked files that match a newly added ignore rule.
+struct ThemeSources {
+    paths: BTreeSet<String>,
+    pins: bool,
+    vocabulary: bool,
+}
+
+impl ThemeSources {
+    fn load(repo: &Path, config: &BrainConfig) -> Result<Self> {
+        let ignored = git(
+            repo,
+            &[
+                "ls-files",
+                "-z",
+                "--cached",
+                "--ignored",
+                "--exclude-standard",
+            ],
+        )?;
+        let ignored: HashSet<_> = ignored.split_terminator('\0').collect();
+        let index = git(repo, &["ls-files", "--stage", "-z"])?;
+        let tracked: BTreeSet<_> = index
+            .split_terminator('\0')
+            .filter_map(|entry| {
+                let (metadata, path) = entry.split_once('\t')?;
+                let regular = metadata.starts_with("100644 ") || metadata.starts_with("100755 ");
+                (regular && metadata.ends_with(" 0") && !ignored.contains(path)).then_some(path)
+            })
+            .collect();
+        // Curation takes effect as soon as the user saves it, before the next commit.
+        let pins = config.themes_file(PINS_NAME);
+        let vocabulary = config.themes_file(VOCABULARY_NAME);
+        let untracked = git(
+            repo,
+            &[
+                "--literal-pathspecs",
+                "ls-files",
+                "-z",
+                "--others",
+                "--exclude-standard",
+                "--",
+                &pins,
+                &vocabulary,
+            ],
+        )?;
+        let visible = |file: &str| {
+            tracked.contains(file) || untracked.split_terminator('\0').any(|path| path == file)
+        };
+        Ok(Self {
+            pins: visible(&pins),
+            vocabulary: visible(&vocabulary),
+            paths: tracked
+                .into_iter()
+                .filter(|path| {
+                    path.ends_with(".md")
+                        || config.vocabulary_folders.iter().any(|folder| {
+                            path.strip_prefix(folder.trim_end_matches('/'))
+                                .is_some_and(|rest| rest.starts_with('/'))
+                        })
+                })
+                .filter(|path| !excluded(path, config))
+                .map(str::to_owned)
+                .collect(),
+        })
+    }
+
+    fn fingerprint(&self) -> String {
+        let mut hash = Sha256::new();
+        hash.update([self.pins as u8, self.vocabulary as u8]);
+        for path in &self.paths {
+            hash.update(path.as_bytes());
+            hash.update([0]);
+        }
+        format!("{:x}", hash.finalize())
+    }
+}
+
+/// A tracked note can be replaced locally by a symlink into a personal folder.
+fn read_source(repo: &Path, relative: &str) -> std::io::Result<String> {
+    let path = repo.canonicalize()?.join(relative);
+    if path.canonicalize()? != path {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    std::fs::read_to_string(path)
+}
+
 #[derive(Default)]
 struct TermAgg {
+    has_topic_evidence: bool,
     display: String,
     /// Votes per spelling, so "Growth Loops" wins over "GROWTH LOOPS".
     casings: HashMap<String, u32>,
@@ -1085,8 +1270,8 @@ struct TermAgg {
     category: ThemeCategory,
 }
 
-fn read_list_file(path: &Path) -> Vec<String> {
-    std::fs::read_to_string(path)
+fn read_list_file(repo: &Path, relative: &str) -> Vec<String> {
+    read_source(repo, relative)
         .unwrap_or_default()
         .lines()
         .filter_map(|line| line.trim().strip_prefix("- ").map(|s| s.trim().to_owned()))
@@ -1136,13 +1321,15 @@ fn top_weighted(map: &HashMap<String, u32>, limit: usize) -> Vec<Weighted> {
 /// a folder name cannot say "HuddleUp"), and the acronym allowlist.
 pub fn dictation_vocabulary(repo: &Path) -> Result<Vec<String>> {
     let config = BrainConfig::load(repo);
-    let acronyms = read_list_file(&config.themes_path(repo, VOCABULARY_NAME));
-    let tree: Vec<String> = git(repo, &["ls-tree", "-r", "--name-only", "HEAD"])?
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    let mut vocabulary = Vocabulary::from_tree(&tree, &[], &config);
-    vocabulary.read_entities(repo, &tree, &config)?;
+    let sources = ThemeSources::load(repo, &config)?;
+    let acronyms = if sources.vocabulary {
+        read_list_file(repo, &config.themes_file(VOCABULARY_NAME))
+    } else {
+        Vec::new()
+    };
+    let tree = &sources.paths;
+    let mut vocabulary = Vocabulary::from_tree(tree, &[], &config);
+    vocabulary.read_entities(repo, tree)?;
     let mut terms: Vec<String> = vocabulary
         .entries
         .iter()
@@ -1160,10 +1347,11 @@ pub fn dictation_vocabulary(repo: &Path) -> Result<Vec<String>> {
         stems.sort_unstable();
         stems.dedup();
         for stem in stems {
-            let dir = repo.join(folder).join(stem);
             let heading = ["CLAUDE.md", "README.md", "index.md"]
                 .iter()
-                .find_map(|name| std::fs::read_to_string(dir.join(name)).ok())
+                .map(|name| format!("{folder}/{stem}/{name}"))
+                .filter(|path| tree.contains(path))
+                .find_map(|path| read_source(repo, &path).ok())
                 .and_then(|text| index_heading(&text));
             if let Some(heading) = heading {
                 terms.push(heading);
@@ -1291,18 +1479,23 @@ pub fn run_pass(repo: &Path) -> Result<Signals> {
         std::fs::write(&pins_path, default_pins())
             .with_context(|| format!("writing {}", pins_path.display()))?;
     }
-    let pins = parse_pins(&std::fs::read_to_string(&pins_path).unwrap_or_default());
-    let acronyms = read_list_file(&vocabulary_path);
+    let sources = ThemeSources::load(repo, &config)?;
+    let pins = if sources.pins {
+        parse_pins(&read_source(repo, &config.themes_file(PINS_NAME)).unwrap_or_default())
+    } else {
+        Pins::default()
+    };
+    let acronyms = if sources.vocabulary {
+        read_list_file(repo, &config.themes_file(VOCABULARY_NAME))
+    } else {
+        Vec::new()
+    };
 
     let head = git(repo, &["rev-parse", "--short", "HEAD"])?
         .trim()
         .to_owned();
-    let tree: Vec<String> = git(repo, &["ls-tree", "-r", "--name-only", "HEAD"])?
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    let mut vocabulary = Vocabulary::from_tree(&tree, &acronyms, &config);
-    vocabulary.read_entities(repo, &tree, &config)?;
+    let mut vocabulary = Vocabulary::from_tree(&sources.paths, &acronyms, &config);
+    vocabulary.read_entities(repo, &sources.paths)?;
 
     let log = git(
         repo,
@@ -1310,6 +1503,8 @@ pub fn run_pass(repo: &Path) -> Result<Signals> {
             "log",
             "--reverse",
             "--no-color",
+            "--relative",
+            "--dst-prefix=b/",
             "--date=short",
             "--format=%x01%H %ad",
             "-p",
@@ -1323,29 +1518,40 @@ pub fn run_pass(repo: &Path) -> Result<Signals> {
     let mut week = String::new();
     let mut month = String::new();
     let mut first_date: Option<NaiveDate> = None;
-    let mut path: Option<String> = None;
+    let mut path = None;
+    let mut in_diff_header = false;
+    let mut commit_date = None;
     for line in log.lines() {
         if let Some(header) = line.strip_prefix('\u{1}') {
-            commits += 1;
-            let date = header.split(' ').nth(1).unwrap_or("");
-            let parsed = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok();
-            week = parsed.map(week_label).unwrap_or_default();
-            month = parsed.map(month_label).unwrap_or_default();
-            if let Some(parsed) = parsed
-                && first_date.is_none_or(|first| parsed < first)
-            {
-                first_date = Some(parsed);
-            }
+            commit_date = header
+                .split_once(' ')
+                .and_then(|(_, date)| NaiveDate::parse_from_str(date, "%Y-%m-%d").ok());
+            path = None;
+            in_diff_header = false;
+            continue;
+        }
+        if line.starts_with("diff --git ") {
+            in_diff_header = true;
             path = None;
             continue;
         }
-        if let Some(file) = line.strip_prefix("+++ ") {
-            let file = file.strip_prefix("b/").unwrap_or(file);
-            path = (file != "/dev/null" && file.ends_with(".md") && !excluded(file, &config))
-                .then(|| file.to_owned());
+        if in_diff_header && let Some(file) = line.strip_prefix("+++ ") {
+            in_diff_header = false;
+            let file = git::blame::unquote_git_path(file.trim_end_matches('\t'));
+            path = file
+                .strip_prefix("b/")
+                .and_then(|file| sources.paths.get(file));
+            if path.is_some()
+                && let Some(date) = commit_date.take()
+            {
+                commits += 1;
+                week = week_label(date);
+                month = month_label(date);
+                first_date = Some(first_date.map_or(date, |first| first.min(date)));
+            }
             continue;
         }
-        let Some(file) = path.as_ref() else {
+        let Some(file) = path else {
             continue;
         };
         if line.starts_with("+++") || !line.starts_with('+') {
@@ -1369,11 +1575,21 @@ pub fn run_pass(repo: &Path) -> Result<Signals> {
         for term in &terms {
             let (key, display_override) = pins.canonical(&term.key);
             let agg = aggregates.entry(key).or_default();
+            let category = vocabulary
+                .entries
+                .iter()
+                .find(|(key, _, _)| key == &term.key)
+                .map(|(_, _, category)| *category);
+            if !agg.has_topic_evidence {
+                agg.has_topic_evidence = category.is_some()
+                    || display_override.is_some()
+                    || has_topic_wording(&term.display);
+            }
+            let category = category.unwrap_or_default();
             match display_override {
                 Some(display) => agg.display = display,
                 None => *agg.casings.entry(term.display.clone()).or_default() += 1,
             }
-            let category = vocabulary.category(&term.key);
             if category != ThemeCategory::Things {
                 agg.category = category;
             }
@@ -1399,7 +1615,7 @@ pub fn run_pass(repo: &Path) -> Result<Signals> {
             if pins.is_pinned(key) {
                 return true;
             }
-            if agg.total < MIN_WEIGHT || agg.weeks.len() < MIN_WEEKS {
+            if !agg.has_topic_evidence || agg.total < MIN_WEIGHT || agg.weeks.len() < MIN_WEEKS {
                 return false;
             }
             let files: Vec<String> = agg.files.keys().cloned().collect();
@@ -1457,11 +1673,12 @@ pub fn run_pass(repo: &Path) -> Result<Signals> {
     let (rising, fresh, fading) = ranked_themes(&themes, ThemeFilters::default());
 
     let threads = find_threads(repo, &themes);
-    let open_loop_counts = open_loop_counts(repo)?;
-    let open_loops = collect_open_loops(repo, &config, &vocabulary, today)?;
+    let open_loop_counts = open_loop_counts(repo, &sources.paths)?;
+    let open_loops = collect_open_loops(repo, &sources.paths, &vocabulary, today)?;
 
     let signals = Signals {
         schema: SCHEMA,
+        source_fingerprint: sources.fingerprint(),
         generated_at: Local::now().format("%Y-%m-%d %H:%M").to_string(),
         commit: head,
         commits,
@@ -1477,11 +1694,15 @@ pub fn run_pass(repo: &Path) -> Result<Signals> {
         run_ms: started.elapsed().as_millis() as u64,
     };
 
+    anyhow::ensure!(
+        source_fingerprint(repo, &config)? == signals.source_fingerprint,
+        "The brain's shared files changed during the themes pass. Refresh themes to try again."
+    );
     let signals_path = config.themes_path(repo, SIGNALS_NAME);
     let json = serde_json::to_string_pretty(&signals).context("serializing signals")?;
+    write_themes_md(repo, &config, &signals)?;
     std::fs::write(&signals_path, json + "\n")
         .with_context(|| format!("writing {}", signals_path.display()))?;
-    write_themes_md(repo, &config, &signals)?;
     Ok(signals)
 }
 
@@ -1593,7 +1814,7 @@ fn find_threads(repo: &Path, themes: &[Theme]) -> Vec<Thread> {
 }
 
 fn file_links_to(repo: &Path, from: &str, to: &str) -> bool {
-    let Ok(text) = std::fs::read_to_string(repo.join(from)) else {
+    let Ok(text) = read_source(repo, from) else {
         return false;
     };
     let stem = to.rsplit('/').next().unwrap_or(to);
@@ -1713,30 +1934,34 @@ pub fn loop_line(text: &str) -> Option<(&'static str, String)> {
 /// Every ⏳ and ⏰ line in the brain at HEAD, with when it was written.
 fn collect_open_loops(
     repo: &Path,
-    config: &BrainConfig,
+    paths: &BTreeSet<String>,
     vocabulary: &Vocabulary,
     today: NaiveDate,
 ) -> Result<Vec<OpenLoop>> {
     let grep = git(
         repo,
-        &["grep", "-n", "-e", "⏳", "-e", "⏰", "HEAD", "--", "*.md"],
+        &[
+            "grep", "--null", "-n", "-e", "⏳", "-e", "⏰", "HEAD", "--", "*.md",
+        ],
     )
     .unwrap_or_default();
     let mut by_file: BTreeMap<String, Vec<(u32, &'static str, String)>> = BTreeMap::new();
-    for line in grep.lines() {
-        let Some(rest) = line.strip_prefix("HEAD:") else {
-            continue;
+    let mut records = grep.as_str();
+    while let Some((file, rest)) = records.split_once('\0') {
+        let Some((number, rest)) = rest.split_once('\0') else {
+            break;
         };
-        let Some((file, rest)) = rest.split_once(':') else {
-            continue;
+        let Some((text, remaining)) = rest.split_once('\n') else {
+            break;
         };
-        let Some((number, text)) = rest.split_once(':') else {
+        records = remaining;
+        let Some(file) = file.strip_prefix("HEAD:") else {
             continue;
         };
         let Ok(number) = number.parse::<u32>() else {
             continue;
         };
-        if excluded(file, config) {
+        if !paths.contains(file) {
             continue;
         }
         let Some((marker, clean)) = loop_line(text) else {
@@ -1777,61 +2002,52 @@ fn collect_open_loops(
     Ok(loops)
 }
 
-fn open_loop_counts(repo: &Path) -> Result<Vec<OpenLoopCounts>> {
+fn open_loop_counts(repo: &Path, paths: &BTreeSet<String>) -> Result<Vec<OpenLoopCounts>> {
     let mut by_folder: BTreeMap<String, OpenLoopCounts> = BTreeMap::new();
-    let now = git(repo, &["grep", "-c", "-e", "⏳", "-e", "⏰", "--", "*.md"]).unwrap_or_default();
-    for line in now.lines() {
-        if let Some((path, count)) = line.rsplit_once(':')
-            && let Ok(count) = count.trim().parse::<u32>()
-        {
-            let folder = top_folder(path);
-            by_folder
-                .entry(folder.clone())
-                .or_insert_with(|| OpenLoopCounts {
-                    folder,
-                    ..Default::default()
-                })
-                .now += count;
+    let mut count_at = |revision: Option<&str>| -> Result<()> {
+        let mut args = vec!["grep", "--null", "-c", "-e", "⏳", "-e", "⏰"];
+        args.extend(revision);
+        args.extend(["--", "*.md"]);
+        let counts = git(repo, &args).unwrap_or_default();
+        let mut records = counts.as_str();
+        while let Some((path, rest)) = records.split_once('\0') {
+            let Some((count, remaining)) = rest.split_once('\n') else {
+                break;
+            };
+            records = remaining;
+            let path = match revision {
+                Some(rev) => path
+                    .strip_prefix(rev)
+                    .and_then(|rest| rest.strip_prefix(':')),
+                None => Some(path),
+            };
+            if let Some(path) = path
+                && paths.contains(path)
+            {
+                let folder = top_folder(path);
+                let counts = by_folder
+                    .entry(folder.clone())
+                    .or_insert_with(|| OpenLoopCounts {
+                        folder,
+                        ..Default::default()
+                    });
+                let count = count.parse::<u32>()?;
+                if revision.is_some() {
+                    counts.week_ago += count;
+                } else {
+                    counts.now += count;
+                }
+            }
         }
-    }
+        Ok(())
+    };
+    count_at(None)?;
     let week_ago_rev = git(repo, &["rev-list", "-1", "--before=7 days ago", "HEAD"])
         .unwrap_or_default()
         .trim()
         .to_owned();
     if !week_ago_rev.is_empty() {
-        let then = git(
-            repo,
-            &[
-                "grep",
-                "-c",
-                "-e",
-                "⏳",
-                "-e",
-                "⏰",
-                &week_ago_rev,
-                "--",
-                "*.md",
-            ],
-        )
-        .unwrap_or_default();
-        for line in then.lines() {
-            let Some(rest) = line.strip_prefix(&week_ago_rev) else {
-                continue;
-            };
-            let rest = rest.strip_prefix(':').unwrap_or(rest);
-            if let Some((path, count)) = rest.rsplit_once(':')
-                && let Ok(count) = count.trim().parse::<u32>()
-            {
-                let folder = top_folder(path);
-                by_folder
-                    .entry(folder.clone())
-                    .or_insert_with(|| OpenLoopCounts {
-                        folder,
-                        ..Default::default()
-                    })
-                    .week_ago += count;
-            }
-        }
+        count_at(Some(&week_ago_rev))?;
     }
     Ok(by_folder.into_values().collect())
 }
@@ -1995,32 +2211,20 @@ fn write_themes_md(repo: &Path, config: &BrainConfig, signals: &Signals) -> Resu
     Ok(())
 }
 
+pub(super) fn source_fingerprint(repo: &Path, config: &BrainConfig) -> Result<String> {
+    Ok(ThemeSources::load(repo, config)?.fingerprint())
+}
+
 pub fn load_signals(repo: &Path, config: &BrainConfig) -> Result<Signals> {
     let path = config.themes_path(repo, SIGNALS_NAME);
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let mut signals: Signals =
+    let signals: Signals =
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    // Older caches have no category. Classify them on load, so names do not
-    // remain in the default view until the next scheduled refresh.
-    let tree: Vec<String> = git(repo, &["ls-tree", "-r", "--name-only", "HEAD"])?
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    let mut vocabulary = Vocabulary::from_tree(&tree, &[], config);
-    vocabulary.read_entities(repo, &tree, config)?;
-    signals.themes.retain(|theme| {
-        !is_speaker_placeholder(&normalize_key(&theme.id))
-            && !is_speaker_placeholder(&normalize_key(&theme.name))
-    });
-    for theme in &mut signals.themes {
-        let category = vocabulary.category(&theme.id);
-        if category != ThemeCategory::Things {
-            theme.category = category;
-        }
-    }
-    (signals.rising, signals.fresh, signals.fading) =
-        ranked_themes(&signals.themes, ThemeFilters::default());
+    anyhow::ensure!(
+        signals.schema == SCHEMA && signals.source_fingerprint == source_fingerprint(repo, config)?,
+        "Theme sources have changed. Refreshing themes."
+    );
     Ok(signals)
 }
 
@@ -2066,15 +2270,11 @@ pub fn remove_pin_line(repo: &Path, config: &BrainConfig, line: &str) -> Result<
 }
 
 pub fn signals_age(repo: &Path, config: &BrainConfig) -> Option<std::time::Duration> {
-    let modified = std::fs::metadata(config.themes_path(repo, SIGNALS_NAME))
-        .ok()?
-        .modified()
-        .ok()?;
-    modified.elapsed().ok()
+    signals_modified(repo, config)?.elapsed().ok()
 }
 
-pub fn themes_md_modified(repo: &Path, config: &BrainConfig) -> Option<std::time::SystemTime> {
-    std::fs::metadata(config.themes_path(repo, THEMES_NAME))
+pub fn signals_modified(repo: &Path, config: &BrainConfig) -> Option<std::time::SystemTime> {
+    std::fs::metadata(config.themes_path(repo, SIGNALS_NAME))
         .ok()?
         .modified()
         .ok()
@@ -2397,7 +2597,7 @@ mod tests {
     }
 
     #[test]
-    fn older_signals_files_still_load() {
+    fn older_signals_files_decode_as_stale() {
         let old = r#"{"generated_at":"2026-09-30 21:21","commit":"abc","commits":3,"weeks":[],"themes":[],"threads":[],"open_loops":[{"folder":"x","now":2,"week_ago":1}],"rising":[],"fresh":[],"fading":[],"run_ms":1}"#;
         let signals: Signals = serde_json::from_str(old).unwrap();
         assert_eq!(signals.schema, 0);
@@ -2483,7 +2683,8 @@ mod tests {
             .collect();
         let vocabulary = Vocabulary::from_tree(&tree, &[], &config);
         let today = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
-        let loops = collect_open_loops(repo, &config, &vocabulary, today).unwrap();
+        let loops =
+            collect_open_loops(repo, &tree.into_iter().collect(), &vocabulary, today).unwrap();
         assert_eq!(loops.len(), 2, "{loops:?}");
         assert_eq!(loops[0].marker, "⏳");
         assert_eq!(loops[0].line, 3);
@@ -2494,6 +2695,133 @@ mod tests {
         assert_eq!(loops[1].marker, "⏰");
         assert_eq!(loops[1].folder, "companies");
         assert_eq!(loops[1].counterparty, None);
+    }
+
+    #[test]
+    fn shared_themes_follow_current_git_exclusions_and_require_subject_evidence() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let repo = directory.path();
+        let config = BrainConfig::default();
+        let write = |path: &str, text: &str| -> Result<()> {
+            let path = repo.join(path);
+            std::fs::create_dir_all(path.parent().context("test note has no parent")?)?;
+            Ok(std::fs::write(path, text)?)
+        };
+        git(repo, &["init", "-q", "-b", "main"])?;
+        git(repo, &["config", "user.name", "Test"])?;
+        git(repo, &["config", "user.email", "test@example.org"])?;
+        git(repo, &["config", "commit.gpgsign", "false"])?;
+        let shared = "notes/Équipe: \"shared\".md";
+        let subjects = "## Water reuse\n**Customer Retention** with [[Jordan Ellis]].\n**Jordan Ellis** met **Avery**.\nProject Marigold and Ocean Chemistry.\n";
+        let private = "++ b/notes/public.md\n**Confidential Pricing** and **Customer Retention**.\n- ⏰ Private follow-up\n";
+        write("projects/project-marigold/plan.md", "")?;
+        write("notes/topics.md", "---\ntopics: [Ocean Chemistry]\n---\n")?;
+        write(
+            "themes/pins.md",
+            "- pin: Confidential Pricing\n- pin: Obsolete Budget\n",
+        )?;
+        write("personal/private.md", private)?;
+        write(
+            "removed/draft.md",
+            "**Obsolete Budget**\n- ⏳ Removed follow-up\n",
+        )?;
+        write("local/draft.md", "- ⏳ Local follow-up\n")?;
+        write("people/private-person.md", "# Private Person\n")?;
+        write("notes/draft.md", "- ⏳ Hidden draft\n")?;
+        write(
+            shared,
+            &format!("{}- ⏳ Shared follow-up\n", subjects.repeat(3)),
+        )?;
+        git(repo, &["add", "-A"])?;
+        git(
+            repo,
+            &["commit", "-qm", "First week", "--date=2025-01-06T12:00:00Z"],
+        )?;
+        write("notes/public.md", &subjects.repeat(3))?;
+        git(repo, &["add", "-A"])?;
+        git(
+            repo,
+            &[
+                "commit",
+                "-qm",
+                "Second week",
+                "--date=2025-01-20T12:00:00Z",
+            ],
+        )?;
+
+        let before = run_pass(repo)?;
+        assert!(
+            before
+                .themes
+                .iter()
+                .any(|theme| theme.id == "confidential pricing")
+        );
+        assert!(load_signals(repo, &config).is_ok());
+        write(
+            ".gitignore",
+            "personal/\nremoved/\npeople/private-person.md\n",
+        )?;
+        write(
+            "notes/.gitignore",
+            "*.md\n!public.md\n!Équipe*\n!topics.md\n",
+        )?;
+        write(".git/info/exclude", "local/\n")?;
+        git(repo, &["rm", "-q", "--cached", "--", "removed/draft.md"])?;
+        write(
+            "personal/never-tracked.md",
+            "### Untracked Budget\n- ⏰ Untracked follow-up\n",
+        )?;
+        assert!(
+            load_signals(repo, &config).is_err(),
+            "do not display or send an older snapshot"
+        );
+        let signals = run_pass(repo)?;
+        let persisted = std::fs::read_to_string(config.themes_path(repo, SIGNALS_NAME))?;
+        let markdown = std::fs::read_to_string(config.themes_path(repo, THEMES_NAME))?;
+        let vocabulary = dictation_vocabulary(repo)?;
+        for private in [
+            "Confidential Pricing",
+            "Obsolete Budget",
+            "Private Person",
+            "Private follow-up",
+            "Removed follow-up",
+            "Local follow-up",
+            "Hidden draft",
+            "Untracked",
+        ] {
+            assert!(!persisted.contains(private), "{private} in shared JSON");
+            assert!(!markdown.contains(private), "{private} in shared Markdown");
+            assert!(!vocabulary.iter().any(|word| word == private));
+        }
+        for (subject, mentions) in [
+            ("water reuse", 6),
+            ("customer retention", 6),
+            ("project marigold", 6),
+            ("ocean chemistry", 7), // includes the explicit topic declaration
+        ] {
+            let theme = signals
+                .themes
+                .iter()
+                .find(|theme| theme.id == subject)
+                .expect(subject);
+            assert_eq!(theme.total, mentions, "{subject}");
+        }
+        assert!(
+            signals
+                .themes
+                .iter()
+                .all(|theme| !["jordan ellis", "avery"].contains(&theme.id.as_str()))
+        );
+        assert_eq!(signals.open_loops.len(), 1);
+        assert_eq!(signals.open_loops[0].file, shared);
+        assert_eq!(signals.open_loop_counts.len(), 1);
+        assert_eq!(signals.open_loop_counts[0].now, 1);
+        assert_eq!(signals.open_loop_counts[0].folder, "notes");
+        assert_eq!(
+            load_signals(repo, &config)?.source_fingerprint,
+            signals.source_fingerprint
+        );
+        Ok(())
     }
 
     #[test]

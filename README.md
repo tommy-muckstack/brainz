@@ -76,7 +76,7 @@ the file name that opens it on click; the agent still gets the path.
 Named links in chat replies also render as rounded, clickable pills, preserving
 their displayed titles and original file or web destinations.
 
-**Getting around.** The sidebar starts with one short list: Brief, Calendar,
+**Getting around.** The sidebar starts with one short list: Calendar,
 To-Do, Canvas, Themes, Connectors, each with a name, the current one marked by an amber
 bar that slides in. The file tree sits below it under a Notes heading and hides
 the plumbing (dotfiles, `brainz.toml`, the root folder itself). Lists arrive
@@ -161,15 +161,7 @@ agents to read, including objects outside the current viewport. Very large
 boards attach a viewport image alongside the full map. Canvas data remains
 local until you send it through chat or sync your workspace.
 
-**Brief** is the first item in the sidebar.
-At the top is the day's read: the narrative block of the brain's brief file
-(`brief` in `brainz.toml`), written by whatever bot you point at the prompt file
-next to it, with how old it is. Below that: today's calendar events with who
-they match in the brain and an **Open prep** or **Open folder** button, the open
-owes from the To-Do board, the Blocked and Decisions lists from the desk file
-(`ops` in `brainz.toml`), every folder whose status callout is older than its
-newest note, and the oldest lines flagged `⏳`/`⏰` in notes with an **Add to
-To-Do** button. It refreshes on open and every five minutes. **⌘⌃V** anywhere in the window pastes the
+**⌘⌃V** anywhere in the window pastes the
 clipboard (a screenshot, a link, a path) into the active conversation's message box
 and focuses it, opening a Claude conversation first if none is up. Right-click an
 amber folder in the tree for **Refresh status from newest notes**, which opens a
@@ -226,10 +218,12 @@ and notes; undated tasks sort after dated tasks.
 
 **Themes** in the sidebar opens a tab: what the
 brain has been about, computed from its git history. **Sync** (or a daily
-run while Brainz is open) walks every commit, takes the added lines of `.md`
-files, and turns bold spans, wiki links, the names of people and companies
-in the repo, and capitalized phrases into weighted themes with a 12-week
-line chart and momentum. The tab shows Rising, Fading, and Pinned themes.
+run while Brainz is open) reads the history of the Markdown notes Git currently tracks
+and looks for recurring subjects across files and weeks. Headings, explicit topics
+and tags, project names, and subject phrases supply evidence for a theme. Repeating
+a person’s name alone no longer creates a topic. Each theme has a 12-week trend line. Each brain uses its current Git ignore rules. Ignoring a
+folder also removes its earlier contributions from generated themes and flagged lines
+on the next pass. The tab shows Rising, Fading, and Pinned themes.
 The sliders button to the left of Sync filters People, Places, and Topics;
 only Topics (topics, projects, and organizations) are shown by default.
 People and places are identified from their configured folders and labeled
@@ -240,8 +234,7 @@ Filters are remembered on this computer. The generated files also retain
 new themes, cross-folder threads, open loops, and the bot-written narrative.
 Expand a theme for its top files and co-mentioned people; click either to
 open it. Pin, Rename, Merge into…, and Hide append a line to
-the themes folder's `pins.md` and re-run the pass, so nothing is ever
-deleted from `signals.json`. Output lands in the themes folder of the working tree and the
+the themes folder's `pins.md` and re-run the pass. Output lands in the themes folder of the working tree and the
 Sync banner carries it to GitHub like any other change.
 
 Lines in notes that *start* with `⏳` (waiting on someone else) or `⏰` (owed
@@ -249,7 +242,7 @@ by you), after a bullet, quote mark, ordinal, or one bold label, and that carry
 no `✅` or `🟢`, are **flagged lines**: things that never made it onto the To-Do
 board. The signals pass collects them with the counterparty when a known person
 is named and the age from `git blame`. The To-Do tab lists them under the board
-as **Flagged in notes** and the Brief shows the oldest; **Add to To-Do** copies
+as **Flagged in notes**. **Add to To-Do** copies
 one onto the board (under Today for `⏰`, Delayed / Waiting for `⏳`, tagged
 `from-note`) and ticks the note's marker to `✅`, **Dismiss** only ticks the
 note. A sentence that merely mentions the glyph is not a flagged line. Lines
@@ -276,10 +269,7 @@ takes it from there.
 
 **My Man, read alongside the brain.** When My Man's export folder
 (`~/MyManBrain`, or `root` in the `[myman]` table of `brainz.toml`) exists, the
-Brief gains a **Recordings to log** section: calls My Man recorded in the last
-`log_after_days` (default 14) that no note in the brain cites by file name, each
-with **Transcript** and **Log this call**, which opens Claude with the transcript
-path and the ask already in the box. The To-Do tab gains a **From My Man**
+To-Do tab gains a **From My Man**
 section with the open tasks My Man heard in meetings, each with **Add to To-Do**
 (under Today, tagged `from-myman`) and **Dismiss**; My Man's own list is never
 edited. After every themes pass, the brain's proper nouns (people, companies,
@@ -392,17 +382,15 @@ default `~/brain`), both of which can live in an untracked
 `assets/fonts/gellix/` over. Sign in to Claude and Codex once there; their
 config lives under `~/.config/brainz/`. The brain's layout comes from an
 optional `brainz.toml` at the brain's root, every key optional: `todo` (the
-To-Do file), `brief` (the file whose narrative block tops the Brief tab),
-`ops` (a desk file whose Blocked and Decisions lists the Brief shows), `themes_dir`, `people_dir`, `places_dir`, `vocabulary_folders`,
+To-Do file), `themes_dir`, `people_dir`, `places_dir`, `vocabulary_folders`,
 `exclude_prefixes`, `dated_exclude_dirs`, `stop_words`, `sync`, a `[calendar]`
 table (`prep_lead_minutes`, `match_dirs`), a
 `[themes]` table (`noise_dirs`, `window_weeks`), and a `[myman]` table
-(`root`, `log_after_days`). The defaults and what each
+(`root`). The defaults and what each
 key changes are listed at the top of `crates/brainz_calendar/src/brain_config.rs`;
 a brain can keep its own copy of that reference next to its `brainz.toml`. A brain with no
 `origin` remote, or with `sync = false`, never shows the Sync banner. The
-Themes narrative and the Brief's daily read are written by whatever bot you
-point at the prompt files next to them; Brainz only renders the blocks. MCP connectors come from that
+Themes narrative comes from the bot you point at its prompt file. MCP connectors come from that
 machine's own Claude and Codex configs, with logos for the ones Brainz knows
 and a generic icon for the rest.
 
@@ -419,7 +407,7 @@ popup; success shows a toast that fades on its own.
 replace, or remove their own OpenAI or Claude (Anthropic) API key. Inputs are
 masked, and keys are stored in the system keychain, including in source builds;
 they are never written to notes or settings files, or included in the installer.
-Saving a key automatically enables AI insights in Brief, Themes, and To-Do.
+Saving a key automatically enables AI insights in Themes and To-Do.
 Brainz sends a bounded snapshot of the page's data to Anthropic when its key is
 available, or OpenAI otherwise, using a fast model. These summaries suggest
 priorities and connections without editing notes or completing tasks. Results

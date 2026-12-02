@@ -83,10 +83,7 @@ pub fn snapshot(brain: &Path) -> Snapshot {
         .ok()
         .map(|text| today_items(&todo::parse_board(&text)))
         .unwrap_or_default();
-    // Read straight from the last signals pass; it is refreshed elsewhere.
-    let owed = std::fs::read_to_string(config.themes_path(brain, themes_signals::SIGNALS_NAME))
-        .ok()
-        .and_then(|text| serde_json::from_str::<themes_signals::Signals>(&text).ok())
+    let owed = themes_signals::load_signals(brain, &config)
         .map(|signals| {
             signals
                 .open_loops
