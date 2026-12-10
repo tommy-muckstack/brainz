@@ -47,9 +47,8 @@ const TITLE_SCROLL_SPEED: f32 = 28.;
 /// A long title rests this long at each end before scrolling back.
 const TITLE_SCROLL_REST: f32 = 1.6;
 const NOTICE_WIDTH: Pixels = px(244.);
-const NOTICE_HEIGHT: Pixels = px(50.);
-/// A notice with buttons under its text.
-const NOTICE_HEIGHT_WITH_BUTTONS: Pixels = px(84.);
+/// Text on top, a row of buttons under it.
+const NOTICE_HEIGHT: Pixels = px(84.);
 /// How often the avatar rereads the to-do board and its suggestions.
 const SNAPSHOT_REFRESH: Duration = Duration::from_secs(60);
 const WRAP_UP_PROMPT: &str = "Help me wrap up today. Look at my to-do board, today's calendar, and the notes I changed today. Tell me what got done and what's still open, then suggest my top three for tomorrow.";
@@ -477,21 +476,13 @@ fn notice_actions(kind: &NoticeKind, cx: &App) -> NoticeActions {
     }
 }
 
-fn notice_size(kind: &NoticeKind, actions: &NoticeActions, cx: &App) -> Size<Pixels> {
+fn notice_size(_kind: &NoticeKind, _actions: &NoticeActions, cx: &App) -> Size<Pixels> {
     use settings::Settings as _;
     // The text follows the UI font size, so the card grows with it.
     let scale =
         (f32::from(theme_settings::ThemeSettings::get_global(cx).ui_font_size(cx)) / 16.).max(1.);
-    let buttons = match kind {
-        // The card itself joins the call, so only Prep needs a button.
-        NoticeKind::Meeting(_) => actions.prep,
-        NoticeKind::Free { .. } | NoticeKind::WrapUp { .. } => true,
-    };
-    let height = if buttons {
-        NOTICE_HEIGHT_WITH_BUTTONS
-    } else {
-        NOTICE_HEIGHT
-    };
+    // Every card has a row of buttons: a meeting always has Join or Open.
+    let height = NOTICE_HEIGHT;
     Size {
         width: (NOTICE_WIDTH * scale).round(),
         height: (height * scale).round(),
@@ -2083,15 +2074,16 @@ impl NoticeView {
         window.remove_window();
     }
 
-    /// A click on a meeting card joins its call, or opens the Calendar tab
-    /// when the invite has no call link.
-    fn open_meeting(&mut self, cx: &mut Context<Self>) {
-        match &self.actions.join {
-            Some(link) => cx.open_url(link),
-            None => in_workspace(cx, |window, cx| {
-                window.dispatch_action(Box::new(crate::OpenCalendar), cx)
-            }),
+    fn join_call(&mut self, cx: &mut Context<Self>) {
+        if let Some(link) = &self.actions.join {
+            cx.open_url(link);
         }
+    }
+
+    fn open_calendar(&mut self, cx: &mut Context<Self>) {
+        in_workspace(cx, |window, cx| {
+            window.dispatch_action(Box::new(crate::OpenCalendar), cx)
+        });
     }
 
     fn prep(&mut self, cx: &mut Context<Self>) {
@@ -2198,6 +2190,25 @@ impl Render for NoticeView {
         let mut buttons = Vec::new();
         match &self.kind {
             NoticeKind::Meeting(_) => {
+                if self.actions.join.is_some() {
+                    buttons.push(
+                        Button::new("brainz-notice-join", "Join")
+                            .style(ButtonStyle::Filled)
+                            .size(ButtonSize::Compact)
+                            .label_size(LabelSize::Small)
+                            .start_icon(Icon::new(IconName::Screen).size(IconSize::XSmall))
+                            .tooltip(ui::Tooltip::text("Join the call"))
+                            .on_click(cx.listener(|this, _, _, cx| this.join_call(cx))),
+                    );
+                } else {
+                    buttons.push(
+                        Button::new("brainz-notice-open", "Open in Calendar")
+                            .style(ButtonStyle::Subtle)
+                            .size(ButtonSize::Compact)
+                            .label_size(LabelSize::Small)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_calendar(cx))),
+                    );
+                }
                 if self.actions.prep {
                     buttons.push(
                         Button::new("brainz-notice-prep", "Prep")
@@ -2205,11 +2216,7 @@ impl Render for NoticeView {
                             .size(ButtonSize::Compact)
                             .label_size(LabelSize::Small)
                             .tooltip(ui::Tooltip::text("Open the prep note or the folder"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                // Not a click on the card, which would join.
-                                cx.stop_propagation();
-                                this.prep(cx)
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.prep(cx))),
                     );
                 }
             }
@@ -2237,23 +2244,12 @@ impl Render for NoticeView {
             .size_full()
             .justify_center()
             .pl_2p5()
-            .pr_5()
+            .pr_1p5()
             .gap_1p5()
             .rounded_lg()
             .border_1()
             .border_color(tint.unwrap_or(colors.text_accent))
             .bg(surface)
-            .when(matches!(self.kind, NoticeKind::Meeting(_)), |this| {
-                let tip = if self.actions.join.is_some() {
-                    "Join the call"
-                } else {
-                    "Open Calendar"
-                };
-                this.cursor_pointer()
-                    .hover(|this| this.bg(colors.element_hover))
-                    .tooltip(ui::Tooltip::text(tip))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_meeting(cx)))
-            })
             .child(
                 h_flex()
                     .w_full()
@@ -2270,34 +2266,22 @@ impl Render for NoticeView {
                                     .color(Color::Muted)
                                     .truncate(),
                             ),
+                    )
+                    .child(
+                        // A full-size target in the card's own row, so it
+                        // never sits on top of anything else.
+                        IconButton::new("brainz-event-notice-dismiss", IconName::Close)
+                            .shape(ui::IconButtonShape::Square)
+                            .size(ButtonSize::Default)
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Muted)
+                            .tooltip(ui::Tooltip::text("Dismiss"))
+                            .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))),
                     ),
             )
             .when(!buttons.is_empty(), |this| {
                 this.child(h_flex().pl(px(22.)).gap_1().children(buttons))
             });
-        let dismiss = div()
-            .id("brainz-event-notice-dismiss")
-            .absolute()
-            .top(px(7.))
-            .right(px(7.))
-            .size(px(16.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.element_background)
-            .cursor_pointer()
-            .visible_on_hover("brainz-event-notice-frame")
-            .hover(|this| this.bg(colors.element_hover))
-            .tooltip(ui::Tooltip::text("Dismiss"))
-            .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx)))
-            .child(
-                Icon::new(IconName::Dash)
-                    .size(IconSize::XSmall)
-                    .color(Color::Muted),
-            );
         // The window is see-through and exactly the notice's size; the inset
         // keeps the rounded border's corners from being clipped by its edge.
         let frame = div()
@@ -2306,25 +2290,23 @@ impl Render for NoticeView {
             .size_full()
             .p(px(3.));
         match tint {
-            None => frame.child(notice.into_any_element()).child(dismiss),
-            Some(tint) => frame
-                .child(
-                    notice
-                        .with_animation(
-                            // A new id per level restarts the pulse in the new colour.
-                            ("brainz-event-notice-pulse", urgency as usize),
-                            Animation::new(Duration::from_millis(2400))
-                                .repeat()
-                                .with_easing(pulsating_between(0.0, 1.0)),
-                            move |notice, delta| {
-                                notice
-                                    .border_color(tint.opacity(0.45 + 0.55 * delta))
-                                    .bg(surface.blend(tint.opacity(0.08 + 0.22 * delta)))
-                            },
-                        )
-                        .into_any_element(),
-                )
-                .child(dismiss),
+            None => frame.child(notice.into_any_element()),
+            Some(tint) => frame.child(
+                notice
+                    .with_animation(
+                        // A new id per level restarts the pulse in the new colour.
+                        ("brainz-event-notice-pulse", urgency as usize),
+                        Animation::new(Duration::from_millis(2400))
+                            .repeat()
+                            .with_easing(pulsating_between(0.0, 1.0)),
+                        move |notice, delta| {
+                            notice
+                                .border_color(tint.opacity(0.45 + 0.55 * delta))
+                                .bg(surface.blend(tint.opacity(0.08 + 0.22 * delta)))
+                        },
+                    )
+                    .into_any_element(),
+            ),
         }
     }
 }

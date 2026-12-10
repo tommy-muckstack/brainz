@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- Stickies: drag checkbox rows into a new order by the grip beside each box. The row lifts and follows the pointer, a line shows where it will land, and one undo puts it back.
+
+### Changed
+
+- Meeting notices: the card no longer opens anything when clicked. A full-size close button sits beside the title, with Join (or Open in Calendar) and Prep buttons underneath.
+- Stickies: more room above the Completed list.
+
 ## 0.1.84 (2026-12-10)
 
 ### Fixed

@@ -502,12 +502,67 @@ fn ticked_line_removals(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
         .collect()
 }
 
+/// `text` with line `from` moved so it becomes line `to` (counted after it
+/// is taken out).
+fn move_line(text: &str, from: usize, to: usize) -> String {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if from >= lines.len() {
+        return text.to_owned();
+    }
+    let line = lines.remove(from);
+    lines.insert(to.min(lines.len()), line);
+    lines.join("\n")
+}
+
+/// The one edit that turns `old` into `new`: everything between their
+/// shared start and shared end. Keeps links folded into chips elsewhere in
+/// the note untouched.
+fn minimal_edit(old: &str, new: &str) -> (std::ops::Range<usize>, String) {
+    let prefix = old
+        .char_indices()
+        .zip(new.chars())
+        .find(|((_, a), b)| a != b)
+        .map(|((at, _), _)| at)
+        .unwrap_or(old.len().min(new.len()));
+    let prefix = (0..=prefix)
+        .rev()
+        .find(|at| old.is_char_boundary(*at) && new.is_char_boundary(*at))
+        .unwrap_or(0);
+    let mut suffix = old[prefix..]
+        .chars()
+        .rev()
+        .zip(new[prefix..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum::<usize>();
+    suffix = suffix.min(old.len() - prefix).min(new.len() - prefix);
+    (
+        prefix..old.len() - suffix,
+        new[prefix..new.len() - suffix].to_owned(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        bullet_edits, checkboxes, checked_lines, join_completed, split_completed,
-        ticked_line_removals,
+        bullet_edits, checkboxes, checked_lines, join_completed, minimal_edit, move_line,
+        split_completed, ticked_line_removals,
     };
+
+    #[test]
+    fn dragging_a_row_moves_its_line() {
+        let text = "List\n☐ a\n☐ b\n☐ c";
+        assert_eq!(move_line(text, 3, 1), "List\n☐ c\n☐ a\n☐ b");
+        assert_eq!(move_line(text, 1, 3), "List\n☐ b\n☐ c\n☐ a");
+        assert_eq!(move_line(text, 2, 2), text);
+        let moved = move_line(text, 1, 2);
+        let (range, replacement) = minimal_edit(text, &moved);
+        let mut applied = text.to_owned();
+        applied.replace_range(range.clone(), &replacement);
+        assert_eq!(applied, moved);
+        assert!(range.start >= "List\n☐ ".len());
+        assert_eq!(minimal_edit("same", "same"), (4..4, String::new()));
+    }
 
     #[test]
     fn dash_and_star_become_bullets_only_at_the_start_of_a_line() {
@@ -642,6 +697,34 @@ mod windows {
     use std::{ops::Range, sync::Arc};
 
     use crate::sticky_links;
+
+    use std::{cell::Cell, rc::Rc};
+
+    /// One checkbox line as drawn: where its box sits and the band of the
+    /// note it fills, for dragging rows into a new order.
+    #[derive(Clone, Copy)]
+    struct BoxRow {
+        line: usize,
+        top: Pixels,
+        bottom: Pixels,
+        middle: Point<Pixels>,
+    }
+
+    /// A checkbox row being dragged to a new place.
+    struct RowDrag {
+        line: usize,
+        words: SharedString,
+        /// Where the pointer held the row, from the row's top.
+        grab: Pixels,
+        pointer: Pixels,
+        height: Pixels,
+        /// The drop slot last drawn and where its line was, so the line
+        /// glides to the next slot instead of jumping.
+        slot: Option<(usize, Pixels)>,
+        slot_from: Pixels,
+    }
+
+    const DROP_GLIDE: Duration = Duration::from_millis(140);
 
     /// How long a ticked box stays in place, showing its tick, before it
     /// moves down to the Completed list.
@@ -958,6 +1041,10 @@ mod windows {
         }
     }
 
+    fn group_name(id: u64) -> SharedString {
+        SharedString::from(format!("brainz-sticky-{id}"))
+    }
+
     /// One sticky note: a grip to drag by, the text, and edges to resize by.
     pub struct StickyView {
         id: u64,
@@ -970,6 +1057,9 @@ mod windows {
         completed_open: bool,
         /// Links folded into chips.
         chips: Vec<Range<Anchor>>,
+        row_drag: Option<RowDrag>,
+        /// Where the text sits in the window, to place a dragged row.
+        text_origin: Rc<Cell<Point<Pixels>>>,
         resize: Option<Resize>,
         _sweep: Option<Task<()>>,
         _edits: Subscription,
@@ -1072,6 +1162,8 @@ mod windows {
                 completed,
                 completed_open: false,
                 chips: Vec::new(),
+                row_drag: None,
+                text_origin: Rc::new(Cell::new(Point::default())),
                 resize: None,
                 _sweep: None,
                 _edits: edits,
@@ -1261,6 +1353,129 @@ mod windows {
             })
         }
 
+        /// The checkbox rows with the band each fills, top to bottom.
+        fn box_rows(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<BoxRow> {
+            let text = self.editor.read(cx).text(cx);
+            let boxes = super::checkboxes(&text);
+            if boxes.is_empty() {
+                return Vec::new();
+            }
+            self.editor.update(cx, |editor, cx| {
+                let snapshot = editor.snapshot(window, cx);
+                let buffer = editor.buffer().read(cx).snapshot(cx);
+                let line_height = editor
+                    .style(cx)
+                    .text
+                    .line_height_in_pixels(window.rem_size());
+                let glyph = "☐".len();
+                boxes
+                    .into_iter()
+                    .filter_map(|(offset, _)| {
+                        let line_end =
+                            offset + text[offset..].find('\n').unwrap_or(text.len() - offset);
+                        let start = editor.to_pixel_point(
+                            buffer.anchor_before(MultiBufferOffset(offset)),
+                            &snapshot,
+                            window,
+                            cx,
+                        )?;
+                        let after_box = editor.to_pixel_point(
+                            buffer.anchor_before(MultiBufferOffset(offset + glyph)),
+                            &snapshot,
+                            window,
+                            cx,
+                        )?;
+                        let end = editor.to_pixel_point(
+                            buffer.anchor_before(MultiBufferOffset(line_end)),
+                            &snapshot,
+                            window,
+                            cx,
+                        )?;
+                        Some(BoxRow {
+                            line: text[..offset].matches('\n').count(),
+                            top: start.y,
+                            bottom: end.y + line_height,
+                            middle: point((start.x + after_box.x) / 2., start.y + line_height / 2.),
+                        })
+                    })
+                    .collect()
+            })
+        }
+
+        fn row_press(&mut self, row: BoxRow, event: &MouseDownEvent, cx: &mut Context<Self>) {
+            cx.stop_propagation();
+            let text = self.editor.read(cx).text(cx);
+            let words = text
+                .split('\n')
+                .nth(row.line)
+                .map(|line| line.strip_prefix(super::BOX).unwrap_or(line).to_owned())
+                .unwrap_or_default();
+            let pointer = event.position.y - self.text_origin.get().y;
+            self.row_drag = Some(RowDrag {
+                line: row.line,
+                words: words.into(),
+                grab: pointer - row.top,
+                pointer,
+                height: row.bottom - row.top,
+                slot: None,
+                slot_from: row.top,
+            });
+            cx.notify();
+        }
+
+        fn row_drag_move(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+            let origin = self.text_origin.get();
+            if let Some(drag) = &mut self.row_drag {
+                drag.pointer = position.y - origin.y;
+                cx.notify();
+            }
+        }
+
+        /// Where a dragged row would land: the slot among the other rows,
+        /// the line it goes to, and the y of the drop line.
+        fn drop_target(drag: &RowDrag, rows: &[BoxRow]) -> Option<(usize, usize, Pixels)> {
+            let others: Vec<&BoxRow> = rows.iter().filter(|row| row.line != drag.line).collect();
+            let first = others.first()?;
+            let ghost_middle = drag.pointer - drag.grab + drag.height / 2.;
+            let slot = others
+                .iter()
+                .filter(|row| (row.top + row.bottom) / 2. < ghost_middle)
+                .count();
+            let after_removal = |line: usize| if line > drag.line { line - 1 } else { line };
+            Some(if slot == 0 {
+                (0, after_removal(first.line), first.top)
+            } else {
+                let above = others[slot - 1];
+                (slot, after_removal(above.line) + 1, above.bottom)
+            })
+        }
+
+        fn row_drop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+            let Some(drag) = self.row_drag.take() else {
+                return;
+            };
+            cx.notify();
+            let rows = self.box_rows(window, cx);
+            let Some((_, to, _)) = Self::drop_target(&drag, &rows) else {
+                return;
+            };
+            self.editor.update(cx, |editor, cx| {
+                let text = editor.text(cx);
+                let moved = super::move_line(&text, drag.line, to);
+                if moved == text {
+                    return;
+                }
+                let (range, replacement) = super::minimal_edit(&text, &moved);
+                editor.edit(
+                    [(
+                        MultiBufferOffset(range.start)..MultiBufferOffset(range.end),
+                        replacement,
+                    )],
+                    cx,
+                );
+            });
+        }
+
         fn grip_press(&mut self, event: &MouseDownEvent, _: &mut Window, _: &mut Context<Self>) {
             self.grip_pressed_at = Some(event.position);
         }
@@ -1398,6 +1613,7 @@ mod windows {
     impl Render for StickyView {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let boxes = self.box_positions(window, cx);
+            let rows = self.box_rows(window, cx);
             // The avatar's colour, so the notes always match it.
             let color: Hsla = rgb(crate::quick_capture::avatar_swatch()).into();
             let dark = color.l < 0.3;
@@ -1456,7 +1672,14 @@ mod windows {
                         if phase == DispatchPhase::Capture {
                             let pressed = event.pressed_button == Some(MouseButton::Left);
                             on_move
-                                .update(cx, |this, cx| this.resize_drag(pressed, window, cx))
+                                .update(cx, |this, cx| {
+                                    this.resize_drag(pressed, window, cx);
+                                    if pressed {
+                                        this.row_drag_move(event.position, cx);
+                                    } else if this.row_drag.is_some() {
+                                        this.row_drop(window, cx);
+                                    }
+                                })
                                 .ok();
                         }
                     });
@@ -1464,7 +1687,10 @@ mod windows {
                     window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture {
                             on_up
-                                .update(cx, |this, cx| this.resize_drag(false, window, cx))
+                                .update(cx, |this, cx| {
+                                    this.resize_drag(false, window, cx);
+                                    this.row_drop(window, cx);
+                                })
                                 .ok();
                         }
                     });
@@ -1596,8 +1822,8 @@ mod windows {
                 });
                 v_flex()
                     .w_full()
-                    .pt_1()
-                    .mt_1()
+                    .mt_3()
+                    .pt_2()
                     .border_t_1()
                     .border_color(ink.opacity(0.15))
                     .child(
@@ -1631,8 +1857,154 @@ mod windows {
                     )
                     .when(open, |this| this.children(rows))
             });
+            let dragging = self.row_drag.is_some();
+            let sticky_id = self.id;
+            // Six dots beside each box: grab them to drag the row.
+            let grips = rows
+                .iter()
+                .enumerate()
+                .map(|(index, row)| {
+                    let row = *row;
+                    let dot = || div().size(px(2.5)).rounded_full().bg(ink);
+                    div()
+                        .id(("brainz-sticky-row-grip", index))
+                        .absolute()
+                        .left(row.middle.x - px(box_size / 2. + 15.))
+                        .top(row.middle.y - px(8.))
+                        .w(px(11.))
+                        .h(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .cursor(CursorStyle::OpenHand)
+                        .opacity(0.35)
+                        .hover(|this| this.opacity(0.85).bg(ink.opacity(0.08)))
+                        .when(!dragging, |this| {
+                            this.visible_on_hover(group_name(sticky_id))
+                        })
+                        .when(dragging, |this| this.invisible())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                this.row_press(row, event, cx)
+                            }),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(2.))
+                                .child(v_flex().gap(px(2.)).child(dot()).child(dot()).child(dot()))
+                                .child(v_flex().gap(px(2.)).child(dot()).child(dot()).child(dot())),
+                        )
+                })
+                .collect::<Vec<_>>();
+            let mut drag_layers: Vec<AnyElement> = Vec::new();
+            if let Some(drag) = &self.row_drag {
+                let target = Self::drop_target(drag, &rows);
+                if let Some(from) = rows.iter().find(|row| row.line == drag.line) {
+                    // The row's own place fades while it is lifted.
+                    drag_layers.push(
+                        div()
+                            .absolute()
+                            .left(px(-4.))
+                            .right_0()
+                            .top(from.top)
+                            .h(from.bottom - from.top)
+                            .rounded_md()
+                            .bg(color.opacity(0.75))
+                            .into_any_element(),
+                    );
+                }
+                if let Some((slot, _, y)) = target {
+                    let (glide_from, slot_id) = match drag.slot {
+                        Some((previous, previous_y)) if previous != slot => (previous_y, slot),
+                        Some((_, _)) => (drag.slot_from, slot),
+                        None => (y, slot),
+                    };
+                    drag_layers.push(
+                        h_flex()
+                            .absolute()
+                            .left(px(-6.))
+                            .right_0()
+                            .top(y - px(1.5))
+                            .h(px(3.))
+                            .items_center()
+                            .child(div().flex_none().size(px(7.)).rounded_full().bg(ink))
+                            .child(div().flex_1().h(px(2.)).rounded_full().bg(ink))
+                            .with_animation(
+                                ("brainz-sticky-drop", slot_id),
+                                Animation::new(DROP_GLIDE).with_easing(gpui::ease_out_quint()),
+                                move |line, delta| {
+                                    line.top(glide_from + (y - glide_from) * delta - px(1.5))
+                                },
+                            )
+                            .into_any_element(),
+                    );
+                }
+                // The lifted row follows the pointer, raised off the paper.
+                let lifted: Hsla = color.blend(gpui::white().opacity(0.18));
+                drag_layers.push(
+                    h_flex()
+                        .absolute()
+                        .left(px(-6.))
+                        .right(px(-4.))
+                        .top(drag.pointer - drag.grab)
+                        .min_h(drag.height)
+                        .px(px(6.))
+                        .gap(px(f32::from(font_size) * 0.45))
+                        .items_center()
+                        .rounded_md()
+                        .bg(lifted)
+                        .border_1()
+                        .border_color(edge)
+                        .shadow_lg()
+                        .cursor(CursorStyle::ClosedHand)
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(box_size))
+                                .rounded(px(box_size * 0.32))
+                                .border_2()
+                                .border_color(ink.opacity(0.55)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family("DM Sans")
+                                .text_size(font_size)
+                                .text_color(ink)
+                                .child(drag.words.clone()),
+                        )
+                        .into_any_element(),
+                );
+            }
+            // Remember the slot drawn, so the next move glides from it.
+            if let Some(drag) = &mut self.row_drag {
+                if let Some((slot, _, y)) = Self::drop_target(drag, &rows) {
+                    match drag.slot {
+                        Some((previous, previous_y)) if previous != slot => {
+                            drag.slot_from = previous_y;
+                            drag.slot = Some((slot, y));
+                        }
+                        Some(_) => drag.slot = Some((slot, y)),
+                        None => {
+                            drag.slot_from = y;
+                            drag.slot = Some((slot, y));
+                        }
+                    }
+                }
+            }
+            let text_origin = self.text_origin.clone();
+            let track_origin = canvas(
+                move |bounds, _, _| text_origin.set(bounds.origin),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full();
             let group = SharedString::from(format!("brainz-sticky-{}", self.id));
             v_flex()
+                .when(dragging, |this| this.cursor(CursorStyle::ClosedHand))
                 .group(group.clone())
                 .key_context("BrainzSticky")
                 .capture_key_down(|event: &KeyDownEvent, window, cx| {
@@ -1654,7 +2026,9 @@ mod windows {
                         .id(("brainz-sticky-body", self.id))
                         .flex_1()
                         .min_h_0()
-                        .px_3()
+                        // Room on the left for each row's drag grip.
+                        .pl(px(20.))
+                        .pr_3()
                         .pb_3()
                         .overflow_y_scroll()
                         .child(
@@ -1664,7 +2038,10 @@ mod windows {
                                     div()
                                         .relative()
                                         .child(self.editor.clone())
-                                        .children(checkboxes),
+                                        .children(checkboxes)
+                                        .children(grips)
+                                        .child(track_origin)
+                                        .children(drag_layers),
                                 )
                                 .children(completed)
                                 .child(
