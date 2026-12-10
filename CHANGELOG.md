@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.84 (2026-12-10)
+
 ### Fixed
 
 - Stickies: the blinking cursor is drawn in the note's ink, so it stands out on the coloured paper.
