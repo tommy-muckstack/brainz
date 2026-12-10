@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- Stickies: ticked items move into a Completed list under the note, which folds open and closed. Untick or delete items from there.
+- Stickies: links become clickable chips named after what they point to: pull request and issue titles (through the signed-in GitHub CLI), Google Doc, Sheet and Slides names, Figma files, Linear issues and Notion pages. Slack links show as Slack message, thread or channel.
+
+### Fixed
+
+- Stickies: clicking empty space in a note puts the blinking cursor where typing lands.
+- Stickies: undo no longer clears the note's saved text.
+
 ## 0.1.82 (2026-12-10)
 
 ### Added

@@ -31,6 +31,7 @@ pub mod sidebar_hide;
 mod slash;
 pub mod status_decay;
 mod sticky;
+mod sticky_links;
 mod sync_review;
 pub mod themes;
 pub mod themes_signals;

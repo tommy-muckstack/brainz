@@ -448,9 +448,66 @@ fn checked_lines(text: &str) -> Vec<std::ops::Range<usize>> {
     lines
 }
 
+/// Splits a note into its open text and the words of its ticked items. The
+/// ticked items show in a Completed list under the note, not in its text,
+/// and are kept at the end of the saved note.
+pub(crate) fn split_completed(text: &str) -> (String, Vec<String>) {
+    let mut open = Vec::new();
+    let mut done = Vec::new();
+    for line in text.split('\n') {
+        match line.strip_prefix(CHECKED) {
+            Some(words) => done.push(words.to_owned()),
+            None => open.push(line),
+        }
+    }
+    (open.join("\n"), done)
+}
+
+/// The saved note: the open text, then each ticked item.
+pub(crate) fn join_completed(open: &str, done: &[String]) -> String {
+    if done.is_empty() {
+        return open.to_owned();
+    }
+    let done = done
+        .iter()
+        .map(|words| format!("{CHECKED}{words}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if open.is_empty() {
+        done
+    } else {
+        format!("{open}\n{done}")
+    }
+}
+
+/// The byte ranges that remove each ticked line from `text`, newline
+/// included, with the line's words.
+fn ticked_line_removals(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    checked_lines(text)
+        .into_iter()
+        .map(|line| {
+            let words = text[line.clone()]
+                .strip_prefix(CHECKED)
+                .unwrap_or_default()
+                .to_owned();
+            let removal = if text[line.end..].starts_with('\n') {
+                line.start..line.end + 1
+            } else if line.start > 0 {
+                line.start - 1..line.end
+            } else {
+                line
+            };
+            (removal, words)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{bullet_edits, checkboxes, checked_lines};
+    use super::{
+        bullet_edits, checkboxes, checked_lines, join_completed, split_completed,
+        ticked_line_removals,
+    };
 
     #[test]
     fn dash_and_star_become_bullets_only_at_the_start_of_a_line() {
@@ -526,6 +583,32 @@ mod tests {
     }
 
     #[test]
+    fn ticked_items_split_off_into_the_completed_list_and_back() {
+        let text = "Groceries\n☑ milk\n☐ bread\n☑ eggs";
+        let (open, done) = split_completed(text);
+        assert_eq!(open, "Groceries\n☐ bread");
+        assert_eq!(done, vec!["milk".to_owned(), "eggs".to_owned()]);
+        let saved = join_completed(&open, &done);
+        assert_eq!(saved, "Groceries\n☐ bread\n☑ milk\n☑ eggs");
+        assert_eq!(split_completed(&saved), (open, done));
+        assert_eq!(join_completed("", &["a".to_owned()]), "☑ a");
+        assert_eq!(join_completed("note", &[]), "note");
+    }
+
+    #[test]
+    fn ticked_lines_are_removed_with_their_newline() {
+        let text = "a\n☑ b\n☐ c\n☑ d";
+        let removals = ticked_line_removals(text);
+        assert_eq!(removals[0], (2..8, "b".to_owned()));
+        assert_eq!(removals[1], (13..19, "d".to_owned()));
+        let mut left = text.to_owned();
+        for (range, _) in removals.into_iter().rev() {
+            left.replace_range(range, "");
+        }
+        assert_eq!(left, "a\n☐ c");
+    }
+
+    #[test]
     fn checkboxes_and_checked_lines_are_found_by_line() {
         let text = "☐ open\nnote\n☑ done";
         assert_eq!(checkboxes(text), vec![(0, false), (14, true)]);
@@ -551,7 +634,18 @@ mod windows {
 
     use gpui::{Animation, AnimationExt as _};
 
-    use editor::{MultiBufferOffset, display_map::HighlightKey};
+    use editor::{
+        Anchor, FoldPlaceholder, MultiBufferOffset, ToOffset as _,
+        display_map::{Crease, HighlightKey},
+    };
+    use gpui::Task;
+    use std::{ops::Range, sync::Arc};
+
+    use crate::sticky_links;
+
+    /// How long a ticked box stays in place, showing its tick, before it
+    /// moves down to the Completed list.
+    const TICK_LINGER: Duration = Duration::from_millis(450);
     use gpui::{HighlightStyle, KeyDownEvent, SharedString, StrikethroughStyle};
 
     use cocoa::{
@@ -812,6 +906,58 @@ mod windows {
         );
     }
 
+    /// A link drawn as a chip: the site's logo and the name of what it
+    /// points to. Clicking it opens the link.
+    fn chip_placeholder(link: String) -> FoldPlaceholder {
+        FoldPlaceholder {
+            render: Arc::new(move |fold_id, _, _| {
+                let (site, label) = sticky_links::label(&link);
+                let ink = ink();
+                let glyph = match site.logo() {
+                    Some(path) => gpui::img(path).size(px(12.)).flex_none().into_any_element(),
+                    None => Icon::new(site.icon())
+                        .size(IconSize::XSmall)
+                        .color(Color::Custom(ink.opacity(0.75)))
+                        .into_any_element(),
+                };
+                let link = link.clone();
+                h_flex()
+                    .id(fold_id)
+                    .max_w(px(220.))
+                    .h(px(20.))
+                    .px_1p5()
+                    .gap_1()
+                    .items_center()
+                    .rounded_full()
+                    .bg(ink.opacity(0.1))
+                    .border_1()
+                    .border_color(ink.opacity(0.14))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(ink.opacity(0.18)))
+                    .tooltip(ui::Tooltip::text(link.clone()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        cx.open_url(&link);
+                    })
+                    .child(glyph)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(rems(0.8))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(ink)
+                            .child(label),
+                    )
+                    .into_any_element()
+            }),
+            constrain_width: false,
+            merge_adjacent: false,
+            ..Default::default()
+        }
+    }
+
     /// One sticky note: a grip to drag by, the text, and edges to resize by.
     pub struct StickyView {
         id: u64,
@@ -819,7 +965,13 @@ mod windows {
         grip_pressed_at: Option<Point<Pixels>>,
         /// The text as of the last edit, to tell an Enter from other typing.
         last_text: String,
+        /// Words of the ticked items, most recently ticked first.
+        completed: Vec<String>,
+        completed_open: bool,
+        /// Links folded into chips.
+        chips: Vec<Range<Anchor>>,
         resize: Option<Resize>,
+        _sweep: Option<Task<()>>,
         _edits: Subscription,
         _moved: Subscription,
     }
@@ -827,10 +979,24 @@ mod windows {
     impl StickyView {
         fn new(sticky: Sticky, window: &mut Window, cx: &mut Context<Self>) -> Self {
             let id = sticky.id;
+            let (open_text, completed) = super::split_completed(&sticky.text);
             let editor = cx.new(|cx| {
                 // Auto-height keeps the background see-through and the text
                 // soft-wrapped, with no gutter, line numbers or scrollbars.
-                let mut editor = Editor::auto_height_unbounded(1, window, cx);
+                // The saved text goes in as the buffer's starting text, not
+                // as an edit, so undo can never go back to an empty note.
+                let buffer = cx.new(|cx| language::Buffer::local(open_text.as_str(), cx));
+                let buffer = cx.new(|cx| editor::MultiBuffer::singleton(buffer, cx));
+                let mut editor = Editor::new(
+                    editor::EditorMode::AutoHeight {
+                        min_lines: 1,
+                        max_lines: None,
+                    },
+                    buffer,
+                    None,
+                    window,
+                    cx,
+                );
                 editor.set_show_gutter(false, cx);
                 editor.set_show_line_numbers(false, cx);
                 editor.set_show_vertical_scrollbar(false, cx);
@@ -843,22 +1009,25 @@ mod windows {
                 editor.set_show_wrap_guides(false, cx);
                 editor.set_soft_wrap();
                 editor.set_placeholder_text("Write a note…", window, cx);
-                editor.set_text(sticky.text.as_str(), window, cx);
                 editor
             });
             let edits = cx.subscribe_in(
                 &editor,
                 window,
-                move |this, editor, event: &EditorEvent, _, cx| {
+                move |this, editor, event: &EditorEvent, window, cx| {
                     if matches!(event, EditorEvent::BufferEdited) {
                         let text = editor.read(cx).text(cx);
                         let previous = std::mem::replace(&mut this.last_text, text.clone());
-                        super::set_text(id, text.clone(), cx);
+                        super::set_text(id, super::join_completed(&text, &this.completed), cx);
                         let edits = bullet_edits(&previous, &text);
+                        // A paste arrives as one big edit; typed links only
+                        // become chips once something follows them.
+                        let pasted = text.len() >= previous.len() + 10;
                         // Deferred: the edit raises BufferEdited itself, and
                         // this event is still inside the editor's update.
                         let editor = editor.clone();
-                        cx.defer(move |cx| {
+                        cx.defer_in(window, move |this, window, cx| {
+                            this.fold_links(pasted, window, cx);
                             editor.update(cx, |editor, cx| {
                                 if !edits.is_empty() {
                                     editor.edit(
@@ -891,13 +1060,20 @@ mod windows {
                 );
             });
             let styled = editor.clone();
-            cx.defer(move |cx| styled.update(cx, |editor, cx| strike_checked(editor, cx)));
+            cx.defer_in(window, move |this, window, cx| {
+                styled.update(cx, |editor, cx| strike_checked(editor, cx));
+                this.fold_links(true, window, cx);
+            });
             Self {
                 id,
                 editor,
                 grip_pressed_at: None,
-                last_text: sticky.text.clone(),
+                last_text: open_text,
+                completed,
+                completed_open: false,
+                chips: Vec::new(),
                 resize: None,
+                _sweep: None,
                 _edits: edits,
                 _moved: moved,
             }
@@ -922,6 +1098,133 @@ mod windows {
                     cx,
                 );
             });
+            self._sweep = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(TICK_LINGER).await;
+                this.update(cx, |this, cx| this.sweep_ticked(cx)).log_err();
+            }));
+        }
+
+        /// Moves every ticked line out of the text into the Completed list.
+        fn sweep_ticked(&mut self, cx: &mut Context<Self>) {
+            let text = self.editor.read(cx).text(cx);
+            let removals = super::ticked_line_removals(&text);
+            if removals.is_empty() {
+                return;
+            }
+            // Newest first; lines lower in the note were ticked no earlier.
+            for (_, words) in &removals {
+                self.completed.insert(0, words.clone());
+            }
+            self.editor.update(cx, |editor, cx| {
+                editor.edit(
+                    removals.into_iter().rev().map(|(range, _)| {
+                        (
+                            MultiBufferOffset(range.start)..MultiBufferOffset(range.end),
+                            "",
+                        )
+                    }),
+                    cx,
+                );
+            });
+            cx.notify();
+        }
+
+        /// Unticks a completed item: it goes back after the last open box.
+        fn untick(&mut self, index: usize, cx: &mut Context<Self>) {
+            if index >= self.completed.len() {
+                return;
+            }
+            let words = self.completed.remove(index);
+            self.editor.update(cx, |editor, cx| {
+                let text = editor.text(cx);
+                let last_box_end = super::checkboxes(&text)
+                    .into_iter()
+                    .filter(|(_, checked)| !checked)
+                    .last()
+                    .map(|(start, _)| {
+                        start + text[start..].find('\n').unwrap_or(text.len() - start)
+                    });
+                let (at, line) = match last_box_end {
+                    Some(end) => (end, format!("\n{}{words}", super::BOX)),
+                    None if text.is_empty() => (0, format!("{}{words}", super::BOX)),
+                    None => (text.len(), format!("\n{}{words}", super::BOX)),
+                };
+                editor.edit([(MultiBufferOffset(at)..MultiBufferOffset(at), line)], cx);
+            });
+            cx.notify();
+        }
+
+        /// Deletes a completed item for good.
+        fn forget_completed(&mut self, index: usize, cx: &mut Context<Self>) {
+            if index >= self.completed.len() {
+                return;
+            }
+            self.completed.remove(index);
+            let text = self.editor.read(cx).text(cx);
+            super::set_text(self.id, super::join_completed(&text, &self.completed), cx);
+            cx.notify();
+        }
+
+        /// Clicking empty space in the note puts the cursor where the next
+        /// words go, so the blinking cursor always shows where typing lands.
+        fn focus_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+            window.activate_window();
+            window.focus(&self.editor.focus_handle(cx), cx);
+            self.editor.update(cx, |editor, cx| {
+                editor.move_to_end(&editor::actions::MoveToEnd, window, cx)
+            });
+        }
+
+        /// Folds each link in the text into a chip naming what it points to.
+        fn fold_links(&mut self, pasted: bool, window: &mut Window, cx: &mut Context<Self>) {
+            let chips = &mut self.chips;
+            let mut wanted = Vec::new();
+            self.editor.update(cx, |editor, cx| {
+                let text = editor.text(cx);
+                let buffer = editor.buffer().read(cx).snapshot(cx);
+                chips.retain(|range| {
+                    range.start.to_offset(&buffer).0 < range.end.to_offset(&buffer).0
+                });
+                let folded: Vec<Range<usize>> = chips
+                    .iter()
+                    .map(|range| range.start.to_offset(&buffer).0..range.end.to_offset(&buffer).0)
+                    .collect();
+                let mut creases = Vec::new();
+                for (range, link) in sticky_links::find_links(&text) {
+                    if folded.contains(&range) {
+                        continue;
+                    }
+                    let finished = text[range.end..].starts_with(char::is_whitespace);
+                    if !finished && !pasted {
+                        continue;
+                    }
+                    let anchors = buffer.anchor_after(MultiBufferOffset(range.start))
+                        ..buffer.anchor_before(MultiBufferOffset(range.end));
+                    chips.push(anchors.clone());
+                    if sticky_links::needs_title(&link) {
+                        wanted.push(link.clone());
+                    }
+                    creases.push(Crease::inline(
+                        anchors,
+                        chip_placeholder(link),
+                        |_, _, _, _, _| gpui::Empty,
+                        |_, _, _, _| gpui::Empty,
+                    ));
+                }
+                editor.fold_creases(creases, false, window, cx);
+            });
+            for link in wanted {
+                let editor = self.editor.downgrade();
+                cx.spawn(async move |_, cx| {
+                    let fetched = cx
+                        .background_spawn(async move { sticky_links::fetch_title(&link) })
+                        .await;
+                    if fetched.is_some() {
+                        editor.update(cx, |_, cx| cx.notify()).log_err();
+                    }
+                })
+                .detach();
+            }
         }
 
         /// Where each box sits in the editor, with whether it is ticked: the
@@ -1223,6 +1526,108 @@ mod windows {
                     pop.into_any_element()
                 }
             });
+            let completed = (!self.completed.is_empty()).then(|| {
+                let open = self.completed_open;
+                let rows = self.completed.iter().enumerate().map(|(index, words)| {
+                    let row_group = SharedString::from(format!("brainz-done-{}-{index}", self.id));
+                    h_flex()
+                        .group(row_group.clone())
+                        .w_full()
+                        .gap_2()
+                        .py(px(2.))
+                        .items_center()
+                        .child(
+                            div()
+                                .id(("brainz-done-box", index))
+                                .flex_none()
+                                .size(px(box_size))
+                                .rounded(px(box_size * 0.32))
+                                .border_2()
+                                .border_color(ink.opacity(0.45))
+                                .bg(ink.opacity(0.45))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|this| this.bg(ink.opacity(0.1)))
+                                .tooltip(ui::Tooltip::text("Untick"))
+                                .on_click(cx.listener(move |this, _, _, cx| this.untick(index, cx)))
+                                .child(
+                                    Icon::new(IconName::Check)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Custom(color)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family("DM Sans")
+                                .text_size(font_size)
+                                .text_color(ink.opacity(0.5))
+                                .line_through()
+                                .child(words.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(("brainz-done-forget", index))
+                                .flex_none()
+                                .size(px(18.))
+                                .rounded_md()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .visible_on_hover(row_group)
+                                .hover(|this| this.bg(ink.opacity(0.12)))
+                                .tooltip(ui::Tooltip::text("Delete"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.forget_completed(index, cx)
+                                }))
+                                .child(
+                                    Icon::new(IconName::Close)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Custom(ink.opacity(0.6))),
+                                ),
+                        )
+                });
+                v_flex()
+                    .w_full()
+                    .pt_1()
+                    .mt_1()
+                    .border_t_1()
+                    .border_color(ink.opacity(0.15))
+                    .child(
+                        h_flex()
+                            .id(("brainz-sticky-completed", self.id))
+                            .gap_1()
+                            .py_1()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_color(ink.opacity(0.6))
+                            .hover(|this| this.text_color(ink))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.completed_open = !this.completed_open;
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(if open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(IconSize::XSmall)
+                                .color(Color::Custom(ink.opacity(0.6))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(rems(0.8))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(format!("Completed · {}", self.completed.len())),
+                            ),
+                    )
+                    .when(open, |this| this.children(rows))
+            });
             let group = SharedString::from(format!("brainz-sticky-{}", self.id));
             v_flex()
                 .group(group.clone())
@@ -1250,10 +1655,30 @@ mod windows {
                         .pb_3()
                         .overflow_y_scroll()
                         .child(
-                            div()
-                                .relative()
-                                .child(self.editor.clone())
-                                .children(checkboxes),
+                            v_flex()
+                                .min_h_full()
+                                .child(
+                                    div()
+                                        .relative()
+                                        .child(self.editor.clone())
+                                        .children(checkboxes),
+                                )
+                                .children(completed)
+                                .child(
+                                    // Empty space under the text still
+                                    // means "type here".
+                                    div()
+                                        .id(("brainz-sticky-space", self.id))
+                                        .flex_grow(1.)
+                                        .min_h(px(18.))
+                                        .cursor_text()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.focus_text(window, cx)
+                                            }),
+                                        ),
+                                ),
                         ),
                 )
                 .child(
