@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.85 (2026-12-10)
+
 ### Added
 
 - Stickies: drag checkbox rows into a new order by the grip beside each box. The row lifts and follows the pointer, a line shows where it will land, and one undo puts it back.
