@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Added
+
+- Avatar: seven tricks that take turns every 40 seconds (spin, wave, flip, jelly wobble, bounces, stretch, peekaboo), a glossier 3D look with cheeks and a ground shadow, and four shapes to pick from in the right-click palette (Cloud, Gumdrop, Ghost, Cat).
+- Stickies: resize from any corner or the left, right and bottom edges.
+- Stickies: short automatic titles, a fading preview, checklist progress and when each note was last edited.
+- Sidebar: the Calendar, To-Do, Canvas, Themes and Connectors list folds into one row of icons and remembers the choice.
+
+### Changed
+
+- Avatar menu: redesigned with sideways-scrolling tiles for events, stickies and captures, a capture field that blends into the panel, and a smoother open and close.
+- Avatar menu: suggestion rows have a round tick box that checks off the step.
+- Stickies: checkboxes are drawn boxes with a hover state, a pointing-hand cursor and a small pop when ticked; the hide button only shows while hovering the note.
+- Sidebar: GitHub sync and connector sign-in prompts are slim rows instead of large cards.
+- Tabs are rounded pills, and buttons have rounder corners.
+
+### Fixed
+
+- Clicking a sticky in the avatar menu opens and focuses it.
+- Stickies drew at their old size after resizing from the top or left.
+
 ## 0.1.81 (2026-12-01)
 
 ### Changed

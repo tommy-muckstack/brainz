@@ -25,6 +25,118 @@ pub struct Sticky {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    /// When its text last changed, in Unix seconds. Older notes lack it.
+    #[serde(default)]
+    pub edited: Option<i64>,
+}
+
+fn now_seconds() -> i64 {
+    chrono::Local::now().timestamp()
+}
+
+/// A short name for a note, made from its text: the first line without its
+/// bullet or box, a link as its site, cut at a word near 30 characters.
+pub fn title(text: &str) -> String {
+    let Some(line) = text.lines().map(clean_line).find(|line| !line.is_empty()) else {
+        return "Blank sticky".to_owned();
+    };
+    if let Some(site) = link_site(&line) {
+        return site;
+    }
+    let line = line.trim_end_matches([':', '.', ',', ';', '-', ' ']);
+    const ROOM: usize = 30;
+    let short = if line.chars().count() <= ROOM {
+        line.to_owned()
+    } else {
+        let cut: String = line.chars().take(ROOM).collect();
+        let cut = match cut.rfind(' ') {
+            Some(space) if space > ROOM / 2 => cut[..space].to_owned(),
+            _ => cut,
+        };
+        format!("{}…", cut.trim_end_matches([':', '.', ',', ';', '-', ' ']))
+    };
+    let mut chars = short.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => "Blank sticky".to_owned(),
+    }
+}
+
+/// The rest of a note after its title, as one run of plain text for a small
+/// preview: markers dropped, lines joined with a dot.
+pub fn preview(text: &str) -> String {
+    text.lines()
+        .map(clean_line)
+        .skip_while(|line| line.is_empty())
+        .skip(1)
+        .filter(|line| !line.is_empty())
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// How many of a note's boxes are ticked, out of how many, if it has any.
+pub fn progress(text: &str) -> Option<(usize, usize)> {
+    let boxes = checkboxes(text);
+    (!boxes.is_empty()).then(|| {
+        (
+            boxes.iter().filter(|(_, checked)| *checked).count(),
+            boxes.len(),
+        )
+    })
+}
+
+/// When a note was last changed, the way a person would say it.
+pub fn edited_label(edited: i64, now: chrono::DateTime<chrono::Local>) -> String {
+    use chrono::TimeZone as _;
+    let Some(when) = chrono::Local.timestamp_opt(edited, 0).single() else {
+        return String::new();
+    };
+    let minutes = (now - when).num_minutes();
+    let days = (now.date_naive() - when.date_naive()).num_days();
+    match (minutes, days) {
+        (..1, _) => "Just now".to_owned(),
+        (1..60, _) => format!("{minutes}m ago"),
+        (_, 0) => format!("{}h ago", minutes / 60),
+        (_, 1) => "Yesterday".to_owned(),
+        (_, 2..7) => when.format("%A").to_string(),
+        _ => when.format("%b %-d").to_string(),
+    }
+}
+
+/// The note's paper and ink, which follow the avatar's colour.
+pub fn paper_and_ink() -> (gpui::Hsla, gpui::Hsla) {
+    let paper: gpui::Hsla = gpui::rgb(crate::quick_capture::avatar_swatch()).into();
+    let ink = if paper.l < 0.3 { 0xf3f0e8 } else { 0x2b2b2b };
+    (paper, gpui::rgb(ink).into())
+}
+
+/// A line without its leading bullet, box or heading marks.
+fn clean_line(line: &str) -> String {
+    let mut line = line.trim();
+    loop {
+        let stripped = [BULLET, BOX, CHECKED, "- ", "* ", "[ ] ", "[x] ", "[X] "]
+            .iter()
+            .find_map(|marker| line.strip_prefix(marker))
+            .or_else(|| line.starts_with('#').then(|| line.trim_start_matches('#')));
+        match stripped {
+            Some(rest) => line = rest.trim_start(),
+            None => return line.to_owned(),
+        }
+    }
+}
+
+/// A line that is just a link reads better as the site it points to.
+fn link_site(line: &str) -> Option<String> {
+    let rest = line
+        .strip_prefix("https://")
+        .or_else(|| line.strip_prefix("http://"))?;
+    if rest.contains(char::is_whitespace) {
+        return None;
+    }
+    let host = rest.split(['/', '?', '#']).next()?;
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    (!host.is_empty()).then(|| host.to_owned())
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
@@ -103,6 +215,7 @@ pub fn add(cx: &mut App) {
             y: y + offset,
             width: DEFAULT_SIZE.0,
             height: DEFAULT_SIZE.1,
+            edited: Some(now_seconds()),
         });
     });
     crate::quick_capture::react(cx, crate::quick_capture::Reaction::PopIn);
@@ -135,6 +248,7 @@ pub fn duplicate(id: u64, cx: &mut App) {
             shown: true,
             x: original.x + DUPLICATE_OFFSET,
             y: original.y + DUPLICATE_OFFSET,
+            edited: Some(now_seconds()),
             ..original
         });
     });
@@ -162,10 +276,22 @@ pub fn set_shown(id: u64, shown: bool, cx: &mut App) {
     cx.defer(sync);
 }
 
+/// Shows a sticky if it is hidden, then brings it to the front with the
+/// cursor in its text.
+pub fn open(id: u64, cx: &mut App) {
+    set_shown(id, true, cx);
+    // `set_shown` opens the window on a deferred sync, so focus after it.
+    #[cfg(target_os = "macos")]
+    cx.defer(move |cx| cx.defer(move |cx| windows::bring_forward(id, cx)));
+}
+
 fn set_text(id: u64, text: String, cx: &mut App) {
     mutate(cx, |saved| {
         if let Some(sticky) = saved.stickies.iter_mut().find(|sticky| sticky.id == id) {
-            sticky.text = text;
+            if sticky.text != text {
+                sticky.text = text;
+                sticky.edited = Some(now_seconds());
+            }
         }
     });
 }
@@ -202,8 +328,8 @@ pub fn refresh(cx: &mut App) {
 }
 
 const BULLET: &str = "• ";
-const BOX: &str = "☐ ";
-const CHECKED: &str = "☑ ";
+pub(crate) const BOX: &str = "☐ ";
+pub(crate) const CHECKED: &str = "☑ ";
 /// Lines that carry their marker onto the next line when Enter is pressed,
 /// with the marker the new line starts with.
 const CONTINUED_MARKERS: [(&str, &str); 3] = [(BULLET, BULLET), (BOX, BOX), (CHECKED, BOX)];
@@ -375,6 +501,31 @@ mod tests {
     }
 
     #[test]
+    fn titles_are_short_and_plain() {
+        assert_eq!(super::title(""), "Blank sticky");
+        assert_eq!(super::title("\n  \n"), "Blank sticky");
+        assert_eq!(super::title("• call mom back:"), "Call mom back");
+        assert_eq!(super::title("☐ buy milk\n☑ eggs"), "Buy milk");
+        assert_eq!(super::title("## Launch plan\nstuff"), "Launch plan");
+        assert_eq!(
+            super::title("https://www.figma.com/design/abc?node-id=1"),
+            "figma.com"
+        );
+        assert_eq!(
+            super::title("remember to ask Dana about the quarterly numbers before Friday"),
+            "Remember to ask Dana about…"
+        );
+    }
+
+    #[test]
+    fn preview_and_progress_come_from_the_rest_of_the_note() {
+        let text = "\nGroceries\n☐ milk\n\n☑ eggs\n☐ bread";
+        assert_eq!(super::preview(text), "milk · eggs · bread");
+        assert_eq!(super::progress(text), Some((1, 3)));
+        assert_eq!(super::progress("just words"), None);
+    }
+
+    #[test]
     fn checkboxes_and_checked_lines_are_found_by_line() {
         let text = "☐ open\nnote\n☑ done";
         assert_eq!(checkboxes(text), vec![(0, false), (14, true)]);
@@ -386,21 +537,124 @@ mod tests {
 mod windows {
     use editor::{Editor, EditorEvent};
     use gpui::{
-        AnyWindowHandle, App, AppContext as _, Bounds, Context, CursorStyle, Entity, Hsla,
-        MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Size, Subscription,
-        TextStyleRefinement, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
-        WindowOptions, point, px, rgb, size,
+        AnyWindowHandle, App, AppContext as _, Bounds, Context, CursorStyle, DispatchPhase, Entity,
+        Focusable as _, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+        Point, Size, Stateful, Subscription, TextStyleRefinement, Window,
+        WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, point, px,
+        rgb, size, svg,
     };
     use settings::Settings as _;
     use ui::prelude::*;
     use util::ResultExt as _;
 
-    use std::{cell::Cell, rc::Rc};
+    use std::time::Duration;
+
+    use gpui::{Animation, AnimationExt as _};
 
     use editor::{MultiBufferOffset, display_map::HighlightKey};
     use gpui::{HighlightStyle, KeyDownEvent, SharedString, StrikethroughStyle};
 
+    use cocoa::{
+        base::{YES, id, nil},
+        foundation::{NSPoint, NSRect},
+    };
+    use objc::{class, msg_send, sel, sel_impl};
+    use raw_window_handle::RawWindowHandle;
+
     use super::{Sticky, bullet_edits};
+
+    /// Which side or corner of the note is being dragged to resize it.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Edge {
+        Left,
+        Right,
+        Bottom,
+        TopLeft,
+        TopRight,
+        BottomLeft,
+        BottomRight,
+    }
+
+    impl Edge {
+        fn left(self) -> bool {
+            matches!(self, Edge::Left | Edge::TopLeft | Edge::BottomLeft)
+        }
+        fn right(self) -> bool {
+            matches!(self, Edge::Right | Edge::TopRight | Edge::BottomRight)
+        }
+        fn top(self) -> bool {
+            matches!(self, Edge::TopLeft | Edge::TopRight)
+        }
+        fn bottom(self) -> bool {
+            matches!(self, Edge::Bottom | Edge::BottomLeft | Edge::BottomRight)
+        }
+        fn cursor(self) -> CursorStyle {
+            match self {
+                Edge::Left | Edge::Right => CursorStyle::ResizeLeftRight,
+                Edge::Bottom => CursorStyle::ResizeUpDown,
+                Edge::TopRight | Edge::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
+                Edge::TopLeft | Edge::BottomRight => CursorStyle::ResizeUpLeftDownRight,
+            }
+        }
+    }
+
+    /// A resize in progress, in AppKit's global, bottom-up coordinates.
+    #[derive(Clone, Copy)]
+    struct Resize {
+        edge: Edge,
+        mouse: NSPoint,
+        frame: NSRect,
+    }
+
+    fn ns_window_of(window: &Window) -> Option<id> {
+        let RawWindowHandle::AppKit(appkit) =
+            raw_window_handle::HasWindowHandle::window_handle(window)
+                .ok()?
+                .as_raw()
+        else {
+            return None;
+        };
+        let view = appkit.ns_view.as_ptr() as id;
+        // SAFETY: the view belongs to a live gpui window.
+        let ns_window: id = unsafe { msg_send![view, window] };
+        (ns_window != nil).then_some(ns_window)
+    }
+
+    fn mouse_location() -> NSPoint {
+        // SAFETY: mouseLocation is a class method with no preconditions.
+        unsafe { msg_send![class!(NSEvent), mouseLocation] }
+    }
+
+    /// The note's frame for the mouse at `mouse`, keeping the opposite
+    /// edges where they were.
+    fn resized_frame(resize: Resize, mouse: NSPoint) -> NSRect {
+        let start = resize.frame;
+        let (min_width, min_height) = (
+            f64::from(f32::from(MINIMUM_SIZE.width)),
+            f64::from(f32::from(MINIMUM_SIZE.height)),
+        );
+        let dx = mouse.x - resize.mouse.x;
+        // AppKit's y grows upward, so dragging down is a negative change.
+        let down = resize.mouse.y - mouse.y;
+        let mut frame = start;
+        if resize.edge.right() {
+            frame.size.width = (start.size.width + dx).max(min_width);
+        }
+        if resize.edge.left() {
+            frame.size.width = (start.size.width - dx).max(min_width);
+            frame.origin.x = start.origin.x + start.size.width - frame.size.width;
+        }
+        if resize.edge.bottom() {
+            frame.size.height = (start.size.height + down).max(min_height);
+            frame.origin.y = start.origin.y + start.size.height - frame.size.height;
+        }
+        // AppKit measures from the bottom, so growing the top keeps the
+        // origin where it is.
+        if resize.edge.top() {
+            frame.size.height = (start.size.height - down).max(min_height);
+        }
+        frame
+    }
 
     /// How far the pointer must travel with the button down before a press
     /// on the grip becomes a drag.
@@ -408,14 +662,16 @@ mod windows {
     /// The strip along the top that drags the note; the text never sits there.
     const GRIP_HEIGHT: f32 = 14.;
     /// The square in the bottom-right corner that resizes the note.
-    const RESIZE_HANDLE: f32 = 16.;
+    const RESIZE_HANDLE: f32 = 28.;
+    /// The top corners resize too; they are kept small so the grip between
+    /// them still moves the note.
+    const TOP_CORNER: f32 = 14.;
+    /// How thick the resizable strip along each side is.
+    const RESIZE_EDGE: f32 = 8.;
     const MINIMUM_SIZE: Size<Pixels> = Size {
         width: px(140.),
         height: px(90.),
     };
-    /// The area around a checkbox's first character that counts as a click on it.
-    const BOX_HIT_WIDTH: f32 = 22.;
-    const BOX_HIT_HEIGHT: f32 = 24.;
     const INK: u32 = 0x2b2b2b;
     /// Ink for a body too dark for [`INK`].
     const LIGHT_INK: u32 = 0xf3f0e8;
@@ -440,6 +696,25 @@ mod windows {
                 open_sticky(sticky, cx);
             }
         }
+    }
+
+    /// Raises one open sticky and puts the cursor at the end of its text.
+    pub fn bring_forward(id: u64, cx: &mut App) {
+        let Some((_, handle)) = open_windows(cx).into_iter().find(|(open, _)| *open == id) else {
+            return;
+        };
+        let Some(handle) = handle.downcast::<StickyView>() else {
+            return;
+        };
+        handle
+            .update(cx, |view, window, cx| {
+                window.activate_window();
+                view.editor.update(cx, |editor, cx| {
+                    editor.move_to_end(&editor::actions::MoveToEnd, window, cx)
+                });
+                window.focus(&view.editor.focus_handle(cx), cx);
+            })
+            .log_err();
     }
 
     pub fn refresh(cx: &mut App) {
@@ -495,10 +770,31 @@ mod windows {
         let ranges = super::checked_lines(&text)
             .into_iter()
             .map(|range| {
-                buffer.anchor_before(MultiBufferOffset(range.start))
+                // The words only: the box itself is drawn separately.
+                let start = (range.start + super::CHECKED.len()).min(range.end);
+                buffer.anchor_before(MultiBufferOffset(start))
                     ..buffer.anchor_before(MultiBufferOffset(range.end))
             })
             .collect::<Vec<_>>();
+        // The box characters stay in the text but are drawn over with
+        // proper checkboxes, so they are made invisible.
+        let glyphs = super::checkboxes(&text)
+            .into_iter()
+            .map(|(offset, _)| {
+                buffer.anchor_before(MultiBufferOffset(offset))
+                    ..buffer.anchor_before(MultiBufferOffset(offset + super::BOX.trim_end().len()))
+            })
+            .collect::<Vec<_>>();
+        editor.clear_highlights(HighlightKey::BrainzStickyBoxes, cx);
+        editor.highlight_text(
+            HighlightKey::BrainzStickyBoxes,
+            glyphs,
+            HighlightStyle {
+                color: Some(rgb(crate::quick_capture::avatar_swatch()).into()),
+                ..Default::default()
+            },
+            cx,
+        );
         let faded = ink().opacity(0.5);
         editor.clear_highlights(HighlightKey::Editor, cx);
         editor.highlight_text(
@@ -516,16 +812,14 @@ mod windows {
         );
     }
 
-    /// One sticky note: a grip to drag by, the text, and a corner to resize.
+    /// One sticky note: a grip to drag by, the text, and edges to resize by.
     pub struct StickyView {
         id: u64,
         editor: Entity<Editor>,
-        /// Where the editor was last painted, so a click can be matched to a box.
-        editor_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
         grip_pressed_at: Option<Point<Pixels>>,
         /// The text as of the last edit, to tell an Enter from other typing.
         last_text: String,
-        resize_from: Option<(Point<Pixels>, Size<Pixels>)>,
+        resize: Option<Resize>,
         _edits: Subscription,
         _moved: Subscription,
     }
@@ -601,49 +895,67 @@ mod windows {
             Self {
                 id,
                 editor,
-                editor_bounds: Rc::new(Cell::new(None)),
                 grip_pressed_at: None,
                 last_text: sticky.text.clone(),
-                resize_from: None,
+                resize: None,
                 _edits: edits,
                 _moved: moved,
             }
         }
 
-        /// A click on a checkbox's box ticks or unticks it.
-        fn toggle_checkbox(
-            &mut self,
-            event: &MouseDownEvent,
+        /// Ticks or unticks the box whose character starts at `offset`.
+        fn toggle_box(&mut self, offset: usize, cx: &mut Context<Self>) {
+            self.editor.update(cx, |editor, cx| {
+                let text = editor.text(cx);
+                let Some(checked) = super::checkboxes(&text)
+                    .into_iter()
+                    .find_map(|(at, checked)| (at == offset).then_some(checked))
+                else {
+                    return;
+                };
+                let glyph = if checked { "☐" } else { "☑" };
+                editor.edit(
+                    [(
+                        MultiBufferOffset(offset)..MultiBufferOffset(offset + "☐".len()),
+                        glyph,
+                    )],
+                    cx,
+                );
+            });
+        }
+
+        /// Where each box sits in the editor, with whether it is ticked: the
+        /// middle of its character, and the line height around it.
+        fn box_positions(
+            &self,
             window: &mut Window,
             cx: &mut Context<Self>,
-        ) {
-            let Some(bounds) = self.editor_bounds.get() else {
-                return;
-            };
-            let local = event.position - bounds.origin;
+        ) -> Vec<(usize, bool, Point<Pixels>)> {
             let text = self.editor.read(cx).text(cx);
             let boxes = super::checkboxes(&text);
+            if boxes.is_empty() {
+                return Vec::new();
+            }
             self.editor.update(cx, |editor, cx| {
                 let snapshot = editor.snapshot(window, cx);
                 let buffer = editor.buffer().read(cx).snapshot(cx);
-                let clicked = boxes.into_iter().find_map(|(offset, checked)| {
-                    let anchor = buffer.anchor_before(MultiBufferOffset(offset));
-                    let point = editor.to_pixel_point(anchor, &snapshot, window, cx)?;
-                    Bounds::new(point, size(px(BOX_HIT_WIDTH), px(BOX_HIT_HEIGHT)))
-                        .contains(&local)
-                        .then_some((offset, checked))
-                });
-                if let Some((offset, checked)) = clicked {
-                    let glyph = if checked { "☐" } else { "☑" };
-                    editor.edit(
-                        [(
-                            MultiBufferOffset(offset)..MultiBufferOffset(offset + "☐".len()),
-                            glyph,
-                        )],
-                        cx,
-                    );
-                }
-            });
+                let line_height = editor
+                    .style(cx)
+                    .text
+                    .line_height_in_pixels(window.rem_size());
+                let glyph = "☐".len();
+                boxes
+                    .into_iter()
+                    .filter_map(|(offset, checked)| {
+                        let start = buffer.anchor_before(MultiBufferOffset(offset));
+                        let end = buffer.anchor_before(MultiBufferOffset(offset + glyph));
+                        let start = editor.to_pixel_point(start, &snapshot, window, cx)?;
+                        let end = editor.to_pixel_point(end, &snapshot, window, cx)?;
+                        let middle = point((start.x + end.x) / 2., start.y + line_height / 2.);
+                        Some((offset, checked, middle))
+                    })
+                    .collect()
+            })
         }
 
         fn grip_press(&mut self, event: &MouseDownEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -669,40 +981,120 @@ mod windows {
             }
         }
 
-        fn resize_press(
-            &mut self,
-            event: &MouseDownEvent,
-            window: &mut Window,
-            _: &mut Context<Self>,
-        ) {
-            self.resize_from = Some((event.position, window.bounds().size));
-        }
-
-        /// gpui has no native resize on macOS, so the note is resized here as
-        /// the corner is dragged.
-        fn resize_drag(
-            &mut self,
-            event: &MouseMoveEvent,
-            window: &mut Window,
-            _: &mut Context<Self>,
-        ) {
-            let Some((pressed_at, start_size)) = self.resize_from else {
+        fn resize_press(&mut self, edge: Edge, window: &mut Window, cx: &mut Context<Self>) {
+            let Some(ns_window) = ns_window_of(window) else {
                 return;
             };
-            if event.pressed_button != Some(MouseButton::Left) {
-                self.resize_from = None;
+            // SAFETY: the window is live.
+            let frame: NSRect = unsafe { msg_send![ns_window, frame] };
+            self.resize = Some(Resize {
+                edge,
+                mouse: mouse_location(),
+                frame,
+            });
+            cx.stop_propagation();
+            cx.notify();
+        }
+
+        /// gpui has no native resize for a borderless note, so it is resized
+        /// here. The frame is set whole so the top edge stays put (AppKit
+        /// would otherwise grow the note upward), and the mouse is read
+        /// globally so a fast drag past the handle keeps resizing.
+        fn resize_drag(&mut self, pressed: bool, window: &mut Window, cx: &mut Context<Self>) {
+            let Some(resize) = self.resize else {
+                return;
+            };
+            if !pressed {
+                self.resize = None;
+                cx.notify();
                 return;
             }
-            let delta = event.position - pressed_at;
-            window.resize(Size {
-                width: (start_size.width + delta.x).max(MINIMUM_SIZE.width),
-                height: (start_size.height + delta.y).max(MINIMUM_SIZE.height),
-            });
+            let frame = resized_frame(resize, mouse_location());
+            let Some(ns_window) = ns_window_of(window) else {
+                return;
+            };
+            // Set from a foreground task, not inside this event: AppKit
+            // reports the new size straight away, and gpui can only take
+            // it once nothing else holds the app.
+            cx.foreground_executor()
+                .spawn(async move {
+                    // SAFETY: the window outlives a drag on it.
+                    unsafe {
+                        let current: NSRect = msg_send![ns_window, frame];
+                        if (current.origin.x - frame.origin.x).abs() > 0.5
+                            || (current.origin.y - frame.origin.y).abs() > 0.5
+                            || (current.size.width - frame.size.width).abs() > 0.5
+                            || (current.size.height - frame.size.height).abs() > 0.5
+                        {
+                            let _: () = msg_send![ns_window, setFrame: frame display: YES];
+                        }
+                    }
+                })
+                .detach();
+        }
+
+        /// An invisible strip along one side or corner that resizes the note.
+        fn resize_handle(&self, edge: Edge, cx: &mut Context<Self>) -> Stateful<Div> {
+            let name = match edge {
+                Edge::Left => "left",
+                Edge::Right => "right",
+                Edge::Bottom => "bottom",
+                Edge::TopLeft => "top-left",
+                Edge::TopRight => "top-right",
+                Edge::BottomLeft => "bottom-left",
+                Edge::BottomRight => "bottom-right",
+            };
+            let edge_width = px(RESIZE_EDGE);
+            let corner = px(RESIZE_HANDLE);
+            let handle = div()
+                .id(SharedString::from(format!(
+                    "brainz-sticky-resize-{name}-{}",
+                    self.id
+                )))
+                .absolute()
+                .cursor(edge.cursor())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| this.resize_press(edge, window, cx)),
+                );
+            match edge {
+                Edge::Left => handle
+                    .left_0()
+                    .top(px(GRIP_HEIGHT))
+                    .bottom(corner)
+                    .w(edge_width),
+                Edge::Right => handle
+                    .right_0()
+                    .top(px(GRIP_HEIGHT))
+                    .bottom(corner)
+                    .w(edge_width),
+                Edge::Bottom => handle.bottom_0().left(corner).right(corner).h(edge_width),
+                Edge::BottomLeft => handle.bottom_0().left_0().size(corner),
+                // Smaller at the top, where the strip above them drags.
+                Edge::TopLeft => handle.top_0().left_0().size(px(TOP_CORNER)),
+                Edge::TopRight => handle.top_0().right_0().size(px(TOP_CORNER)),
+                // The main grab spot: big, and marked with a little grip.
+                Edge::BottomRight => handle
+                    .bottom_0()
+                    .right_0()
+                    .size(corner)
+                    .flex()
+                    .items_end()
+                    .justify_end()
+                    .p(px(4.))
+                    .child(
+                        svg()
+                            .path(IconName::ArrowDownRight.path())
+                            .size(px(10.))
+                            .text_color(ink().opacity(0.35)),
+                    ),
+            }
         }
     }
 
     impl Render for StickyView {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let boxes = self.box_positions(window, cx);
             // The avatar's colour, so the notes always match it.
             let color: Hsla = rgb(crate::quick_capture::avatar_swatch()).into();
             let dark = color.l < 0.3;
@@ -736,22 +1128,104 @@ mod windows {
                     cx.listener(|this, _, _, _| this.grip_pressed_at = None),
                 );
 
-            let resize = div()
-                .id(("brainz-sticky-resize", self.id))
-                .absolute()
-                .right_0()
-                .bottom_0()
-                .size(px(RESIZE_HANDLE))
-                .cursor(CursorStyle::ResizeUpLeftDownRight)
-                .on_mouse_down(MouseButton::Left, cx.listener(Self::resize_press))
-                .on_mouse_move(cx.listener(Self::resize_drag))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, _| this.resize_from = None),
-                );
+            let handles = [
+                Edge::Left,
+                Edge::Right,
+                Edge::Bottom,
+                Edge::TopLeft,
+                Edge::TopRight,
+                Edge::BottomLeft,
+                Edge::BottomRight,
+            ]
+            .map(|edge| self.resize_handle(edge, cx));
+            // While resizing, follow the mouse anywhere, not just over the
+            // thin handle it was pressed on.
+            let resizing = self.resize.map(|resize| resize.edge);
+            let entity = cx.entity().downgrade();
+            let follow = canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let on_move = entity.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            let pressed = event.pressed_button == Some(MouseButton::Left);
+                            on_move
+                                .update(cx, |this, cx| this.resize_drag(pressed, window, cx))
+                                .ok();
+                        }
+                    });
+                    let on_up = entity.clone();
+                    window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            on_up
+                                .update(cx, |this, cx| this.resize_drag(false, window, cx))
+                                .ok();
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_full();
 
-            let editor_bounds = self.editor_bounds.clone();
+            // Proper checkboxes drawn over the box characters: rounded, a
+            // soft fill on hover, and a little pop when ticked.
+            let box_size = (f32::from(font_size) * 0.95).round();
+            let checkboxes = boxes.into_iter().map(|(offset, checked, middle)| {
+                let left = f32::from(middle.x) - box_size / 2.;
+                let top = f32::from(middle.y) - box_size / 2.;
+                let id = SharedString::from(format!("brainz-sticky-box-{offset}-{checked}"));
+                let pop = div()
+                    .id(id.clone())
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .size(px(box_size))
+                    .rounded(px(box_size * 0.32))
+                    .border_2()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .map(|this| {
+                        if checked {
+                            this.border_color(ink).bg(ink).child(
+                                Icon::new(IconName::Check)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Custom(color)),
+                            )
+                        } else {
+                            this.border_color(ink.opacity(0.55))
+                                .hover(|this| this.border_color(ink).bg(ink.opacity(0.14)))
+                        }
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_box(offset, cx);
+                        }),
+                    );
+                if checked {
+                    pop.with_animation(
+                        id,
+                        Animation::new(Duration::from_millis(260)),
+                        move |this, delta| {
+                            // Overshoots a little, then settles.
+                            let grow = 1. + (delta * std::f32::consts::PI).sin() * 0.22;
+                            let size = box_size * grow;
+                            this.size(px(size))
+                                .left(px(left - (size - box_size) / 2.))
+                                .top(px(top - (size - box_size) / 2.))
+                        },
+                    )
+                    .into_any_element()
+                } else {
+                    pop.into_any_element()
+                }
+            });
+            let group = SharedString::from(format!("brainz-sticky-{}", self.id));
             v_flex()
+                .group(group.clone())
                 .key_context("BrainzSticky")
                 .capture_key_down(|event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "enter" {
@@ -769,21 +1243,53 @@ mod windows {
                 .child(grip)
                 .child(
                     div()
-                        .on_children_prepainted(move |bounds, _, _| {
-                            if let Some(editor) = bounds.first() {
-                                editor_bounds.set(Some(*editor));
-                            }
-                        })
                         .id(("brainz-sticky-body", self.id))
                         .flex_1()
                         .min_h_0()
                         .px_3()
                         .pb_3()
                         .overflow_y_scroll()
-                        .on_mouse_down(MouseButton::Left, cx.listener(Self::toggle_checkbox))
-                        .child(self.editor.clone()),
+                        .child(
+                            div()
+                                .relative()
+                                .child(self.editor.clone())
+                                .children(checkboxes),
+                        ),
                 )
-                .child(resize)
+                .child(
+                    // Only there while the pointer is over the note, and
+                    // drawn in its ink, never as a dark button.
+                    div()
+                        .id(("brainz-sticky-hide", self.id))
+                        .absolute()
+                        .top(px(4.))
+                        .right(px(TOP_CORNER + 2.))
+                        .size(px(20.))
+                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .visible_on_hover(group)
+                        .hover(|this| this.bg(ink.opacity(0.12)))
+                        .tooltip(ui::Tooltip::text("Hide"))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click({
+                            let id = self.id;
+                            move |_, _, cx| {
+                                cx.stop_propagation();
+                                super::set_shown(id, false, cx);
+                            }
+                        })
+                        .child(
+                            Icon::new(IconName::EyeOff)
+                                .size(IconSize::XSmall)
+                                .color(Color::Custom(ink.opacity(0.7))),
+                        ),
+                )
+                .children(handles)
+                .child(follow)
+                .when_some(resizing, |this, edge| this.cursor(edge.cursor()))
         }
     }
 }

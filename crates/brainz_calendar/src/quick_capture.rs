@@ -362,12 +362,13 @@ mod native {
 
     const AVATAR_WINDOW: Size<Pixels> = Size {
         width: px(96.),
-        // Room above the character for its jump.
-        height: px(118.),
+        // Room above the character for its jump, and below it for the
+        // shape and colour palette.
+        height: px(144.),
     };
     const AVATAR_MARGIN: Pixels = px(28.);
     const AVATAR_SHAKE: Duration = Duration::from_millis(1400);
-    const AVATAR_TRICK_EVERY: Duration = Duration::from_secs(60);
+    const AVATAR_TRICK_EVERY: Duration = Duration::from_secs(40);
     const AVATAR_TRICK: Duration = Duration::from_millis(1300);
     const ALERT_SOUND: &str = "/System/Library/Sounds/Glass.aiff";
     /// Movement past this turns a press on the avatar into a drag.
@@ -414,6 +415,49 @@ mod native {
         }
     }
     static AVATAR_COLOR: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    /// A body the avatar can wear: its name, its artwork on the 120 × 100
+    /// grid, and where on that grid the light catches it.
+    pub(super) struct Shape {
+        pub name: &'static str,
+        pub path: &'static str,
+        pub shine: (f32, f32),
+    }
+
+    pub(super) const AVATAR_SHAPES: &[Shape] = &[
+        Shape {
+            name: "Cloud",
+            path: "icons/brainz/avatar-body.svg",
+            shine: (34., 26.),
+        },
+        Shape {
+            name: "Gumdrop",
+            path: "icons/brainz/avatar-gumdrop.svg",
+            shine: (36., 26.),
+        },
+        Shape {
+            name: "Ghost",
+            path: "icons/brainz/avatar-ghost.svg",
+            shine: (38., 24.),
+        },
+        Shape {
+            name: "Cat",
+            path: "icons/brainz/avatar-cat.svg",
+            shine: (36., 40.),
+        },
+    ];
+
+    static AVATAR_SHAPE: AtomicUsize = AtomicUsize::new(0);
+
+    fn avatar_shape_file() -> std::path::PathBuf {
+        paths::data_dir().join("avatar-shape")
+    }
+
+    fn avatar_shape() -> &'static Shape {
+        &AVATAR_SHAPES[AVATAR_SHAPE
+            .load(Ordering::Relaxed)
+            .min(AVATAR_SHAPES.len() - 1)]
+    }
 
     /// The chosen colour's place in the palette; the default until one is
     /// picked, or when a saved name is no longer offered.
@@ -467,11 +511,24 @@ mod native {
         {
             AVATAR_COLOR.store(saved, Ordering::Relaxed);
         }
+        if let Some(saved) = std::fs::read_to_string(avatar_shape_file())
+            .ok()
+            .and_then(|saved| {
+                AVATAR_SHAPES
+                    .iter()
+                    .position(|shape| shape.name == saved.trim())
+            })
+        {
+            AVATAR_SHAPE.store(saved, Ordering::Relaxed);
+        }
         let screen = display.bounds();
         let bounds = Bounds {
             origin: point(
                 screen.origin.x + screen.size.width - AVATAR_WINDOW.width - AVATAR_MARGIN,
-                screen.origin.y + screen.size.height - AVATAR_WINDOW.height - AVATAR_MARGIN * 3.,
+                // The palette's extra room hangs below, so the character
+                // sits where it always has.
+                screen.origin.y + screen.size.height - AVATAR_WINDOW.height - AVATAR_MARGIN * 3.
+                    + px(26.),
             ),
             size: AVATAR_WINDOW,
         };
@@ -795,7 +852,7 @@ mod native {
     }
 
     /// The body's pose during a trick. A plain idle pose has `turn` 1,
-    /// `side` 0 and no hop or squash.
+    /// `side` 0 and nothing else set.
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub(super) struct Pose {
         /// Cosine of the turn: 1 faces you, -1 shows the back.
@@ -808,6 +865,17 @@ mod native {
         pub hop: f32,
         /// Positive squashes the body wide and short, negative stretches it.
         pub squash: f32,
+        /// How far the arm is out, 0 to 1, and its wave, -1 to 1.
+        pub arm: f32,
+        pub wave: f32,
+        /// A happy squint, 0 to 1.
+        pub squint: f32,
+        /// Eyes shut, 0 to 1, as in a yawn.
+        pub shut: f32,
+        /// Both brows raised, 0 to 1.
+        pub brows: f32,
+        /// How strongly the eyes look straight at you, 0 to 1.
+        pub at_you: f32,
     }
 
     const REST: Pose = Pose {
@@ -816,9 +884,17 @@ mod native {
         spin: true,
         hop: 0.,
         squash: 0.,
+        arm: 0.,
+        wave: 0.,
+        squint: 0.,
+        shut: 0.,
+        brows: 0.,
+        at_you: 0.,
     };
     /// How tall the jump is, in points; the window leaves this much room.
     const AVATAR_HOP: f32 = 12.;
+    #[cfg(test)]
+    pub(super) const AVATAR_HOP_FOR_TESTS: f32 = AVATAR_HOP;
     /// How deep the cloud is front to back, as a share of its width, so it
     /// never turns paper-thin edge-on.
     const AVATAR_DEPTH: f32 = 0.42;
@@ -827,41 +903,147 @@ mod native {
     /// How far the darker side shows past the front as it turns, in points.
     const SIDE_DEPTH: f32 = 6.;
 
-    /// Once a minute the avatar does a trick, alternating a spin about its
-    /// upright axis with a forward flip: it crouches, jumps, turns all the
-    /// way round in the air, and squashes as it lands.
+    /// The tricks the avatar takes turns at, one every [`AVATAR_TRICK_EVERY`].
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub(super) enum Trick {
+        /// Jumps and turns all the way round about its upright axis.
+        Spin,
+        /// Jumps and turns a forward somersault.
+        Flip,
+        /// Reaches an arm out and waves hello, smiling at you.
+        Wave,
+        /// Wobbles like jelly, settling down.
+        Jelly,
+        /// Three quick hops, the last one biggest.
+        Bounces,
+        /// A slow, eyes-shut stretch up tall, then a shake.
+        Stretch,
+        /// Ducks down low, then pops up wide-eyed.
+        Peekaboo,
+    }
+
+    pub(super) const TRICKS: [Trick; 7] = [
+        Trick::Spin,
+        Trick::Wave,
+        Trick::Flip,
+        Trick::Jelly,
+        Trick::Bounces,
+        Trick::Stretch,
+        Trick::Peekaboo,
+    ];
+
+    fn trick_length(trick: Trick) -> f32 {
+        match trick {
+            Trick::Spin | Trick::Flip => AVATAR_TRICK.as_secs_f32(),
+            Trick::Wave => 2.2,
+            Trick::Jelly => 1.4,
+            Trick::Bounces => 1.5,
+            Trick::Stretch => 2.6,
+            Trick::Peekaboo => 1.6,
+        }
+    }
+
+    /// Which trick plays at `elapsed` seconds, and how far through it it is
+    /// (0 to 1). Each one ends as its turn is up, so the first plays just
+    /// before the first [`AVATAR_TRICK_EVERY`] has passed.
+    pub(super) fn trick_at(elapsed: f32) -> Option<(Trick, f32)> {
+        let period = AVATAR_TRICK_EVERY.as_secs_f32();
+        let turn = (elapsed / period) as usize;
+        let trick = TRICKS[turn % TRICKS.len()];
+        let length = trick_length(trick);
+        let progress = (elapsed - turn as f32 * period - (period - length)) / length;
+        (0.0..1.0).contains(&progress).then_some((trick, progress))
+    }
+
+    /// The pose for the trick playing at `elapsed`, or rest between tricks.
     pub(super) fn trick(elapsed: f32) -> Pose {
         use std::f32::consts::{PI, TAU};
-        const CROUCH: f32 = 0.16;
-        const LAND: f32 = 0.86;
-        let period = AVATAR_TRICK_EVERY.as_secs_f32();
-        let length = AVATAR_TRICK.as_secs_f32();
-        let cycle = elapsed % (period * 2.);
-        let (start, spin) = if cycle < period {
-            (period - length, true)
-        } else {
-            (period * 2. - length, false)
-        };
-        let progress = (cycle - start) / length;
-        if !(0.0..1.0).contains(&progress) {
+        let Some((trick, progress)) = trick_at(elapsed) else {
             return REST;
-        }
-        let air = ((progress - CROUCH) / (LAND - CROUCH)).clamp(0., 1.);
-        let eased = 0.5 - (air * PI).cos() / 2.;
-        let angle = eased * TAU;
-        let squash = if progress < CROUCH {
-            (progress / CROUCH * PI).sin()
-        } else if progress > LAND {
-            (((progress - LAND) / (1. - LAND)) * PI).sin() * 0.8
-        } else {
-            -(air * PI).sin() * 0.35
         };
-        Pose {
-            turn: angle.cos(),
-            side: angle.sin(),
-            spin,
-            hop: (air * PI).sin() * AVATAR_HOP,
-            squash,
+        let bump = |from: f32, to: f32| -> f32 {
+            if progress <= from || progress >= to {
+                0.
+            } else {
+                ((progress - from) / (to - from) * PI).sin()
+            }
+        };
+        match trick {
+            Trick::Spin | Trick::Flip => {
+                const CROUCH: f32 = 0.16;
+                const LAND: f32 = 0.86;
+                let air = ((progress - CROUCH) / (LAND - CROUCH)).clamp(0., 1.);
+                let eased = 0.5 - (air * PI).cos() / 2.;
+                let angle = eased * TAU;
+                let squash = if progress < CROUCH {
+                    (progress / CROUCH * PI).sin()
+                } else if progress > LAND {
+                    (((progress - LAND) / (1. - LAND)) * PI).sin() * 0.8
+                } else {
+                    -(air * PI).sin() * 0.35
+                };
+                Pose {
+                    turn: angle.cos(),
+                    side: angle.sin(),
+                    spin: trick == Trick::Spin,
+                    hop: (air * PI).sin() * AVATAR_HOP,
+                    squash,
+                    ..REST
+                }
+            }
+            Trick::Wave => {
+                let out = hold(progress, 0., 1., 0.18);
+                Pose {
+                    arm: out,
+                    wave: (progress * 5. * TAU).sin() * out,
+                    squint: out * 0.8,
+                    brows: out * 0.6,
+                    at_you: out,
+                    hop: bump(0., 0.16) * 3.,
+                    ..REST
+                }
+            }
+            Trick::Jelly => Pose {
+                squash: (progress * 4.5 * TAU).sin() * (1. - progress).powi(2) * 0.9,
+                squint: bump(0., 1.) * 0.5,
+                ..REST
+            },
+            Trick::Bounces => {
+                let hops = [(0., 0.3, 5.), (0.3, 0.6, 7.), (0.6, 1., AVATAR_HOP)];
+                let mut pose = REST;
+                for (from, to, height) in hops {
+                    let span = to - from;
+                    // A quick crouch, the hop, and a squash as it lands.
+                    pose.hop += bump(from + span * 0.15, to - span * 0.1) * height;
+                    pose.squash += bump(from, from + span * 0.15) * 0.5
+                        + bump(to - span * 0.1, to) * 0.4
+                        - bump(from + span * 0.15, to - span * 0.1) * 0.2;
+                }
+                pose.brows = bump(0.55, 1.) * 0.7;
+                pose
+            }
+            Trick::Stretch => {
+                let reach = hold(progress, 0.05, 0.72, 0.28);
+                let shake = bump(0.72, 1.) * (progress * 7. * TAU).sin() * 0.35;
+                Pose {
+                    squash: -reach * 0.55 + shake,
+                    shut: hold(progress, 0.08, 0.74, 0.12),
+                    brows: reach * 0.9,
+                    ..REST
+                }
+            }
+            Trick::Peekaboo => {
+                let duck = hold(progress, 0., 0.55, 0.18);
+                let pop = bump(0.5, 0.85);
+                Pose {
+                    squash: duck * 0.95 - pop * 0.4 + bump(0.85, 1.) * 0.3,
+                    shut: duck,
+                    hop: pop * AVATAR_HOP * 0.8,
+                    brows: pop.max(bump(0.5, 1.)),
+                    at_you: bump(0.5, 1.),
+                    ..REST
+                }
+            }
         }
     }
 
@@ -910,6 +1092,16 @@ mod native {
             }
         }
 
+        fn pick_shape(&mut self, index: usize, cx: &mut Context<Self>) {
+            let Some(shape) = AVATAR_SHAPES.get(index) else {
+                return;
+            };
+            AVATAR_SHAPE.store(index, Ordering::Relaxed);
+            std::fs::write(avatar_shape_file(), shape.name).log_err();
+            self.palette_open = false;
+            cx.notify();
+        }
+
         fn pick_color(&mut self, index: usize, cx: &mut Context<Self>) {
             let Some((name, _)) = AVATAR_COLORS.get(index) else {
                 return;
@@ -938,6 +1130,10 @@ mod native {
             let width = px(78.);
             let height = px(65.);
             let born = self.born;
+            let shape = avatar_shape();
+            let body_path = shape.path;
+            let shine = shape.shine;
+            let selected_shape = AVATAR_SHAPE.load(Ordering::Relaxed);
             let reaction = self.reaction;
             let cursor = self.cursor;
             let sleepy = sleepy();
@@ -1071,10 +1267,22 @@ mod native {
                                 wave = (elapsed * DANCE_BEATS * std::f32::consts::TAU).sin();
                             }
                         }
+                        // What the current trick asks of the face and arm.
+                        squinting = squinting.max(pose.squint);
+                        left_brow = left_brow.max(pose.brows);
+                        right_brow = right_brow.max(pose.brows);
+                        look_x = lerp(look_x, 0., pose.at_you);
+                        look_y = lerp(look_y, 0., pose.at_you);
+                        if pose.arm > arm {
+                            arm = pose.arm;
+                            wave = pose.wave;
+                        }
                         let look = look_x * LOOK_X;
                         let look_y = look_y * LOOK_Y;
                         let drowsy = if sleepy { 0.72 } else { 1. };
-                        let open = eye_openness(time).min(1. - squinting * 0.45) * drowsy;
+                        let open = eye_openness(time).min(1. - squinting * 0.45)
+                            * drowsy
+                            * (1. - pose.shut);
                         let planted = (1. - stretch_y) * 65. / 2. - pose.hop - cheer_hop;
                         let top = AVATAR_HOP + 4. + bob + planted;
                         let middle_x = 3. + 39.;
@@ -1097,9 +1305,48 @@ mod native {
                                 .rounded_full()
                                 .bg(ink)
                         };
+                        // A soft shadow on the ground, smaller and fainter
+                        // the higher it jumps, so it reads as standing on
+                        // something.
+                        let lift = ((pose.hop + cheer_hop).max(0.) / (AVATAR_HOP * 1.4)).min(1.);
+                        let shadow_width =
+                            60. * (1. - lift * 0.4) * stretch_x * scale_x.abs().max(0.55);
+                        let ground = AVATAR_HOP + 4. + 64.;
+                        // The light comes from the top left: a glossy spot
+                        // there, and rosy cheeks under the eyes.
+                        let face = |grid_x: f32, grid_y: f32| {
+                            (
+                                middle_x + slide_x + (3. + grid_x * 0.65 - middle_x) * turn_x,
+                                middle_y + slide_y + (top + grid_y * 0.65 - middle_y) * turn_y,
+                            )
+                        };
+                        let (shine_x, shine_y) = face(shine.0, shine.1);
+                        let shine_alpha = if dark { 0.16 } else { 0.5 } * face_alpha;
+                        let cheek = |grid_x: f32| {
+                            let (x, y) = face(grid_x, 76.);
+                            let (w, h) = (9. * turn_x, 4.5 * turn_y);
+                            div()
+                                .absolute()
+                                .left(px(x - w / 2.))
+                                .top(px(y - h / 2.))
+                                .w(px(w))
+                                .h(px(h))
+                                .rounded_full()
+                                .bg(gpui::Hsla::from(rgb(0xff6b81)).opacity(0.32 * face_alpha))
+                        };
                         this.child(
+                            div()
+                                .absolute()
+                                .left(px(middle_x - shadow_width / 2.))
+                                .top(px(ground))
+                                .w(px(shadow_width))
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(gpui::black().opacity(0.24 * (1. - lift * 0.6))),
+                        )
+                        .child(
                             svg()
-                                .path("icons/brainz/avatar-body.svg")
+                                .path(body_path)
                                 .absolute()
                                 .left(px(3. + side_x))
                                 .top(px(top + 3. + side_y))
@@ -1110,7 +1357,7 @@ mod native {
                         )
                         .child(
                             svg()
-                                .path("icons/brainz/avatar-body.svg")
+                                .path(body_path)
                                 .absolute()
                                 .left(px(3.))
                                 .top(px(top))
@@ -1119,6 +1366,20 @@ mod native {
                                 .text_color(front)
                                 .with_transformation(body_scale),
                         )
+                        .when(facing, |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .left(px(shine_x - 8. * turn_x))
+                                    .top(px(shine_y - 4.5 * turn_y))
+                                    .w(px(16. * turn_x))
+                                    .h(px(9. * turn_y))
+                                    .rounded_full()
+                                    .bg(gpui::white().opacity(shine_alpha)),
+                            )
+                            .child(cheek(34.))
+                            .child(cheek(86.))
+                        })
                         .when(facing, |this| {
                             let brow = |path: &'static str, lift: f32| {
                                 svg()
@@ -1239,6 +1500,30 @@ mod native {
                         .items_center()
                         .gap_1()
                         .when(!self.palette_open, |this| this.invisible())
+                        .child(h_flex().w_full().justify_between().children(
+                            AVATAR_SHAPES.iter().enumerate().map(|(index, shape)| {
+                                let chosen = index == selected_shape;
+                                div()
+                                    .id(("brainz-avatar-shape", index))
+                                    .size(px(20.))
+                                    .rounded_md()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .when(chosen, |this| this.bg(rgb(0x3a3a35)))
+                                    .hover(|this| this.bg(rgb(0x45453f)))
+                                    .tooltip(ui::Tooltip::text(shape.name))
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.pick_shape(index, cx)
+                                        }),
+                                    )
+                                    .child(svg().path(shape.path).w(px(16.)).h(px(13.)).text_color(
+                                        if chosen { color } else { rgb(0x9a9a92).into() },
+                                    ))
+                            }),
+                        ))
                         .child(
                             h_flex().w_full().flex_wrap().gap_1().children(
                                 AVATAR_COLORS
@@ -1432,18 +1717,38 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn avatar_spins_then_flips_once_a_minute() {
-        use native::trick;
+    fn avatar_takes_turns_at_its_tricks() {
+        use native::{AVATAR_HOP_FOR_TESTS, TRICKS, Trick, trick, trick_at};
         let rest = trick(10.);
-        assert!(rest.turn == 1. && rest.hop == 0. && rest.squash == 0.);
-        // Mid-spin: back showing, high in the air.
-        let spin = trick(59.35);
+        assert!(rest.turn == 1. && rest.hop == 0. && rest.squash == 0. && rest.arm == 0.);
+        // The first turn is a spin: back showing, high in the air.
+        let spin = trick(39.35);
         assert!(spin.spin && spin.turn < -0.9 && spin.hop > 11., "{spin:?}");
         // The crouch squashes before the jump.
-        assert!(trick(58.8).squash > 0.5);
+        assert!(trick(38.8).squash > 0.5);
+        // Then a wave hello, then a forward flip.
+        assert_eq!(trick_at(79.).map(|(trick, _)| trick), Some(Trick::Wave));
+        assert!(trick(79.).arm > 0.9);
         let flip = trick(119.35);
         assert!(!flip.spin && flip.turn < -0.9, "{flip:?}");
         assert_eq!(trick(121.), trick(10.));
+        // Every trick comes round, and none leaves the window or turns
+        // the body inside out.
+        let period = 40.;
+        let seen: Vec<_> = (0..TRICKS.len())
+            .filter_map(|turn| trick_at(turn as f32 * period + period - 0.05))
+            .map(|(trick, _)| trick)
+            .collect();
+        assert_eq!(seen, TRICKS.to_vec());
+        for step in 0..(TRICKS.len() * 400) {
+            let pose = trick(step as f32 * 0.7);
+            assert!(
+                (-1e-3..=AVATAR_HOP_FOR_TESTS + 1e-3).contains(&pose.hop),
+                "{pose:?}"
+            );
+            assert!((-1. ..=1.).contains(&pose.squash), "{pose:?}");
+            assert!((0. ..=1.).contains(&pose.shut) && (0. ..=1.).contains(&pose.arm));
+        }
     }
 
     #[cfg(target_os = "macos")]

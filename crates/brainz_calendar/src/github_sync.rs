@@ -971,23 +971,15 @@ pub fn render_banner(workspace: &WeakEntity<Workspace>, cx: &mut App) -> Option<
             ahead,
             behind,
         } => {
-            let plural =
-                |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
-            let mut local = Vec::new();
-            if *changed > 0 {
-                local.push(plural(*changed, "change"));
-            }
-            if *ahead > 0 {
-                local.push(plural(*ahead, "commit"));
-            }
-            let mut parts = Vec::new();
-            if !local.is_empty() {
-                parts.push(format!("{} not on GitHub", local.join(", ")));
-            }
-            if *behind > 0 {
-                parts.push(format!("{} new on GitHub", plural(*behind, "commit")));
-            }
-            (parts.join(" · "), false)
+            // Short enough to fit beside the pill in a narrow sidebar; the
+            // pill's tooltip says what syncing does.
+            let local = changed + ahead;
+            let text = if local > 0 {
+                format!("{local} to sync")
+            } else {
+                format!("{behind} new on GitHub")
+            };
+            (text, false)
         }
         SyncStatus::Syncing(step) => (format!("{step}…"), true),
         SyncStatus::Error(_) => ("Sync didn't finish".to_owned(), false),
@@ -997,95 +989,93 @@ pub fn render_banner(workspace: &WeakEntity<Workspace>, cx: &mut App) -> Option<
     let syncing = matches!(status, SyncStatus::Syncing(_));
     let errored = matches!(status, SyncStatus::Error(_));
     let colors = cx.theme().colors();
-    // Brainz: the banner is a solid amber strip with dark text, so it reads
-    // as a call to action rather than a panel.
     let amber = colors.text_accent;
+    // Brainz: one quiet row in the sidebar, like a nav item, with a small
+    // pill for the action. Only a failure gets colour of its own.
     let ink = gpui::hsla(0., 0., 0.08, 1.);
-    let banner_bg = if errored {
-        cx.theme().status().warning
+    let warning = cx.theme().status().warning;
+    let action = if pull_only {
+        "Pull"
+    } else if errored {
+        "Retry"
     } else {
-        amber
+        "Sync"
     };
-
-    let banner = v_flex()
+    let pill = div()
+        .id("brainz-sync-to-github")
+        .flex_none()
+        .h(px(20.))
+        .px_2()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .bg(amber)
+        .cursor_pointer()
+        .hover(|this| this.opacity(0.85))
+        .text_size(TextSize::XSmall.rems(cx))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(ink)
+        .child(action)
+        .tooltip(Tooltip::text(if pull_only {
+            "Bring GitHub's newer commits down when local work is committed"
+        } else {
+            "Pull anything new, then review, commit, push, open a pull request, and merge it into main"
+        }))
+        .on_click({
+            let state = state.clone();
+            move |_, window, cx| {
+                cx.stop_propagation();
+                let handle = window.window_handle();
+                state.update(cx, |state, cx| state.sync(handle, pull_only, cx));
+            }
+        });
+    let banner = h_flex()
         .id("brainz-github-sync-banner")
         .flex_none()
         .w_full()
-        .px_2()
-        .py_2()
-        .child(
-            // The amber card itself; the outer box keeps the panel's edge so
-            // the rounded corners read.
-            v_flex()
-                .size_full()
-                .px_2()
-                .py_1p5()
-                .gap_1p5()
-                .rounded_lg()
-                .bg(banner_bg)
+        .px_1()
+        .pt_1()
         .child(
             h_flex()
-                .gap_1p5()
+                .w_full()
+                .h(px(30.))
+                .pl(px(13.))
+                .pr(px(5.))
+                .gap_2()
+                .items_center()
+                .rounded_md()
                 .child(
                     Icon::new(if errored {
                         IconName::Warning
+                    } else if leaving {
+                        IconName::Check
                     } else {
                         IconName::GitBranch
                     })
                     .size(IconSize::Small)
-                    .color(Color::Custom(ink)),
+                    .color(if errored {
+                        Color::Custom(warning)
+                    } else {
+                        Color::Muted
+                    }),
                 )
                 .child(
-                    Label::new(text)
-                        .size(LabelSize::Small)
-                        .color(Color::Custom(ink))
-                        .truncate(),
-                ),
-        )
-        .when(!leaving && syncing, |this| {
-            let dots = h_flex()
-                .h(px(18.))
-                .w_full()
-                .items_center()
-                .justify_center()
-                .child(ui::bouncing_dots("brainz-sync", amber));
-            this.child(
-                ui::ButtonLike::new("brainz-syncing")
-                    .style(ButtonStyle::Filled)
-                    .full_width()
-                    .tooltip(Tooltip::text("Syncing to GitHub"))
-                    .child(dots),
-            )
-        })
-        .when(!leaving && !syncing, |this| this.child(
-            Button::new(
-                "brainz-sync-to-github",
-                if pull_only { "Pull from GitHub" } else { "Sync to GitHub" },
-            )
-                .full_width()
-                .style(ButtonStyle::Filled)
-                .tooltip(Tooltip::text(if pull_only {
-                    "Bring GitHub's newer commits down when local work is committed"
-                } else {
-                    "Pull anything new, then review, commit, push, open a pull request, and merge it into main"
-                }))
-                .on_click({
-                    let state = state.clone();
-                    move |_, window, cx| {
-                        let handle = window.window_handle();
-                        state.update(cx, |state, cx| state.sync(handle, pull_only, cx));
-                    }
-                }),
-        ))
-        .when(leaving, |this| {
-            this.child(
-                h_flex().gap_1p5().child(
-                    Icon::new(IconName::Check)
-                        .size(IconSize::Small)
-                        .color(Color::Custom(ink)),
-                ),
-            )
-        }),
+                    div().flex_1().min_w_0().child(
+                        Label::new(text)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate(),
+                    ),
+                )
+                .when(!leaving && syncing, |this| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .w(px(28.))
+                            .child(ui::bouncing_dots("brainz-sync", amber)),
+                    )
+                })
+                .when(!leaving && !syncing, |this| this.child(pill)),
         );
     let _ = accent;
 

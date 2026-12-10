@@ -5,10 +5,8 @@
 //! child of the avatar's window, so it travels with the avatar when dragged.
 
 use std::{
-    cell::Cell,
     collections::HashSet,
     path::{Path, PathBuf},
-    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -19,8 +17,8 @@ use editor::Editor;
 use gpui::{
     Animation, AnimationExt as _, AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem,
     DisplayId, Entity, FocusHandle, Focusable, Global, Hsla, Image, ImageFormat, MouseButton,
-    ObjectFit, Pixels, Size, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
-    img, point, pulsating_between, px,
+    ObjectFit, Pixels, Size, Stateful, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, img, point, pulsating_between, px,
 };
 use ui::prelude::*;
 use util::ResultExt as _;
@@ -32,15 +30,15 @@ use crate::{
     quick_capture::{self, Reaction},
 };
 
-const MENU_WIDTH: Pixels = px(340.);
+const MENU_WIDTH: Pixels = px(360.);
 /// The menu's window is this tall and see-through; the panel inside it hugs
 /// the edge nearest the avatar, so it can grow without the window moving.
-const MENU_HEIGHT: Pixels = px(560.);
+const MENU_HEIGHT: Pixels = px(640.);
 /// The menu rolls out of the avatar over this long, and back in on close.
-const MENU_OPEN: Duration = Duration::from_millis(280);
-const MENU_CLOSE: Duration = Duration::from_millis(170);
+const MENU_OPEN: Duration = Duration::from_millis(320);
+const MENU_CLOSE: Duration = Duration::from_millis(140);
 /// How far the panel drifts toward the avatar as it rolls in and out.
-const MENU_SLIDE: f32 = 10.;
+const MENU_SLIDE: f32 = 12.;
 const TILE_WIDTH: Pixels = px(136.);
 /// A tile's padding on each side; the title scrolls within what is left.
 const TILE_PADDING: Pixels = px(8.);
@@ -56,10 +54,14 @@ const NOTICE_HEIGHT_WITH_BUTTONS: Pixels = px(84.);
 const SNAPSHOT_REFRESH: Duration = Duration::from_secs(60);
 const WRAP_UP_PROMPT: &str = "Help me wrap up today. Look at my to-do board, today's calendar, and the notes I changed today. Tell me what got done and what's still open, then suggest my top three for tomorrow.";
 const GAP: Pixels = px(8.);
-const CAPTURE_LIMIT: usize = 6;
-/// Recent captures shown at once; the rest of the list scrolls.
-const CAPTURES_VISIBLE: usize = 3;
-const CAPTURE_ROW_HEIGHT: Pixels = px(44.);
+const CAPTURE_LIMIT: usize = 8;
+const CAPTURE_TILE_WIDTH: Pixels = px(148.);
+const CAPTURE_THUMB_HEIGHT: Pixels = px(92.);
+/// Stickies show as little notes, a few lines of each in view.
+const STICKY_TILE: Size<Pixels> = Size {
+    width: px(132.),
+    height: px(116.),
+};
 /// Newest files read per My Man folder; names start with the capture date.
 const CAPTURE_SCAN: usize = 40;
 const CALENDAR_REFRESH: Duration = Duration::from_secs(5 * 60);
@@ -89,6 +91,21 @@ fn front_path(value: &str) -> PathBuf {
     PathBuf::from(value.replace("\\/", "/"))
 }
 
+/// A screenshot's summary without its "Document showing" lead-in, so the
+/// tile names what is on screen.
+fn capture_title(summary: &str) -> String {
+    let summary = summary.trim().trim_end_matches('.');
+    let summary = match summary.split_once(" showing ") {
+        Some((lead, rest)) if lead.split_whitespace().count() <= 3 => rest,
+        _ => summary,
+    };
+    let mut chars = summary.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 fn parse_capture(kind: CaptureKind, note: &str) -> Option<Capture> {
     let front = crate::myman::front_matter(note);
     let file = front_path(front.get("file")?);
@@ -98,12 +115,7 @@ fn parse_capture(kind: CaptureKind, note: &str) -> Option<Capture> {
     let title = match kind {
         CaptureKind::Screenshot => front
             .get("summary")
-            .map(|summary| {
-                summary
-                    .trim_start_matches("Screenshot showing ")
-                    .trim_end_matches('.')
-                    .to_owned()
-            })
+            .map(|summary| capture_title(summary))
             .filter(|summary| !summary.is_empty())
             .unwrap_or_else(|| "Screenshot".to_owned()),
         CaptureKind::Recording => match front
@@ -892,13 +904,12 @@ pub struct MenuView {
     above: bool,
     needs_permission: bool,
     copied: Option<usize>,
+    /// A "Right now" to-do being ticked, shown checked while it saves.
+    checking: Option<usize>,
     error: Option<String>,
     focus_handle: FocusHandle,
     /// Set once the menu starts rolling back into the avatar.
     closing: bool,
-    /// The panel's natural height, measured each frame, which the roll-out
-    /// reveals.
-    panel_height: Rc<Cell<Pixels>>,
     _activation: gpui::Subscription,
     _transparency: gpui::Subscription,
 }
@@ -917,7 +928,7 @@ impl MenuView {
         let editor = brain.is_some().then(|| {
             cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
-                editor.set_placeholder_text("Capture a thought…  Enter saves to Inbox", window, cx);
+                editor.set_placeholder_text("Capture a thought…", window, cx);
                 editor
             })
         });
@@ -936,10 +947,10 @@ impl MenuView {
             above,
             needs_permission,
             copied: None,
+            checking: None,
             error: None,
             focus_handle: cx.focus_handle(),
             closing: false,
-            panel_height: Rc::new(Cell::new(Pixels::ZERO)),
             _activation: activation,
             _transparency: keep_transparent(window, cx),
         }
@@ -1114,6 +1125,473 @@ impl MenuView {
         cx.notify();
     }
 
+    fn render_steps(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let accent = cx.theme().colors().text_accent;
+        v_flex()
+            .gap_0p5()
+            .children(self.steps.iter().enumerate().map(|(index, step)| {
+                let group = SharedString::from(format!("brainz-menu-step-{index}"));
+                let is_todo = matches!(step.action, StepAction::CheckOff { .. });
+                let checking = self.checking == Some(index);
+                // A to-do is ticked by its own round box; other steps get an
+                // icon and a button that says what it does.
+                let lead = if is_todo {
+                    div()
+                        .id(("brainz-menu-step-check", index))
+                        .size(px(18.))
+                        .flex_none()
+                        .rounded_full()
+                        .border_2()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .map(|this| {
+                            if checking {
+                                this.border_color(accent).bg(accent).child(
+                                    Icon::new(IconName::Check)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Custom(colors.editor_background)),
+                                )
+                            } else {
+                                this.border_color(colors.border)
+                                    .hover(|this| {
+                                        this.border_color(accent).bg(accent.opacity(0.12))
+                                    })
+                                    .child(
+                                        div().visible_on_hover(group.clone()).child(
+                                            Icon::new(IconName::Check)
+                                                .size(IconSize::XSmall)
+                                                .color(Color::Accent),
+                                        ),
+                                    )
+                            }
+                        })
+                        .tooltip(ui::Tooltip::text("Mark done"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.check_step(index, window, cx)
+                        }))
+                        .into_any_element()
+                } else {
+                    div()
+                        .size(px(28.))
+                        .flex_none()
+                        .rounded_md()
+                        .bg(accent.opacity(0.12))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(match step.action {
+                                StepAction::Prep { .. } => IconName::BrainzCalendar,
+                                _ => IconName::Sparkle,
+                            })
+                            .size(IconSize::Small)
+                            .color(Color::Accent),
+                        )
+                        .into_any_element()
+                };
+                h_flex()
+                    .id(("brainz-menu-step", index))
+                    .group(group.clone())
+                    .min_h(px(44.))
+                    .px_2()
+                    .gap_2p5()
+                    .rounded_lg()
+                    .hover(|this| this.bg(colors.element_hover))
+                    .child(h_flex().w(px(28.)).flex_none().justify_center().child(lead))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div().child(
+                                    Label::new(step.title.clone())
+                                        .size(LabelSize::Small)
+                                        .when(checking, |this| {
+                                            this.strikethrough().color(Color::Muted)
+                                        })
+                                        .truncate(),
+                                ),
+                            )
+                            .child(
+                                Label::new(step.why.clone())
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted)
+                                    .truncate(),
+                            ),
+                    )
+                    .when(!is_todo, |this| {
+                        this.child(
+                            Button::new(("brainz-menu-step-run", index), step.button)
+                                .style(ButtonStyle::Filled)
+                                .size(ButtonSize::Compact)
+                                .label_size(LabelSize::Small)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.run_step(index, window, cx)
+                                })),
+                        )
+                    })
+                    .child(
+                        IconButton::new(("brainz-menu-step-drop", index), IconName::Close)
+                            .icon_size(IconSize::XSmall)
+                            .icon_color(Color::Muted)
+                            .visible_on_hover(group)
+                            .tooltip(ui::Tooltip::text("Not now — hide this suggestion"))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.dismiss_step(index, cx)),
+                            ),
+                    )
+            }))
+    }
+
+    /// Ticks a "Right now" to-do: it shows checked at once, then saves.
+    fn check_step(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.checking.is_some() {
+            return;
+        }
+        self.checking = Some(index);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            // Long enough to see the tick land before the row moves on.
+            cx.background_executor()
+                .timer(Duration::from_millis(450))
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.checking = None;
+                this.run_step(index, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn render_stickies(
+        &self,
+        stickies: Vec<crate::sticky::Sticky>,
+        now: DateTime<Local>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (paper, ink) = crate::sticky::paper_and_ink();
+        let empty = stickies.is_empty();
+        // Drawn in the sticky's own colour as a dashed outline, see-through
+        // inside, so it reads as "a sticky could go here".
+        let new_tile = div()
+            .id("brainz-sticky-new")
+            .flex()
+            .flex_none()
+            .rounded_lg()
+            .border_2()
+            .border_dashed()
+            .border_color(paper.opacity(0.7))
+            .items_center()
+            .cursor_pointer()
+            .hover(|this| this.bg(paper.opacity(0.08)).border_color(paper))
+            .on_click(cx.listener(|_, _, _, cx| crate::sticky::add(cx)))
+            .map(|this| {
+                let plus = Icon::new(IconName::Plus).color(Color::Custom(paper));
+                if empty {
+                    // Nothing to scroll yet, so one wide invitation.
+                    this.w_full().h(px(56.)).px_3().gap_3().child(plus).child(
+                        v_flex()
+                            .child(Label::new("New sticky").size(LabelSize::Small))
+                            .child(
+                                Label::new("Pin a note over every app")
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                    )
+                } else {
+                    this.flex_col()
+                        .justify_center()
+                        .gap_1()
+                        .w(px(84.))
+                        .h(STICKY_TILE.height)
+                        .child(plus)
+                        .child(
+                            Label::new("New")
+                                .size(LabelSize::XSmall)
+                                .color(Color::Custom(paper)),
+                        )
+                }
+            });
+        tile_strip("brainz-sticky-tiles")
+            .children(stickies.into_iter().map(|sticky| {
+                let id = sticky.id;
+                let shown = sticky.shown;
+                let group = SharedString::from(format!("brainz-sticky-tile-{id}"));
+                let title = crate::sticky::title(&sticky.text);
+                let preview = crate::sticky::preview(&sticky.text);
+                let footer = match (crate::sticky::progress(&sticky.text), sticky.edited) {
+                    (Some((done, total)), _) => Some(format!("{done}/{total} done")),
+                    (None, Some(edited)) => Some(crate::sticky::edited_label(edited, now)),
+                    (None, None) => None,
+                };
+                let soft = ink.opacity(0.62);
+                let corner_button = |id: (&'static str, u64), icon, tip: &'static str| {
+                    IconButton::new(id, icon)
+                        .icon_size(IconSize::XSmall)
+                        .icon_color(Color::Custom(ink))
+                        .style(ButtonStyle::Transparent)
+                        .tooltip(ui::Tooltip::text(tip))
+                };
+                v_flex()
+                    .id(("brainz-sticky-row", id))
+                    .group(group.clone())
+                    .relative()
+                    .flex_none()
+                    .w(STICKY_TILE.width)
+                    .h(STICKY_TILE.height)
+                    .p_2p5()
+                    .gap_1()
+                    .rounded_lg()
+                    .bg(paper)
+                    .border_1()
+                    .border_color(ink.opacity(0.08))
+                    .shadow_sm()
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .when(!shown, |this| this.opacity(0.55))
+                    .hover(|this| this.opacity(1.).border_color(ink.opacity(0.3)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.close(window, cx);
+                        crate::sticky::open(id, cx);
+                    }))
+                    .child(
+                        div()
+                            .pr_4()
+                            .text_size(TextSize::Small.rems(cx))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(ink)
+                            .line_clamp(2)
+                            .child(title),
+                    )
+                    // The rest of the note as plain wrapped text that fades
+                    // into the paper towards the bottom.
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .text_size(TextSize::XSmall.rems(cx))
+                                    .line_height(rems(1.3))
+                                    .text_color(soft)
+                                    .child(preview),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .h(px(18.))
+                                    .bg(gpui::linear_gradient(
+                                        180.,
+                                        gpui::linear_color_stop(paper.opacity(0.), 0.),
+                                        gpui::linear_color_stop(paper, 1.),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .when(!shown, |this| {
+                                this.child(
+                                    Icon::new(IconName::EyeOff)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Custom(soft)),
+                                )
+                            })
+                            .when_some(footer, |this, footer| {
+                                this.child(
+                                    div()
+                                        .text_size(TextSize::XSmall.rems(cx))
+                                        .text_color(soft)
+                                        .child(footer),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .absolute()
+                            .top_1()
+                            .right_1()
+                            .rounded_md()
+                            .bg(paper)
+                            .visible_on_hover(group)
+                            .child(
+                                corner_button(
+                                    ("brainz-sticky-toggle", id),
+                                    if shown {
+                                        IconName::EyeOff
+                                    } else {
+                                        IconName::Eye
+                                    },
+                                    if shown { "Hide" } else { "Show" },
+                                )
+                                .on_click(cx.listener(
+                                    move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        crate::sticky::set_shown(id, !shown, cx)
+                                    },
+                                )),
+                            )
+                            .child(
+                                corner_button(
+                                    ("brainz-sticky-copy", id),
+                                    IconName::Copy,
+                                    "Duplicate",
+                                )
+                                .on_click(cx.listener(
+                                    move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        crate::sticky::duplicate(id, cx)
+                                    },
+                                )),
+                            )
+                            .child(
+                                corner_button(
+                                    ("brainz-sticky-remove", id),
+                                    IconName::Trash,
+                                    "Delete",
+                                )
+                                .on_click(cx.listener(
+                                    move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        crate::sticky::delete(id, cx)
+                                    },
+                                )),
+                            ),
+                    )
+            }))
+            .child(new_tile)
+    }
+
+    fn render_captures(&self, now: DateTime<Local>, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        tile_strip("brainz-captures").children(self.captures.iter().enumerate().map(
+            |(index, capture)| {
+                let copied = self.copied == Some(index);
+                let group = SharedString::from(format!("brainz-capture-tile-{index}"));
+                let file = capture.file.clone();
+                let thumb = div()
+                    .relative()
+                    .w_full()
+                    .h(CAPTURE_THUMB_HEIGHT)
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(colors.border_variant)
+                    .bg(colors.element_background)
+                    .map(|this| match (&capture.thumbnail, capture.kind) {
+                        (Some(thumbnail), CaptureKind::Screenshot) => this.child(
+                            img(thumbnail.clone())
+                                .size_full()
+                                .object_fit(ObjectFit::Cover),
+                        ),
+                        _ => this.flex().items_center().justify_center().child(
+                            div()
+                                .size(px(30.))
+                                .rounded_full()
+                                .bg(colors.elevated_surface_background)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(IconName::PlayFilled)
+                                        .size(IconSize::Small)
+                                        .color(Color::Default),
+                                ),
+                        ),
+                    })
+                    .child(
+                        h_flex()
+                            .absolute()
+                            .top_1()
+                            .right_1()
+                            .gap_0p5()
+                            .p_0p5()
+                            .rounded_md()
+                            .bg(colors.elevated_surface_background)
+                            .visible_on_hover(group.clone())
+                            .child(
+                                IconButton::new(("brainz-capture-copy", index), IconName::Copy)
+                                    .icon_size(IconSize::XSmall)
+                                    .tooltip(ui::Tooltip::text("Copy to clipboard"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.copy(index, cx)
+                                    })),
+                            )
+                            .child(
+                                IconButton::new(
+                                    ("brainz-capture-reveal", index),
+                                    IconName::FolderOpen,
+                                )
+                                .icon_size(IconSize::XSmall)
+                                .tooltip(ui::Tooltip::text("Show in Finder"))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    crate::reveal_in_finder(&file, cx)
+                                }),
+                            ),
+                    )
+                    .when(copied, |this| {
+                        this.child(
+                            h_flex()
+                                .absolute()
+                                .bottom_1()
+                                .left_1()
+                                .gap_1()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(colors.elevated_surface_background)
+                                .child(
+                                    Icon::new(IconName::Check)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Success),
+                                )
+                                .child(
+                                    Label::new("Copied")
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Success),
+                                ),
+                        )
+                    });
+                v_flex()
+                    .id(("brainz-capture", index))
+                    .group(group)
+                    .flex_none()
+                    .w(CAPTURE_TILE_WIDTH)
+                    .gap_1()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.copy(index, cx)))
+                    .tooltip(ui::Tooltip::text("Click to copy"))
+                    .child(thumb)
+                    .child(
+                        v_flex()
+                            .px_0p5()
+                            .child(
+                                Label::new(capture.title.clone())
+                                    .size(LabelSize::XSmall)
+                                    .truncate(),
+                            )
+                            .child(
+                                Label::new(age(capture.captured, now))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                    )
+            },
+        ))
+    }
+
     fn copy(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(capture) = self.captures.get(index).cloned() else {
             return;
@@ -1282,23 +1760,52 @@ fn tile_title(
         .into_any_element()
 }
 
-fn section(title: &'static str) -> impl IntoElement {
-    div()
-        .h(px(30.))
+/// A section's heading: its name, and how many it holds when that helps.
+fn section_header(title: &'static str, count: Option<String>) -> impl IntoElement {
+    h_flex()
+        .h(px(28.))
         .px_1()
-        .flex()
-        .items_end()
+        .pt_2()
+        .gap_1p5()
+        .items_center()
+        .child(
+            Label::new(title)
+                .size(LabelSize::Small)
+                .weight(gpui::FontWeight::SEMIBOLD)
+                .color(Color::Muted),
+        )
+        .when_some(count, |this, count| {
+            this.child(
+                Label::new(count)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Disabled),
+            )
+        })
+}
+
+/// A row of tiles that scrolls sideways, bleeding to the panel's edges.
+fn tile_strip(id: &'static str) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .w_full()
+        .gap_2()
         .pb_1()
-        .child(Label::new(title).size(LabelSize::Small).color(Color::Muted))
+        .items_start()
+        .overflow_x_scroll()
 }
 
 impl Render for MenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.theme().colors();
         let now = Local::now();
+        let steps = (!self.steps.is_empty()).then(|| self.render_steps(cx).into_any_element());
+        let sticky_count = crate::sticky::list(cx).len();
+        let sticky_tiles = self
+            .render_stickies(crate::sticky::list(cx), now, cx)
+            .into_any_element();
+        let capture_tiles =
+            (!self.captures.is_empty()).then(|| self.render_captures(now, cx).into_any_element());
+        let colors = cx.theme().colors();
         let coming = agenda(&self.events, now);
-        let stickies = crate::sticky::list(cx);
-        let no_stickies = stickies.is_empty();
         let above = self.above;
         let nothing_to_show =
             self.editor.is_none() && self.events.is_empty() && self.captures.is_empty();
@@ -1321,79 +1828,27 @@ impl Render for MenuView {
             .max_h(MENU_HEIGHT - px(8.))
             .overflow_hidden()
             .p_3()
+            .gap_1()
             .rounded_xl()
             .border_1()
             .border_color(colors.border)
             .bg(colors.elevated_surface_background)
+            .shadow_lg()
             .when_some(self.editor.clone(), |this, editor| {
                 this.child(
+                    // Part of the panel, not a box on it: just the cursor
+                    // and placeholder, with a hairline underneath.
                     h_flex()
-                        .h(px(48.))
+                        .h(px(44.))
                         .px_1()
-                        .gap_3()
-                        .child(Icon::new(IconName::Pencil).color(Color::Accent))
+                        .mb_1()
+                        .border_b_1()
+                        .border_color(colors.border_variant)
                         .child(div().flex_1().child(editor)),
                 )
             })
-            .when(!self.steps.is_empty(), |this| {
-                this.child(section("Right now"))
-                    .children(self.steps.iter().enumerate().map(|(index, step)| {
-                        let group = SharedString::from(format!("brainz-menu-step-{index}"));
-                        h_flex()
-                            .id(("brainz-menu-step", index))
-                            .group(group.clone())
-                            .py_1()
-                            .px_1()
-                            .gap_2()
-                            .rounded_md()
-                            .hover(|this| this.bg(colors.element_hover))
-                            .child(
-                                Icon::new(match step.action {
-                                    StepAction::Prep { .. } => IconName::BrainzCalendar,
-                                    StepAction::Claude { .. } => IconName::Sparkle,
-                                    StepAction::OpenTodo | StepAction::CheckOff { .. } => {
-                                        IconName::BrainzCheckboxEmpty
-                                    }
-                                })
-                                .size(IconSize::Small)
-                                .color(Color::Accent),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        Label::new(step.title.clone())
-                                            .size(LabelSize::Small)
-                                            .truncate(),
-                                    )
-                                    .child(
-                                        Label::new(step.why.clone())
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Muted)
-                                            .truncate(),
-                                    ),
-                            )
-                            .child(
-                                Button::new(("brainz-menu-step-run", index), step.button)
-                                    .style(ButtonStyle::Filled)
-                                    .size(ButtonSize::Compact)
-                                    .label_size(LabelSize::Small)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.run_step(index, window, cx)
-                                    })),
-                            )
-                            .child(
-                                IconButton::new(("brainz-menu-step-drop", index), IconName::Close)
-                                    .icon_size(IconSize::Small)
-                                    .icon_color(Color::Muted)
-                                    .visible_on_hover(group)
-                                    .tooltip(ui::Tooltip::text("Not now"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.dismiss_step(index, cx)
-                                    })),
-                            )
-                    }))
+            .when_some(steps, |this, steps| {
+                this.child(section_header("Right now", None)).child(steps)
             })
             .when(nothing_to_show, |this| {
                 this.child(
@@ -1405,369 +1860,167 @@ impl Render for MenuView {
                 )
             })
             .when(self.brain.is_some() || !self.events.is_empty(), |this| {
-                this.child(
-                    h_flex()
-                        .h(px(30.))
-                        .px_1()
-                        .pb_1()
-                        .items_end()
-                        .justify_between()
-                        .child(
-                            Label::new("Coming up")
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        ),
-                )
-                .when(self.needs_permission, |this| {
-                    this.child(
-                        h_flex()
-                            .id("brainz-menu-allow-calendar")
-                            .h(px(44.))
-                            .px_1()
-                            .gap_3()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .hover(|this| this.bg(colors.element_hover))
-                            .on_click(cx.listener(|this, _, _, cx| this.allow_calendar(cx)))
-                            .child(
-                                Icon::new(IconName::BrainzCalendar)
-                                    .size(IconSize::Small)
-                                    .color(Color::Muted),
-                            )
-                            .child(Label::new("Allow calendar access to see what's next")),
-                    )
-                })
-                .when(!self.needs_permission && coming.is_empty(), |this| {
-                    this.child(
-                        div().h(px(44.)).px_1().flex().items_center().child(
-                            Label::new("Nothing in the next week")
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        ),
-                    )
-                })
-                .when(!self.needs_permission && !coming.is_empty(), |this| {
-                    let today = Local::now().date_naive();
-                    let happening_color = cx.theme().status().warning;
-                    let mut day = String::new();
-                    this.child(
-                        h_flex()
-                            .id("brainz-menu-event-tiles")
-                            .w_full()
-                            .gap_2()
-                            .pb_1()
-                            .overflow_x_scroll()
-                            .children(coming.into_iter().enumerate().map(
-                                |(index, (heading, event))| {
-                                    if let Some(heading) = heading {
-                                        day = heading;
-                                    }
-                                    let starts_today =
-                                        !event.all_day && event.start.date_naive() <= today;
-                                    // A meeting under way is outlined in yellow.
-                                    let happening =
-                                        !event.all_day && event.start <= now && now < event.end;
-                                    let when = if starts_today {
-                                        starts_label(&event, now)
-                                    } else {
-                                        time_label(&event)
-                                    };
-                                    v_flex()
-                                        .id(("brainz-menu-event", index))
-                                        .flex_none()
-                                        .w(TILE_WIDTH)
-                                        .p(TILE_PADDING)
-                                        .gap_px()
-                                        .rounded_lg()
-                                        .border_1()
-                                        .border_color(if happening {
-                                            happening_color
-                                        } else {
-                                            colors.border_variant
-                                        })
-                                        .bg(colors.element_background)
-                                        .cursor_pointer()
-                                        .hover(|this| this.bg(colors.element_hover))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_calendar(window, cx)
-                                        }))
-                                        .child(
-                                            h_flex()
-                                                .gap_1p5()
-                                                .child(
-                                                    div()
-                                                        .size(px(8.))
-                                                        .flex_none()
-                                                        .rounded_full()
-                                                        .bg(event.color.unwrap_or(colors.border)),
-                                                )
-                                                .child(
-                                                    Label::new(day.clone())
-                                                        .size(LabelSize::XSmall)
-                                                        .color(if day == "Today" {
-                                                            Color::Accent
-                                                        } else {
-                                                            Color::Muted
-                                                        })
-                                                        .truncate(),
-                                                ),
-                                        )
-                                        .child(
-                                            Label::new(when)
-                                                .size(LabelSize::XSmall)
-                                                .color(Color::Muted)
-                                                .truncate(),
-                                        )
-                                        .child(tile_title(
-                                            index,
-                                            event.title,
-                                            colors.text,
-                                            window,
-                                            cx,
-                                        ))
-                                },
-                            )),
-                    )
-                })
-            })
-            .when(!self.captures.is_empty(), |this| {
-                this.child(section("Recent from My Man")).child(
-                    // The newest few show; the rest scroll into view.
-                    v_flex()
-                        .id("brainz-captures")
-                        .flex_none()
-                        .max_h(CAPTURE_ROW_HEIGHT * CAPTURES_VISIBLE as f32)
-                        .overflow_y_scroll()
-                        .children(self.captures.iter().enumerate().map(|(index, capture)| {
-                            let copied = self.copied == Some(index);
-                            let group = SharedString::from(format!("brainz-capture-row-{index}"));
-                            let file = capture.file.clone();
-                            let preview = match (&capture.thumbnail, capture.kind) {
-                                (Some(thumbnail), CaptureKind::Screenshot) => {
-                                    img(thumbnail.clone())
-                                        .w(px(48.))
-                                        .h(px(32.))
-                                        .rounded_sm()
-                                        .object_fit(ObjectFit::Cover)
-                                        .into_any_element()
-                                }
-                                _ => div()
-                                    .w(px(48.))
-                                    .h(px(32.))
-                                    .rounded_sm()
-                                    .bg(colors.element_background)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        Icon::new(IconName::PlayOutlined)
-                                            .size(IconSize::Small)
-                                            .color(Color::Muted),
-                                    )
-                                    .into_any_element(),
-                            };
+                this.child(section_header("Coming up", None))
+                    .when(self.needs_permission, |this| {
+                        this.child(
                             h_flex()
-                                .group(group.clone())
-                                .flex_none()
-                                .h(CAPTURE_ROW_HEIGHT)
+                                .id("brainz-menu-allow-calendar")
+                                .h(px(44.))
                                 .px_1()
                                 .gap_3()
                                 .rounded_md()
+                                .cursor_pointer()
                                 .hover(|this| this.bg(colors.element_hover))
-                                .child(preview)
+                                .on_click(cx.listener(|this, _, _, cx| this.allow_calendar(cx)))
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .overflow_hidden()
-                                        .child(Label::new(capture.title.clone()).truncate()),
+                                    Icon::new(IconName::BrainzCalendar)
+                                        .size(IconSize::Small)
+                                        .color(Color::Muted),
                                 )
-                                .child(if copied {
-                                    Label::new("Copied")
-                                        .size(LabelSize::Small)
-                                        .color(Color::Success)
-                                } else {
-                                    Label::new(age(capture.captured, now))
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted)
-                                })
                                 .child(
-                                    h_flex()
-                                        .gap_0p5()
-                                        .visible_on_hover(group)
-                                        .child(
-                                            IconButton::new(
-                                                ("brainz-capture-copy", index),
-                                                IconName::Copy,
-                                            )
-                                            .icon_size(IconSize::Small)
-                                            .tooltip(ui::Tooltip::text("Copy to clipboard"))
-                                            .on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.copy(index, cx)
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            IconButton::new(
-                                                ("brainz-capture-reveal", index),
-                                                IconName::FolderOpen,
-                                            )
-                                            .icon_size(IconSize::Small)
-                                            .tooltip(ui::Tooltip::text("Show in Finder"))
-                                            .on_click(
-                                                move |_, _, cx| crate::reveal_in_finder(&file, cx),
-                                            ),
-                                        ),
-                                )
-                        })),
-                )
-            })
-            .child(
-                h_flex()
-                    .h(px(30.))
-                    .px_1()
-                    .justify_between()
-                    .items_end()
-                    .pb_1()
-                    .child(
-                        Label::new("Stickies")
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        IconButton::new("brainz-sticky-new", IconName::Plus)
-                            .icon_size(IconSize::Small)
-                            .tooltip(ui::Tooltip::text("New sticky"))
-                            .on_click(cx.listener(|_, _, _, cx| crate::sticky::add(cx))),
-                    ),
-            )
-            .when(no_stickies, |this| {
-                this.child(
-                    div().px_2().py_1().child(
-                        Label::new("No stickies yet. Pin a note over your screen with +.")
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    ),
-                )
-            })
-            .children(stickies.into_iter().map(|sticky| {
-                let id = sticky.id;
-                let shown = sticky.shown;
-                let group = SharedString::from(format!("brainz-sticky-row-{id}"));
-                let title = sticky
-                    .text
-                    .lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty())
-                    .unwrap_or("Empty sticky")
-                    .to_owned();
-                let title_color = if shown { Color::Default } else { Color::Muted };
-                h_flex()
-                    .id(("brainz-sticky-row", id))
-                    .group(group.clone())
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .hover(|style| style.bg(cx.theme().colors().element_hover))
-                    .child(
-                        Label::new(title)
-                            .size(LabelSize::Small)
-                            .color(title_color)
-                            .truncate()
-                            .flex_1(),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_0p5()
-                            .visible_on_hover(group)
-                            .child(
-                                IconButton::new(("brainz-sticky-copy", id), IconName::Copy)
-                                    .icon_size(IconSize::Small)
-                                    .tooltip(ui::Tooltip::text("Duplicate"))
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        crate::sticky::duplicate(id, cx)
-                                    })),
-                            )
-                            .child(
-                                IconButton::new(("brainz-sticky-remove", id), IconName::Trash)
-                                    .icon_size(IconSize::Small)
-                                    .tooltip(ui::Tooltip::text("Delete"))
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        crate::sticky::delete(id, cx)
-                                    })),
-                            ),
-                    )
-                    .child(
-                        IconButton::new(
-                            ("brainz-sticky-toggle", id),
-                            if shown {
-                                IconName::Eye
-                            } else {
-                                IconName::EyeOff
-                            },
+                                    Label::new("Allow calendar access to see what's next")
+                                        .size(LabelSize::Small),
+                                ),
                         )
-                        .icon_size(IconSize::Small)
-                        .tooltip(ui::Tooltip::text(if shown { "Hide" } else { "Show" }))
-                        .on_click(
-                            cx.listener(move |_, _, _, cx| {
-                                crate::sticky::set_shown(id, !shown, cx)
-                            }),
-                        ),
-                    )
-            }))
+                    })
+                    .when(!self.needs_permission && coming.is_empty(), |this| {
+                        this.child(
+                            div().h(px(44.)).px_1().flex().items_center().child(
+                                Label::new("Nothing in the next week")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            ),
+                        )
+                    })
+                    .when(!self.needs_permission && !coming.is_empty(), |this| {
+                        let today = Local::now().date_naive();
+                        let happening_color = cx.theme().status().warning;
+                        let mut day = String::new();
+                        this.child(
+                            h_flex()
+                                .id("brainz-menu-event-tiles")
+                                .w_full()
+                                .gap_2()
+                                .pb_1()
+                                .overflow_x_scroll()
+                                .children(coming.into_iter().enumerate().map(
+                                    |(index, (heading, event))| {
+                                        if let Some(heading) = heading {
+                                            day = heading;
+                                        }
+                                        let starts_today =
+                                            !event.all_day && event.start.date_naive() <= today;
+                                        // A meeting under way is outlined in yellow.
+                                        let happening =
+                                            !event.all_day && event.start <= now && now < event.end;
+                                        let when = if starts_today {
+                                            starts_label(&event, now)
+                                        } else {
+                                            time_label(&event)
+                                        };
+                                        v_flex()
+                                            .id(("brainz-menu-event", index))
+                                            .flex_none()
+                                            .w(TILE_WIDTH)
+                                            .p(TILE_PADDING)
+                                            .gap_px()
+                                            .rounded_lg()
+                                            .border_1()
+                                            .border_color(if happening {
+                                                happening_color
+                                            } else {
+                                                colors.border_variant
+                                            })
+                                            .bg(colors.element_background)
+                                            .cursor_pointer()
+                                            .hover(|this| this.bg(colors.element_hover))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_calendar(window, cx)
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .size(px(8.))
+                                                            .flex_none()
+                                                            .rounded_full()
+                                                            .bg(event
+                                                                .color
+                                                                .unwrap_or(colors.border)),
+                                                    )
+                                                    .child(
+                                                        Label::new(day.clone())
+                                                            .size(LabelSize::XSmall)
+                                                            .color(if day == "Today" {
+                                                                Color::Accent
+                                                            } else {
+                                                                Color::Muted
+                                                            })
+                                                            .truncate(),
+                                                    ),
+                                            )
+                                            .child(
+                                                Label::new(when)
+                                                    .size(LabelSize::XSmall)
+                                                    .color(Color::Muted)
+                                                    .truncate(),
+                                            )
+                                            .child(tile_title(
+                                                index,
+                                                event.title,
+                                                colors.text,
+                                                window,
+                                                cx,
+                                            ))
+                                    },
+                                )),
+                        )
+                    })
+            })
+            .child(section_header(
+                "Stickies",
+                (sticky_count > 0).then(|| sticky_count.to_string()),
+            ))
+            .child(sticky_tiles)
+            .when_some(capture_tiles, |this, tiles| {
+                this.child(section_header(
+                    "Captures",
+                    Some(self.captures.len().to_string()),
+                ))
+                .child(tiles)
+            })
             .when_some(self.error.clone(), |this, error| {
                 this.child(Label::new(error).size(LabelSize::Small).color(Color::Error))
             });
-        // The panel sits in a clip that grows from the avatar's side, so the
-        // menu rolls out of the avatar like a dropdown and rolls back in.
-        let measured = self.panel_height.clone();
+        // The panel fades in while gliding a short way out of the avatar,
+        // and back the same way on close. Only its opacity and offset
+        // change, so nothing is laid out again frame to frame.
         let clip = div()
             .flex()
             .flex_col()
             .relative()
             .flex_none()
             .w_full()
-            .overflow_hidden()
-            .when(above, |this| this.justify_end())
-            .on_children_prepainted(move |bounds, window, _| {
-                let height = bounds
-                    .first()
-                    .map_or(Pixels::ZERO, |bounds| bounds.size.height);
-                if (measured.get() - height).abs() > px(0.5) {
-                    measured.set(height);
-                    window.refresh();
-                }
-            })
             .child(panel);
-        let height = self.panel_height.clone();
         let roll = move |clip: Div, shown: f32| {
-            let full = height.get();
-            // Drifts in from the avatar's side as it unrolls.
             let drift = (1. - shown) * MENU_SLIDE;
-            clip.h(full * shown)
-                .opacity((shown * 1.6).min(1.))
+            clip.opacity(shown)
                 .top(px(if above { drift } else { -drift }))
         };
         let clip = if self.closing {
             clip.with_animation(
                 "brainz-menu-close",
-                Animation::new(MENU_CLOSE).with_easing(|t: f32| t * t),
+                Animation::new(MENU_CLOSE).with_easing(|t: f32| t * t * t),
                 move |clip, delta| roll(clip, 1. - delta),
             )
             .into_any_element()
         } else {
             clip.with_animation(
                 "brainz-menu-open",
-                Animation::new(MENU_OPEN).with_easing(|t: f32| 1. - (1. - t).powi(3)),
-                move |clip, delta| {
-                    if delta >= 1. {
-                        // Open: the panel takes whatever height it needs.
-                        clip
-                    } else {
-                        roll(clip, delta)
-                    }
-                },
+                // Ease-out quint: quick to appear, a long soft settle.
+                Animation::new(MENU_OPEN).with_easing(|t: f32| 1. - (1. - t).powi(5)),
+                roll,
             )
             .into_any_element()
         };
@@ -2146,7 +2399,11 @@ mod tests {
                 "/Users/ada/MyManBrain/assets/capture-thumbnails/6075.png"
             ))
         );
-        assert_eq!(capture.title, "a release checklist");
+        assert_eq!(capture.title, "A release checklist");
+        assert_eq!(
+            capture_title("Document showing Meet your AI website team."),
+            "Meet your AI website team"
+        );
     }
 
     #[test]

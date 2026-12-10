@@ -150,38 +150,31 @@ impl RenderOnce for Tab {
             }
         };
 
+        // Brainz: tabs are soft pills floating in the bar instead of boxes
+        // joined by borders. The selected tab gets the fill; the rest
+        // only show one on hover.
+        let hover_bg = cx.theme().colors().ghost_element_hover;
+        let selected = self.selected;
+        let _ = (tab_bg, self.position);
         self.div
             .h(Tab::container_height(cx))
-            .bg(tab_bg)
-            .border_color(cx.theme().colors().border)
-            .map(|this| match self.position {
-                TabPosition::First => {
-                    if self.selected {
-                        this.pl_px().border_r_1().pb_px()
-                    } else {
-                        this.pl_px().pr_px().border_b_1()
-                    }
-                }
-                TabPosition::Last => {
-                    if self.selected {
-                        this.border_l_1().border_r_1().pb_px()
-                    } else {
-                        this.pl_px().border_b_1().border_r_1()
-                    }
-                }
-                TabPosition::Middle(Ordering::Equal) => this.border_l_1().border_r_1().pb_px(),
-                TabPosition::Middle(Ordering::Less) => this.border_l_1().pr_px().border_b_1(),
-                TabPosition::Middle(Ordering::Greater) => this.border_r_1().pl_px().border_b_1(),
-            })
+            .flex()
+            .items_center()
+            .px(px(2.))
             .cursor_pointer()
             .child(
                 h_flex()
                     .group("")
                     .relative()
-                    .h(Tab::content_height(cx))
-                    .px(DynamicSpacing::Base04.px(cx))
+                    .h(Tab::content_height(cx) - px(4.))
+                    .px(DynamicSpacing::Base06.px(cx))
                     .gap(DynamicSpacing::Base04.rems(cx))
+                    .rounded_lg()
                     .text_color(text_color)
+                    .when(selected, |this| {
+                        this.bg(cx.theme().colors().element_selected)
+                    })
+                    .when(!selected, |this| this.hover(move |this| this.bg(hover_bg)))
                     .child(start_slot)
                     .children(self.children)
                     .child(end_slot),

@@ -377,102 +377,98 @@ pub fn render_banner(workspace: &WeakEntity<Workspace>, cx: &mut App) -> Option<
         )
     };
     let colors = cx.theme().colors();
-    let amber = colors.text_accent;
-    let ink = gpui::hsla(0., 0., 0.08, 1.);
     let glyph: gpui::AnyElement = match logo_for(&server) {
         Some(path) => gpui::img(path.to_owned())
-            .size_4()
+            .size(px(14.))
             .object_fit(gpui::ObjectFit::Contain)
             .into_any_element(),
         None => Icon::new(IconName::BrainzMcp)
             .size(IconSize::Small)
-            .color(Color::Custom(ink))
+            .color(Color::Muted)
             .into_any_element(),
     };
+    // Brainz: a quiet row, not a card: the connector, a short note, and a
+    // text link to sign in again. The dismiss shows on hover.
     let action: gpui::AnyElement = if reconnecting {
-        h_flex()
-            .h(px(22.))
-            .px_2()
-            .items_center()
-            .child(ui::bouncing_dots("brainz-mcp-banner-dots", ink))
+        div()
+            .flex_none()
+            .w(px(28.))
+            .child(ui::bouncing_dots(
+                "brainz-mcp-banner-dots",
+                colors.text_accent,
+            ))
             .into_any_element()
     } else {
-        Button::new(
-            "brainz-mcp-banner-reconnect",
-            format!("Reconnect in {client_name}"),
-        )
-        .style(ButtonStyle::Filled)
-        .tooltip(Tooltip::text(
-            "Opens a short sign-in in the panel and finishes in your browser",
-        ))
-        .on_click({
-            let state = state.clone();
-            let workspace = workspace.clone();
-            move |_, window, cx| {
-                state.update(cx, |state, cx| {
-                    state.reconnect(workspace.clone(), window, cx)
-                });
-            }
-        })
-        .into_any_element()
+        div()
+            .id("brainz-mcp-banner-reconnect")
+            .flex_none()
+            .text_size(TextSize::Small.rems(cx))
+            .text_color(colors.text_accent)
+            .cursor_pointer()
+            .hover(|this| this.underline())
+            .child("Reconnect")
+            .tooltip(Tooltip::text(format!(
+                "Sign in again in {client_name}: a short sign-in in the panel that finishes in your browser"
+            )))
+            .on_click({
+                let state = state.clone();
+                let workspace = workspace.clone();
+                move |_, window, cx| {
+                    state.update(cx, |state, cx| {
+                        state.reconnect(workspace.clone(), window, cx)
+                    });
+                }
+            })
+            .into_any_element()
     };
-    let buttons = h_flex()
-        .gap_1p5()
-        .w_full()
-        .child(action)
-        .child(div().flex_1())
-        .child(
-            IconButton::new("brainz-mcp-banner-dismiss", IconName::Close)
-                .icon_size(IconSize::XSmall)
-                .icon_color(Color::Custom(ink))
-                .tooltip(Tooltip::text("Dismiss"))
-                .on_click({
-                    let state = state.clone();
-                    move |_, _, cx| {
-                        state.update(cx, |state, cx| state.dismiss(cx));
-                    }
-                }),
-        );
     Some(
-        v_flex()
+        h_flex()
             .id("brainz-mcp-banner")
+            .group("brainz-mcp-banner")
             .w_full()
-            .px_2()
-            .pt_1()
-            .pb_2()
+            .px_1()
             .child(
-                v_flex()
+                h_flex()
                     .w_full()
-                    .px_2()
-                    .py_1p5()
-                    .gap_1p5()
-                    .rounded_lg()
-                    .bg(amber)
+                    .h(px(30.))
+                    .pl(px(13.))
+                    .pr(px(5.))
+                    .gap_2()
+                    .items_center()
+                    .rounded_md()
+                    .hover(|this| this.bg(colors.element_hover))
                     .child(
-                        h_flex()
+                        div()
+                            .flex_none()
+                            .size(px(16.))
+                            .flex()
                             .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .size_5()
-                                    .rounded_sm()
-                                    .bg(ink.opacity(0.85))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(glyph),
-                            )
-                            .child(
-                                div().min_w_0().flex_1().child(
-                                    Label::new(server)
-                                        .size(LabelSize::Small)
-                                        .truncate()
-                                        .color(Color::Custom(ink)),
-                                ),
-                            ),
+                            .justify_center()
+                            .child(glyph),
                     )
-                    .child(buttons),
+                    .child(
+                        div().min_w_0().flex_1().child(
+                            Label::new(server.clone())
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .truncate(),
+                        ),
+                    )
+                    .child(action)
+                    .child(
+                        div().visible_on_hover("brainz-mcp-banner").child(
+                            IconButton::new("brainz-mcp-banner-dismiss", IconName::Close)
+                                .icon_size(IconSize::XSmall)
+                                .icon_color(Color::Muted)
+                                .tooltip(Tooltip::text("Dismiss"))
+                                .on_click({
+                                    let state = state.clone();
+                                    move |_, _, cx| {
+                                        state.update(cx, |state, cx| state.dismiss(cx));
+                                    }
+                                }),
+                        ),
+                    ),
             )
             .into_any_element(),
     )
