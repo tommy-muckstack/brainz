@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.83 (2026-12-10)
+
 ### Added
 
 - Stickies: ticked items move into a Completed list under the note, which folds open and closed. Untick or delete items from there.
