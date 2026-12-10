@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.82 (2026-12-10)
+
 ### Added
 
 - Avatar: seven tricks that take turns every 40 seconds (spin, wave, flip, jelly wobble, bounces, stretch, peekaboo), a glossier 3D look with cheeks and a ground shadow, and four shapes to pick from in the right-click palette (Cloud, Gumdrop, Ghost, Cat).
