@@ -1115,7 +1115,9 @@ impl EditorElement {
         }
         // Local cursors
         if !skip_local {
-            let color = cx.theme().players().local().cursor;
+            let color = editor
+                .cursor_color
+                .unwrap_or_else(|| cx.theme().players().local().cursor);
             editor
                 .selections
                 .disjoint_anchors()

@@ -456,7 +456,7 @@ pub(crate) fn split_completed(text: &str) -> (String, Vec<String>) {
     let mut done = Vec::new();
     for line in text.split('\n') {
         match line.strip_prefix(CHECKED) {
-            Some(words) => done.push(words.to_owned()),
+            Some(words) => done.push(words.trim_start().to_owned()),
             None => open.push(line),
         }
     }
@@ -1410,7 +1410,10 @@ mod windows {
             // UI font the user picked.
             let font_family: SharedString = "DM Sans".into();
             let font_size = ui_settings.ui_font_size(cx);
-            self.editor.update(cx, |editor, _| {
+            self.editor.update(cx, |editor, cx| {
+                if editor.cursor_color() != Some(ink) {
+                    editor.set_cursor_color(Some(ink), cx);
+                }
                 editor.set_text_style_refinement(TextStyleRefinement {
                     font_family: Some(font_family),
                     font_size: Some(font_size.into()),

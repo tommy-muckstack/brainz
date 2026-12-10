@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- Stickies: the blinking cursor is drawn in the note's ink, so it stands out on the coloured paper.
+- Stickies: completed items no longer keep stray leading spaces.
+
 ## 0.1.83 (2026-12-10)
 
 ### Added

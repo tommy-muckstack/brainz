@@ -981,6 +981,9 @@ pub struct Editor {
     /// When inline assist editors are linked, they all render cursors because
     /// typing enters text into each of them, even the ones that aren't focused.
     pub(crate) show_cursor_when_unfocused: bool,
+    /// Brainz: draws the local cursor in this colour instead of the
+    /// theme's, for editors on coloured paper such as stickies.
+    pub(crate) cursor_color: Option<gpui::Hsla>,
     columnar_selection_state: Option<ColumnarSelectionState>,
     add_selections_state: Option<AddSelectionsState>,
     select_next_state: Option<SelectNextState>,
@@ -2351,6 +2354,7 @@ impl Editor {
         let mut editor = Self {
             focus_handle,
             show_cursor_when_unfocused: false,
+            cursor_color: None,
             last_focused_descendant: None,
             buffer: multi_buffer.clone(),
             display_map: display_map.clone(),
@@ -4900,11 +4904,15 @@ impl Editor {
     }
 
     fn current_user_player_color(&self, cx: &mut App) -> PlayerColor {
-        if self.read_only(cx) {
+        let mut player = if self.read_only(cx) {
             cx.theme().players().read_only()
         } else {
             self.style.as_ref().unwrap().local_player
+        };
+        if let Some(color) = self.cursor_color {
+            player.cursor = color;
         }
+        player
     }
 
     pub fn render_context_menu(
@@ -9935,6 +9943,15 @@ impl Editor {
     pub fn show_local_cursors(&self, window: &mut Window, cx: &mut App) -> bool {
         (self.read_only(cx) || self.blink_manager.read(cx).visible())
             && self.focus_handle.is_focused(window)
+    }
+
+    pub fn cursor_color(&self) -> Option<gpui::Hsla> {
+        self.cursor_color
+    }
+
+    pub fn set_cursor_color(&mut self, color: Option<gpui::Hsla>, cx: &mut Context<Self>) {
+        self.cursor_color = color;
+        cx.notify();
     }
 
     pub fn set_show_cursor_when_unfocused(&mut self, is_enabled: bool, cx: &mut Context<Self>) {
