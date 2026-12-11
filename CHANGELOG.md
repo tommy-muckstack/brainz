@@ -2,11 +2,6 @@
 
 ## Unreleased
 
-### Changed
-
-- Stickies: the corner resize arrow only shows while the mouse is over the note.
-- Stickies: each corner and side shows a resize cursor and a small highlight when the mouse is on it, with larger spots to grab.
-
 ## 0.1.87 (2026-12-11)
 
 ### Changed
@@ -17,6 +12,8 @@
 - Avatar: the hand is a little cartoon glove with fingers and a thumb.
 - Avatar: no shadow underneath; he floats with a gentle drift.
 - Sidebar: folding and unfolding the navigation animates, with icons and rows bouncing in one after another.
+- Stickies: the corner resize arrow only shows while the mouse is over the note.
+- Stickies: each corner and side shows a resize cursor and a small highlight when the mouse is on it, with larger spots to grab.
 
 ### Fixed
 
