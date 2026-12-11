@@ -391,6 +391,17 @@ fn bullet_edits(old: &str, new: &str) -> Vec<(usize, usize, &'static str)> {
             });
             // A line that still starts with a box character, or is being
             // made into a list or box by the edits above, is left alone.
+            // Backspace on an empty item deletes its space and would leave a
+            // bare box or bullet glyph behind; clear the whole marker.
+            let old_line = old_lines.get(index).copied().unwrap_or_default();
+            if [BOX, CHECKED, BULLET]
+                .iter()
+                .any(|marker| old_line == *marker && line == marker.trim_end())
+            {
+                edits.push((line_start, line_start + line.len(), ""));
+                line_start += line.len() + 1;
+                continue;
+            }
             let keeps_box = line.starts_with('☐') || line.starts_with('☑');
             let is_being_converted =
                 line.contains('[') || line.starts_with("- ") || line.starts_with("* ");
@@ -592,6 +603,13 @@ mod tests {
     #[test]
     fn enter_on_an_empty_bullet_ends_the_list() {
         assert_eq!(bullet_edits("• a\n• ", "• a\n• \n"), vec![(6, 10, "")]);
+    }
+
+    #[test]
+    fn backspace_on_an_empty_item_clears_its_marker() {
+        assert_eq!(bullet_edits("a\n☐ ", "a\n☐"), vec![(2, 5, "")]);
+        assert_eq!(bullet_edits("☑ ", "☑"), vec![(0, 3, "")]);
+        assert_eq!(bullet_edits("• ", "•"), vec![(0, 3, "")]);
     }
 
     #[test]

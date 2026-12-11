@@ -13,6 +13,10 @@
 - Avatar: no shadow underneath; he floats with a gentle drift.
 - Sidebar: folding and unfolding the navigation animates, with icons and rows bouncing in one after another.
 
+### Fixed
+
+- Stickies: backspace on an empty checkbox or bullet clears it, instead of leaving a stray box character.
+
 ## 0.1.86 (2026-12-10)
 
 ### Added
