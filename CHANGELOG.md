@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.1.86 (2026-12-10)
+
+### Added
+
+- Avatar: three new tricks: a side-to-side shimmy, a big sneeze, and nodding off before jolting awake.
+- Avatar: a happy hop as the menu springs out, and a gulp as it goes back in.
+
+### Changed
+
+- Menu: slides out of the avatar like a drawer with a soft spring, and pulls back in on close.
+- Avatar: the arm is now a soft noodle with a round mitt that swings up from the shoulder, instead of a bar sliding out of the body.
+- Sidebar: the folded icon row spreads its icons evenly and scrolls sideways when it is too narrow.
+- Capture box: the cursor blinks, with a small gap before the placeholder.
+
 ## 0.1.85 (2026-12-10)
 
 ### Added
