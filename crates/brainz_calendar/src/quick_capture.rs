@@ -1322,7 +1322,8 @@ mod native {
                         let ink = ink.opacity(face_alpha);
                         // The back is a touch darker than the front.
                         let front = if pose.turn < 0. { shade } else { color };
-                        let bob = (time / 7.5 * std::f32::consts::TAU).sin() * 0.8;
+                        // No ground shadow: he floats, drifting gently up and down.
+                        let bob = (time / 4. * std::f32::consts::TAU).sin() * 1.8;
                         // Keep the feet planted while squashing, then lift.
                         let (mut look_x, mut look_y) = look(time);
                         if let Some((x, y)) = cursor {
@@ -1417,13 +1418,6 @@ mod native {
                                 .rounded_full()
                                 .bg(ink)
                         };
-                        // A soft shadow on the ground, smaller and fainter
-                        // the higher it jumps, so it reads as standing on
-                        // something.
-                        let lift = ((pose.hop + cheer_hop).max(0.) / (AVATAR_HOP * 1.4)).min(1.);
-                        let shadow_width =
-                            60. * (1. - lift * 0.4) * stretch_x * scale_x.abs().max(0.55);
-                        let ground = AVATAR_HOP + 4. + 64.;
                         // The light comes from the top left: a glossy spot
                         // there, and rosy cheeks under the eyes.
                         let face = |grid_x: f32, grid_y: f32| {
@@ -1462,16 +1456,6 @@ mod native {
                         );
                         let show_arm = arm > 0.01 && pose.turn > 0.5;
                         this.child(
-                            div()
-                                .absolute()
-                                .left(px(middle_x - shadow_width / 2.))
-                                .top(px(ground))
-                                .w(px(shadow_width))
-                                .h(px(6.))
-                                .rounded_full()
-                                .bg(gpui::black().opacity(0.24 * (1. - lift * 0.6))),
-                        )
-                        .child(
                             svg()
                                 .path(body_path)
                                 .absolute()
