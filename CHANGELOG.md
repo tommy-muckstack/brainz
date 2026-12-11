@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.1.87 (2026-12-11)
+
+### Changed
+
+- Menu: closes with a smooth glide back into the avatar instead of snapping shut.
+- Coming up: no more colour dot beside the day; tiles light up on hover with an arrow showing they open the calendar.
+- Captures: videos are labelled Recording, and a screenshot without a thumbnail shows the picture instead of a play button.
+- Avatar: the hand is a little cartoon glove with fingers and a thumb.
+- Avatar: no shadow underneath; he floats with a gentle drift.
+- Sidebar: folding and unfolding the navigation animates, with icons and rows bouncing in one after another.
+
 ## 0.1.86 (2026-12-10)
 
 ### Added
