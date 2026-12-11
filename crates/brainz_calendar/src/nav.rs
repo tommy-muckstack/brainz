@@ -3,7 +3,7 @@
 //! status-bar icons, so every place in the app is reachable from one spot
 //! and carries a name.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use gpui::{Animation, AnimationExt, App, WeakEntity, ease_out_quint};
 use ui::{Tooltip, prelude::*};
@@ -58,6 +58,29 @@ pub(super) const ITEMS: &[NavItem] = &[
     },
 ];
 
+/// Bumped on every fold or unfold, so the animations replay each time and
+/// never on launch.
+static TOGGLES: AtomicUsize = AtomicUsize::new(0);
+
+/// Total length of the fold and unfold animations.
+const FOLD: std::time::Duration = std::time::Duration::from_millis(480);
+/// How long each icon or row takes once its turn comes.
+const ITEM_SECONDS: f32 = 0.28;
+/// The delay between one icon or row and the next.
+const STAGGER_SECONDS: f32 = 0.045;
+
+/// Where item `ix` is in its own entrance, 0 to 1, when the whole
+/// animation is `delta` through.
+fn staggered(delta: f32, ix: usize) -> f32 {
+    ((delta * FOLD.as_secs_f32() - ix as f32 * STAGGER_SECONDS) / ITEM_SECONDS).clamp(0., 1.)
+}
+
+/// Ease-out-back: overshoots a little, then settles. The bounce.
+fn back_out(t: f32) -> f32 {
+    let (c1, u) = (1.9_f32, t - 1.);
+    1. + (c1 + 1.) * u.powi(3) + c1 * u.powi(2)
+}
+
 /// 0 = not read yet, 1 = expanded list, 2 = collapsed to one row of icons.
 static COLLAPSED: AtomicU8 = AtomicU8::new(0);
 
@@ -81,6 +104,7 @@ fn collapsed() -> bool {
 fn toggle_collapsed(window: &mut gpui::Window) {
     let collapse = !collapsed();
     COLLAPSED.store(if collapse { 2 } else { 1 }, Ordering::Relaxed);
+    TOGGLES.fetch_add(1, Ordering::Relaxed);
     if collapse {
         std::fs::write(collapsed_file(), "").ok();
     } else {
@@ -100,6 +124,8 @@ pub fn render(workspace: &WeakEntity<Workspace>, cx: &mut App) -> gpui::AnyEleme
     let colors = cx.theme().colors();
     let accent = colors.text_accent;
 
+    let toggles = TOGGLES.load(Ordering::Relaxed);
+    let animate = toggles > 0;
     let is_active = |item: &NavItem, cx: &App| {
         active_item
             .as_ref()
@@ -122,7 +148,7 @@ pub fn render(workspace: &WeakEntity<Workspace>, cx: &mut App) -> gpui::AnyEleme
             .children(ITEMS.iter().enumerate().map(|(ix, item)| {
                 let active = is_active(item, cx);
                 let trouble = item.key == "connectors" && failing_connectors > 0;
-                div()
+                let icon = div()
                     .id(("brainz-nav-icon", ix))
                     .relative()
                     .flex_none()
@@ -153,15 +179,33 @@ pub fn render(workspace: &WeakEntity<Workspace>, cx: &mut App) -> gpui::AnyEleme
                                 .rounded_full()
                                 .bg(accent),
                         )
-                    })
+                    });
+                // Folding: the icons drop into the row one after another,
+                // each overshooting a touch and bouncing to rest.
+                if animate {
+                    icon.with_animation(
+                        ("brainz-nav-icon-in", toggles * 16 + ix),
+                        Animation::new(FOLD),
+                        move |icon, delta| {
+                            let t = staggered(delta, ix);
+                            icon.top(px(-12. * (1. - back_out(t))))
+                                .opacity((t * 2.).min(1.))
+                        },
+                    )
+                    .into_any_element()
+                } else {
+                    icon.into_any_element()
+                }
             }));
-        return h_flex()
+        let row = h_flex()
+            .id("brainz-nav-row")
             .w_full()
             .px_1()
             .pt_2()
             .pb_1()
             .pl(px(9.))
             .gap_1()
+            .items_start()
             .child(icons)
             .child(
                 IconButton::new("brainz-nav-expand", IconName::ChevronDown)
@@ -169,13 +213,29 @@ pub fn render(workspace: &WeakEntity<Workspace>, cx: &mut App) -> gpui::AnyEleme
                     .icon_color(Color::Muted)
                     .tooltip(Tooltip::text("Show as a list"))
                     .on_click(|_, window, _| toggle_collapsed(window)),
+            );
+        if !animate {
+            return row.into_any_element();
+        }
+        // The space the list took shrinks down to the row, so the file
+        // tree below glides up instead of jumping.
+        let rows = ITEMS.len() as f32;
+        let full = 8. + rows * 30. + (rows - 1.) * 2. + 4. + 2.;
+        return row
+            .with_animation(
+                ("brainz-nav-close", toggles),
+                Animation::new(FOLD),
+                move |row, delta| {
+                    let eased = 1. - (1. - (delta * 1.3).min(1.)).powi(3);
+                    row.min_h(px(full - (full - 40.) * eased))
+                },
             )
             .into_any_element();
     }
 
     // Row padding puts the icons on the same left edge as the file tree's
     // folder icons below.
-    v_flex()
+    let list = v_flex()
         .id("brainz-nav")
         .group("brainz-nav")
         .relative()
@@ -187,7 +247,7 @@ pub fn render(workspace: &WeakEntity<Workspace>, cx: &mut App) -> gpui::AnyEleme
         .children(ITEMS.iter().enumerate().map(|(ix, item)| {
             let active = is_active(item, cx);
             let trouble = item.key == "connectors" && failing_connectors > 0;
-            h_flex()
+            let row = h_flex()
                 .id(("brainz-nav", ix))
                 .relative()
                 .w_full()
@@ -247,7 +307,23 @@ pub fn render(workspace: &WeakEntity<Workspace>, cx: &mut App) -> gpui::AnyEleme
                                 "{failing_connectors} connector(s) need attention"
                             ))),
                     )
-                })
+                });
+            // Unfolding: each row slides in from the left with a little
+            // bounce, a beat after the one above it.
+            if animate {
+                row.with_animation(
+                    ("brainz-nav-row-in", toggles * 16 + ix),
+                    Animation::new(FOLD),
+                    move |row, delta| {
+                        let t = staggered(delta, ix);
+                        row.left(px(-14. * (1. - back_out(t))))
+                            .opacity((t * 1.6).min(1.))
+                    },
+                )
+                .into_any_element()
+            } else {
+                row.into_any_element()
+            }
         }))
         .child(
             div()
@@ -262,8 +338,27 @@ pub fn render(workspace: &WeakEntity<Workspace>, cx: &mut App) -> gpui::AnyEleme
                         .tooltip(Tooltip::text("Fold into a row of icons"))
                         .on_click(|_, window, _| toggle_collapsed(window)),
                 ),
-        )
-        .into_any_element()
+        );
+    if !animate {
+        return list.into_any_element();
+    }
+    // The list grows open from the height of the icon row while the rows
+    // slide in, so the file tree below glides down instead of jumping.
+    let rows = ITEMS.len() as f32;
+    let full = 8. + rows * 30. + (rows - 1.) * 2. + 4. + 2.;
+    list.with_animation(
+        ("brainz-nav-open", toggles),
+        Animation::new(FOLD),
+        move |list, delta| {
+            let eased = 1. - (1. - (delta * 1.25).min(1.)).powi(3);
+            if delta >= 1. {
+                list
+            } else {
+                list.overflow_hidden().max_h(px(40. + (full - 40.) * eased))
+            }
+        },
+    )
+    .into_any_element()
 }
 
 /// The small heading between the navigation and the file tree. `end` sits

@@ -36,7 +36,7 @@ const MENU_WIDTH: Pixels = px(360.);
 const MENU_HEIGHT: Pixels = px(640.);
 /// The menu rolls out of the avatar over this long, and back in on close.
 const MENU_OPEN: Duration = Duration::from_millis(460);
-const MENU_CLOSE: Duration = Duration::from_millis(210);
+const MENU_CLOSE: Duration = Duration::from_millis(280);
 /// How far the panel drifts toward the avatar as it rolls in and out.
 const MENU_SLIDE: f32 = 12.;
 const TILE_WIDTH: Pixels = px(136.);
@@ -105,9 +105,27 @@ fn capture_title(summary: &str) -> String {
     }
 }
 
+/// Whether `path` is a video, whatever folder its note sits in.
+fn is_video(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "mov" | "mp4" | "m4v" | "webm"
+            )
+        })
+}
+
 fn parse_capture(kind: CaptureKind, note: &str) -> Option<Capture> {
     let front = crate::myman::front_matter(note);
     let file = front_path(front.get("file")?);
+    // A video is a recording even when its note was filed as a screenshot.
+    let kind = if is_video(&file) {
+        CaptureKind::Recording
+    } else {
+        kind
+    };
     let captured = DateTime::parse_from_rfc3339(front.get("captured")?)
         .ok()?
         .with_timezone(&Local);
@@ -966,7 +984,11 @@ impl MenuView {
         // The avatar swallows the menu back down.
         cx.defer(|cx| quick_capture::react(cx, Reaction::Gulp));
         cx.spawn_in(window, async move |_, cx| {
-            cx.background_executor().timer(MENU_CLOSE).await;
+            // A couple of frames past the animation, so its last frame
+            // (fully tucked away) shows before the window goes.
+            cx.background_executor()
+                .timer(MENU_CLOSE + Duration::from_millis(40))
+                .await;
             cx.update(|window, _| window.remove_window()).log_err();
         })
         .detach();
@@ -1496,6 +1518,13 @@ impl MenuView {
                                 .size_full()
                                 .object_fit(ObjectFit::Cover),
                         ),
+                        // No thumbnail yet: the screenshot itself, never
+                        // a play button.
+                        (None, CaptureKind::Screenshot) => this.child(
+                            img(capture.file.clone())
+                                .size_full()
+                                .object_fit(ObjectFit::Cover),
+                        ),
                         _ => this.flex().items_center().justify_center().child(
                             div()
                                 .size(px(30.))
@@ -1920,8 +1949,13 @@ impl Render for MenuView {
                                         } else {
                                             time_label(&event)
                                         };
+                                        let group = SharedString::from(format!(
+                                            "brainz-menu-event-{index}"
+                                        ));
                                         v_flex()
                                             .id(("brainz-menu-event", index))
+                                            .group(group.clone())
+                                            .relative()
                                             .flex_none()
                                             .w(TILE_WIDTH)
                                             .p(TILE_PADDING)
@@ -1935,32 +1969,43 @@ impl Render for MenuView {
                                             })
                                             .bg(colors.element_background)
                                             .cursor_pointer()
-                                            .hover(|this| this.bg(colors.element_hover))
+                                            // Hover lifts the tile: lighter
+                                            // fill, a firmer edge, and an
+                                            // arrow saying it opens the
+                                            // calendar. Pressing dims it.
+                                            .hover(|this| {
+                                                let this = this.bg(colors.element_hover);
+                                                if happening {
+                                                    this
+                                                } else {
+                                                    this.border_color(colors.border)
+                                                }
+                                            })
+                                            .active(|this| this.bg(colors.element_active))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_calendar(window, cx)
                                             }))
                                             .child(
-                                                h_flex()
-                                                    .gap_1p5()
+                                                div()
+                                                    .absolute()
+                                                    .top(TILE_PADDING)
+                                                    .right(TILE_PADDING)
+                                                    .visible_on_hover(group)
                                                     .child(
-                                                        div()
-                                                            .size(px(8.))
-                                                            .flex_none()
-                                                            .rounded_full()
-                                                            .bg(event
-                                                                .color
-                                                                .unwrap_or(colors.border)),
-                                                    )
-                                                    .child(
-                                                        Label::new(day.clone())
-                                                            .size(LabelSize::XSmall)
-                                                            .color(if day == "Today" {
-                                                                Color::Accent
-                                                            } else {
-                                                                Color::Muted
-                                                            })
-                                                            .truncate(),
+                                                        Icon::new(IconName::ArrowUpRight)
+                                                            .size(IconSize::XSmall)
+                                                            .color(Color::Muted),
                                                     ),
+                                            )
+                                            .child(
+                                                Label::new(day.clone())
+                                                    .size(LabelSize::XSmall)
+                                                    .color(if day == "Today" {
+                                                        Color::Accent
+                                                    } else {
+                                                        Color::Muted
+                                                    })
+                                                    .truncate(),
                                             )
                                             .child(
                                                 Label::new(when)
@@ -2020,7 +2065,16 @@ impl Render for MenuView {
         let clip = if self.closing {
             clip.with_animation(
                 "brainz-menu-close",
-                Animation::new(MENU_CLOSE).with_easing(|t: f32| t * t * t),
+                // Ease-in-out: it starts moving at once, glides, and
+                // slows as it tucks into the avatar, instead of a cubic
+                // ease-in that sat still and then snapped shut.
+                Animation::new(MENU_CLOSE).with_easing(|t: f32| {
+                    if t < 0.5 {
+                        4. * t * t * t
+                    } else {
+                        1. - (-2. * t + 2.).powi(3) / 2.
+                    }
+                }),
                 move |clip, delta| roll(clip, 1. - delta, 1. - delta),
             )
             .into_any_element()
