@@ -109,12 +109,15 @@ pub fn render(workspace: &WeakEntity<Workspace>, cx: &mut App) -> gpui::AnyEleme
     if collapsed() {
         // One row of icons, each with its name on hover, and a chevron to
         // open the list again.
-        return h_flex()
-            .w_full()
-            .px_1()
-            .pt_2()
-            .pb_1()
-            .pl(px(9.))
+        // The icons spread evenly across the row; when the sidebar is too
+        // narrow for all of them they keep their size and the row scrolls
+        // sideways instead, with the chevron pinned at the right.
+        let icons = h_flex()
+            .id("brainz-nav-icons")
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
+            .justify_between()
             .gap_1()
             .children(ITEMS.iter().enumerate().map(|(ix, item)| {
                 let active = is_active(item, cx);
@@ -122,6 +125,7 @@ pub fn render(workspace: &WeakEntity<Workspace>, cx: &mut App) -> gpui::AnyEleme
                 div()
                     .id(("brainz-nav-icon", ix))
                     .relative()
+                    .flex_none()
                     .size(px(28.))
                     .flex()
                     .items_center()
@@ -150,8 +154,15 @@ pub fn render(workspace: &WeakEntity<Workspace>, cx: &mut App) -> gpui::AnyEleme
                                 .bg(accent),
                         )
                     })
-            }))
-            .child(div().flex_1())
+            }));
+        return h_flex()
+            .w_full()
+            .px_1()
+            .pt_2()
+            .pb_1()
+            .pl(px(9.))
+            .gap_1()
+            .child(icons)
             .child(
                 IconButton::new("brainz-nav-expand", IconName::ChevronDown)
                     .icon_size(IconSize::XSmall)

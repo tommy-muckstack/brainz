@@ -120,6 +120,11 @@ pub enum Reaction {
     PopIn,
     /// The arm reaches out and a puff marks a sticky going away.
     PopOut,
+    /// A crouch and a happy hop as the menu springs out, glancing towards
+    /// it, each axis from -1 to 1.
+    Toss(f32, f32),
+    /// Puffs up, swallows the menu back down with eyes shut, and jiggles.
+    Gulp,
 }
 
 /// How long the arm takes to reach out to a sticky. A new sticky's window opens
@@ -666,7 +671,47 @@ mod native {
             Cheer => hold(elapsed, 0., 1.3, 0.2),
             Wink => hold(elapsed, 0., 0.8, 0.12),
             PopIn | PopOut => arm_reach(elapsed),
+            Toss(..) => hold(elapsed, 0., 1.6, 0.2),
+            Gulp => hold(elapsed, 0., 0.95, 0.1),
         }
+    }
+
+    /// A single smooth rise and fall across `from..to`, else 0.
+    fn pulse(time: f32, from: f32, to: f32) -> f32 {
+        if time <= from || time >= to {
+            0.
+        } else {
+            ((time - from) / (to - from) * std::f32::consts::PI).sin()
+        }
+    }
+
+    /// What a reaction does to the body, on top of the idle pose.
+    pub(super) fn react_body(reaction: super::Reaction, elapsed: f32, pose: &mut Pose) {
+        use std::f32::consts::TAU;
+        let t = elapsed;
+        match reaction {
+            super::Reaction::Toss(..) => {
+                // Crouch, spring up as the menu leaves, land soft.
+                pose.squash += pulse(t, 0., 0.12) * 0.55 - pulse(t, 0.1, 0.42) * 0.3
+                    + pulse(t, 0.4, 0.56) * 0.35;
+                pose.hop += pulse(t, 0.1, 0.42) * 7.;
+                pose.squint = pose.squint.max(pulse(t, 0.08, 1.2) * 0.8);
+            }
+            super::Reaction::Gulp => {
+                // Cheeks full and tall, a big swallow, then a jiggle.
+                let jiggle = if (0.4..0.9).contains(&t) {
+                    ((t - 0.4) * 3. * TAU).sin() * (0.9 - t) * 0.7
+                } else {
+                    0.
+                };
+                pose.squash += -pulse(t, 0., 0.16) * 0.45 + pulse(t, 0.14, 0.4) * 0.75 + jiggle;
+                pose.shut = pose.shut.max(pulse(t, 0.14, 0.42));
+                pose.brows = pose.brows.max(pulse(t, 0., 0.2));
+                pose.squint = pose.squint.max(pulse(t, 0.4, 0.95) * 0.8);
+            }
+            _ => {}
+        }
+        pose.squash = pose.squash.clamp(-1., 1.);
     }
 
     /// How far the arm has reached out `elapsed` seconds into a pop: it eases
@@ -920,9 +965,15 @@ mod native {
         Stretch,
         /// Ducks down low, then pops up wide-eyed.
         Peekaboo,
+        /// A little dance: swings side to side on the beat, grinning.
+        Shimmy,
+        /// Ah… ah… a big squashed sneeze, then a dazed jiggle.
+        Sneeze,
+        /// Nods off, sinking and breathing slow, then jolts awake.
+        Doze,
     }
 
-    pub(super) const TRICKS: [Trick; 7] = [
+    pub(super) const TRICKS: [Trick; 10] = [
         Trick::Spin,
         Trick::Wave,
         Trick::Flip,
@@ -930,6 +981,9 @@ mod native {
         Trick::Bounces,
         Trick::Stretch,
         Trick::Peekaboo,
+        Trick::Shimmy,
+        Trick::Sneeze,
+        Trick::Doze,
     ];
 
     fn trick_length(trick: Trick) -> f32 {
@@ -940,6 +994,9 @@ mod native {
             Trick::Bounces => 1.5,
             Trick::Stretch => 2.6,
             Trick::Peekaboo => 1.6,
+            Trick::Shimmy => 2.4,
+            Trick::Sneeze => 1.9,
+            Trick::Doze => 3.4,
         }
     }
 
@@ -1041,6 +1098,54 @@ mod native {
                     hop: pop * AVATAR_HOP * 0.8,
                     brows: pop.max(bump(0.5, 1.)),
                     at_you: bump(0.5, 1.),
+                    ..REST
+                }
+            }
+            Trick::Shimmy => {
+                let groove = hold(progress, 0., 1., 0.12);
+                // Half-turns left and right, a bounce on every beat.
+                let angle = (progress * 4. * TAU).sin() * 0.42 * groove;
+                Pose {
+                    turn: angle.cos(),
+                    side: angle.sin(),
+                    hop: (progress * 8. * PI).sin().abs() * 3. * groove,
+                    squash: (progress * 8. * TAU).cos() * 0.15 * groove,
+                    squint: groove * 0.9,
+                    brows: groove * 0.4,
+                    at_you: groove,
+                    ..REST
+                }
+            }
+            Trick::Sneeze => {
+                // Two breaths in, each taller, eyes screwing up…
+                let ah = hold(progress, 0.04, 0.5, 0.14);
+                let build = ((progress - 0.04) / 0.46).clamp(0., 1.);
+                let choo = bump(0.48, 0.64);
+                let daze = if progress > 0.64 {
+                    ((progress - 0.64) * 6. * TAU).sin() * (1. - progress) * 1.4
+                } else {
+                    0.
+                };
+                Pose {
+                    squash: (-ah * (0.2 + 0.45 * build) + choo * 0.95 + daze).clamp(-1., 1.),
+                    shut: (ah * (0.3 + 0.4 * build)).max(hold(progress, 0.47, 0.68, 0.04)),
+                    brows: ah * 0.9,
+                    hop: choo * 4.,
+                    at_you: bump(0.66, 1.),
+                    ..REST
+                }
+            }
+            Trick::Doze => {
+                let asleep = hold(progress, 0.04, 0.74, 0.3);
+                let breath = (progress * 3. * TAU).sin() * 0.07;
+                let jolt = bump(0.73, 0.86);
+                Pose {
+                    squash: (asleep * (0.32 + breath) - jolt * 0.45 + bump(0.86, 1.) * 0.25)
+                        .clamp(-1., 1.),
+                    shut: asleep,
+                    hop: jolt * 8.,
+                    brows: jolt.max(bump(0.73, 1.)),
+                    at_you: bump(0.73, 1.),
                     ..REST
                 }
             }
@@ -1182,6 +1287,9 @@ mod native {
                             pose.squash += dance_squash(elapsed) * dance;
                             sparkle_points = sparkles(elapsed, dance);
                         }
+                        if let Some((reaction, began)) = reaction {
+                            react_body(reaction, began.elapsed().as_secs_f32(), &mut pose);
+                        }
                         // A turning solid keeps its depth edge-on; the face
                         // rides round the curve, squeezing towards the edge
                         // and fading out before the back comes round.
@@ -1244,6 +1352,8 @@ mod native {
                                 super::Reaction::Cheer => (None, 0.8, 1.),
                                 super::Reaction::Wink => (None, 0., 0.),
                                 super::Reaction::PopIn | super::Reaction::PopOut => (None, 0.6, 0.),
+                                super::Reaction::Toss(x, y) => (Some((x, y)), 0.5, 0.),
+                                super::Reaction::Gulp => (None, 0., 0.),
                             };
                             if let Some((x, y)) = target {
                                 look_x = lerp(look_x, x, weight);
@@ -1273,9 +1383,11 @@ mod native {
                         right_brow = right_brow.max(pose.brows);
                         look_x = lerp(look_x, 0., pose.at_you);
                         look_y = lerp(look_y, 0., pose.at_you);
+                        let mut raised = false;
                         if pose.arm > arm {
                             arm = pose.arm;
                             wave = pose.wave;
+                            raised = true;
                         }
                         let look = look_x * LOOK_X;
                         let look_y = look_y * LOOK_Y;
@@ -1334,6 +1446,21 @@ mod native {
                                 .rounded_full()
                                 .bg(gpui::Hsla::from(rgb(0xff6b81)).opacity(0.32 * face_alpha))
                         };
+                        // The arm is one soft noodle with a round mitt,
+                        // hinged at a shoulder tucked behind the body's
+                        // right side. It swings up from resting down along
+                        // the body rather than sliding out sideways: level
+                        // to reach for a sticky, raised high to wave.
+                        let shoulder_x = middle_x + 30. * scale_x.abs();
+                        let shoulder_y = middle_y - 6. * scale_y;
+                        let reach_to = if raised { -0.6 } else { -0.1 };
+                        let swing = if raised { 0.42 } else { 0.18 };
+                        let arm_angle = lerp(1.3, reach_to, arm) + wave * swing * arm;
+                        let mitt = (
+                            shoulder_x + 11. * arm_angle.cos(),
+                            shoulder_y + 11. * arm_angle.sin(),
+                        );
+                        let show_arm = arm > 0.01 && pose.turn > 0.5;
                         this.child(
                             div()
                                 .absolute()
@@ -1355,6 +1482,20 @@ mod native {
                                 .text_color(shade)
                                 .with_transformation(body_scale),
                         )
+                        .when(show_arm, |this| {
+                            this.child(
+                                svg()
+                                    .path("icons/brainz/avatar-arm.svg")
+                                    .absolute()
+                                    .left(px(shoulder_x - 20.))
+                                    .top(px(shoulder_y - 20.))
+                                    .size(px(40.))
+                                    .text_color(front)
+                                    .with_transformation(Transformation::rotate(gpui::radians(
+                                        arm_angle,
+                                    ))),
+                            )
+                        })
                         .child(
                             svg()
                                 .path(body_path)
@@ -1402,37 +1543,11 @@ mod native {
                                 .child(eye(45., open.min(1. - winking)))
                                 .child(eye(75., open))
                         })
-                        // The arm: out from the side of the body, a hand at
-                        // its end, and a puff that spreads and fades there.
-                        .when(arm > 0., |this| {
-                            let length = 7. * arm;
-                            let hand_x = 80. + length;
-                            let hand_y = top + 24.5 - wave * 3.;
-                            this.child(
-                                div()
-                                    .absolute()
-                                    .left(px(76.))
-                                    .top(px(hand_y - 2.5))
-                                    .w(px(4. + length))
-                                    .h(px(5.))
-                                    .rounded_full()
-                                    .bg(front),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(hand_x - 3.5))
-                                    .top(px(hand_y - 3.5))
-                                    .size(px(7.))
-                                    .rounded_full()
-                                    .bg(front),
-                            )
-                        })
                         .when_some(puff, |this, progress| {
                             // The character sits 6 px into a 96 px window, so
                             // the puff must stay inside 8 px of the body's edge.
                             let size = 5. + 3. * progress;
-                            let (center_x, center_y) = (86., top + 24.5);
+                            let (center_x, center_y) = (mitt.0.min(88.), mitt.1);
                             this.child(
                                 div()
                                     .absolute()

@@ -35,8 +35,8 @@ const MENU_WIDTH: Pixels = px(360.);
 /// the edge nearest the avatar, so it can grow without the window moving.
 const MENU_HEIGHT: Pixels = px(640.);
 /// The menu rolls out of the avatar over this long, and back in on close.
-const MENU_OPEN: Duration = Duration::from_millis(320);
-const MENU_CLOSE: Duration = Duration::from_millis(140);
+const MENU_OPEN: Duration = Duration::from_millis(460);
+const MENU_CLOSE: Duration = Duration::from_millis(210);
 /// How far the panel drifts toward the avatar as it rolls in and out.
 const MENU_SLIDE: f32 = 12.;
 const TILE_WIDTH: Pixels = px(136.);
@@ -867,13 +867,19 @@ pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) 
                 let focus = view.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
                 window.activate_window();
+                let editor = view.read(cx).editor.clone();
+                window.defer(cx, move |window, cx| {
+                    if let Some(editor) = editor {
+                        editor.update(cx, |editor, cx| editor.ensure_cursor_blinking(window, cx));
+                    }
+                });
                 view
             })
             .log_err();
             sync_notice(cx);
             mark_seen(cx);
             // The avatar looks up (or down) at the menu as it opens.
-            quick_capture::react(cx, Reaction::LookAt(-0.35, if above { -1. } else { 1. }));
+            quick_capture::react(cx, Reaction::Toss(-0.35, if above { -1. } else { 1. }));
         });
     })
     .detach();
@@ -919,7 +925,8 @@ impl MenuView {
         let editor = brain.is_some().then(|| {
             cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
-                editor.set_placeholder_text("Capture a thought…", window, cx);
+                // The leading space keeps the cursor off the first letter.
+                editor.set_placeholder_text(" Capture a thought…", window, cx);
                 editor
             })
         });
@@ -927,6 +934,8 @@ impl MenuView {
             if !window.is_window_active() {
                 cx.default_global::<MenuState>().closed_at = Some(Instant::now());
                 this.close(window, cx);
+            } else if let Some(editor) = this.editor.clone() {
+                editor.update(cx, |editor, cx| editor.ensure_cursor_blinking(window, cx));
             }
         });
         Self {
@@ -954,6 +963,8 @@ impl MenuView {
         }
         self.closing = true;
         cx.notify();
+        // The avatar swallows the menu back down.
+        cx.defer(|cx| quick_capture::react(cx, Reaction::Gulp));
         cx.spawn_in(window, async move |_, cx| {
             cx.background_executor().timer(MENU_CLOSE).await;
             cx.update(|window, _| window.remove_window()).log_err();
@@ -1984,34 +1995,47 @@ impl Render for MenuView {
             .when_some(self.error.clone(), |this, error| {
                 this.child(Label::new(error).size(LabelSize::Small).color(Color::Error))
             });
-        // The panel fades in while gliding a short way out of the avatar,
-        // and back the same way on close. Only its opacity and offset
-        // change, so nothing is laid out again frame to frame.
+        // The panel slides out of the avatar like a drawer: a clip anchored
+        // at the avatar's side grows to full height while the panel rides
+        // its far edge, so the leading edge comes out first, then settles
+        // with a small springy overshoot. Closing pulls it back in, quicker.
+        // Once fully out the clip is dropped so the panel's shadow shows.
         let clip = div()
             .flex()
             .flex_col()
             .relative()
             .flex_none()
             .w_full()
-            .child(panel);
-        let roll = move |clip: Div, shown: f32| {
-            let drift = (1. - shown) * MENU_SLIDE;
-            clip.opacity(shown)
-                .top(px(if above { drift } else { -drift }))
+            .when(!above, |this| this.justify_end())
+            .child(div().flex_none().w_full().child(panel));
+        let roll = move |clip: Div, shown: f32, spring: f32| {
+            let drift = (1. - spring) * MENU_SLIDE;
+            clip.when(shown < 1., |this| {
+                this.overflow_hidden()
+                    .max_h(px(f32::from(MENU_HEIGHT) * shown.max(0.)))
+            })
+            .opacity((shown * 2.2).clamp(0., 1.))
+            .top(px(if above { drift } else { -drift }))
         };
         let clip = if self.closing {
             clip.with_animation(
                 "brainz-menu-close",
                 Animation::new(MENU_CLOSE).with_easing(|t: f32| t * t * t),
-                move |clip, delta| roll(clip, 1. - delta),
+                move |clip, delta| roll(clip, 1. - delta, 1. - delta),
             )
             .into_any_element()
         } else {
             clip.with_animation(
                 "brainz-menu-open",
-                // Ease-out quint: quick to appear, a long soft settle.
-                Animation::new(MENU_OPEN).with_easing(|t: f32| 1. - (1. - t).powi(5)),
-                roll,
+                Animation::new(MENU_OPEN),
+                move |clip, t| {
+                    // The clip opens on an ease-out; the slide springs a
+                    // touch past home (ease-out-back) and settles.
+                    let shown = 1. - (1. - t).powi(4);
+                    let (c1, u) = (1.6_f32, t - 1.);
+                    let spring = 1. + (c1 + 1.) * u.powi(3) + c1 * u.powi(2);
+                    roll(clip, shown, spring)
+                },
             )
             .into_any_element()
         };

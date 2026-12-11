@@ -11009,6 +11009,15 @@ impl Editor {
         self.refresh_inlay_hints(InlayHintRefreshReason::ModifiersChanged(false), cx);
     }
 
+    /// Brainz: restarts the blinking cursor of a focused editor. Popup
+    /// windows can take focus before they turn key, which leaves the blink
+    /// stopped until the field is clicked.
+    pub fn ensure_cursor_blinking(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.focus_handle.is_focused(window) {
+            self.blink_manager.update(cx, BlinkManager::enable);
+        }
+    }
+
     pub fn handle_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cursor_animations.clear();
         self.blink_manager.update(cx, BlinkManager::disable);
