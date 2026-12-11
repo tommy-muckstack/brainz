@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+
+- Stickies: the corner resize arrow only shows while the mouse is over the note.
+- Stickies: each corner and side shows a resize cursor and a small highlight when the mouse is on it, with larger spots to grab.
+
 ## 0.1.87 (2026-12-11)
 
 ### Changed

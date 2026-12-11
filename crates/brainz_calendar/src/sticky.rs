@@ -793,6 +793,32 @@ mod windows {
         }
     }
 
+    /// Shows `style`'s cursor right away, or the arrow for none. gpui only
+    /// sets the cursor of the key window, and a note is a panel that never
+    /// becomes key, so its resize cursors are set here instead.
+    fn set_native_cursor(style: Option<CursorStyle>) {
+        // SAFETY: called on the main thread from event handlers; these are
+        // the class methods gpui itself uses for the same styles.
+        unsafe {
+            let cursor: id = match style {
+                Some(CursorStyle::ResizeLeftRight) => {
+                    msg_send![class!(NSCursor), resizeLeftRightCursor]
+                }
+                Some(CursorStyle::ResizeUpDown) => msg_send![class!(NSCursor), resizeUpDownCursor],
+                Some(CursorStyle::ResizeUpLeftDownRight) => {
+                    msg_send![class!(NSCursor), _windowResizeNorthWestSouthEastCursor]
+                }
+                Some(CursorStyle::ResizeUpRightDownLeft) => {
+                    msg_send![class!(NSCursor), _windowResizeNorthEastSouthWestCursor]
+                }
+                _ => msg_send![class!(NSCursor), arrowCursor],
+            };
+            if cursor != nil {
+                let _: () = msg_send![cursor, set];
+            }
+        }
+    }
+
     /// A resize in progress, in AppKit's global, bottom-up coordinates.
     #[derive(Clone, Copy)]
     struct Resize {
@@ -860,9 +886,9 @@ mod windows {
     const RESIZE_HANDLE: f32 = 28.;
     /// The top corners resize too; they are kept small so the grip between
     /// them still moves the note.
-    const TOP_CORNER: f32 = 14.;
+    const TOP_CORNER: f32 = 18.;
     /// How thick the resizable strip along each side is.
-    const RESIZE_EDGE: f32 = 8.;
+    const RESIZE_EDGE: f32 = 10.;
     const MINIMUM_SIZE: Size<Pixels> = Size {
         width: px(140.),
         height: px(90.),
@@ -1542,9 +1568,12 @@ mod windows {
             };
             if !pressed {
                 self.resize = None;
+                set_native_cursor(None);
                 cx.notify();
                 return;
             }
+            // Hold the resize cursor for the whole drag, even off the handle.
+            set_native_cursor(Some(resize.edge.cursor()));
             let frame = resized_frame(resize, mouse_location());
             let Some(ns_window) = ns_window_of(window) else {
                 return;
@@ -1582,17 +1611,95 @@ mod windows {
             };
             let edge_width = px(RESIZE_EDGE);
             let corner = px(RESIZE_HANDLE);
+            let handle_group = SharedString::from(format!("brainz-sticky-{name}-{}", self.id));
+            let note_group = SharedString::from(format!("brainz-sticky-{}", self.id));
+            let cue = ink().opacity(0.45);
             let handle = div()
                 .id(SharedString::from(format!(
                     "brainz-sticky-resize-{name}-{}",
                     self.id
                 )))
+                .group(handle_group.clone())
                 .absolute()
                 .cursor(edge.cursor())
+                .on_hover(cx.listener(move |this, hovered: &bool, _, _| {
+                    if this.resize.is_none() {
+                        set_native_cursor(hovered.then(|| edge.cursor()));
+                    }
+                }))
+                .on_mouse_move(move |_, _, _| set_native_cursor(Some(edge.cursor())))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| this.resize_press(edge, window, cx)),
                 );
+            // A bracket that hugs the rounded corner, shown while the mouse
+            // is on that corner, so it reads as something to pull.
+            let bracket = |this: Stateful<Div>| {
+                let mark = div()
+                    .absolute()
+                    .size(px(12.))
+                    .border_color(cue)
+                    .visible_on_hover(handle_group.clone());
+                let mark = match edge {
+                    Edge::TopLeft => mark
+                        .top(px(3.))
+                        .left(px(3.))
+                        .border_t_2()
+                        .border_l_2()
+                        .rounded_tl(px(7.)),
+                    Edge::TopRight => mark
+                        .top(px(3.))
+                        .right(px(3.))
+                        .border_t_2()
+                        .border_r_2()
+                        .rounded_tr(px(7.)),
+                    Edge::BottomLeft => mark
+                        .bottom(px(3.))
+                        .left(px(3.))
+                        .border_b_2()
+                        .border_l_2()
+                        .rounded_bl(px(7.)),
+                    Edge::BottomRight => mark
+                        .bottom(px(3.))
+                        .right(px(3.))
+                        .border_b_2()
+                        .border_r_2()
+                        .rounded_br(px(7.)),
+                    Edge::Left | Edge::Right | Edge::Bottom => return this,
+                };
+                this.child(mark)
+            };
+            // Along a side: a short bar in its middle.
+            let bar = |this: Stateful<Div>| {
+                let mark = div()
+                    .absolute()
+                    .rounded_full()
+                    .bg(cue)
+                    .visible_on_hover(handle_group.clone());
+                let mark = match edge {
+                    Edge::Left => mark
+                        .left(px(2.))
+                        .top(relative(0.5))
+                        .mt(px(-10.))
+                        .w(px(2.))
+                        .h(px(20.)),
+                    Edge::Right => mark
+                        .right(px(2.))
+                        .top(relative(0.5))
+                        .mt(px(-10.))
+                        .w(px(2.))
+                        .h(px(20.)),
+                    Edge::Bottom => mark
+                        .bottom(px(2.))
+                        .left(relative(0.5))
+                        .ml(px(-10.))
+                        .h(px(2.))
+                        .w(px(20.)),
+                    _ => return this,
+                };
+                this.child(mark)
+            };
+            let handle = bar(bracket(handle));
             match edge {
                 Edge::Left => handle
                     .left_0()
@@ -1609,7 +1716,9 @@ mod windows {
                 // Smaller at the top, where the strip above them drags.
                 Edge::TopLeft => handle.top_0().left_0().size(px(TOP_CORNER)),
                 Edge::TopRight => handle.top_0().right_0().size(px(TOP_CORNER)),
-                // The main grab spot: big, and marked with a little grip.
+                // The main grab spot: big, and marked with a little grip
+                // that only shows while the mouse is over the note, and
+                // gives way to the bracket on the corner itself.
                 Edge::BottomRight => handle
                     .bottom_0()
                     .right_0()
@@ -1619,10 +1728,16 @@ mod windows {
                     .justify_end()
                     .p(px(4.))
                     .child(
-                        svg()
-                            .path(IconName::ArrowDownRight.path())
-                            .size(px(10.))
-                            .text_color(ink().opacity(0.35)),
+                        div()
+                            .invisible()
+                            .group_hover(note_group, |this| this.visible())
+                            .group_hover(handle_group, |this| this.invisible())
+                            .child(
+                                svg()
+                                    .path(IconName::ArrowDownRight.path())
+                                    .size(px(10.))
+                                    .text_color(ink().opacity(0.35)),
+                            ),
                     ),
             }
         }
