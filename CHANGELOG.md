@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.88 (2026-12-14)
+
 ### Changed
 
 - Sync: a failed sync quietly tries once more after a few seconds before showing an error (except when GitHub needs signing in).
