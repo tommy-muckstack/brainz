@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Sync: a failed sync quietly tries once more after a few seconds before showing an error (except when GitHub needs signing in).
 - Connectors: dismiss a reconnect banner three times and Brainz stops asking about that connector; reconnecting it resets the count.
 
 ### Fixed

@@ -41,7 +41,14 @@ pub struct SyncState {
     _poll: Option<Task<()>>,
     _sync: Option<Task<()>>,
     _leave: Option<Task<()>>,
+    /// The current failure is already the automatic second try, so the next
+    /// one is shown instead of retried again.
+    retried: bool,
+    _retry: Option<Task<()>>,
 }
+
+/// How long to wait before quietly trying a failed sync once more.
+const AUTO_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 // The tallest the banner can be while it slides in or out. It is a ceiling
 // for the slide only; the card itself takes the height its text and button
@@ -75,6 +82,8 @@ pub fn init(cx: &mut App) {
         leaving: false,
         _poll: None,
         _sync: None,
+        retried: false,
+        _retry: None,
         _leave: None,
     });
     cx.set_global(GlobalSyncState(state));
@@ -694,6 +703,7 @@ impl SyncState {
             this.update(cx, |this, cx| {
                 match result {
                     Ok(message) => {
+                        this.retried = false;
                         this.set_status(SyncStatus::Clean, cx);
                         if let Some(workspace) = this.workspace.clone() {
                             workspace
@@ -728,7 +738,28 @@ impl SyncState {
                                 .ok();
                         }
                     }
+                    // A failure is often passing (a note rewritten mid-sync,
+                    // a network blip), so try once more on our own before
+                    // interrupting. Signing in to GitHub needs the user.
+                    Err(error)
+                        if !this.retried
+                            && format!("{error:#}") != GITHUB_SIGN_IN_NEEDED =>
+                    {
+                        log::warn!("brainz sync: retrying once after: {error:#}");
+                        this.retried = true;
+                        this.status = SyncStatus::Syncing("Retrying in a moment".into());
+                        // Kept apart from `_sync`: this runs inside that task.
+                        this._retry = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(AUTO_RETRY_DELAY).await;
+                            this.update(cx, |this, cx| {
+                                this.status = SyncStatus::Unknown;
+                                this.sync(window_handle, pull_only, cx);
+                            })
+                            .ok();
+                        }));
+                    }
                     Err(error) => {
+                        this.retried = false;
                         let message = format!("{error:#}");
                         this.set_status(SyncStatus::Error(message.clone()), cx);
                         if let Some(workspace) = this.workspace.clone() {
