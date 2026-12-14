@@ -12,7 +12,6 @@
 ### Fixed
 
 - Sync: a note edited while a sync is running (say, by a chat) no longer makes the sync fail after its pull request merges; the edit just waits for the next sync.
-
 - Menu: hidden stickies are no longer dimmed and hard to read; their footer says "Hidden" instead.
 
 ## 0.1.87 (2026-12-11)
