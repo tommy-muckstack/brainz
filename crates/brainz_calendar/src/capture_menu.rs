@@ -1353,6 +1353,11 @@ impl MenuView {
                     (None, Some(edited)) => Some(crate::sticky::edited_label(edited, now)),
                     (None, None) => None,
                 };
+                let footer = match (shown, footer) {
+                    (true, footer) => footer,
+                    (false, Some(footer)) => Some(format!("Hidden · {footer}")),
+                    (false, None) => Some("Hidden".to_owned()),
+                };
                 let soft = ink.opacity(0.62);
                 let corner_button = |id: (&'static str, u64), icon, tip: &'static str| {
                     IconButton::new(id, icon)
@@ -1377,8 +1382,11 @@ impl MenuView {
                     .shadow_sm()
                     .overflow_hidden()
                     .cursor_pointer()
-                    .when(!shown, |this| this.opacity(0.55))
-                    .hover(|this| this.opacity(1.).border_color(ink.opacity(0.3)))
+                    // A hidden note stays fully readable; the eye and
+                    // "Hidden" in its footer say it is off screen. (Fading
+                    // the whole tile made it murky and showed the preview's
+                    // fade as a pale band.)
+                    .hover(|this| this.border_color(ink.opacity(0.3)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.close(window, cx);
                         crate::sticky::open(id, cx);

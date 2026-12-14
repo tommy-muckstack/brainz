@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Menu: hidden stickies are no longer dimmed and hard to read; their footer says "Hidden" instead.
+
 ## 0.1.87 (2026-12-11)
 
 ### Changed
