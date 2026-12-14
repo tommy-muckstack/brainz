@@ -2,7 +2,13 @@
 
 ## Unreleased
 
+### Changed
+
+- Connectors: dismiss a reconnect banner three times and Brainz stops asking about that connector; reconnecting it resets the count.
+
 ### Fixed
+
+- Sync: a note edited while a sync is running (say, by a chat) no longer makes the sync fail after its pull request merges; the edit just waits for the next sync.
 
 - Menu: hidden stickies are no longer dimmed and hard to read; their footer says "Hidden" instead.
 

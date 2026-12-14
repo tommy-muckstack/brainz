@@ -176,7 +176,11 @@ fn ensure_no_git_operation(repo: &Path) -> Result<()> {
     Ok(())
 }
 
-fn fast_forward_main(repo: &Path) -> Result<()> {
+/// Fast-forwards local main to GitHub. With `allow_local_edits`, edits made
+/// meanwhile (an agent filing notes during a sync) do not block it: git's
+/// fast-forward itself refuses, touching nothing, if it would overwrite an
+/// edited or new file, so unrelated edits simply stay for the next sync.
+fn fast_forward_main(repo: &Path, allow_local_edits: bool) -> Result<()> {
     let branch = run(repo, "git", &["branch", "--show-current"])?;
     if branch != "main" {
         bail!(
@@ -184,12 +188,13 @@ fn fast_forward_main(repo: &Path) -> Result<()> {
         );
     }
     ensure_no_git_operation(repo)?;
-    if !run(
-        repo,
-        "git",
-        &["status", "--porcelain", "-z", "--untracked-files=all"],
-    )?
-    .is_empty()
+    if !allow_local_edits
+        && !run(
+            repo,
+            "git",
+            &["status", "--porcelain", "-z", "--untracked-files=all"],
+        )?
+        .is_empty()
     {
         bail!(
             "Local edits are waiting to be committed. Sync them before pulling; Brainz left every file in place."
@@ -206,7 +211,7 @@ fn pull_repo(repo: &Path, progress: &mut dyn FnMut(String)) -> Result<String> {
     progress("Fetching from GitHub".into());
     run(repo, "git", &["fetch", "origin", "main"])?;
     progress("Updating local main".into());
-    fast_forward_main(repo)?;
+    fast_forward_main(repo, false)?;
     let head = run(repo, "git", &["log", "--oneline", "-1"])?;
     Ok(format!("Pulled the latest from GitHub. Now at {head}"))
 }
@@ -332,8 +337,8 @@ fn supersedes(repo: &Path, publish_head: &str, candidate_head: &str) -> bool {
 fn finish_sync(repo: &Path, pr_url: &str, progress: &mut dyn FnMut(String)) -> Result<()> {
     run(repo, "git", &["fetch", "--prune", "origin", "main"])?;
     progress("Updating local main".into());
-    fast_forward_main(repo).with_context(|| format!(
-        "Your pull request was merged on GitHub: {pr_url}\nNew local work still needs attention before this checkout can update."
+    fast_forward_main(repo, true).with_context(|| format!(
+        "Your pull request was merged on GitHub: {pr_url}\nA note changed here while syncing overlaps what was merged, so this checkout was left as it is. Sync again to bring them together."
     ))
 }
 

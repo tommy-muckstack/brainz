@@ -218,6 +218,31 @@ pub fn spawn_mcp_login(
     })
 }
 
+/// After this many dismissals the banner stops asking about a connector,
+/// until it is reconnected from the Connectors tab or anywhere else.
+const DISMISSALS_BEFORE_QUIET: u32 = 3;
+
+fn dismissals_file() -> std::path::PathBuf {
+    paths::data_dir().join("mcp-reconnect-dismissals.json")
+}
+
+/// How many times each connector's reconnect banner has been dismissed,
+/// kept across launches.
+fn load_dismissals() -> std::collections::HashMap<String, u32> {
+    std::fs::read_to_string(dismissals_file())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_dismissals(counts: &std::collections::HashMap<String, u32>) {
+    if let Ok(text) = serde_json::to_string_pretty(counts) {
+        if let Err(error) = std::fs::write(dismissals_file(), text) {
+            log::warn!("saving reconnect dismissals: {error}");
+        }
+    }
+}
+
 /// Brainz: the "needs reconnecting" banner above the file tree, styled like
 /// the Sync and prep banners. Fed by a chat that hits a lapsed connector
 /// (which also hands over what to do once it is back) and by Claude's own
@@ -226,6 +251,9 @@ pub struct McpBanner {
     pending: Option<PendingReconnect>,
     reconnecting: bool,
     dismissed: std::collections::HashSet<String>,
+    /// Dismissals per connector, saved; at [`DISMISSALS_BEFORE_QUIET`] the
+    /// banner never asks about that connector again.
+    dismiss_counts: std::collections::HashMap<String, u32>,
     _task: Option<Task<()>>,
 }
 
@@ -266,6 +294,9 @@ pub fn flag_reconnect(
         if same && after.is_none() {
             return;
         }
+        if state.is_quiet(&server) {
+            return;
+        }
         state.dismissed.remove(&Connector::key(&server));
         state.pending = Some(PendingReconnect {
             server,
@@ -277,6 +308,13 @@ pub fn flag_reconnect(
 }
 
 impl McpBanner {
+    /// Dismissed often enough that it should not ask again.
+    fn is_quiet(&self, server: &str) -> bool {
+        self.dismiss_counts
+            .get(&Connector::key(server))
+            .is_some_and(|count| *count >= DISMISSALS_BEFORE_QUIET)
+    }
+
     /// Nothing pending from a chat: fall back to Claude's needs-auth cache.
     fn adopt_from_cache(&mut self) {
         if self.pending.is_some() || self.reconnecting {
@@ -285,6 +323,7 @@ impl McpBanner {
         let lapsed = claude_server_names().into_iter().find(|server| {
             needs_sign_in(McpClient::Claude, server)
                 && !self.dismissed.contains(&Connector::key(server))
+                && !self.is_quiet(server)
         });
         if let Some(server) = lapsed {
             self.pending = Some(PendingReconnect {
@@ -297,7 +336,10 @@ impl McpBanner {
 
     fn dismiss(&mut self, cx: &mut Context<Self>) {
         if let Some(pending) = self.pending.take() {
-            self.dismissed.insert(Connector::key(&pending.server));
+            let key = Connector::key(&pending.server);
+            *self.dismiss_counts.entry(key.clone()).or_default() += 1;
+            save_dismissals(&self.dismiss_counts);
+            self.dismissed.insert(key);
         }
         cx.notify();
     }
@@ -328,6 +370,13 @@ impl McpBanner {
                         Ok(()) => this.pending.take().and_then(|pending| pending.after),
                         Err(_) => None,
                     };
+                    // Reconnected: it is wanted again, so start counting
+                    // dismissals afresh.
+                    if result.is_ok()
+                        && this.dismiss_counts.remove(&Connector::key(&server)).is_some()
+                    {
+                        save_dismissals(&this.dismiss_counts);
+                    }
                     cx.notify();
                     after
                 })
@@ -742,6 +791,7 @@ pub fn init(cx: &mut App) {
             pending: None,
             reconnecting: false,
             dismissed: Default::default(),
+            dismiss_counts: load_dismissals(),
             _task: None,
         });
         cx.set_global(GlobalMcpBanner(banner));
