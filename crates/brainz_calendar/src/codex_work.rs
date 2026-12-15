@@ -45,6 +45,7 @@ struct Job {
 }
 
 struct Queue {
+    highlights: Vec<String>,
     jobs: Vec<Job>,
     checked: Instant,
     authenticated: bool,
@@ -134,6 +135,7 @@ impl Queue {
             jobs,
             authenticated: authenticated(),
             checked: Instant::now(),
+            highlights: Vec::new(),
             _lock: lock,
         })
     }
@@ -287,6 +289,7 @@ pub fn snapshot(root: &Path) -> Result<Inbox> {
         version: 1,
         mode: Mode::Codex,
         items,
+        highlights: queue.highlights.clone(),
         heartbeat_at: None,
         supports_prep: true,
         signed_in: queue.authenticated,

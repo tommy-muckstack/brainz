@@ -1087,6 +1087,7 @@ pub struct MenuView {
     /// Whether the menu sits above the avatar, and so grows upward from it.
     above: bool,
     needs_permission: bool,
+    reading_screenshot: bool,
     copied: Option<usize>,
     confirm_trash: Option<PathBuf>,
     trashing: bool,
@@ -1321,6 +1322,7 @@ impl MenuView {
             _dot_refresh: dot_refresh,
             above,
             needs_permission,
+            reading_screenshot: false,
             copied: None,
             confirm_trash: None,
             trashing: false,
@@ -2095,6 +2097,47 @@ impl MenuView {
             .when(!show_archived, |this| this.child(new_tile))
     }
 
+    fn read_screenshot(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(capture) = self.captures.get(index) else {
+            return;
+        };
+        if self.reading_screenshot
+            || self.composing
+            || capture.kind != CaptureKind::Screenshot
+            || !screenshot_file(&capture.file)
+        {
+            return;
+        }
+        self.reading_screenshot = true;
+        self.error = None;
+        cx.notify();
+        let file = capture.file.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { crate::ocr::recognize_text(&file) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.reading_screenshot = false;
+                if this.composing || this.closing {
+                    return;
+                }
+                match result {
+                    Ok(text) if !text.trim().is_empty() => {
+                        this.compose(None, window, cx);
+                        this.task_note = Some(format!(
+                            "Screenshot text\n{}",
+                            text.chars().take(3500).collect::<String>()
+                        ));
+                    }
+                    _ => this.error = Some("Could not read text from this screenshot.".into()),
+                }
+                cx.notify();
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
     fn render_captures(&self, now: DateTime<Local>, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors();
         tile_strip("brainz-captures").children(self.captures.iter().enumerate().map(
@@ -2288,6 +2331,36 @@ impl MenuView {
                     .on_click(cx.listener(move |this, _, _, cx| this.copy(index, cx)))
                     .tooltip(ui::Tooltip::text("Click to copy"))
                     .child(thumb)
+                    .when(
+                        screenshot_can_trash
+                            && self
+                                .dot_inbox
+                                .as_ref()
+                                .is_some_and(|inbox| inbox.mode == DotMode::Codex),
+                        |tile| {
+                            tile.child(
+                                Button::new(
+                                    ("screenshot-text", index),
+                                    if self.reading_screenshot {
+                                        "Reading…"
+                                    } else {
+                                        "Use text"
+                                    },
+                                )
+                                .tab_index(0_isize)
+                                .size(ButtonSize::Compact)
+                                .label_size(LabelSize::XSmall)
+                                .aria_label(format!("Preview text from {}", capture.title))
+                                .disabled(self.composing || self.reading_screenshot)
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.read_screenshot(index, window, cx)
+                                    },
+                                )),
+                            )
+                        },
+                    )
                     .child(
                         v_flex()
                             .px_0p5()

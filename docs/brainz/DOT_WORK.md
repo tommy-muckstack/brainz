@@ -188,6 +188,26 @@ Claude-only servers still need Codex setup.
 
 ![Reviewing a Canvas MCP request in the avatar](images/avatar-approval.png)
 
+## Meeting continuity and MyMan
+
+With **Meeting follow-ups** enabled, the avatar checks up to 60 recent
+meeting notes from the past 45 days. Use a matching meeting title as the
+first heading, a Decisions section and action bullets such as
+`- [ ] @me draft a brief due: 2026-12-18`. The avatar shows up to three
+local highlights, including deadlines within two days and overdue items
+from the last two weeks. Check off completed work in the source note.
+For repeating titles the newest note wins. With Auto-prep enabled too,
+the next brief includes the previous decisions and a reminder to check
+open assignments. The combined source text is capped at 7,200 characters.
+
+**Background work → Open latest MyMan meeting notes** opens the newest
+exported meeting Markdown file locally. It never starts recording or
+uploads the transcript. Bring selected notes into the paired Brain for
+automatic follow-up. **Use text** on a MyMan screenshot runs local Vision
+OCR. Review or remove up to 3,500 characters in New task before pressing
+Send. Only the displayed text accompanies the task and enters its history.
+Recordings have no such action.
+
 ## Calendar and screenshots {#calendar}
 
 Calendar tiles open Calendar. A supported HTTPS Google Docs, Sheets,
