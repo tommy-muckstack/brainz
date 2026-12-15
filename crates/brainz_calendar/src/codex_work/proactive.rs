@@ -125,16 +125,16 @@ impl Settings {
         Ok(settings)
     }
 
-    pub fn toggle(root: &Path, prep: bool) -> Result<Self> {
+    pub fn set_enabled(root: &Path, prep: bool, enabled: bool) -> Result<Self> {
         let mut queues = queues()?;
         let queue = queues
             .get_mut(root)
             .context("Reopen the avatar to connect Codex.")?;
         let mut settings = Self::load(root)?;
         if prep {
-            settings.prep = !settings.prep;
-        } else {
-            settings.followups = !settings.followups;
+            settings.prep = enabled;
+        } else if settings.followups != enabled {
+            settings.followups = enabled;
             settings.since = Utc::now().timestamp();
         }
         settings.save(root)?;
@@ -426,6 +426,7 @@ fn ask(line: &str, owner: &str) -> Option<(bool, String, String)> {
     .find(|prefix| lower.starts_with(prefix));
     let action = lower.strip_prefix(explicit.or(request)?)?;
     if ![
+        "slack ",
         "draft ",
         "prepare ",
         "write ",
@@ -448,7 +449,7 @@ fn ask(line: &str, owner: &str) -> Option<(bool, String, String)> {
     Some((explicit.is_some() && !line.contains('?'), line, category))
 }
 
-fn key(event: &CalendarEvent) -> String {
+pub(crate) fn key(event: &CalendarEvent) -> String {
     digest(&format!(
         "{}|{}|{}|{}|{}",
         event.calendar, event.id, event.start, event.end, event.title
@@ -515,6 +516,11 @@ pub fn tick(
             None => true,
         });
         for job in &queue.jobs {
+            if let Some(key) = &job.work.prep_key
+                && (job.work.status.active() || job.work.status == Status::Ready)
+            {
+                alive.insert(key.clone());
+            }
             match &job.automatic {
                 Some(Origin::Meeting(id)) => {
                     alive.insert(id.clone());
@@ -591,6 +597,7 @@ pub fn tick(
         job.work.title = format!("Brief · {}", event.title);
         job.start_before = Some(event.start.to_utc());
         job.work.meeting_id = Some(event.id.clone());
+        job.work.prep_key = Some(key(event));
         job.automatic = Some(Origin::Meeting(key(event)));
         job.work.temporary_until = Some(event.end.to_utc());
         enqueue(root, job, true)?;
@@ -637,12 +644,23 @@ pub fn tick(
             if settings.seen.contains_key(&id) {
                 continue;
             }
+            let slack = super::mentions_slack(&request);
+            let instruction = if slack {
+                "Draft a short private Slack message for the request in this meeting excerpt. Use placeholders for missing facts. Never send or post it."
+            } else {
+                "Prepare a private first draft for the request in the meeting note. Never execute or send anything. Use only the meeting excerpt and mark missing information."
+            };
+            let excerpt = text.chars().take(3500).collect::<String>();
             let mut job = Job::new(
-                "Prepare a private first draft for the request in the meeting note. Never execute or send anything. Use only the meeting excerpt and mark missing information.".into(),
-                Some(format!("Request: {request}\n{name}\n{}",text.chars().take(3500).collect::<String>())),
+                instruction.into(),
+                Some(format!("Request: {request}\n{name}\n{excerpt}")),
                 None,
             );
-            job.work.title = format!("Follow-up · {request}");
+            job.work.title = if slack {
+                format!("Slack draft · {request}")
+            } else {
+                format!("Follow-up · {request}")
+            };
             job.automatic = Some(Origin::FollowUp(id, category));
             job.work.temporary_until = Some(now.to_utc() + chrono::Duration::hours(24));
             if !auto {
@@ -667,6 +685,14 @@ pub fn tick(
     Ok(())
 }
 
+pub(super) fn has_prep(jobs: &[Job], key: &str) -> bool {
+    jobs.iter().any(|job| {
+        !job.dismissed
+            && job.work.prep_key.as_deref() == Some(key)
+            && (job.work.status.active() || job.work.status == Status::Ready)
+    })
+}
+
 fn enqueue(root: &Path, mut job: Job, launch: bool) -> Result<()> {
     let mut queues = queues()?;
     let queue = queues.get_mut(root).context("Missing task queue")?;
@@ -686,10 +712,12 @@ fn enqueue(root: &Path, mut job: Job, launch: bool) -> Result<()> {
         return Ok(());
     }
     match &job.automatic {
-        Some(Origin::Meeting(_)) if settings.prep => {}
+        Some(Origin::Meeting(key)) if settings.prep && !has_prep(&queue.jobs, key) => {}
         Some(Origin::FollowUp(id, _)) if settings.followups => {
             let id = id.clone();
-            super::grants::attach(&mut job, root)?;
+            if !job.slack_draft() {
+                super::grants::attach(&mut job, root)?;
+            }
             let now = Utc::now().timestamp();
             settings.seen.retain(|_, time| *time > now - 30 * 86400);
             if settings.seen.insert(id, now).is_some() {
@@ -721,6 +749,7 @@ pub fn dismiss(root: &Path, id: Uuid) -> Result<()> {
     if matches!(job.automatic, Some(Origin::Meeting(_))) {
         job.dismissed = true;
         job.work.result = None;
+        job.work.edited_result = None;
         job.note = None;
         job.update(Status::Stopped, "Dismissed");
     } else {
@@ -779,6 +808,23 @@ mod tests {
     }
 
     #[test]
+    fn a_manual_brief_blocks_duplicate_prep_only_for_that_occurrence() {
+        let mut job = Job::new("Prepare".into(), None, None);
+        job.work.prep_key = Some("first".into());
+        for (status, blocked) in [
+            (Status::Queued, true),
+            (Status::Working, true),
+            (Status::Ready, true),
+            (Status::Failed, false),
+            (Status::Stopped, false),
+        ] {
+            job.work.status = status;
+            assert_eq!(has_prep(std::slice::from_ref(&job), "first"), blocked);
+            assert!(!has_prep(std::slice::from_ref(&job), "second"));
+        }
+    }
+
+    #[test]
     fn scoped_excerpts_exclude_links_hidden_folders_and_nested_repositories() -> Result<()> {
         let folder = tempfile::tempdir()?;
         let brain = folder.path().canonicalize()?.join("paired");
@@ -810,6 +856,7 @@ mod tests {
 
     #[test]
     fn distinguishes_owner_from_ambiguous_requests_and_completed_items() {
+        assert!(ask("- @me Slack Ada about the launch", "Ada").is_some_and(|(owned, _, _)| owned));
         assert!(meeting_note("Projects/Growth/meetings/2026-11-15.md"));
         assert!(meeting_note("Granola - review.md"));
         assert!(!meeting_note("Daily/2026-11-15.md"));
@@ -875,7 +922,7 @@ mod tests {
             _lock: fs::File::create(root.join("tasks.lock"))?,
         };
         queues()?.insert(root.to_owned(), queue);
-        Settings::toggle(root, false)?;
+        Settings::set_enabled(root, false, true)?;
         enqueue(root, job.clone(), false)?;
         enqueue(root, job, false)?;
         assert_eq!(attention(root), Some((1, None)));

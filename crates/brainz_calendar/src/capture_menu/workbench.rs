@@ -36,7 +36,6 @@ fn workspace_for(
 impl MenuView {
     fn ask_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let state = self.ask.read(cx);
-        let running = state.running();
         let mut panel = v_flex()
             .gap_1()
             .w_full()
@@ -48,32 +47,12 @@ impl MenuView {
                     .gap_1()
                     .h(px(32.))
                     .child(div().flex_1().min_w_0().child(self.editor.clone()))
-                    .when_else(
-                        running,
-                        |row| {
-                            row.child(
-                                action("ask-stop", "Stop")
-                                    .aria_label("Stop answering")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.ask.update(cx, |ask, cx| ask.stop(cx))
-                                    })),
-                            )
-                        },
-                        |row| {
-                            row.child(
-                                action("ask-submit", "Ask")
-                                    .disabled(!state.configured())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.ask_question(window, cx)
-                                    })),
-                            )
-                        },
-                    )
                     .child(
-                        IconButton::new("close-flyout", IconName::Close)
-                            .tab_index(0_isize)
-                            .aria_label("Close avatar and clear Ask Brainz")
-                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                        action("ask-submit", "Ask")
+                            .disabled(!state.configured())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.ask_question(window, cx)),
+                            ),
                     ),
             );
         if state.account.is_none() && !state.connecting {
@@ -96,50 +75,8 @@ impl MenuView {
                     }))),
             );
         }
-        if self.brain.is_some() && state.configured() {
-            panel = panel.child(self.brain_row(cx));
-        }
-        if running && state.answer.is_empty() {
-            panel = panel.child(small("Answering…"));
-        }
-        if !state.answer.is_empty() {
-            panel = panel.child(self.answer.clone()).child(
-                h_flex()
-                    .justify_between()
-                    .child(small("Cleared here on close · provider policy applies"))
-                    .child(
-                        action("ask-copy", "Copy")
-                            .aria_label("Copy full answer")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    this.ask.read(cx).answer.clone(),
-                                ));
-                            })),
-                    ),
-            );
-        }
         if let Some(message) = state.error {
-            panel = panel.child(
-                h_flex()
-                    .gap_1()
-                    .child(div().flex_1().child(small(message).color(Color::Error)))
-                    .when(state.retry.is_some() && state.configured(), |row| {
-                        row.child(action("ask-retry", "Retry").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                if !this.same_brain(cx) {
-                                    this.error = Some("Brain changed. Reopen the avatar.".into());
-                                    cx.notify();
-                                    return;
-                                }
-                                this.ask.update(cx, |ask, cx| {
-                                    if let Some(question) = ask.retry.clone() {
-                                        ask.ask(question, cx)
-                                    }
-                                });
-                            },
-                        )))
-                    }),
-            );
+            panel = panel.child(small(message).color(Color::Error));
         }
         panel
     }
@@ -215,7 +152,7 @@ impl MenuView {
                     this.projects.selected = None;
                     this.composing = false;
                     this.task_note = None;
-                    this.dot_detail = None;
+                    this.followup_options = None;
                     cx.notify();
                 })),
         );
@@ -234,7 +171,7 @@ impl MenuView {
                         this.projects.selected = Some(id.clone());
                         this.composing = false;
                         this.task_note = None;
-                        this.dot_detail = None;
+                        this.followup_options = None;
                         cx.notify();
                     })),
             );
@@ -345,14 +282,11 @@ impl MenuView {
                                 action("project-next", format!("Next · {short}"))
                                     .aria_label(format!("Open {title}"))
                                     .tooltip(ui::Tooltip::text(title))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         if let Some(link) = &link {
                                             cx.open_url(link.as_str());
-                                        } else {
-                                            this.dot_expanded = true;
-                                            this.ready_expanded = true;
-                                            this.dot_detail = id;
-                                            cx.notify();
+                                        } else if let Some(id) = id {
+                                            this.open_result(id, window, cx);
                                         }
                                     })),
                             )
@@ -363,13 +297,91 @@ impl MenuView {
         panel
     }
 
+    fn crew_suggestions(&self, cx: &Context<Self>) -> impl IntoElement {
+        let mut row = tile_strip("crew-suggestions").gap_1();
+        for (index, step) in self
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| !matches!(step.action, StepAction::Prep { .. }))
+            .take(2)
+        {
+            let title = step.title.clone();
+            let key = step.key.clone();
+            let instruction = match &step.action {
+                StepAction::Claude { prompt } => prompt.clone(),
+                _ => format!(
+                    "Draft a first pass for this to-do using relevant Brain context. Keep the result private and leave the original to-do open. Task: {title}"
+                ),
+            };
+            row = row.child(
+                h_flex()
+                    .flex_none()
+                    .rounded_md()
+                    .bg(cx.theme().colors().element_background)
+                    .child(
+                        ui::ButtonLike::new(("suggest-work", index))
+                            .aria_label(format!("Review suggested task {title}"))
+                            .tooltip(ui::Tooltip::text(format!("{title} · {}", step.why)))
+                            .tab_index(0_isize)
+                            .size(ButtonSize::Compact)
+                            .child(
+                                h_flex()
+                                    .debug_selector(move || format!("suggested-task-{index}"))
+                                    .max_w(px(125.))
+                                    .gap_1()
+                                    .child(
+                                        Icon::new(IconName::Sparkle)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Accent),
+                                    )
+                                    .child(div().min_w_0().child(
+                                        Label::new(title).size(LabelSize::Small).truncate(),
+                                    )),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.choose_worker(None, window, cx);
+                                this.suggestion_key = Some(key.clone());
+                                this.dot_editor.update(cx, |editor, cx| {
+                                    editor.insert(&instruction, window, cx)
+                                });
+                            })),
+                    )
+                    .child(
+                        IconButton::new(("skip-suggestion", index), IconName::Close)
+                            .icon_size(IconSize::XSmall)
+                            .tab_index(0_isize)
+                            .aria_label(format!("Dismiss suggestion {}", step.title))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.dismiss_step(index, cx)),
+                            ),
+                    ),
+            );
+        }
+        row
+    }
+
+    fn choose_worker(&mut self, slot: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.composing {
+            self.compose(None, window, cx);
+        } else if self.steering.is_some() {
+            return;
+        }
+        self.dot_expanded = true;
+        self.requested_slot = slot;
+        window.focus(&self.dot_editor.focus_handle(cx), cx);
+        cx.notify();
+    }
+
     pub(super) fn compose(
         &mut self,
         id: Option<uuid::Uuid>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.suggestion_key = None;
         self.composing = true;
+        self.requested_slot = None;
         self.selected_connectors.clear();
         if id.is_none()
             && self.brain.is_some()
@@ -389,7 +401,7 @@ impl MenuView {
         cx.notify();
     }
 
-    fn project_name(&self, work: &Work) -> String {
+    pub(super) fn project_name(&self, work: &Work) -> String {
         self.projects
             .pins
             .iter()
@@ -567,73 +579,43 @@ impl MenuView {
                         })),
                 )
             })
-            .when(
-                link.is_some() || (codex && work.status == Status::Ready),
-                |row| {
+            .when_some(
+                link.filter(|_| work.status != Status::Ready),
+                |row, link| {
                     row.child(
-                        action(
-                            SharedString::from(format!("open-{id}")),
-                            if self.dot_detail == Some(id) {
-                                "Close"
-                            } else {
-                                "Open"
-                            },
-                        )
-                        .aria_label(format!("Open {}", work.title))
-                        .tooltip(ui::Tooltip::text(
-                            link.as_ref()
-                                .map(|url| url.to_string())
-                                .unwrap_or_else(|| "Open Codex result".into()),
-                        ))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(link) = &link {
-                                cx.open_url(link.as_str())
-                            } else {
-                                this.dot_detail = (this.dot_detail != Some(id)).then_some(id);
-                                cx.notify();
-                            }
-                        })),
+                        action(SharedString::from(format!("open-{id}")), "Open")
+                            .aria_label(format!("Open {}", work.title))
+                            .tooltip(ui::Tooltip::text(link.to_string()))
+                            .on_click(move |_, _, cx| cx.open_url(link.as_str())),
                     )
                 },
             )
     }
 
-    fn background_controls(&self, cx: &Context<Self>) -> impl IntoElement {
-        let active = self.background.prep || self.background.followups;
-        let colors = cx.theme().colors();
-        let heading = action(
-            "background-settings",
-            if self.background_edit {
-                "▾ Background work"
-            } else {
-                "▸ Background work"
-            },
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.background_edit = !this.background_edit;
-            if this.background_edit {
-                match codex_work::grants::Grants::load(&this.dot_root) {
-                    Ok(grants) => {
-                        this.research_sources = grants.sources(&this.dot_root);
-                        this.grants = grants;
+    fn background_button(&self, cx: &Context<Self>) -> impl IntoElement {
+        IconButton::new("background-settings", IconName::Settings)
+            .tab_index(0_isize)
+            .aria_label("Background work settings")
+            .tooltip(ui::Tooltip::text("Background work settings"))
+            .toggle_state(self.background_edit)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.background_edit = !this.background_edit;
+                if this.background_edit {
+                    match codex_work::grants::Grants::load(&this.dot_root) {
+                        Ok(grants) => {
+                            this.research_sources = grants.sources(&this.dot_root);
+                            this.grants = grants;
+                        }
+                        Err(error) => this.error = Some(error.to_string()),
                     }
-                    Err(error) => this.error = Some(error.to_string()),
                 }
-            }
-            cx.notify();
-        }));
-        let mut panel = v_flex()
-            .gap_1()
-            .child(h_flex().justify_between().child(heading).child(
-                small(if active { "On" } else { "Off" }).color(if active {
-                    Color::Accent
-                } else {
-                    Color::Muted
-                }),
-            ));
-        if !self.background_edit {
-            return panel;
-        }
+                cx.notify();
+            }))
+    }
+
+    fn background_controls(&self, cx: &Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let mut panel = v_flex().gap_1().child(small("Background work"));
         let group = || {
             v_flex()
                 .w_full()
@@ -650,9 +632,7 @@ impl MenuView {
                     .child(self.background_switch(false, cx)),
             ),
         );
-        if self.background.followups {
-            panel = panel.child(self.followup_preferences(cx));
-        }
+        panel = panel.child(self.followup_preferences(cx));
         panel = panel.child(
             h_flex()
                 .justify_between()
@@ -814,7 +794,7 @@ impl MenuView {
                 "Meeting follow-ups",
                 IconName::Sparkle,
                 self.background.followups,
-                "Draft from up to 3,500 characters of notes. Ask when unsure. Clears in 24h.",
+                "New meeting notes · Up to 3,500 characters. Drafts expire in 24h.",
             )
         };
         h_flex()
@@ -833,20 +813,32 @@ impl MenuView {
                     .child(small(detail)),
             )
             .child(
-                ui::Switch::new(name, active.into())
-                    .tab_index(0_isize)
-                    .aria_label(name)
-                    .aria_description(detail)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        match proactive::Settings::toggle(&this.dot_root, prep) {
-                            Ok(settings) => {
-                                this.background = settings;
-                                this.error = None;
+                div().debug_selector(move || name.into()).child(
+                    ui::Switch::new(name, active.into())
+                        .tab_index(0_isize)
+                        .aria_label(name)
+                        .aria_description(detail)
+                        .on_click(cx.listener(move |this, state: &ui::ToggleState, _, cx| {
+                            cx.stop_propagation();
+                            if !this.same_brain(cx) {
+                                this.error = Some("Brain changed. Reopen the avatar.".into());
+                                cx.notify();
+                                return;
                             }
-                            Err(error) => this.error = Some(error.to_string()),
-                        }
-                        cx.notify();
-                    })),
+                            match proactive::Settings::set_enabled(
+                                &this.dot_root,
+                                prep,
+                                *state == ui::ToggleState::Selected,
+                            ) {
+                                Ok(settings) => {
+                                    this.background = settings;
+                                    this.error = None;
+                                }
+                                Err(error) => this.error = Some(error.to_string()),
+                            }
+                            cx.notify();
+                        })),
+                ),
             )
     }
 
@@ -866,6 +858,11 @@ impl MenuView {
         use proactive::Choice;
         let prefs = &self.background.preferences;
         v_flex()
+            .child(small(if self.background.followups {
+                "New asks appear in All → Ready or Needs you."
+            } else {
+                "Enable to draft clear asks and review uncertain ones."
+            }))
             .child(small("Follow-ups per day · Local quiet hours"))
             .child(
                 h_flex()
@@ -1158,12 +1155,12 @@ impl MenuView {
                         .tooltip(ui::Tooltip::text(label))
                         .tab_index(0_isize)
                         .size(ButtonSize::None)
-                        .width(px(28.))
-                        .height(px(26.).into())
+                        .width(px(32.))
+                        .height(px(30.).into())
                         .toggle_state(self.selected_worker == Some(id) && self.dot_expanded)
                         .child(
                             portrait
-                                .render(27.)
+                                .render_tinted(29., true)
                                 .debug_selector(move || format!("crew-portrait-{slot}")),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1176,21 +1173,76 @@ impl MenuView {
                         })),
                 );
             } else {
+                let occupied = inbox.items.iter().any(|work| {
+                    worker_faces::running(work)
+                        && state.is_some_and(|state| state.worker_faces.position(work.id) == slot)
+                });
+                let label = if occupied {
+                    format!("{} is busy in another project", face.name())
+                } else {
+                    format!("Start a task with {}", face.name())
+                };
                 crew = crew.child(
-                    h_flex()
-                        .w(px(28.))
-                        .h(px(26.))
-                        .justify_center()
-                        .opacity(0.48)
-                        .debug_selector(move || format!("crew-idle-{slot}"))
-                        .child(portrait.render(27.)),
+                    ui::ButtonLike::new(SharedString::from(format!("choose-worker-{slot}")))
+                        .aria_label(label.clone())
+                        .tooltip(ui::Tooltip::text(label))
+                        .tab_index(0_isize)
+                        .size(ButtonSize::None)
+                        .width(px(32.))
+                        .height(px(30.).into())
+                        .toggle_state(self.composing && self.requested_slot == Some(slot))
+                        .disabled(occupied || busy || (self.composing && self.steering.is_some()))
+                        .child(
+                            portrait
+                                .render_tinted(29., occupied || busy)
+                                .debug_selector(move || format!("crew-idle-{slot}")),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.choose_worker(Some(slot), window, cx)
+                        })),
                 );
             }
         }
-        let label = if self.dot_expanded {
-            "▾ Crew"
+        let full = inbox
+            .items
+            .iter()
+            .filter(|work| worker_faces::running(work))
+            .count()
+            >= worker_faces::FACES.len();
+        if full {
+            crew = crew.child(
+                ui::ButtonLike::new("queue-task")
+                    .aria_label("Queue a task for the next available worker")
+                    .tooltip(ui::Tooltip::text(
+                        "Queue a task for the next available worker",
+                    ))
+                    .tab_index(0_isize)
+                    .size(ButtonSize::None)
+                    .width(px(32.))
+                    .height(px(30.).into())
+                    .disabled(busy || (self.composing && self.steering.is_some()))
+                    .child(
+                        h_flex()
+                            .debug_selector(|| "queue-task-plus".into())
+                            .size(px(24.))
+                            .justify_center()
+                            .rounded_full()
+                            .border_1()
+                            .border_dashed()
+                            .border_color(cx.theme().colors().text_muted)
+                            .child(Icon::new(IconName::Plus).size(IconSize::XSmall)),
+                    )
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.choose_worker(None, window, cx)),
+                    ),
+            );
+        }
+        let label = if !self.dot_expanded {
+            "▸ Crew".to_owned()
+        } else if self.dot_online && count(Status::Working) > 0 {
+            format!("▾ Crew ({})", count(Status::Working))
         } else {
-            "▸ Crew"
+            "▾ Crew".to_owned()
         };
         panel = panel
             .child(
@@ -1205,9 +1257,9 @@ impl MenuView {
                             })),
                     )
                     .child(crew)
-                    .child(action("new-task", "New task").disabled(busy).on_click(
-                        cx.listener(|this, _, window, cx| this.compose(None, window, cx)),
-                    )),
+                    .when(codex && self.brain.is_some(), |row| {
+                        row.child(self.background_button(cx))
+                    }),
             )
             .when(!self.dot_online, |panel| {
                 panel.child(small(if codex {
@@ -1216,64 +1268,139 @@ impl MenuView {
                     "Bridge offline · Last update"
                 }))
             })
-            .child(small(format!(
-                "{} {} · {} needs you · {} ready{}",
-                count(Status::Working),
-                if self.dot_online {
-                    "working"
-                } else {
-                    "last working"
-                },
-                count(Status::NeedsYou),
-                count(Status::Ready),
-                if count(Status::Queued) > 0 {
-                    format!(" · {} queued", count(Status::Queued))
-                } else {
-                    String::new()
-                }
-            )));
-        if codex && self.brain.is_some() {
+            .when(count(Status::Queued) > 0 || !self.dot_expanded, |panel| {
+                let counts = [
+                    (Status::Working, "working"),
+                    (Status::NeedsYou, "needs you"),
+                    (Status::Ready, "ready"),
+                    (Status::Queued, "queued"),
+                ]
+                .into_iter()
+                .filter(|(status, _)| count(*status) > 0)
+                .map(|(status, label)| format!("{} {label}", count(status)))
+                .collect::<Vec<_>>();
+                panel.when(!counts.is_empty(), |panel| {
+                    panel.child(small(counts.join(" · ")))
+                })
+            });
+        if codex && self.background_edit {
             panel = panel.child(self.background_controls(cx));
         }
         if !self.dot_expanded {
             return panel;
         }
+        if self.prep_in_crew()
+            && !self.composing
+            && !self.background_edit
+            && !busy
+            && self.projects.selected.is_none()
+            && self
+                .steps
+                .iter()
+                .any(|step| !matches!(step.action, StepAction::Prep { .. }))
+        {
+            panel = panel.child(self.crew_suggestions(cx));
+        }
+        let instruction = self.dot_editor.read(cx).text(cx);
+        let slack = codex && self.composing && codex_work::mentions_slack(&instruction);
         if self.composing {
             let target = self
                 .steering
                 .and_then(|id| tasks.iter().find(|work| work.id == id));
-            panel =
-                panel
-                    .child(small(
-                        target
-                            .map(|work| format!("Steer · {}", work.title))
-                            .unwrap_or_else(|| {
-                                format!(
-                                    "New task · {}",
-                                    self.projects
-                                        .selected_pin()
-                                        .map_or("Unassigned", |pin| pin.name.as_str())
-                                )
-                            }),
-                    ))
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(div().flex_1().min_w_0().child(self.dot_editor.clone()))
-                            .child(action("task-send", "Send").disabled(busy).on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.queue_dot_command(this.steering, false, window, cx)
-                                }),
-                            ))
-                            .child(action("task-cancel", "Cancel").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.composing = false;
-                                    this.task_note = None;
-                                    this.steering = None;
-                                    cx.notify();
+            panel = panel
+                .child(small(
+                    target
+                        .map(|work| format!("Steer · {}", work.title))
+                        .unwrap_or_else(|| {
+                            format!(
+                                "{} · {}",
+                                self.requested_slot
+                                    .and_then(|slot| worker_faces::FACES.get(slot))
+                                    .map(|face| face.name())
+                                    .unwrap_or_else(|| if full {
+                                        "Queue task".into()
+                                    } else {
+                                        "Next available".into()
+                                    }),
+                                self.projects
+                                    .selected_pin()
+                                    .map_or("Unassigned", |pin| pin.name.as_str())
+                            )
+                        }),
+                ))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(div().flex_1().min_w_0().child(self.dot_editor.clone()))
+                        .child(
+                            action(
+                                "task-send",
+                                if full && self.steering.is_none() {
+                                    "Queue"
+                                } else if slack {
+                                    "Draft"
+                                } else if self.steering.is_some() {
+                                    "Update"
+                                } else {
+                                    "Start"
                                 },
-                            ))),
-                    );
+                            )
+                            .disabled(busy)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.queue_dot_command(this.steering, false, window, cx)
+                                },
+                            )),
+                        )
+                        .child(action("task-cancel", "Cancel").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.composing = false;
+                                this.task_note = None;
+                                this.steering = None;
+                                cx.notify();
+                            },
+                        ))),
+                );
+            if slack {
+                panel = panel.child(small("Slack draft only · No connectors or delivery"));
+            } else if codex && self.steering.is_none() && instruction.trim().is_empty() {
+                panel = panel.child(action("draft-slack", "Draft Slack message").on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.selected_connectors.clear();
+                        this.dot_editor.update(cx, |editor, cx| {
+                            editor.insert("Draft a Slack message to ", window, cx)
+                        });
+                        window.focus(&this.dot_editor.focus_handle(cx), cx);
+                        cx.notify();
+                    }),
+                ));
+            }
+            if self.steering.is_none()
+                && instruction.trim().is_empty()
+                && self.task_note.is_none()
+                && self.selected_connectors.is_empty()
+                && let Some((index, title)) = self.prep_shortcut()
+            {
+                let short = title.chars().take(38).collect::<String>();
+                panel = panel.child(
+                    action("crew-prep", short)
+                        .aria_label(title.clone())
+                        .tooltip(ui::Tooltip::text(format!(
+                            "{title} · Start an unassigned brief"
+                        )))
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.dot_editor.read(cx).text(cx).trim().is_empty() {
+                                this.run_step(index, window, cx);
+                            } else {
+                                this.error = Some(
+                                    "Clear the instruction before starting meeting prep.".into(),
+                                );
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
         }
         if codex
             && self.composing
@@ -1284,7 +1411,12 @@ impl MenuView {
         {
             panel = panel.child(small("Uses matching notes from this Brain."));
         }
-        if codex && self.composing && self.steering.is_none() && !self.connectors.is_empty() {
+        if codex
+            && self.composing
+            && !slack
+            && self.steering.is_none()
+            && !self.connectors.is_empty()
+        {
             panel = panel
                 .child(small(
                     "MCP · Optional for this task. Review each call in Needs you.",
@@ -1318,7 +1450,7 @@ impl MenuView {
         {
             panel = panel
                 .child(small(
-                    "Review before Send · Only this text goes to Codex and task history",
+                    "Review before starting · Only this text goes to Codex and task history",
                 ))
                 .child(
                     div()
@@ -1476,8 +1608,20 @@ impl MenuView {
                                             .child(small(self.project_name(work)).truncate()),
                                     )
                                     .child(
-                                        small(work.worker.clone().unwrap_or_else(|| "Task".into()))
-                                            .truncate(),
+                                        small(
+                                            if codex && work.worker.as_deref() == Some("Codex") {
+                                                format!(
+                                                    "{status} · {}",
+                                                    age(
+                                                        work.updated_at.with_timezone(&Local),
+                                                        Local::now()
+                                                    )
+                                                )
+                                            } else {
+                                                work.worker.clone().unwrap_or_else(|| "Task".into())
+                                            },
+                                        )
+                                        .truncate(),
                                     ),
                             ),
                     )
@@ -1492,75 +1636,31 @@ impl MenuView {
                             .overflow_hidden()
                             .child(small(milestone).color(Color::Default).line_clamp(2)),
                     )
-                    .child(small(format!(
-                        "{status} · {}",
-                        age(work.updated_at.with_timezone(&Local), Local::now())
-                    )))
+                    .when(!codex || work.worker.as_deref() != Some("Codex"), |card| {
+                        card.child(small(format!(
+                            "{status} · {}",
+                            age(work.updated_at.with_timezone(&Local), Local::now())
+                        )))
+                    })
                     .child(self.work_actions(work, busy, cx)),
             );
         }
         if cards > 0 {
             panel = panel.child(strip)
         }
-        for work in tasks
+        let ready: Vec<_> = tasks
             .iter()
-            .filter(|work| work.status == Status::Ready && work.temporary_until.is_some())
-        {
-            if let Some(until) = work.temporary_until {
-                panel = panel
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .when_some(face_for(work), |row, face| row.child(face.render(20.)))
-                            .child(
-                                small(format!(
-                                    "{} · Until {}",
-                                    work.title,
-                                    until.with_timezone(&Local).format("%H:%M")
-                                ))
-                                .color(Color::Default),
-                            ),
-                    )
-                    .child(self.work_actions(work, busy, cx));
-                if self.dot_detail == Some(work.id) && work.meeting_id.is_none() {
-                    panel = panel.child(self.pattern_controls(work, cx));
-                }
-                if self.dot_detail == Some(work.id)
-                    && let Some(result) = work.result.clone()
-                {
-                    panel = panel
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("brief-{}", work.id)))
-                                .max_h(px(190.))
-                                .overflow_y_scroll()
-                                .child(small(result.clone()).color(Color::Default)),
-                        )
-                        .child(
-                            action(
-                                SharedString::from(format!("copy-brief-{}", work.id)),
-                                "Copy",
-                            )
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(result.clone()))
-                            }),
-                        );
-                }
-            }
-        }
-        let tasks: Vec<_> = tasks
-            .into_iter()
-            .filter(|work| work.temporary_until.is_none())
+            .copied()
+            .filter(|work| work.status == Status::Ready)
             .collect();
-        let count = |status| tasks.iter().filter(|work| work.status == status).count();
-        if count(Status::Ready) > 0 {
+        if !ready.is_empty() {
             panel = panel.child(
                 action(
                     "ready-list",
                     format!(
                         "{} Ready ({})",
                         if self.ready_expanded { "▾" } else { "▸" },
-                        count(Status::Ready)
+                        ready.len()
                     ),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1569,63 +1669,135 @@ impl MenuView {
                 })),
             );
             if self.ready_expanded {
-                if count(Status::Ready) > 3 {
-                    panel = panel.child(
-                        action(
-                            "all-ready",
-                            if self.show_all_ready {
-                                "Show latest three"
+                let mut strip = tile_strip("ready-cards").gap(CARD_GAP);
+                for (index, work) in ready.iter().enumerate() {
+                    let id = work.id;
+                    let face = cx
+                        .try_global::<MenuState>()
+                        .map(|state| state.worker_faces.result_face(id))
+                        .unwrap_or(worker_faces::FACES[0]);
+                    let label = work
+                        .temporary_until
+                        .map(|until| {
+                            format!("Until {}", until.with_timezone(&Local).format("%-I:%M %p"))
+                        })
+                        .unwrap_or_else(|| {
+                            if work.edited_result.is_some() {
+                                "Edited".to_owned()
                             } else {
-                                "Show all results"
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_all_ready = !this.show_all_ready;
-                            cx.notify();
-                        })),
+                                age(work.updated_at.with_timezone(&Local), Local::now())
+                            }
+                        });
+                    let preview = work
+                        .edited_result
+                        .as_deref()
+                        .or(work.result.as_deref())
+                        .unwrap_or(&work.milestone);
+                    strip = strip.child(
+                        v_flex()
+                            .w(CARD_WIDTH)
+                            .flex_none()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(colors.border_variant)
+                            .bg(colors.element_background)
+                            .debug_selector(move || format!("ready-card-{index}"))
+                            .child(
+                                ui::ButtonLike::new(SharedString::from(format!("open-ready-{id}")))
+                                    .aria_label(format!("Open result for {}", work.title))
+                                    .tooltip(ui::Tooltip::text(work.title.clone()))
+                                    .size(ButtonSize::None)
+                                    .width(CARD_WIDTH - px(2.))
+                                    .height(px(106.).into())
+                                    .tab_index(0_isize)
+                                    .child(
+                                        v_flex()
+                                            .text_align(gpui::TextAlign::Left)
+                                            .size_full()
+                                            .p_1p5()
+                                            .gap_0p5()
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .child(face.portrait(None).render(34.))
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .child(
+                                                                small(self.project_name(work))
+                                                                    .truncate(),
+                                                            )
+                                                            .child(small(label)),
+                                                    )
+                                                    .child(
+                                                        Icon::new(IconName::ArrowUpRight)
+                                                            .size(IconSize::XSmall)
+                                                            .color(Color::Muted),
+                                                    ),
+                                            )
+                                            .child(
+                                                Label::new(work.title.clone())
+                                                    .size(LabelSize::Small)
+                                                    .truncate(),
+                                            )
+                                            .child(
+                                                div().h(px(34.)).overflow_hidden().child(
+                                                    small(
+                                                        preview
+                                                            .chars()
+                                                            .take(160)
+                                                            .collect::<String>(),
+                                                    )
+                                                    .color(Color::Default)
+                                                    .line_clamp(2),
+                                                ),
+                                            ),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_result(id, window, cx)
+                                    })),
+                            )
+                            .when(codex, |card| {
+                                card.child(
+                                    h_flex()
+                                        .px_1()
+                                        .pb_1()
+                                        .child(self.work_actions(work, busy, cx))
+                                        .when(
+                                            work.temporary_until.is_some()
+                                                && work.meeting_id.is_none(),
+                                            |row| {
+                                                row.child(
+                                                    IconButton::new(
+                                                        SharedString::from(format!("options-{id}")),
+                                                        IconName::Settings,
+                                                    )
+                                                    .aria_label(format!(
+                                                        "Follow-up rules for {}",
+                                                        work.title
+                                                    ))
+                                                    .tab_index(0_isize)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.followup_options =
+                                                            (this.followup_options != Some(id))
+                                                                .then_some(id);
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                            },
+                                        ),
+                                )
+                            }),
                     );
                 }
-                for work in tasks
-                    .iter()
-                    .filter(|work| work.status == Status::Ready)
-                    .take(if self.show_all_ready { tasks.len() } else { 3 })
-                {
-                    panel = panel.child(
-                        h_flex()
-                            .justify_between()
-                            .gap_1()
-                            .when_some(face_for(work), |row, face| row.child(face.render(20.)))
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    small(format!("{} · {}", self.project_name(work), work.title))
-                                        .truncate(),
-                                ),
-                            )
-                            .child(self.work_actions(work, busy, cx)),
-                    );
-                    if self.dot_detail == Some(work.id) {
-                        let result = work
-                            .result
-                            .clone()
-                            .unwrap_or_else(|| work.milestone.clone());
-                        panel = panel
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("result-{}", work.id)))
-                                    .max_h(px(165.))
-                                    .overflow_y_scroll()
-                                    .child(small(result.clone()).color(Color::Default)),
-                            )
-                            .child(
-                                action(
-                                    SharedString::from(format!("copy-{}", work.id)),
-                                    "Copy result",
-                                )
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(result.clone()))
-                                }),
-                            );
-                    }
+                panel = panel.child(strip);
+                if let Some(work) = ready.iter().find(|work| {
+                    Some(work.id) == self.followup_options
+                        && work.temporary_until.is_some()
+                        && work.meeting_id.is_none()
+                }) {
+                    panel = panel.child(self.pattern_controls(work, cx));
                 }
             }
         }

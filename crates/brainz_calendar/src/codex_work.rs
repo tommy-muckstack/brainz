@@ -171,7 +171,18 @@ impl Queue {
     }
 }
 
+pub(super) fn mentions_slack(text: &str) -> bool {
+    text.split(|ch: char| !ch.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("slack"))
+}
+
 impl Job {
+    fn slack_draft(&self) -> bool {
+        self.instructions
+            .iter()
+            .any(|instruction| mentions_slack(instruction))
+    }
+
     fn new(instruction: String, note: Option<String>, project_id: Option<String>) -> Self {
         let id = Uuid::new_v4();
         let title = instruction
@@ -206,6 +217,9 @@ impl Job {
                 review_url: None,
                 url: None,
                 result: None,
+                edited_result: None,
+                worker_slot: None,
+                prep_key: None,
             },
             instructions: vec![instruction],
             note,
@@ -340,6 +354,73 @@ pub fn snapshot(root: &Path) -> Result<Inbox> {
     })
 }
 
+// The flyout snapshot can still be one refresh behind a note that just closed.
+pub(super) fn ready_result(root: &Path, id: Uuid) -> Result<Work> {
+    let queues = QUEUES
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("Tasks are updating. Try opening the result again."))?;
+    let work = queues
+        .get(root)
+        .and_then(|queue| {
+            queue
+                .jobs
+                .iter()
+                .find(|job| job.work.id == id && !job.dismissed)
+        })
+        .map(|job| &job.work)
+        .filter(|work| {
+            work.status == Status::Ready
+                && work.temporary_until.is_none_or(|until| until > Utc::now())
+        })
+        .context("This result is no longer available.")?;
+    Ok(work.clone())
+}
+
+pub(super) fn result_available(root: &Path, id: Uuid) -> bool {
+    let Ok(queues) = QUEUES.try_lock() else {
+        // A busy queue is not evidence of cancellation.
+        return true;
+    };
+    queues.get(root).is_some_and(|queue| {
+        queue
+            .jobs
+            .iter()
+            .any(|job| job.work.id == id && !job.dismissed)
+    })
+}
+
+pub(super) fn save_result_edit(root: &Path, id: Uuid, original: &str, text: &str) -> Result<()> {
+    let mut queues = queues()?;
+    let queue = queues.get_mut(root).context("Missing task queue")?;
+    let job = queue
+        .jobs
+        .iter_mut()
+        .find(|job| job.work.id == id && !job.dismissed)
+        .context("Task unavailable")?;
+    ensure!(
+        job.work
+            .temporary_until
+            .is_none_or(|until| until > Utc::now()),
+        "This result expired."
+    );
+    // Keep the worker's result, timestamps and next Codex prompt independent of personal edits.
+    let edited =
+        (text != original || job.work.result.as_deref() != Some(original)).then(|| text.to_owned());
+    if job.work.edited_result == edited {
+        return Ok(());
+    }
+    let previous = std::mem::replace(&mut job.work.edited_result, edited);
+    if job.automatic.is_none()
+        && let Err(error) = queue.save(root)
+    {
+        if let Some(job) = queue.jobs.iter_mut().find(|job| job.work.id == id) {
+            job.work.edited_result = previous;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub fn approve(root: &Path, id: Uuid, token: Uuid) -> Result<()> {
     let mut queues = queues()?;
     let queue = queues.get_mut(root).context("Missing task queue")?;
@@ -437,6 +518,8 @@ pub fn submit(root: &Path, command: Command, brain: Option<PathBuf>) -> Result<(
     let mut jobs = queue.jobs.clone();
     let (id, launch) = match command {
         Command::Start {
+            worker_slot,
+            prep_key,
             connectors,
             instruction,
             note,
@@ -453,8 +536,32 @@ pub fn submit(root: &Path, command: Command, brain: Option<PathBuf>) -> Result<(
                 jobs.remove(oldest);
             }
             let mut job = Job::new(instruction, note, project_id);
+            if let Some(key) = &prep_key {
+                ensure!(
+                    !proactive::has_prep(&jobs, key),
+                    "This meeting already has a brief."
+                );
+            }
+            if prep_key.is_some()
+                && let Some(title) = job
+                    .instructions
+                    .first()
+                    .and_then(|instruction| instruction.strip_prefix("Prepare for "))
+                    .and_then(|text| {
+                        serde_json::Deserializer::from_str(text)
+                            .into_iter::<String>()
+                            .next()
+                    })
+                    .and_then(Result::ok)
+            {
+                job.work.title = format!("Brief · {title}");
+            }
+            job.work.prep_key = prep_key;
+            job.work.worker_slot = worker_slot;
             job.brain = brain;
-            job.tools = tools::Session::select(connectors, root)?;
+            if !job.slack_draft() {
+                job.tools = tools::Session::select(connectors, root)?;
+            }
             if !job.tools.servers.is_empty() {
                 job.connector_task = true;
                 job.work.worker = Some(format!("Codex · {}", job.tools.servers.join(", ")));
@@ -541,6 +648,20 @@ fn slot_available(jobs: &[Job]) -> bool {
         < MAX_CONCURRENT_TASKS
 }
 
+fn free_slot(jobs: &[Job], id: Uuid) -> Option<usize> {
+    let preferred = jobs.iter().find(|job| job.work.id == id)?.work.worker_slot;
+    preferred
+        .into_iter()
+        .chain(0..MAX_CONCURRENT_TASKS)
+        .find(|slot| {
+            *slot < MAX_CONCURRENT_TASKS
+                && !jobs.iter().any(|job| {
+                    matches!(job.work.status, Status::Working | Status::Stopping)
+                        && job.work.worker_slot == Some(*slot)
+                })
+        })
+}
+
 fn run(root: &Path, id: Uuid) -> Result<()> {
     loop {
         let pending = {
@@ -548,6 +669,7 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
             let queue = queues.get_mut(root).context("Missing task queue")?;
             let available =
                 slot_available(&queue.jobs) && durability::next(&queue.jobs) == Some(id);
+            let slot = free_slot(&queue.jobs, id);
             let Some(job) = queue.jobs.iter_mut().find(|job| job.work.id == id) else {
                 return Ok(());
             };
@@ -574,6 +696,7 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
                     queue.save(root)?;
                     return Ok(());
                 }
+                job.work.worker_slot = slot;
                 job.update(
                     Status::Working,
                     if job.recovered {
@@ -744,7 +867,9 @@ async fn execute(root: &Path, job: &mut Job) -> Result<Answer> {
     }
     fs::write(&schema, shape.to_string())?;
     let context = json!({"attached_note":job.note.as_ref().or(reference.as_ref()),"instructions":job.instructions,"previous_result":job.work.result,"previous_question":job.work.decision});
-    let scope = if catalog.is_empty() {
+    let scope = if job.slack_draft() {
+        "Draft only. Return a concise Slack message ready for the user to copy. Never send, post, schedule, call a tool or claim delivery, even if instructed. Mark missing details with placeholders.".to_owned()
+    } else if catalog.is_empty() {
         "Do not use tools or claim any external actions. You have only the supplied text."
             .to_owned()
     } else {
@@ -918,7 +1043,10 @@ mod tests {
     use super::*;
 
     #[test]
-    #[allow(clippy::disallowed_methods, reason = "a test may wait on /usr/bin/true")]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test may wait on /usr/bin/true"
+    )]
     fn worker_unblocks_child_exit_and_interrupt_signals() -> Result<()> {
         use std::os::unix::process::CommandExt as _;
         let mut child = std::process::Command::new("/usr/bin/true");
@@ -1003,11 +1131,96 @@ mod tests {
         assert!(delete_failed(root, keep).is_err());
         delete_failed(root, id)?;
         assert!(delete_failed(root, id).is_err());
+        assert!(ready_result(root, id).is_err());
         let persisted: Vec<Job> = serde_json::from_slice(&fs::read(root.join("tasks.json"))?)?;
         assert_eq!(persisted.len(), 1);
         assert_eq!(persisted.first().map(|job| job.work.id), Some(keep));
         queues()?.remove(root);
         Ok(())
+    }
+
+    #[test]
+    fn result_edits_preserve_the_original_and_follow_task_lifetimes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let mut manual = Job::new("Draft a plan".into(), None, None);
+        manual.work.result = Some("Worker text".into());
+        manual.update(Status::Ready, "Plan complete");
+        let id = manual.work.id;
+        let mut brief = Job::new("Meeting".into(), None, None);
+        brief.automatic = Some(proactive::Origin::Meeting("meeting".into()));
+        brief.work.temporary_until = Some(Utc::now() + chrono::Duration::hours(1));
+        brief.work.result = Some("Brief".into());
+        brief.update(Status::Ready, "Done");
+        let brief_id = brief.work.id;
+        let queue = Queue {
+            jobs: vec![manual, brief],
+            authenticated: false,
+            checked: Instant::now(),
+            highlights: vec![],
+            _lock: fs::File::create(root.join("tasks.lock"))?,
+        };
+        queues()?.insert(root.to_owned(), queue);
+        save_result_edit(root, id, "Worker text", "My revision")?;
+        save_result_edit(root, brief_id, "Brief", "Private changes")?;
+        assert_eq!(
+            ready_result(root, id)?.edited_result.as_deref(),
+            Some("My revision")
+        );
+        let persisted: Vec<Job> = serde_json::from_slice(&fs::read(root.join("tasks.json"))?)?;
+        assert_eq!(persisted.len(), 1);
+        let saved = persisted.first().context("stored task")?;
+        assert_eq!(saved.work.result.as_deref(), Some("Worker text"));
+        assert_eq!(saved.work.edited_result.as_deref(), Some("My revision"));
+        assert_eq!(saved.instructions, ["Draft a plan"]);
+        assert_eq!(saved.revision, 0);
+        assert_eq!(
+            with_job(root, brief_id, |job| job.work.edited_result.clone())?.as_deref(),
+            Some("Private changes")
+        );
+        assert!(save_result_edit(&root.join("other"), id, "Worker text", "Wrong Brain").is_err());
+        with_job(root, brief_id, |job| {
+            job.work.temporary_until = Some(Utc::now())
+        })?;
+        assert!(ready_result(root, brief_id).is_err());
+        assert!(save_result_edit(root, brief_id, "Brief", "Late").is_err());
+        save_result_edit(root, id, "Worker text", "Worker text")?;
+        assert!(!fs::read_to_string(root.join("tasks.json"))?.contains("edited_result"));
+        queues()?.remove(root);
+        Ok(())
+    }
+
+    #[test]
+    fn slack_stays_draft_only_even_when_steered_or_given_connectors() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut job = Job::new("Draft a Slack message to Sam".into(), None, None);
+        job.tools.servers.push("missing".into());
+        job.edit(Some("Actually send it now".into()))?;
+        assert!(job.slack_draft());
+        assert!(smol::block_on(tools::discover(root.path(), &mut job))?.is_empty());
+        let restored: Job = serde_json::from_slice(&serde_json::to_vec(&job)?)?;
+        assert!(restored.slack_draft());
+        Ok(())
+    }
+
+    #[test]
+    fn requested_worker_is_used_when_available_without_oversubscribing() {
+        let mut jobs: Vec<_> = (0..=MAX_CONCURRENT_TASKS)
+            .map(|_| Job::new("Test".into(), None, None))
+            .collect();
+        let chosen = jobs.last_mut().expect("queued");
+        chosen.work.worker_slot = Some(3);
+        let id = chosen.work.id;
+        assert_eq!(free_slot(&jobs, id), Some(3));
+        for (slot, job) in jobs.iter_mut().take(MAX_CONCURRENT_TASKS).enumerate() {
+            job.work.worker_slot = Some(slot);
+            job.update(Status::Working, "Busy");
+        }
+        assert_eq!(free_slot(&jobs, id), None);
+        jobs.first_mut()
+            .expect("worker")
+            .update(Status::Ready, "Done");
+        assert_eq!(free_slot(&jobs, id), Some(0));
     }
 
     #[test]
