@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- Ask Brainz can save a reviewed message to Slack as an unsent draft and open the conversation using your connected Codex Slack app.
+
+### Fixed
+
+- Ask Brainz prioritizes recent named one-on-one recaps and keeps answer windows visible when switching apps.
+
 ## 0.1.99 (2026-12-15)
 
 ### Improved

@@ -1184,7 +1184,7 @@ fn claude_config_path() -> PathBuf {
     paths::config_dir().join("claude").join(".claude.json")
 }
 
-fn codex_config_path() -> PathBuf {
+pub(crate) fn codex_config_path() -> PathBuf {
     paths::config_dir().join("codex").join("config.toml")
 }
 
