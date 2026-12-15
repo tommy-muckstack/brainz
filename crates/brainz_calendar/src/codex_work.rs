@@ -71,6 +71,27 @@ fn queues() -> Result<MutexGuard<'static, HashMap<PathBuf, Queue>>> {
         .map_err(|_| anyhow::anyhow!("Codex task storage unavailable"))
 }
 
+fn prepare_child_signals(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+
+    // A dispatch thread can pass its blocked signals through exec. Codex
+    // needs SIGCHLD to reap startup helpers and SIGINT for cooperative Stop.
+    // SAFETY: Only async-signal-safe operations run in the forked child.
+    unsafe {
+        command.pre_exec(|| {
+            let mut signals: libc::sigset_t = 0;
+            if libc::sigemptyset(&mut signals) != 0
+                || libc::sigaddset(&mut signals, libc::SIGCHLD) != 0
+                || libc::sigaddset(&mut signals, libc::SIGINT) != 0
+                || libc::sigprocmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut()) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 fn cli() -> Process {
     let client = McpClient::Codex;
     let mut binary = client.binary();
@@ -78,7 +99,9 @@ fn cli() -> Process {
     if binary == "codex" && local.is_file() {
         binary = local.to_string_lossy().into_owned();
     }
-    let mut command = Process::new(binary);
+    let mut child = std::process::Command::new(binary);
+    prepare_child_signals(&mut child);
+    let mut command = Process::from(child);
     command.kill_on_drop(true);
     command
         .envs(client.env())
@@ -893,6 +916,39 @@ async fn execute(root: &Path, job: &mut Job) -> Result<Answer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_unblocks_child_exit_and_interrupt_signals() -> Result<()> {
+        use std::os::unix::process::CommandExt as _;
+        let mut child = std::process::Command::new("/usr/bin/true");
+        // SAFETY: Both checks use only signal-safe calls before exec and leave
+        // the test process's own signal mask alone.
+        unsafe {
+            child.pre_exec(|| {
+                let mut blocked: libc::sigset_t = 0;
+                if libc::sigaddset(&mut blocked, libc::SIGCHLD) != 0
+                    || libc::sigaddset(&mut blocked, libc::SIGINT) != 0
+                    || libc::sigprocmask(libc::SIG_BLOCK, &blocked, std::ptr::null_mut()) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+            prepare_child_signals(&mut child);
+            child.pre_exec(|| {
+                let mut mask: libc::sigset_t = 0;
+                if libc::sigprocmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask) != 0
+                    || libc::sigismember(&mask, libc::SIGCHLD) != 0
+                    || libc::sigismember(&mask, libc::SIGINT) != 0
+                {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                Ok(())
+            });
+        }
+        assert!(child.status()?.success());
+        Ok(())
+    }
 
     #[test]
     fn paired_brain_supplies_context_without_crossing_boundaries() -> Result<()> {
