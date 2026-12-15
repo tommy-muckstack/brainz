@@ -3521,6 +3521,15 @@ mod tests {
         });
         cx.simulate_resize(gpui::size(MENU_WIDTH, MENU_HEIGHT));
         cx.run_until_parked();
+        // AppKit can briefly move focus away as the panel opens.
+        assert!(cx.update(|window, _| window.is_window_active()));
+        cx.deactivate_window();
+        menu.update_in(cx, |menu, window, _| {
+            assert!(!menu.closing);
+            assert!(!window.is_window_active());
+            window.activate_window();
+        });
+        cx.run_until_parked();
         cx.simulate_keystrokes("a s k");
         cx.deactivate_window();
         menu.update_in(cx, |menu, window, _| {
@@ -3560,6 +3569,25 @@ mod tests {
         let moved = cx.debug_bounds("calendar-tile-1").expect("scrolled tile");
         assert!(moved.origin.x < second.origin.x);
         assert_eq!(moved.origin.y, second.origin.y);
+
+        // A second click on the avatar still dismisses the panel.
+        cx.deactivate_window();
+        cx.cx.update(|cx| {
+            assert!(
+                cx.windows()
+                    .iter()
+                    .any(|handle| handle.downcast::<MenuView>().is_some())
+            );
+            toggle(Bounds::default(), None, cx);
+        });
+        cx.run_until_parked();
+        cx.cx.update(|cx| {
+            assert!(
+                !cx.windows()
+                    .iter()
+                    .any(|handle| handle.downcast::<MenuView>().is_some())
+            );
+        });
     }
 
     #[gpui::test]
