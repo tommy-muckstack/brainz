@@ -556,6 +556,7 @@ mod native {
                     pressed_at: None,
                     dragged: false,
                     palette_open: false,
+                    click_through: None,
                     _transparency: crate::capture_menu::keep_transparent(window, cx),
                     // The notice is a child window and moves with the avatar;
                     // this re-places it once the avatar settles, e.g. flipping
@@ -632,6 +633,20 @@ mod native {
         Some((dx / distance * reach, dy / distance * reach))
     }
 
+    /// The body at rest, in window points: the character column is 84 wide
+    /// and centred in the window, and the 78 × 65 body sits below the room
+    /// kept for hops.
+    const BODY_CENTER: (f32, f32) = (48., AVATAR_HOP + 4. + 32.5);
+    const BODY_RADII: (f32, f32) = (37., 31.);
+
+    /// Whether a point in the avatar window (from its top-left) is on the
+    /// character's body, which is roughly an oval.
+    pub(super) fn over_body(x: f32, y: f32) -> bool {
+        let dx = (x - BODY_CENTER.0) / BODY_RADII.0;
+        let dy = (y - BODY_CENTER.1) / BODY_RADII.1;
+        dx * dx + dy * dy <= 1.
+    }
+
     fn follow_cursor(
         window: gpui::AnyWindowHandle,
         cx: &mut Context<AvatarView>,
@@ -643,6 +658,20 @@ mod native {
                     .await;
                 let offset = cx.update(|cx| crate::capture_menu::cursor_offset(window, cx));
                 let target = offset.and_then(|(dx, dy)| cursor_look(dx, dy));
+                let pointer = cx.update(|cx| crate::capture_menu::cursor_in_window(window, cx));
+                // Only the character himself takes clicks; the rest of his
+                // window lets them through to whatever is underneath.
+                let through = this.update(cx, |avatar, _| {
+                    let through = !avatar.palette_open
+                        && avatar.pressed_at.is_none()
+                        && !pointer.is_some_and(|(x, y)| over_body(x, y));
+                    let changed = avatar.click_through != Some(through);
+                    avatar.click_through = Some(through);
+                    changed.then_some(through)
+                });
+                if let Ok(Some(through)) = through {
+                    cx.update(|cx| crate::capture_menu::set_click_through(window, through, cx));
+                }
                 let updated = this.update(cx, |avatar, cx| {
                     let moved = match (avatar.cursor, target) {
                         (Some(a), Some(b)) => (a.0 - b.0).abs() + (a.1 - b.1).abs() > 0.04,
@@ -1161,6 +1190,8 @@ mod native {
         pressed_at: Option<Point<Pixels>>,
         dragged: bool,
         palette_open: bool,
+        /// Whether the window currently lets clicks through, once known.
+        click_through: Option<bool>,
         _transparency: gpui::Subscription,
         _moved: gpui::Subscription,
         reaction: Option<(super::Reaction, Instant)>,
@@ -1249,17 +1280,6 @@ mod native {
                 .relative()
                 .w(px(84.))
                 .h(px(74. + AVATAR_HOP))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
-                .on_mouse_move(cx.listener(Self::drag))
-                .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, _, _, cx| {
-                        this.palette_open = !this.palette_open;
-                        cx.notify();
-                    }),
-                )
                 .with_animation(
                     "brainz-avatar-idle",
                     Animation::new(AVATAR_LOOP).repeat(),
@@ -1588,11 +1608,38 @@ mod native {
                         this.left(px(shake))
                     },
                 );
+            // Clicks land on the body only, not the room around it.
+            let hit = div()
+                .id("brainz-avatar-hit")
+                .absolute()
+                .left(px(BODY_CENTER.0 - 6. - BODY_RADII.0))
+                .top(px(BODY_CENTER.1 - BODY_RADII.1))
+                .w(px(BODY_RADII.0 * 2.))
+                .h(px(BODY_RADII.1 * 2.))
+                .rounded_full()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
+                .on_mouse_move(cx.listener(Self::drag))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.palette_open = !this.palette_open;
+                        cx.notify();
+                    }),
+                );
             v_flex()
                 .id("brainz-avatar-window")
                 .size_full()
                 .items_center()
-                .child(character)
+                .child(
+                    div()
+                        .relative()
+                        .w(px(84.))
+                        .h(px(74. + AVATAR_HOP))
+                        .child(character)
+                        .child(hit),
+                )
                 .child(
                     v_flex()
                         .w(px(86.))
@@ -1763,6 +1810,24 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_the_body_takes_clicks() {
+        use native::over_body;
+        // The middle of him, and just inside each side.
+        assert!(over_body(48., 48.5));
+        assert!(over_body(14., 48.5));
+        assert!(over_body(82., 48.5));
+        // The window's corners, the hop room above him and the palette
+        // room below him all let clicks through.
+        assert!(!over_body(2., 2.));
+        assert!(!over_body(94., 140.));
+        assert!(!over_body(48., 10.));
+        assert!(!over_body(48., 100.));
+        // The corners of his bounding box are not him either.
+        assert!(!over_body(13., 19.));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
