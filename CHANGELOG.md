@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.89 (2026-12-15)
+
 ### Added
 
 - Ask a question in the Mac avatar with ChatGPT sign-in or an OpenAI API key. Closing the avatar clears the local session. Quick capture remains available separately.
