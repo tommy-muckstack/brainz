@@ -117,6 +117,9 @@ if [[ ! -x "$repository/target/brainz-pdf" || "script/brainz-pdf.swift" -nt "$re
 fi
 cp "$repository/target/brainz-pdf" "$application/Contents/MacOS/brainz-pdf"
 
+swiftc -parse-as-library -O -module-cache-path "$repository/target/brainz-swift-cache" \
+    -o "$application/Contents/MacOS/brainz-chatgpt" script/brainz-chatgpt.swift
+
 icon_assets="$repository/target/brainz-icon-assets"
 xcode_actool="/Applications/Xcode.app/Contents/Developer/usr/bin/actool"
 if [[ -x "$xcode_actool" ]]; then

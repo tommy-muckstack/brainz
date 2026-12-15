@@ -22,6 +22,7 @@ paths.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+smol.workspace = true
 util.workspace = true
 
 [dev-dependencies]

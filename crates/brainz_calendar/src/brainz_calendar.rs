@@ -2,6 +2,8 @@
 //! bundled `brainz-calendar` helper (a small EventKit program).
 
 mod avatar_help;
+#[cfg(target_os = "macos")]
+mod avatar_projects;
 pub mod backup;
 pub mod brain_config;
 pub mod brain_match;
@@ -9,6 +11,8 @@ mod canvas_folder_picker;
 #[cfg(target_os = "macos")]
 mod capture_menu;
 pub mod create;
+#[cfg(any(target_os = "macos", test))]
+mod dot_work;
 mod folder_defaults;
 pub mod github_sync;
 mod insights;

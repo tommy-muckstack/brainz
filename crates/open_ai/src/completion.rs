@@ -1165,10 +1165,7 @@ impl OpenAiResponseEventMapper {
                         .clone()
                         .or_else(|| function_call.id.clone())
                     else {
-                        log::error!(
-                            "Function call item missing both call_id and id: {:?}",
-                            function_call
-                        );
+                        log::error!("Function call item missing both call_id and id");
                         continue;
                     };
                     let name: Arc<str> = Arc::from(function_call.name.clone().unwrap_or_default());
@@ -1215,10 +1212,7 @@ impl OpenAiResponseEventMapper {
             .clone()
             .or_else(|| custom_tool_call.id.clone())
         else {
-            log::error!(
-                "Custom tool call item missing both call_id and id: {:?}",
-                custom_tool_call
-            );
+            log::error!("Custom tool call item missing both call_id and id");
             return Vec::new();
         };
         self.pending_stop_reason = Some(StopReason::ToolUse);

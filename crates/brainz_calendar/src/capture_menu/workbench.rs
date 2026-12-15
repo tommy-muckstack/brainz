@@ -1,0 +1,776 @@
+use super::*;
+use crate::{
+    avatar_projects::{Change, checked_target},
+    dot_work::{Status, Work},
+};
+
+fn action(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
+    Button::new(id, label)
+        .tab_index(0_isize)
+        .size(ButtonSize::Compact)
+        .label_size(LabelSize::Small)
+}
+
+fn small(text: impl Into<SharedString>) -> Label {
+    Label::new(text).size(LabelSize::XSmall).color(Color::Muted)
+}
+
+fn workspace_for(
+    brain: &Path,
+    cx: &App,
+) -> Option<(
+    gpui::WindowHandle<workspace::MultiWorkspace>,
+    Entity<workspace::Workspace>,
+)> {
+    cx.windows().into_iter().find_map(|handle| {
+        let window = handle.downcast::<workspace::MultiWorkspace>()?;
+        let workspace = window.read(cx).ok()?.workspace().clone();
+        let matches = workspace
+            .read(cx)
+            .visible_worktrees(cx)
+            .any(|tree| tree.read(cx).abs_path().as_ref() == brain);
+        matches.then_some((window, workspace))
+    })
+}
+
+impl MenuView {
+    pub(super) fn ask_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.editor.read(cx).text(cx);
+        if self.closing || text.trim().is_empty() || self.ask.read(cx).running() {
+            return;
+        }
+        self.ask
+            .update(cx, |ask, cx| ask.ask(text.trim().to_owned(), cx));
+        if self.ask.read(cx).running() {
+            self.editor
+                .update(cx, |editor, cx| editor.set_text("", window, cx));
+        }
+    }
+
+    fn ask_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let state = self.ask.read(cx);
+        let running = state.running();
+        let mut panel = v_flex()
+            .gap_1()
+            .w_full()
+            .pb_1()
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .h(px(32.))
+                    .child(div().flex_1().min_w_0().child(self.editor.clone()))
+                    .when_else(
+                        running,
+                        |row| {
+                            row.child(
+                                action("ask-stop", "Stop")
+                                    .aria_label("Stop answering")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ask.update(cx, |ask, cx| ask.stop(cx))
+                                    })),
+                            )
+                        },
+                        |row| {
+                            row.child(
+                                action("ask-submit", "Ask")
+                                    .disabled(!state.configured())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.ask_question(window, cx)
+                                    })),
+                            )
+                        },
+                    ),
+            );
+        if state.connecting {
+            panel = panel.child(small("Checking ChatGPT connection…"));
+        } else if let Some(account) = &state.account {
+            panel = panel.child(
+                h_flex()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("account-email")
+                            .tooltip(ui::Tooltip::text(account.clone()))
+                            .child(small("Using ChatGPT plan")),
+                    )
+                    .child(
+                        action("ask-usage", "Manage usage")
+                            .on_click(|_, _, cx| cx.open_url("https://chatgpt.com/settings/usage")),
+                    )
+                    .child(action("ask-logout", "Sign out").on_click(cx.listener(
+                        |this, _, _, cx| this.ask.update(cx, |ask, cx| ask.connect("logout", cx)),
+                    ))),
+            );
+            if state.welcome {
+                panel = panel.child(
+                    v_flex().p_2().rounded_md().bg(cx.theme().colors().element_background)
+                        .child(Label::new("Welcome to Quick Ask").size(LabelSize::Small))
+                        .child(small("Eligible questions use your ChatGPT plan or credits. You can manage usage in ChatGPT settings."))
+                        .child(action("ask-welcome","Got it").on_click(cx.listener(|this,_,_,cx|this.ask.update(cx,|ask,cx|ask.connect("ack",cx)))))
+                );
+            }
+        } else {
+            panel = panel.child(
+                h_flex()
+                    .justify_between()
+                    .child(
+                        action("ask-connect", "Continue with ChatGPT")
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.ask.update(cx, |ask, cx| ask.connect("login", cx))
+                            })),
+                    )
+                    .when_else(
+                        state.use_key && state.available,
+                        |row| row.child(small("OpenAI API key")),
+                        |row| {
+                            row.child(
+                                action(
+                                    "ask-api",
+                                    if state.available {
+                                        "Use API key"
+                                    } else {
+                                        "API settings"
+                                    },
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        if this.ask.read(cx).available {
+                                            this.ask.update(cx, |ask, cx| {
+                                                ask.clear();
+                                                ask.use_key = true;
+                                                cx.notify();
+                                            });
+                                        } else {
+                                            in_workspace(cx, |window, cx| {
+                                                match cx.build_action(
+                                                    "zed::OpenSettingsPage",
+                                                    Some(serde_json::json!({"page":"AI"})),
+                                                ) {
+                                                    Ok(action) => {
+                                                        window.dispatch_action(action, cx)
+                                                    }
+                                                    Err(error) => log::error!(
+                                                        "Cannot open AI settings: {error}"
+                                                    ),
+                                                }
+                                            });
+                                        }
+                                    },
+                                )),
+                            )
+                        },
+                    ),
+            );
+        }
+        if running && state.answer.is_empty() {
+            panel = panel.child(small("Answering…"));
+        }
+        if !state.answer.is_empty() {
+            panel = panel.child(self.answer.clone()).child(
+                h_flex()
+                    .justify_between()
+                    .child(small("Cleared here on close · provider policy applies"))
+                    .child(
+                        action("ask-copy", "Copy")
+                            .aria_label("Copy full answer")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    this.ask.read(cx).answer.clone(),
+                                ));
+                            })),
+                    ),
+            );
+        }
+        if let Some(message) = state.error {
+            panel = panel.child(
+                h_flex()
+                    .gap_1()
+                    .child(div().flex_1().child(small(message).color(Color::Error)))
+                    .when(state.retry.is_some() && state.configured(), |row| {
+                        row.child(action("ask-retry", "Retry").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.ask.update(cx, |ask, cx| {
+                                    if let Some(question) = ask.retry.clone() {
+                                        ask.ask(question, cx)
+                                    }
+                                });
+                            },
+                        )))
+                    }),
+            );
+        }
+        panel
+    }
+
+    fn edit_projects(&mut self, change: Change, cx: &mut Context<Self>) {
+        self.error = self
+            .projects
+            .edit(change)
+            .err()
+            .map(|error| error.to_string());
+        self.composing = false;
+        cx.notify();
+    }
+
+    fn save_active(&mut self, new: bool, cx: &mut Context<Self>) {
+        let current = || -> Result<PathBuf> {
+            let root = self.brain.as_deref().context("Open a Brain first.")?;
+            let (_, workspace) = workspace_for(root, cx).context("Open this Brain in Brainz.")?;
+            let workspace = workspace.read(cx);
+            let path = workspace
+                .active_item(cx)
+                .and_then(|item| item.project_path(cx))
+                .and_then(|path| workspace.project().read(cx).absolute_path(&path, cx))
+                .context("Select a saved note or canvas first.")?;
+            let relative = path.strip_prefix(root)?;
+            checked_target(root, relative)?;
+            Ok(relative.into())
+        };
+        match current() {
+            Ok(path) => self.edit_projects(
+                if new {
+                    Change::Pin(path)
+                } else {
+                    Change::Target(path)
+                },
+                cx,
+            ),
+            Err(error) => {
+                self.error = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn resume(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let root = self.brain.as_deref().context("Open this Brain first.")?;
+        let target = self
+            .projects
+            .selected_pin()
+            .and_then(|pin| pin.target.as_deref())
+            .context("Save a note or canvas first.")?;
+        let path = checked_target(root, target)?;
+        let (window, workspace) =
+            workspace_for(root, cx).context("Open this Brain in Brainz first.")?;
+        window.update(cx, |_, window, cx| {
+            window.activate_window();
+            workspace.update(cx, |workspace, cx| {
+                workspace
+                    .open_abs_path(path, workspace::OpenOptions::default(), window, cx)
+                    .detach_and_log_err(cx);
+            });
+        })?;
+        Ok(())
+    }
+
+    fn project_row(&self, cx: &Context<Self>) -> impl IntoElement {
+        let active = self.projects.selected.as_deref();
+        let mut row = tile_strip("project-pills").gap_0p5().child(
+            action("projects-all", "All")
+                .toggle_state(active.is_none())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.projects.selected = None;
+                    this.composing = false;
+                    this.dot_detail = None;
+                    cx.notify();
+                })),
+        );
+        for pin in &self.projects.pins {
+            let id = pin.id.clone();
+            let selected = active == Some(id.as_str());
+            row = row.child(
+                action(SharedString::from(format!("pin-{id}")), pin.name.clone())
+                    .start_icon(
+                        Icon::new(IconName::Circle)
+                            .size(IconSize::XSmall)
+                            .color(Color::Custom(gpui::rgb(pin.rgb()).into())),
+                    )
+                    .toggle_state(selected)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.projects.selected = Some(id.clone());
+                        this.composing = false;
+                        this.dot_detail = None;
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut panel = v_flex().gap_0p5().child(
+            h_flex().child(div().min_w_0().flex_1().child(row)).child(
+                action(
+                    "edit-pins",
+                    if self.projects.editing {
+                        "Done"
+                    } else {
+                        "Edit"
+                    },
+                )
+                .aria_label("Edit pinned projects")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.projects.editing = !this.projects.editing;
+                    cx.notify();
+                })),
+            ),
+        );
+        if self.projects.editing {
+            panel = panel.child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        action("pin-active", "Pin current")
+                            .on_click(cx.listener(|this, _, _, cx| this.save_active(true, cx))),
+                    )
+                    .when(active.is_some(), |row| {
+                        row.child(action("pin-color", "Color").on_click(
+                            cx.listener(|this, _, _, cx| this.edit_projects(Change::Color, cx)),
+                        ))
+                        .child(action("pin-first", "Move first").on_click(
+                            cx.listener(|this, _, _, cx| this.edit_projects(Change::First, cx)),
+                        ))
+                        .child(action("pin-remove", "Unpin").on_click(
+                            cx.listener(|this, _, _, cx| this.edit_projects(Change::Remove, cx)),
+                        ))
+                    }),
+            );
+        }
+        if let Some(pin) = self.projects.selected_pin() {
+            let next = self
+                .dot_inbox
+                .as_ref()
+                .and_then(|inbox| {
+                    inbox
+                        .items
+                        .iter()
+                        .filter(|work| self.projects.includes(work.project_id.as_deref()))
+                        .find_map(|work| {
+                            let link = work
+                                .review_url
+                                .as_deref()
+                                .and_then(dot_work::external)
+                                .or_else(|| work.url.as_deref().and_then(dot_work::chatgpt_link));
+                            (link.is_some()
+                                || (work.status == Status::Ready && inbox.mode == DotMode::Demo))
+                                .then(|| (work.title.clone(), link, Some(work.id)))
+                        })
+                })
+                .or_else(|| {
+                    self.events
+                        .iter()
+                        .filter(|event| {
+                            event.end > Local::now()
+                                && (self.projects.matches(&event.title)
+                                    || event
+                                        .notes
+                                        .as_deref()
+                                        .is_some_and(|notes| self.projects.matches(notes)))
+                        })
+                        .find_map(|event| {
+                            avatar_help::document_link(event)
+                                .map(|(_, link)| (event.title.to_string(), Some(link), None))
+                        })
+                });
+            panel = panel.child(
+                h_flex()
+                    .gap_1()
+                    .when_some(pin.target.as_ref(), |row, path| {
+                        row.child(
+                            action("resume-project", "Resume workspace")
+                                .tooltip(ui::Tooltip::text(path.display().to_string()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Err(error) = this.resume(cx) {
+                                        this.error = Some(error.to_string());
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    })
+                    .when(pin.target.is_none() || self.projects.editing, |row| {
+                        row.child(
+                            action("pin-target", "Save current tab")
+                                .aria_label(format!("Save current note or canvas for {}", pin.name))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.save_active(false, cx)),
+                                ),
+                        )
+                    })
+                    .when_some(
+                        next.filter(|_| !self.projects.editing),
+                        |row, (title, link, id)| {
+                            let short: String = title.chars().take(17).collect();
+                            row.child(
+                                action("project-next", format!("Next · {short}"))
+                                    .aria_label(format!("Open {title}"))
+                                    .tooltip(ui::Tooltip::text(title))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(link) = &link {
+                                            cx.open_url(link.as_str());
+                                        } else {
+                                            this.dot_expanded = true;
+                                            this.ready_expanded = true;
+                                            this.dot_detail = id;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        },
+                    ),
+            );
+        }
+        panel
+    }
+
+    fn compose(&mut self, id: Option<uuid::Uuid>, window: &mut Window, cx: &mut Context<Self>) {
+        self.composing = true;
+        self.steering = id;
+        self.dot_expanded = true;
+        self.dot_editor
+            .update(cx, |editor, cx| editor.set_text("", window, cx));
+        window.focus(&self.dot_editor.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn project_name(&self, work: &Work) -> String {
+        self.projects
+            .pins
+            .iter()
+            .find(|pin| Some(&pin.id) == work.project_id.as_ref())
+            .map(|pin| pin.name.clone())
+            .unwrap_or_else(|| "Unassigned".into())
+    }
+
+    fn work_actions(&self, work: &Work, busy: bool, cx: &Context<Self>) -> impl IntoElement {
+        let id = work.id;
+        let pending = self.dot_pending_stops.contains(&id);
+        let link = work
+            .review_url
+            .as_deref()
+            .and_then(dot_work::external)
+            .or_else(|| work.url.as_deref().and_then(dot_work::chatgpt_link));
+        let sample = self
+            .dot_inbox
+            .as_ref()
+            .is_some_and(|inbox| inbox.mode == DotMode::Demo);
+        h_flex()
+            .gap_0p5()
+            .when(work.status.active(), |row| {
+                row.child(
+                    action(SharedString::from(format!("steer-{id}")), "Steer")
+                        .aria_label(format!("Steer {}", work.title))
+                        .disabled(busy || pending)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.compose(Some(id), window, cx)
+                        })),
+                )
+                .child(
+                    action(SharedString::from(format!("stop-{id}")), "Stop")
+                        .aria_label(format!("Stop {}", work.title))
+                        .disabled(busy || pending)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.queue_dot_command(Some(id), true, window, cx)
+                        })),
+                )
+            })
+            .when(
+                link.is_some() || (sample && work.status == Status::Ready),
+                |row| {
+                    row.child(
+                        action(
+                            SharedString::from(format!("open-{id}")),
+                            if self.dot_detail == Some(id) {
+                                "Close"
+                            } else {
+                                "Open"
+                            },
+                        )
+                        .aria_label(format!("Open {}", work.title))
+                        .tooltip(ui::Tooltip::text(
+                            link.as_ref()
+                                .map(|url| url.to_string())
+                                .unwrap_or_else(|| "Open local sample".into()),
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(link) = &link {
+                                cx.open_url(link.as_str())
+                            } else {
+                                this.dot_detail = (this.dot_detail != Some(id)).then_some(id);
+                                cx.notify();
+                            }
+                        })),
+                    )
+                },
+            )
+    }
+
+    pub(super) fn render_workbench(&self, cx: &Context<Self>) -> impl IntoElement {
+        let mut panel = v_flex()
+            .gap_1()
+            .w_full()
+            .child(self.ask_panel(cx))
+            .child(self.project_row(cx));
+        if let Some(error) = &self.dot_error {
+            panel = panel.child(small(error.clone()).color(Color::Error));
+        }
+        let Some(inbox) = &self.dot_inbox else {
+            return panel.child(small("Dot work · No bridge connected"));
+        };
+        let busy = self.dot_submitting || self.dot_error.is_some() || !self.dot_online;
+        let tasks: Vec<_> = inbox
+            .items
+            .iter()
+            .filter(|work| self.projects.includes(work.project_id.as_deref()))
+            .collect();
+        let count = |status| tasks.iter().filter(|work| work.status == status).count();
+        let sample = inbox.mode == DotMode::Demo;
+        let label = match (sample, self.dot_online) {
+            (true, true) => "Demo · synthetic tasks",
+            (false, true) => "Dot · local bridge",
+            (true, false) => "Demo offline · last update",
+            (false, false) => "Bridge offline · last update",
+        };
+        panel = panel
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(
+                        action("crew-toggle", label)
+                            .aria_label("Toggle Dot work")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dot_expanded = !this.dot_expanded;
+                                cx.notify();
+                            })),
+                    )
+                    .child(action("new-task", "New task").disabled(busy).on_click(
+                        cx.listener(|this, _, window, cx| this.compose(None, window, cx)),
+                    )),
+            )
+            .child(small(format!(
+                "{} {} · {} needs you · {} ready{}",
+                count(Status::Working),
+                if self.dot_online {
+                    "working"
+                } else {
+                    "last working"
+                },
+                count(Status::NeedsYou),
+                count(Status::Ready),
+                if count(Status::Queued) > 0 {
+                    format!(" · {} queued", count(Status::Queued))
+                } else {
+                    String::new()
+                }
+            )));
+        if !self.dot_expanded {
+            return panel;
+        }
+        if self.composing {
+            let target = self
+                .steering
+                .and_then(|id| tasks.iter().find(|work| work.id == id));
+            panel =
+                panel
+                    .child(small(
+                        target
+                            .map(|work| format!("Steer · {}", work.title))
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "New task · {}",
+                                    self.projects
+                                        .selected_pin()
+                                        .map_or("Unassigned", |pin| pin.name.as_str())
+                                )
+                            }),
+                    ))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(div().flex_1().min_w_0().child(self.dot_editor.clone()))
+                            .child(action("task-send", "Send").disabled(busy).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.queue_dot_command(this.steering, false, window, cx)
+                                }),
+                            ))
+                            .child(action("task-cancel", "Cancel").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.composing = false;
+                                    this.steering = None;
+                                    cx.notify();
+                                },
+                            ))),
+                    );
+        }
+        if let Some(feedback) = self.dot_feedback {
+            panel = panel.child(small(feedback));
+        }
+        let colors = cx.theme().colors();
+        let mut strip = tile_strip("workers").gap_1();
+        let mut cards = 0;
+        let mut showed_finished = false;
+        for work in tasks.iter().filter(|work| {
+            matches!(
+                work.status,
+                Status::Working | Status::Queued | Status::Failed | Status::Stopped
+            )
+        }) {
+            if !work.status.active() {
+                if showed_finished {
+                    continue;
+                }
+                showed_finished = true;
+            }
+            cards += 1;
+            let status = if self.dot_pending_stops.contains(&work.id) {
+                "Stop requested"
+            } else if !self.dot_online && work.status.active() {
+                "Offline"
+            } else {
+                work.status.label()
+            };
+            let milestone = if self.dot_changed.contains(&work.id) && !cx.reduce_motion() {
+                dot_work::reveal(&work.milestone, self.dot_frame)
+            } else {
+                work.milestone.clone()
+            };
+            let project = self
+                .projects
+                .pins
+                .iter()
+                .find(|pin| Some(&pin.id) == work.project_id.as_ref());
+            strip = strip.child(
+                v_flex()
+                    .flex_none()
+                    .w(px(163.))
+                    .rounded_lg()
+                    .p_1p5()
+                    .border_1()
+                    .border_color(colors.border_variant)
+                    .bg(colors.element_background)
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .when_some(project, |row, pin| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(6.))
+                                        .rounded_full()
+                                        .bg(gpui::rgb(pin.rgb())),
+                                )
+                            })
+                            .child(small(self.project_name(work)).truncate()),
+                    )
+                    .child(
+                        Label::new(work.title.clone())
+                            .size(LabelSize::Small)
+                            .truncate(),
+                    )
+                    .child(small(work.worker.clone().unwrap_or_else(|| "Task".into())).truncate())
+                    .child(
+                        div()
+                            .h(px(34.))
+                            .overflow_hidden()
+                            .child(small(milestone).color(Color::Default).line_clamp(2)),
+                    )
+                    .child(small(format!(
+                        "{status} · {}",
+                        age(work.updated_at.with_timezone(&Local), Local::now())
+                    )))
+                    .child(self.work_actions(work, busy, cx)),
+            );
+        }
+        if cards > 0 {
+            panel = panel.child(strip)
+        }
+        for work in tasks
+            .iter()
+            .filter(|work| work.status == Status::NeedsYou)
+            .take(3)
+        {
+            let destination = if sample {
+                "Demo · Steer here"
+            } else if work
+                .review_url
+                .as_deref()
+                .and_then(dot_work::external)
+                .is_some()
+            {
+                "Open review"
+            } else {
+                "Check source"
+            };
+            panel = panel.child(
+                v_flex()
+                    .border_l_2()
+                    .border_color(colors.border)
+                    .pl_2()
+                    .child(
+                        small(format!(
+                            "Needs you · {} · {}",
+                            self.project_name(work),
+                            work.title
+                        ))
+                        .truncate(),
+                    )
+                    .child(
+                        Label::new(
+                            work.decision
+                                .clone()
+                                .unwrap_or_else(|| work.milestone.clone()),
+                        )
+                        .size(LabelSize::Small),
+                    )
+                    .when_some(work.reason.clone(), |row, reason| row.child(small(reason)))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .child(small(if self.dot_pending_stops.contains(&work.id) {
+                                "Stop requested"
+                            } else {
+                                destination
+                            }))
+                            .child(self.work_actions(work, busy, cx)),
+                    ),
+            );
+        }
+        if count(Status::Ready) > 0 {
+            panel = panel.child(
+                action(
+                    "ready-list",
+                    format!(
+                        "{} Ready ({})",
+                        if self.ready_expanded { "▾" } else { "▸" },
+                        count(Status::Ready)
+                    ),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ready_expanded = !this.ready_expanded;
+                    cx.notify();
+                })),
+            );
+            if self.ready_expanded {
+                for work in tasks
+                    .iter()
+                    .filter(|work| work.status == Status::Ready)
+                    .take(3)
+                {
+                    panel = panel.child(
+                        h_flex()
+                            .justify_between()
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    small(format!("{} · {}", self.project_name(work), work.title))
+                                        .truncate(),
+                                ),
+                            )
+                            .child(self.work_actions(work, busy, cx)),
+                    );
+                    if self.dot_detail == Some(work.id) {
+                        panel = panel.child(small(work.milestone.clone()).color(Color::Default));
+                    }
+                }
+            }
+        }
+        panel
+    }
+}

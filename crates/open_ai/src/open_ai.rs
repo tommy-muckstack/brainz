@@ -1171,12 +1171,7 @@ pub async fn stream_completion(
                         )))
                     }
                     Err(error) => {
-                        log::error!(
-                            "Failed to parse OpenAI response into ResponseStreamResult: `{}`\n\
-                            Response: `{}`",
-                            error,
-                            value,
-                        );
+                        log::error!("Failed to parse OpenAI response into ResponseStreamResult");
                         Some(Err(anyhow!(error)))
                     }
                 }
