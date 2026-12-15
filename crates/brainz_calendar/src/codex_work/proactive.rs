@@ -18,9 +18,14 @@ use std::{
     time::SystemTime,
 };
 use uuid::Uuid;
+#[path = "preferences.rs"]
+mod preferences;
+pub(crate) use preferences::Rule;
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Settings {
+    #[serde(default)]
+    pub preferences: preferences::Preferences,
     pub prep: bool,
     pub followups: bool,
     #[serde(default)]
@@ -41,6 +46,12 @@ fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
+pub(crate) enum Choice {
+    Limit,
+    Hours,
+    Reset,
+    Set(Uuid, Rule),
+}
 impl Settings {
     pub fn load(root: &Path) -> Result<Self> {
         match fs::read(root.join("background.json")) {
@@ -60,8 +71,15 @@ impl Settings {
     fn respond(&mut self, category: &str, accepted: bool, now: i64) {
         self.feedback
             .retain(|_, (_, time)| now - *time < 30 * 86400);
-        let score = (self.score(category, now) + if accepted { 1 } else { -1 }).clamp(-2, 0);
-        self.feedback.insert(category.to_owned(), (score, now));
+        for key in std::iter::once(category).chain(category.split(':').skip(1)) {
+            let old = self.score(key, now);
+            let score = if accepted {
+                (old + 1).min(2)
+            } else {
+                (old.min(0) - 1).max(-2)
+            };
+            self.feedback.insert(key.to_owned(), (score, now));
+        }
     }
 
     fn save(&self, root: &Path) -> Result<()> {
@@ -69,6 +87,40 @@ impl Settings {
         serde_json::to_writer(file.as_file(), self)?;
         file.persist(root.join("background.json"))?;
         Ok(())
+    }
+
+    pub fn change(root: &Path, choice: Choice) -> Result<Self> {
+        let mut queues = queues()?;
+        let queue = queues.get_mut(root).context("Open the avatar first.")?;
+        let mut settings = Settings::load(root)?;
+        match choice {
+            Choice::Limit => {
+                settings.preferences.budget = Some((settings.preferences.limit() + 1) % 6)
+            }
+            Choice::Hours => settings.preferences.quiet = (settings.preferences.quiet + 1) % 4,
+            Choice::Reset => {
+                settings.preferences.rules.clear();
+                settings.feedback.clear();
+            }
+            Choice::Set(id, rule) => {
+                let job = queue
+                    .jobs
+                    .iter()
+                    .find(|job| job.work.id == id)
+                    .context("Suggestion expired")?;
+                let Some(Origin::FollowUp(_, pattern)) = &job.automatic else {
+                    anyhow::bail!("Only applies to follow-ups")
+                };
+                settings.preferences.rules.insert(pattern.clone(), rule);
+                settings.save(root)?;
+                if rule == Rule::Never {
+                    queue.jobs.retain(|job| job.work.id != id);
+                }
+                return Ok(settings);
+            }
+        }
+        settings.save(root)?;
+        Ok(settings)
     }
 
     pub fn toggle(root: &Path, prep: bool) -> Result<Self> {
@@ -379,14 +431,8 @@ pub fn tick(
         .filter(|event| settings.prep && due(event, now) && !alive.contains(&key(event)))
         .take(3)
         .collect();
-    let followups = settings.followups
-        && !followup
-        && settings
-            .seen
-            .values()
-            .filter(|time| **time > now.timestamp() - 86400)
-            .count()
-            < 2;
+    let followups =
+        settings.followups && !followup && settings.preferences.permits(now, &settings.seen);
     if upcoming.is_empty() && !followups {
         return Ok(());
     }
@@ -428,7 +474,7 @@ pub fn tick(
     if !followups {
         return Ok(());
     }
-    let mut suggestion = None;
+    let mut suggestion: Option<(i16, Job, bool)> = None;
     for (time, path) in files
         .into_iter()
         .filter(|(_, path)| meeting_note(&path.to_string_lossy()))
@@ -454,15 +500,16 @@ pub fn tick(
             let Some((owned, request, verb)) = ask(line, &config.owner_label()) else {
                 continue;
             };
-            let category = digest(&format!(
-                "{}:{verb}",
-                path.parent().unwrap_or_else(|| Path::new("")).display()
-            ));
-            let score = settings.score(&category, now.timestamp());
-            if score <= -2 {
+            let category = preferences::pattern(&path, &request, &verb);
+            let Some((priority, auto)) =
+                preferences::policy(&settings, &category, owned, now.timestamp())
+            else {
+                continue;
+            };
+            let id = digest(&format!("{}:{}", path.display(), request.to_lowercase()));
+            if settings.seen.contains_key(&digest(&request.to_lowercase())) {
                 continue;
             }
-            let id = digest(&request.to_lowercase());
             if settings.seen.contains_key(&id) {
                 continue;
             }
@@ -474,20 +521,24 @@ pub fn tick(
             job.work.title = format!("Follow-up · {request}");
             job.automatic = Some(Origin::FollowUp(id, category));
             job.work.temporary_until = Some(now.to_utc() + chrono::Duration::hours(24));
-            if owned && score >= 0 {
-                return enqueue(root, job, true);
+            if !auto {
+                job.work.decision = Some(format!("Draft this? {request}"));
+                job.work.reason = Some(format!(
+                    "From {name}. Start shares up to 3,500 characters from this note with Codex."
+                ));
+                job.update(Status::NeedsYou, "Waiting for your choice.");
+                job.work.approval = Some((Uuid::new_v4(), String::new()));
             }
-            job.work.decision = Some(format!("Draft this? {request}"));
-            job.work.reason = Some(format!(
-                "From {name}. Start shares up to 3,500 characters from this note with Codex."
-            ));
-            job.update(Status::NeedsYou, "Waiting for your choice.");
-            job.work.approval = Some((Uuid::new_v4(), String::new()));
-            suggestion.get_or_insert(job);
+            if suggestion
+                .as_ref()
+                .is_none_or(|(rank, _, _)| priority > *rank)
+            {
+                suggestion = Some((priority, job, auto));
+            }
         }
     }
-    if let Some(job) = suggestion {
-        enqueue(root, job, false)?;
+    if let Some((_, job, auto)) = suggestion {
+        enqueue(root, job, auto)?;
     }
     Ok(())
 }
@@ -496,6 +547,11 @@ fn enqueue(root: &Path, job: Job, launch: bool) -> Result<()> {
     let mut queues = queues()?;
     let queue = queues.get_mut(root).context("Missing task queue")?;
     let mut settings = Settings::load(root)?;
+    if matches!(job.automatic, Some(Origin::FollowUp(..)))
+        && !settings.preferences.permits(Local::now(), &settings.seen)
+    {
+        return Ok(());
+    }
     if queue
         .jobs
         .iter()

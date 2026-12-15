@@ -576,7 +576,7 @@ impl MenuView {
             panel=panel.child(small("For this Brain only · Uses your Codex plan while Brainz is open."))
                 .child(small("10 min before meetings, send title, time and matching Brain excerpts to Codex. Briefs expire at meeting end."))
                 .child(self.background_switch(true,cx))
-                .child(small("Draft clear commitments from new meeting notes. Ask first if uncertain. Up to two per day. Dismiss to see fewer like it."))
+                .child(small("Draft clear commitments from new meeting notes. Ask first if uncertain. Dismiss to see fewer like it."))
                 .child(self.background_switch(false,cx))
                 .child(small("Follow-ups share up to 3,500 characters with Codex and expire after 24 hours. No MCP access."));
         }
@@ -603,6 +603,68 @@ impl MenuView {
             }
             cx.notify();
         }))
+    }
+
+    fn apply_preference(&mut self, choice: proactive::Choice, cx: &mut Context<Self>) {
+        match proactive::Settings::change(&self.dot_root, choice) {
+            Ok(settings) => {
+                self.background = settings;
+                self.error = None;
+                self.dot_feedback = Some("Follow-up settings saved for this Brain.");
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+        cx.notify()
+    }
+
+    fn followup_preferences(&self, cx: &Context<Self>) -> impl IntoElement {
+        use proactive::Choice;
+        let prefs = &self.background.preferences;
+        v_flex()
+            .child(small(
+                "New follow-ups per 24 hours · Quiet hours use local time",
+            ))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        action("suggestion-cap", format!("Limit · {}", prefs.limit())).on_click(
+                            cx.listener(|this, _, _, cx| this.apply_preference(Choice::Limit, cx)),
+                        ),
+                    )
+                    .child(
+                        action("quiet", format!("Quiet · {}", prefs.quiet_label())).on_click(
+                            cx.listener(|this, _, _, cx| this.apply_preference(Choice::Hours, cx)),
+                        ),
+                    )
+                    .child(action("clear-rules", "Reset learning").on_click(
+                        cx.listener(|this, _, _, cx| this.apply_preference(Choice::Reset, cx)),
+                    )),
+            )
+    }
+
+    fn pattern_controls(&self, work: &Work, cx: &Context<Self>) -> impl IntoElement {
+        use proactive::{Choice, Rule};
+        let id = work.id;
+        v_flex()
+            .child(small("Similar requests · Future private drafts only"))
+            .child(
+                h_flex().gap_1().children(
+                    [
+                        ("Always draft", Rule::Always),
+                        ("Ask first", Rule::Ask),
+                        ("Never suggest", Rule::Never),
+                    ]
+                    .into_iter()
+                    .map(|(label, rule)| {
+                        action(SharedString::from(format!("{label}-{id}")), label)
+                            .aria_label(format!("{label} for requests like {}", work.title))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.apply_preference(Choice::Set(id, rule), cx)
+                            }))
+                    }),
+                ),
+            )
     }
 
     fn permission_row(&self, work: &Work, busy: bool, cx: &Context<Self>) -> impl IntoElement {
@@ -723,6 +785,9 @@ impl MenuView {
             )));
         if codex && self.brain.is_some() {
             panel = panel.child(self.background_controls(cx));
+            if self.background_edit {
+                panel = panel.child(self.followup_preferences(cx));
+            }
         }
         if !self.dot_expanded {
             return panel;
@@ -890,6 +955,10 @@ impl MenuView {
                     )
                     .when_some(work.reason.clone(), |row, reason| row.child(small(reason)))
                     .child(self.permission_row(work, busy, cx))
+                    .when(
+                        work.temporary_until.is_some() && work.meeting_id.is_none(),
+                        |row| row.child(self.pattern_controls(work, cx)),
+                    )
                     .when(work.approval.is_none(), |row| {
                         row.child(
                             h_flex()
@@ -1001,6 +1070,9 @@ impl MenuView {
                         .color(Color::Default),
                     )
                     .child(self.work_actions(work, busy, cx));
+                if self.dot_detail == Some(work.id) && work.meeting_id.is_none() {
+                    panel = panel.child(self.pattern_controls(work, cx));
+                }
                 if self.dot_detail == Some(work.id)
                     && let Some(result) = work.result.clone()
                 {
