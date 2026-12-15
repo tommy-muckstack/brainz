@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.97 (2026-12-15)
+
 ### Added
 
 - Ask Brainz answers open in their own floating note, with tables, follow-up questions and the Brain notes they used under Sources.
