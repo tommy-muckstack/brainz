@@ -583,6 +583,7 @@ mod tests {
             menu.dot_root.clone()
         });
         cx.run_until_parked();
+        assert!(cx.debug_bounds("project-settings").is_some());
         for (name, prep, followups) in [
             ("Meeting follow-ups", false, true),
             ("Auto-prep", true, true),
@@ -599,6 +600,7 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
+        assert!(cx.debug_bounds("project-settings").is_none());
         let suggestion = cx
             .debug_bounds("suggested-task-0")
             .expect("suggestion in Crew");
@@ -692,8 +694,15 @@ mod tests {
             card.right() <= MENU_WIDTH && card.left() >= px(0.),
             "{card:?}"
         );
+        // Expanding the bottom-anchored flyout can move the Crew row.
+        let first = cx
+            .debug_bounds("crew-portrait-0")
+            .expect("expanded first worker");
         cx.simulate_click(first.center(), Default::default());
         cx.run_until_parked();
+        menu.read_with(cx, |menu, _| {
+            assert_eq!(menu.selected_worker, Some(Uuid::from_u128(1)))
+        });
         let card = cx.debug_bounds("worker-card-0").expect("first task");
         assert!(
             card.left() >= px(0.) && card.right() <= MENU_WIDTH,

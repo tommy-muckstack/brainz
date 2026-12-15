@@ -4,6 +4,7 @@
 
 ### Improved
 
+- The avatar opens with all projects together. The Crew gear holds project controls and tasks can pick up a project from a tag or label.
 - Ready cards show the project or a label such as Meeting brief. Choose a project with the folder button and Brainz remembers it for the same meeting series in this Brain.
 
 ### Fixed

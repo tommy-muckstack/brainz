@@ -1641,7 +1641,7 @@ impl MenuView {
                             proactive::key(event),
                             proactive::series_key(event),
                             if mode == DotMode::Codex {
-                                self.projects.meeting_project(
+                                self.projects.suggest_project(
                                     &event.title,
                                     event.notes.as_deref(),
                                     &[],
@@ -1800,7 +1800,13 @@ impl MenuView {
                 prep_key: None,
                 series_key: None,
                 connectors: self.selected_connectors.clone(),
-                project_id: self.projects.selected.clone(),
+                project_id: self.projects.selected.clone().or_else(|| {
+                    if mode == DotMode::Codex {
+                        self.projects.suggest_project(&instruction, None, &[])
+                    } else {
+                        None
+                    }
+                }),
                 note: self.task_note.clone(),
                 instruction: instruction.clone(),
             },

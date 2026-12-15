@@ -103,7 +103,7 @@ impl Projects {
         })
     }
 
-    pub fn meeting_project(
+    pub fn suggest_project(
         &self,
         title: &str,
         invite_notes: Option<&str>,
@@ -248,7 +248,7 @@ mod tests {
             pins: Projects::examples(),
             ..Default::default()
         };
-        let matched = |title, notes| projects.meeting_project(title, notes, &[]);
+        let matched = |title, notes| projects.suggest_project(title, notes, &[]);
         assert_eq!(matched("[Growth] Review", None).as_deref(), Some("growth"));
         assert_eq!(
             matched("Team #global-agent", None).as_deref(),
@@ -263,12 +263,12 @@ mod tests {
         let evidence = [(target, String::new())];
         assert_eq!(
             projects
-                .meeting_project("Weekly", None, &evidence)
+                .suggest_project("Weekly", None, &evidence)
                 .as_deref(),
             Some("growth")
         );
         assert_eq!(
-            projects.meeting_project("[Brainz] Weekly", None, &evidence),
+            projects.suggest_project("[Brainz] Weekly", None, &evidence),
             None
         );
     }

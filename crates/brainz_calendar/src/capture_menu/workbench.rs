@@ -185,23 +185,27 @@ impl MenuView {
                     })),
             );
         }
-        let mut panel = v_flex().gap_0p5().child(
-            h_flex().child(div().min_w_0().flex_1().child(row)).child(
-                action(
-                    "edit-pins",
-                    if self.projects.editing {
-                        "Done"
-                    } else {
-                        "Edit"
-                    },
-                )
-                .aria_label("Edit pinned projects")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.projects.editing = !this.projects.editing;
-                    cx.notify();
-                })),
-            ),
-        );
+        let mut panel = v_flex()
+            .debug_selector(|| "project-settings".into())
+            .gap_0p5()
+            .child(small("Projects"))
+            .child(
+                h_flex().child(div().min_w_0().flex_1().child(row)).child(
+                    action(
+                        "edit-pins",
+                        if self.projects.editing {
+                            "Done"
+                        } else {
+                            "Edit"
+                        },
+                    )
+                    .aria_label("Edit pinned projects")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.projects.editing = !this.projects.editing;
+                        cx.notify();
+                    })),
+                ),
+            );
         if self.projects.editing {
             panel = panel.child(
                 h_flex()
@@ -721,12 +725,19 @@ impl MenuView {
     fn background_button(&self, cx: &Context<Self>) -> impl IntoElement {
         IconButton::new("background-settings", IconName::Settings)
             .tab_index(0_isize)
-            .aria_label("Background work settings")
-            .tooltip(ui::Tooltip::text("Background work settings"))
+            .aria_label("Crew settings")
+            .tooltip(ui::Tooltip::text("Crew settings"))
             .toggle_state(self.background_edit)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.background_edit = !this.background_edit;
-                if this.background_edit {
+                if !this.background_edit {
+                    this.projects.selected = None;
+                    this.projects.editing = false;
+                } else if this
+                    .dot_inbox
+                    .as_ref()
+                    .is_some_and(|inbox| inbox.mode == DotMode::Codex)
+                {
                     match codex_work::grants::Grants::load(&this.dot_root) {
                         Ok(grants) => {
                             this.research_sources = grants.sources(&this.dot_root);
@@ -1219,11 +1230,7 @@ impl MenuView {
     }
 
     pub(super) fn render_workbench(&mut self, cx: &Context<Self>) -> impl IntoElement {
-        let mut panel = v_flex()
-            .gap_1()
-            .w_full()
-            .child(self.ask_panel(cx))
-            .child(self.project_row(cx));
+        let mut panel = v_flex().gap_1().w_full().child(self.ask_panel(cx));
         if let Some(error) = &self.dot_error {
             panel = panel.child(small(error.clone()).color(Color::Error));
         }
@@ -1393,9 +1400,10 @@ impl MenuView {
                                 cx.listener(|this, _, window, cx| this.open_activity(window, cx)),
                             ),
                     )
-                    .when(codex && self.brain.is_some(), |row| {
-                        row.child(self.background_button(cx))
-                    }),
+                    .when(
+                        self.brain.is_some() || !self.projects.pins.is_empty(),
+                        |row| row.child(self.background_button(cx)),
+                    ),
             )
             .when(!self.dot_online, |panel| {
                 panel.child(small(if codex {
@@ -1419,8 +1427,11 @@ impl MenuView {
                     panel.child(small(counts.join(" · ")))
                 })
             });
-        if codex && self.background_edit {
-            panel = panel.child(self.background_controls(cx));
+        if self.background_edit {
+            panel = panel.child(self.project_row(cx));
+            if codex {
+                panel = panel.child(self.background_controls(cx));
+            }
         }
         if !self.dot_expanded {
             return panel;
