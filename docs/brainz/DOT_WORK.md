@@ -82,17 +82,22 @@ tested with Codex CLI 0.177.4.
    **Show all results** reveals older outputs. Codex tasks consume account
    usage. The avatar does not simulate progress.
 
-The flyout shows up to five little faces beside **New task**. Choose a face
-to expand the strip and bring its task into view. Each face matches a
-running job, including one waiting for a stop request to finish. Queued
-jobs have no live portrait. Project dots and status labels keep their
-usual meaning.
+The **Crew** row shows five faces at rest. A brighter face links to a
+running task in the selected project, including a task waiting for stop
+confirmation. Choose it to expand the strip and bring its card into view.
+A dim face has no live task in this view. Project dots and status labels
+keep their usual meaning.
 
 Brainz remembers faces in memory while you switch projects or reopen the
 flyout. A paused job can give up its face to another worker. Reopening
 Brainz or switching to another Brain starts a fresh set.
 
-![Five workers in the Mac flyout with sample tasks](images/avatar-crew.png)
+While jobs run, Cloud drifts and looks up, Cat winks, Ghost peeks from
+side to side, Bunny hops twice and Gumdrop blushes and squints. Only one
+visible task card shows movement at a time. These occasional expressions are decorative.
+Read the status text for progress. **Reduce Motion** keeps the crew still.
+
+![Two active jobs and three idle faces in the Mac flyout with sample tasks](images/avatar-crew.png)
 
 Each attempt runs in a fresh temporary directory. Brainz disables apps,
 plugins, hooks, shell tools, computer control, web search and delegation.

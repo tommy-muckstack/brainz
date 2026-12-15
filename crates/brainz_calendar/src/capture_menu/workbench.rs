@@ -760,23 +760,30 @@ impl MenuView {
             .collect();
         let count = |status| tasks.iter().filter(|work| work.status == status).count();
         let codex = inbox.mode == DotMode::Codex;
-        let face_for = |work: &Work| cx.try_global::<MenuState>()?.worker_faces.get(work.id);
-        let mut running: Vec<_> = tasks
-            .iter()
-            .copied()
-            .filter(|work| worker_faces::running(work))
-            .collect();
-        if let Some(state) = cx.try_global::<MenuState>() {
-            running.sort_by_key(|work| state.worker_faces.position(work.id));
-        }
+        let face_for = |work: &Work| {
+            let face = cx.try_global::<MenuState>()?.worker_faces.get(work.id)?;
+            let motion = self.worker_motion.filter(|motion| {
+                motion.id == work.id
+                    && work.status == Status::Working
+                    && self.dot_online
+                    && !cx.reduce_motion()
+            });
+            Some(face.portrait(motion))
+        };
+        let running = self.running_workers(cx);
         const CARD_WIDTH: Pixels = px(163.);
         const CARD_GAP: Pixels = px(4.);
-        let mut crew = h_flex();
-        if self.dot_online {
-            for (index, work) in running.iter().enumerate() {
-                let Some(face) = face_for(work) else { continue };
+        let mut crew = h_flex().gap_1();
+        let state = cx.try_global::<MenuState>();
+        for (slot, face) in worker_faces::FACES.into_iter().enumerate() {
+            let portrait = face.portrait(None);
+            let assignment = running.iter().enumerate().find(|(_, work)| {
+                self.dot_online
+                    && state.is_some_and(|state| state.worker_faces.position(work.id) == slot)
+            });
+            if let Some((index, work)) = assignment {
                 let id = work.id;
-                let label = face.label(work);
+                let label = portrait.label(work);
                 crew = crew.child(
                     ui::ButtonLike::new(SharedString::from(format!("show-worker-{id}")))
                         .aria_label(label.clone())
@@ -787,8 +794,9 @@ impl MenuView {
                         .height(px(26.).into())
                         .toggle_state(self.selected_worker == Some(id) && self.dot_expanded)
                         .child(
-                            face.render(25.)
-                                .debug_selector(move || format!("crew-portrait-{index}")),
+                            portrait
+                                .render(27.)
+                                .debug_selector(move || format!("crew-portrait-{slot}")),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.dot_expanded = true;
@@ -799,13 +807,22 @@ impl MenuView {
                             cx.notify();
                         })),
                 );
+            } else {
+                crew = crew.child(
+                    h_flex()
+                        .w(px(28.))
+                        .h(px(26.))
+                        .justify_center()
+                        .opacity(0.48)
+                        .debug_selector(move || format!("crew-idle-{slot}"))
+                        .child(portrait.render(27.)),
+                );
             }
         }
-        let label = match (codex, self.dot_online) {
-            (true, true) => "Codex · ChatGPT",
-            (false, true) => "Dot · local bridge",
-            (true, false) => "Codex offline · Sign in via Chat",
-            (false, false) => "Bridge offline · last update",
+        let label = if self.dot_expanded {
+            "▾ Crew"
+        } else {
+            "▸ Crew"
         };
         panel = panel
             .child(
@@ -824,6 +841,13 @@ impl MenuView {
                         cx.listener(|this, _, window, cx| this.compose(None, window, cx)),
                     )),
             )
+            .when(!self.dot_online, |panel| {
+                panel.child(small(if codex {
+                    "Offline · Sign in via Chat"
+                } else {
+                    "Bridge offline · Last update"
+                }))
+            })
             .child(small(format!(
                 "{} {} · {} needs you · {} ready{}",
                 count(Status::Working),

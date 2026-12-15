@@ -2,41 +2,50 @@ use super::*;
 use crate::dot_work::{Status, Work};
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy)]
+enum Character {
+    Cloud,
+    Cat,
+    Ghost,
+    Bunny,
+    Gumdrop,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Face {
-    name: &'static str,
+    character: Character,
     body: &'static str,
     color: &'static str,
     eye_y: f32,
 }
 
-const FACES: [Face; 5] = [
+pub(super) const FACES: [Face; 5] = [
     Face {
-        name: "Cloud",
+        character: Character::Cloud,
         body: "icons/brainz/avatar-body.svg",
         color: "Sky",
         eye_y: 48.,
     },
     Face {
-        name: "Cat",
+        character: Character::Cat,
         body: "icons/brainz/avatar-cat.svg",
         color: "Coral",
         eye_y: 53.,
     },
     Face {
-        name: "Ghost",
+        character: Character::Ghost,
         body: "icons/brainz/avatar-ghost.svg",
         color: "Lilac",
         eye_y: 40.,
     },
     Face {
-        name: "Bunny",
+        character: Character::Bunny,
         body: "icons/brainz/avatar-bunny.svg",
         color: "Sage",
         eye_y: 55.,
     },
     Face {
-        name: "Gumdrop",
+        character: Character::Gumdrop,
         body: "icons/brainz/avatar-gumdrop.svg",
         color: "Amber",
         eye_y: 47.,
@@ -112,31 +121,224 @@ impl Faces {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Motion {
+    pub(super) id: Uuid,
+    phase: f32,
+    direction: f32,
+    blink: bool,
+}
+
+impl MenuView {
+    pub(super) fn running_workers(&self, cx: &App) -> Vec<&Work> {
+        let mut jobs: Vec<_> = self
+            .dot_inbox
+            .iter()
+            .flat_map(|inbox| &inbox.items)
+            .filter(|work| running(work) && self.projects.includes(work.project_id.as_deref()))
+            .collect();
+        if let Some(state) = cx.try_global::<MenuState>() {
+            jobs.sort_by_key(|work| state.worker_faces.position(work.id));
+        }
+        jobs
+    }
+
+    fn idle_workers<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = Uuid> + 'a {
+        let strip = &self.worker_scroll;
+        let viewport = strip.bounds();
+        self.running_workers(cx)
+            .into_iter()
+            .enumerate()
+            .filter(move |(index, work)| {
+                self.dot_online
+                    && self.dot_expanded
+                    && !self.closing
+                    && !cx.reduce_motion()
+                    && work.status == Status::Working
+                    && !self.dot_pending_stops.contains(&work.id)
+                    && cx
+                        .try_global::<MenuState>()
+                        .is_some_and(|state| state.worker_faces.get(work.id).is_some())
+                    && strip.bounds_for_item(*index).is_some_and(|card| {
+                        let center = card.center().x + strip.offset().x;
+                        center >= viewport.left() && center <= viewport.right()
+                    })
+            })
+            .map(|(_, work)| work.id)
+    }
+}
+
+// Let just one visible card move at a time so the rest of the flyout stays quiet.
+pub(super) fn idle(cx: &mut Context<MenuView>) -> gpui::Task<()> {
+    use rand::seq::IteratorRandom as _;
+    cx.spawn(async move |this, cx| {
+        let mut seen = HashSet::new();
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(rand::random_range(1400..=3400)))
+                .await;
+            let Ok(next) = this.update(cx, |menu, cx| {
+                let mut choices = menu
+                    .idle_workers(cx)
+                    .filter(|id| !seen.contains(id))
+                    .choose(&mut rand::rng());
+                if choices.is_none() {
+                    seen.clear();
+                    choices = menu.idle_workers(cx).choose(&mut rand::rng());
+                }
+                choices
+            }) else {
+                break;
+            };
+            let Some(id) = next else { continue };
+            seen.insert(id);
+            let mut motion = Motion {
+                id,
+                phase: 0.,
+                direction: if rand::random() { 1. } else { -1. },
+                blink: rand::random_ratio(1, 4),
+            };
+            let start = cx.background_executor().now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
+                motion.phase = cx
+                    .background_executor()
+                    .now()
+                    .duration_since(start)
+                    .as_secs_f32();
+                let Ok(playing) = this.update(cx, |menu, cx| {
+                    let playing =
+                        motion.phase < 1. && menu.idle_workers(cx).any(|worker| worker == id);
+                    menu.worker_motion = playing.then_some(motion);
+                    cx.notify();
+                    playing
+                }) else {
+                    return;
+                };
+                if !playing {
+                    break;
+                }
+            }
+        }
+    })
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Pose {
+    lift: f32,
+    glance: f32,
+    look_up: f32,
+    left_lid: f32,
+    right_lid: f32,
+    blush: f32,
+}
+
+impl Character {
+    fn pose(self, motion: Motion) -> Pose {
+        let time = motion.phase;
+        if time <= 0. || time >= 1. {
+            return Pose::default();
+        }
+        let pulse = |center: f32, half_width: f32| {
+            let weight = (1. - (time - center).abs() / half_width).clamp(0., 1.);
+            weight * weight * (3. - 2. * weight)
+        };
+        let mut pose = Pose::default();
+        let glance = motion.direction * pulse(0.5, 0.48);
+        if motion.blink {
+            pose.left_lid = pulse(0.45, 0.13);
+            pose.right_lid = pose.left_lid;
+            pose.glance = glance * 4.;
+            return pose;
+        }
+        match self {
+            Self::Cloud => {
+                pose.lift = 7. * pulse(0.5, 0.5);
+                pose.glance = glance * 9.;
+                pose.look_up = 5. * pulse(0.5, 0.4);
+            }
+            Self::Cat => {
+                pose.glance = glance * 6.;
+                pose.left_lid = (pulse(0.5, 0.3) * 1.8).min(1.);
+                pose.blush = 0.4 * pulse(0.5, 0.45);
+            }
+            Self::Ghost => {
+                pose.lift = 6. * pulse(0.45, 0.45);
+                pose.glance = motion.direction * 9. * (pulse(0.28, 0.28) - pulse(0.72, 0.28));
+                pose.left_lid = -0.3 * pulse(0.5, 0.45);
+                pose.right_lid = pose.left_lid;
+            }
+            Self::Bunny => {
+                pose.lift = 10. * pulse(0.3, 0.28) + 6. * pulse(0.75, 0.22);
+                pose.left_lid = pulse(0.55, 0.13) + pulse(0.9, 0.09);
+                pose.right_lid = pose.left_lid;
+            }
+            Self::Gumdrop => {
+                pose.blush = pulse(0.5, 0.5);
+                pose.lift = -4. * pose.blush;
+                pose.left_lid = (1.4 * pose.blush).min(1.);
+                pose.right_lid = pose.left_lid;
+                pose.look_up = 4. * pose.blush;
+            }
+        }
+        pose
+    }
+}
+
+pub(super) struct Portrait {
+    face: Face,
+    pose: Pose,
+}
+
 impl Face {
-    pub(super) fn label(self, work: &Work) -> String {
+    pub(super) fn portrait(self, motion: Option<Motion>) -> Portrait {
+        Portrait {
+            face: self,
+            pose: motion
+                .map(|motion| self.character.pose(motion))
+                .unwrap_or_default(),
+        }
+    }
+}
+
+impl Portrait {
+    pub(super) fn label(&self, work: &Work) -> String {
         format!(
-            "Show {} · {} · {}",
+            "Show {} · {:?} · {}",
             work.title,
-            self.name,
+            self.face.character,
             work.status.label()
         )
     }
 
     pub(super) fn render(self, width: f32) -> Div {
+        let Self { face, pose } = self;
         let scale = width / 120.;
         let color = ui::BRAINZ_TAB_COLORS
             .iter()
-            .find(|(name, _)| *name == self.color)
+            .find(|(name, _)| *name == face.color)
             .map_or(0x9aa5b1, |(_, color)| *color);
         let oval = |x: f32, y: f32, w: f32, h: f32, fill: u32| {
             div()
                 .absolute()
                 .left(px(x * scale))
-                .top(px(y * scale))
+                .top(px((y - pose.lift) * scale))
                 .w(px(w * scale))
                 .h(px(h * scale))
                 .rounded_full()
                 .bg(gpui::rgb(fill))
+        };
+        let eye = |x: f32, lid: f32| {
+            let height = 20. - 15. * lid;
+            oval(
+                x + pose.glance,
+                face.eye_y + 10. - height / 2. - pose.look_up,
+                11.,
+                height,
+                0x2b2b2b,
+            )
         };
         div()
             .relative()
@@ -146,13 +348,18 @@ impl Face {
             .child(
                 gpui::svg()
                     .absolute()
+                    .top(px(-pose.lift * scale))
                     .size_full()
-                    .path(self.body)
+                    .path(face.body)
                     .text_color(gpui::rgb(color)),
             )
-            .child(oval(38., self.eye_y - 19., 19., 9., 0xfff9e6).opacity(0.56))
-            .children([39., 70.].map(|x| oval(x, self.eye_y, 11., 20., 0x2b2b2b)))
-            .children([25., 80.].map(|x| oval(x, self.eye_y + 19., 15., 7., 0xf17970).opacity(0.6)))
+            .child(oval(38., face.eye_y - 19., 19., 9., 0xfff9e6).opacity(0.56))
+            .child(eye(39., pose.left_lid))
+            .child(eye(70., pose.right_lid))
+            .children([25., 80.].map(|x| {
+                oval(x, face.eye_y + 19., 15., 7. + 3. * pose.blush, 0xf17970)
+                    .opacity(0.6 + 0.4 * pose.blush)
+            }))
     }
 }
 
@@ -178,6 +385,32 @@ mod tests {
         .expect("test worker snapshot");
         inbox.signed_in = true;
         inbox
+    }
+
+    #[test]
+    fn gestures_are_distinct_and_settle_back_to_the_same_resting_face() {
+        let mut poses = Vec::new();
+        for face in FACES {
+            let at = |phase, blink| {
+                face.portrait(Some(Motion {
+                    id: Uuid::nil(),
+                    phase,
+                    direction: 1.,
+                    blink,
+                }))
+                .pose
+            };
+            let rest = face.portrait(None).pose;
+            for blink in [true, false] {
+                assert_eq!(at(0., blink), rest);
+                assert_eq!(at(1., blink), rest);
+            }
+            assert_eq!(at(0.45, true).left_lid, 1.);
+            let gesture = at(0.4, false);
+            assert_ne!(gesture, rest);
+            assert!(!poses.contains(&gesture));
+            poses.push(gesture);
+        }
     }
 
     #[test]
@@ -287,6 +520,7 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
+        menu.read_with(cx, |menu, cx| assert_eq!(menu.idle_workers(cx).count(), 0));
         let first = cx.debug_bounds("crew-portrait-0").expect("first worker");
         let last = cx.debug_bounds("crew-portrait-4").expect("last worker");
         assert_eq!(first.top(), last.top());
@@ -309,18 +543,35 @@ mod tests {
             card.left() >= px(0.) && card.right() <= MENU_WIDTH,
             "{card:?}"
         );
+        menu.read_with(cx, |menu, cx| assert_eq!(menu.idle_workers(cx).count(), 0));
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        menu.read_with(cx, |menu, cx| {
+            assert_eq!(
+                menu.idle_workers(cx).collect::<Vec<_>>(),
+                [Uuid::from_u128(1), Uuid::from_u128(2)]
+            )
+        });
         menu.update(cx, |menu, cx| {
             menu.projects.selected = Some("brainz".into());
             cx.notify();
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("crew-portrait-0").is_some());
-        assert!(cx.debug_bounds("crew-portrait-1").is_none());
+        assert!(cx.debug_bounds("crew-idle-0").is_some());
+        assert!(cx.debug_bounds("crew-portrait-1").is_some());
+        assert!(cx.debug_bounds("crew-idle-4").is_some());
+        menu.read_with(cx, |menu, cx| {
+            assert_eq!(
+                menu.idle_workers(cx).collect::<Vec<_>>(),
+                [Uuid::from_u128(2)]
+            )
+        });
         menu.update(cx, |menu, cx| {
             menu.dot_online = false;
             cx.notify();
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("crew-portrait-0").is_none());
+        assert!(cx.debug_bounds("crew-portrait-1").is_none());
+        assert!(cx.debug_bounds("crew-idle-1").is_some());
+        menu.read_with(cx, |menu, cx| assert_eq!(menu.idle_workers(cx).count(), 0));
     }
 }
