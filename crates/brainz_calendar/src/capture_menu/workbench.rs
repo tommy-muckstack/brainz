@@ -34,19 +34,6 @@ fn workspace_for(
 }
 
 impl MenuView {
-    pub(super) fn ask_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.editor.read(cx).text(cx);
-        if self.closing || text.trim().is_empty() || self.ask.read(cx).running() {
-            return;
-        }
-        self.ask
-            .update(cx, |ask, cx| ask.ask(text.trim().to_owned(), cx));
-        if self.ask.read(cx).running() {
-            self.editor
-                .update(cx, |editor, cx| editor.set_text("", window, cx));
-        }
-    }
-
     fn ask_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let state = self.ask.read(cx);
         let running = state.running();
@@ -81,6 +68,12 @@ impl MenuView {
                                     })),
                             )
                         },
+                    )
+                    .child(
+                        IconButton::new("close-flyout", IconName::Close)
+                            .tab_index(0_isize)
+                            .aria_label("Close avatar and clear Ask Brainz")
+                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                     ),
             );
         if state.account.is_none() && !state.connecting {
@@ -102,6 +95,9 @@ impl MenuView {
                         this.ask.update(cx, |ask, cx| ask.connect("ack", cx))
                     }))),
             );
+        }
+        if self.brain.is_some() && state.configured() {
+            panel = panel.child(self.brain_row(cx));
         }
         if running && state.answer.is_empty() {
             panel = panel.child(small("Answering…"));
@@ -130,6 +126,11 @@ impl MenuView {
                     .when(state.retry.is_some() && state.configured(), |row| {
                         row.child(action("ask-retry", "Retry").on_click(cx.listener(
                             |this, _, _, cx| {
+                                if !this.same_brain(cx) {
+                                    this.error = Some("Brain changed. Reopen the avatar.".into());
+                                    cx.notify();
+                                    return;
+                                }
                                 this.ask.update(cx, |ask, cx| {
                                     if let Some(question) = ask.retry.clone() {
                                         ask.ask(question, cx)
@@ -397,6 +398,47 @@ impl MenuView {
             .unwrap_or_else(|| "Unassigned".into())
     }
 
+    fn failed_action(&mut self, id: uuid::Uuid, delete: bool, cx: &mut Context<Self>) {
+        if self.dot_submitting {
+            return;
+        }
+        let root = self.dot_root.clone();
+        if !delete && self.brain.is_some() && !self.same_brain(cx) {
+            self.error = Some("Brain changed. Reopen the avatar.".into());
+            cx.notify();
+            return;
+        }
+        let brain = self.brain.clone();
+        self.delete_task = None;
+        self.dot_submitting = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    if delete {
+                        codex_work::delete_failed(&root, id)
+                    } else {
+                        codex_work::retry_failed(&root, id, brain)
+                    }
+                })
+                .await;
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |menu, cx| {
+                    menu.dot_submitting = false;
+                    menu.error = result.err().map(|error| error.to_string());
+                    if delete
+                        && menu.error.is_none()
+                        && let Some(inbox) = &mut menu.dot_inbox
+                    {
+                        inbox.items.retain(|item| item.id != id);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn work_actions(&self, work: &Work, busy: bool, cx: &Context<Self>) -> impl IntoElement {
         let id = work.id;
         let pending = self.dot_pending_stops.contains(&id) || work.status == Status::Stopping;
@@ -409,6 +451,65 @@ impl MenuView {
             .dot_inbox
             .as_ref()
             .is_some_and(|inbox| inbox.mode == DotMode::Codex);
+        if codex && work.status == Status::Failed && work.temporary_until.is_none() {
+            let confirm = self.delete_task == Some(id);
+            let connector = work
+                .worker
+                .as_deref()
+                .is_some_and(|worker| worker.starts_with("Codex · "));
+            return h_flex()
+                .gap_1()
+                .child(
+                    action(
+                        SharedString::from(format!("retry-{id}")),
+                        if confirm { "Cancel" } else { "Retry" },
+                    )
+                    .disabled(!confirm && busy)
+                    .aria_label(format!(
+                        "{} {}",
+                        if confirm {
+                            "Cancel deletion of"
+                        } else {
+                            "Retry"
+                        },
+                        work.title
+                    ))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if confirm {
+                            this.delete_task = None;
+                            cx.notify();
+                        } else if connector {
+                            this.compose(Some(id), window, cx);
+                        } else {
+                            this.failed_action(id, false, cx);
+                        }
+                    })),
+                )
+                .child(
+                    action(
+                        SharedString::from(format!("delete-{id}")),
+                        if confirm { "Delete?" } else { "Delete" },
+                    )
+                    .aria_label(format!(
+                        "{} {}",
+                        if confirm {
+                            "Confirm deletion of"
+                        } else {
+                            "Delete"
+                        },
+                        work.title
+                    ))
+                    .disabled(self.dot_submitting)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if confirm {
+                            this.failed_action(id, true, cx);
+                        } else {
+                            this.delete_task = Some(id);
+                            cx.notify();
+                        }
+                    })),
+                );
+        }
         h_flex()
             .gap_0p5()
             .when(work.temporary_until.is_some(), |row| {
@@ -499,125 +600,254 @@ impl MenuView {
 
     fn background_controls(&self, cx: &Context<Self>) -> impl IntoElement {
         let active = self.background.prep || self.background.followups;
-        let mut panel = v_flex().gap_1().child(
-            action(
-                "background-settings",
-                if self.background_edit {
-                    "▾ Background work"
-                } else if active {
-                    "▸ Background work · On"
-                } else {
-                    "▸ Background work · Off"
-                },
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.background_edit = !this.background_edit;
-                if this.background_edit {
-                    match codex_work::grants::Grants::load(&this.dot_root) {
-                        Ok(grants) => {
-                            this.research_sources = grants.sources(&this.dot_root);
-                            this.grants = grants;
-                        }
-                        Err(error) => this.error = Some(error.to_string()),
+        let colors = cx.theme().colors();
+        let heading = action(
+            "background-settings",
+            if self.background_edit {
+                "▾ Background work"
+            } else {
+                "▸ Background work"
+            },
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.background_edit = !this.background_edit;
+            if this.background_edit {
+                match codex_work::grants::Grants::load(&this.dot_root) {
+                    Ok(grants) => {
+                        this.research_sources = grants.sources(&this.dot_root);
+                        this.grants = grants;
                     }
+                    Err(error) => this.error = Some(error.to_string()),
                 }
-                cx.notify();
-            })),
+            }
+            cx.notify();
+        }));
+        let mut panel = v_flex()
+            .gap_1()
+            .child(h_flex().justify_between().child(heading).child(
+                small(if active { "On" } else { "Off" }).color(if active {
+                    Color::Accent
+                } else {
+                    Color::Muted
+                }),
+            ));
+        if !self.background_edit {
+            return panel;
+        }
+        let group = || {
+            v_flex()
+                .w_full()
+                .rounded_lg()
+                .bg(colors.element_background)
+                .px_2()
+                .py_1()
+        };
+        panel = panel.child(
+            group().child(self.background_switch(true, cx)).child(
+                div()
+                    .border_t_1()
+                    .border_color(colors.border_variant)
+                    .child(self.background_switch(false, cx)),
+            ),
         );
-        if self.background_edit {
+        if self.background.followups {
+            panel = panel.child(self.followup_preferences(cx));
+        }
+        panel = panel.child(
+            h_flex()
+                .justify_between()
+                .child(
+                    action(
+                        "manage-research",
+                        if self.show_research {
+                            "▾ Follow-up connectors"
+                        } else {
+                            "▸ Follow-up connectors"
+                        },
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_research = !this.show_research;
+                        cx.notify();
+                    })),
+                )
+                .child(small(format!(
+                        "{} enabled",
+                        self.research_sources
+                            .iter()
+                            .filter(|(name, available)| *available
+                                && self.grants.access(name).is_some())
+                            .count()
+                    ))),
+        );
+        if self.show_research {
+            panel = panel.child(group().gap_1().child(self.research_controls(cx)));
+        }
+        if let Some((runs, tokens, limit)) =
+            self.dot_inbox.as_ref().and_then(|inbox| inbox.run_usage)
+        {
+            let cap = limit.map_or_else(
+                || "No limit".to_string(),
+                |limit| format!("{limit} per day"),
+            );
             panel = panel.child(
-                action("open-myman-meeting", "Open latest MyMan meeting notes").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        let brain = this.brain.clone();
-                        cx.spawn(async move |this, cx| {
-                            let path = cx
-                                .background_spawn(async move {
-                                    MyMan::detect_for(brain.as_deref())
-                                        .context("Set up the MyMan export folder first.")?
-                                        .latest_transcript()
-                                })
-                                .await;
-                            this.update(cx, |this, cx| {
-                                match path {
-                                    Ok(path) => cx.open_with_system(&path),
-                                    Err(error) => this.error = Some(error.to_string()),
-                                }
-                                cx.notify();
-                            })
-                            .log_err();
-                        })
-                        .detach();
-                    }),
+                group().child(
+                    h_flex()
+                        .justify_between()
+                        .child(
+                            v_flex()
+                                .child(
+                                    Label::new(format!(
+                                        "{runs} {} today",
+                                        if runs == 1 { "run" } else { "runs" }
+                                    ))
+                                    .size(LabelSize::Small),
+                                )
+                                .child(small(format!("{tokens} reported tokens"))),
+                        )
+                        .child(
+                            action("daily-run-cap", cap)
+                                .style(ButtonStyle::Filled)
+                                .aria_label("Change daily Codex run limit")
+                                .tooltip(ui::Tooltip::text(
+                                    "Every attempt counts. Resets at local midnight.",
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    match codex_work::durability::Usage::cycle(&this.dot_root) {
+                                        Ok(_) => this.error = None,
+                                        Err(error) => this.error = Some(error.to_string()),
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
                 ),
             );
-            panel=panel.child(small("For this Brain only · Uses your Codex plan while Brainz is open."))
-                .child(small("10 min before meetings, send title, time and matching Brain excerpts to Codex. Briefs expire at meeting end."))
-                .child(self.background_switch(true,cx))
-                .child(small("Draft clear commitments from new meeting notes. Ask first if uncertain. Dismiss to see fewer like it."))
-                .child(self.background_switch(false,cx))
-                .child(self.research_controls(cx))
-                .child(small("Follow-ups share up to 3,500 characters with Codex and expire after 24 hours. Meeting briefs stay Brain-only."));
         }
-        panel
+        panel.child(
+            h_flex()
+                .justify_between()
+                .child(small("This Brain · Uses Codex"))
+                .child(
+                    action("open-myman-meeting", "MyMan notes ↗")
+                        .aria_label("Open latest MyMan meeting notes")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let brain = this.brain.clone();
+                            cx.spawn(async move |this, cx| {
+                                let path = cx
+                                    .background_spawn(async move {
+                                        MyMan::detect_for(brain.as_deref())
+                                            .context("Set up the MyMan export folder first.")?
+                                            .latest_transcript()
+                                    })
+                                    .await;
+                                this.update(cx, |this, cx| {
+                                    match path {
+                                        Ok(path) => cx.open_with_system(&path),
+                                        Err(error) => this.error = Some(error.to_string()),
+                                    }
+                                    cx.notify();
+                                })
+                                .log_err();
+                            })
+                            .detach();
+                        })),
+                ),
+        )
     }
 
     fn research_controls(&self, cx: &Context<Self>) -> impl IntoElement {
         use codex_work::grants::{Access, Grants};
-        let mut panel=v_flex().gap_1().child(small("Follow-up MCP · Review asks every time. Auto-read lets Codex send short queries to selected services. Changes always ask."));
+        let mut panel = v_flex().gap_1().child(small(
+            "Review asks before each call. Auto-read allows short queries. Changes always ask.",
+        ));
         if self.research_sources.is_empty() {
-            panel = panel.child(small(
-                "Connect a compatible server in Codex to enable research.",
-            ));
+            panel = panel.child(small("Connect a server in Codex to enable research."));
         }
         for (name, available) in &self.research_sources {
-            let name = name.clone();
-            let (label, next) = match self.grants.access(&name) {
-                None => ("Off", Some(Access::Review)),
-                Some(Access::Review) if !available => ("Remove unavailable", None),
-                Some(Access::Review) => ("Review", Some(Access::Research)),
-                Some(Access::Research) => ("Auto-read", None),
-            };
-            panel = panel.child(
-                action(
-                    SharedString::from(format!("grant-{name}")),
-                    format!("{name} · {label}"),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    match Grants::set(&this.dot_root, &name, next) {
-                        Ok(grants) => {
-                            this.research_sources = grants.sources(&this.dot_root);
-                            this.grants = grants;
-                            this.error = None;
-                        }
-                        Err(error) => this.error = Some(error.to_string()),
-                    }
-                    cx.notify();
-                })),
+            let current = self.grants.access(name);
+            let mut row = h_flex().gap_0p5().child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Label::new(name.clone()).size(LabelSize::Small).truncate()),
             );
+            for (label, access) in [
+                ("Off", None),
+                ("Review", Some(Access::Review)),
+                ("Auto-read", Some(Access::Research)),
+            ] {
+                if !available && access.is_some() {
+                    continue;
+                }
+                let name = name.clone();
+                row = row.child(
+                    action(SharedString::from(format!("grant-{name}-{label}")), label)
+                        .aria_label(format!("{name} · {label}"))
+                        .toggle_state(current == access)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match Grants::set(&this.dot_root, &name, access) {
+                                Ok(grants) => {
+                                    this.research_sources = grants.sources(&this.dot_root);
+                                    this.grants = grants;
+                                    this.error = None;
+                                }
+                                Err(error) => this.error = Some(error.to_string()),
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            panel = panel.child(row);
         }
         panel
     }
 
-    fn background_switch(&self, prep: bool, cx: &Context<Self>) -> Button {
-        let (name, active) = if prep {
-            ("Auto-prep", self.background.prep)
+    fn background_switch(&self, prep: bool, cx: &Context<Self>) -> impl IntoElement {
+        let (name, icon, active, detail) = if prep {
+            (
+                "Auto-prep",
+                IconName::BrainzCalendar,
+                self.background.prep,
+                "10 min before meetings · Title, time and Brain excerpts. Clears at meeting end.",
+            )
         } else {
-            ("Meeting follow-ups", self.background.followups)
+            (
+                "Meeting follow-ups",
+                IconName::Sparkle,
+                self.background.followups,
+                "Draft from up to 3,500 characters of notes. Ask when unsure. Clears in 24h.",
+            )
         };
-        action(
-            name,
-            format!("{name} · {}", if active { "On" } else { "Off" }),
-        )
-        .on_click(cx.listener(move |this, _, _, cx| {
-            match proactive::Settings::toggle(&this.dot_root, prep) {
-                Ok(settings) => {
-                    this.background = settings;
-                    this.error = None;
-                }
-                Err(error) => this.error = Some(error.to_string()),
-            }
-            cx.notify();
-        }))
+        h_flex()
+            .py_2()
+            .gap_2()
+            .child(Icon::new(icon).size(IconSize::Small).color(if active {
+                Color::Accent
+            } else {
+                Color::Muted
+            }))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Label::new(name).size(LabelSize::Small))
+                    .child(small(detail)),
+            )
+            .child(
+                ui::Switch::new(name, active.into())
+                    .tab_index(0_isize)
+                    .aria_label(name)
+                    .aria_description(detail)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match proactive::Settings::toggle(&this.dot_root, prep) {
+                            Ok(settings) => {
+                                this.background = settings;
+                                this.error = None;
+                            }
+                            Err(error) => this.error = Some(error.to_string()),
+                        }
+                        cx.notify();
+                    })),
+            )
     }
 
     fn apply_preference(&mut self, choice: proactive::Choice, cx: &mut Context<Self>) {
@@ -636,9 +866,7 @@ impl MenuView {
         use proactive::Choice;
         let prefs = &self.background.preferences;
         v_flex()
-            .child(small(
-                "New follow-ups per 24 hours · Quiet hours use local time",
-            ))
+            .child(small("Follow-ups per day · Local quiet hours"))
             .child(
                 h_flex()
                     .gap_1()
@@ -800,23 +1028,6 @@ impl MenuView {
             )));
         if codex && self.brain.is_some() {
             panel = panel.child(self.background_controls(cx));
-            if self.background_edit {
-                panel = panel.child(self.followup_preferences(cx));
-            }
-        }
-        if self.background_edit
-            && let Some((runs, tokens, limit)) = inbox.run_usage
-        {
-            let cap = limit.map_or_else(|| "Off".to_string(), |limit| limit.to_string());
-            panel=panel.child(small(format!("Today · {runs} Codex runs · {tokens} reported tokens")))
-                .child(action("daily-run-cap",format!("Daily run limit · {cap}")).on_click(cx.listener(|this,_,_,cx|{
-                    match crate::codex_work::durability::Usage::cycle(&this.dot_root){
-                        Ok(usage)=>{if let Some(inbox)=this.dot_inbox.as_mut(){inbox.run_usage=Some((usage.runs,usage.tokens,usage.limit));}this.error=None;}
-                        Err(error)=>this.error=Some(error.to_string())
-                    }
-                    cx.notify();
-                })))
-                .child(small("Each attempt counts, including revisions and resumed tasks. Resets at local midnight."));
         }
         if !self.dot_expanded {
             return panel;
@@ -857,6 +1068,15 @@ impl MenuView {
                                 },
                             ))),
                     );
+        }
+        if codex
+            && self.composing
+            && self.steering.is_none()
+            && self.task_note.is_none()
+            && self.brain.is_some()
+            && self.selected_connectors.is_empty()
+        {
+            panel = panel.child(small("Uses matching notes from this Brain."));
         }
         if codex && self.composing && self.steering.is_none() && !self.connectors.is_empty() {
             panel = panel

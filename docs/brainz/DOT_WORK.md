@@ -28,8 +28,14 @@ Enter submits **Ask Brainz…**. Ask a follow-up, use **Stop** to interrupt
 or **Retry** to try again. The last two completed exchanges provide
 context. Select text or **Copy** the full response to keep it. Closing the
 panel or pressing Escape clears the local draft, exchanges and answer.
-Questions have no automatic note, calendar, task or repository context.
-They stay out of Inbox, saved chat, diagnostics and the task queues.
+Switching windows keeps the session open. Use the close button, Escape
+or the avatar to end it.
+
+With **Use Brain notes** on (the default), Brainz searches the paired
+Brain locally as you type. Expand **Brain sources** to preview the excerpts.
+Enter waits for a pending search and sends the question and matching text
+to ChatGPT. Turning the switch off clears prior turns and keeps the draft.
+Questions stay out of Inbox, saved chat, diagnostics and the task queues.
 Provider retention policies still apply. Quick capture elsewhere in
 Brainz works as before.
 
@@ -82,6 +88,21 @@ tested with Codex CLI 0.177.4.
    **Show all results** reveals older outputs. Codex tasks consume account
    usage. The avatar does not simulate progress.
 
+**Retry** on a failed manual text task reuses its instructions and searches
+the paired Brain again. **Delete** asks for confirmation and removes that
+failed record from the local queue. It does not remove a source note.
+A worker that receives no turn acknowledgement within 45 seconds stops.
+Manual text jobs can retry once within the daily limit. Connector actions
+never replay automatically.
+
+Ask Brainz and plain manual Codex jobs match keywords against up to 600
+Markdown notes, prioritizing filenames and then recent edits. At most
+three excerpts with relative paths (5,000 bytes combined) go to the model.
+Hidden folders, nested repositories, symlinks and excluded prefixes in
+`brainz.toml` are skipped. Explicit attachments replace this lookup.
+Manual MCP tasks and external bridges receive no automatic excerpts.
+Retrieved text stays out of the task file, though saved results can quote it.
+
 Each attempt runs in a fresh temporary directory. Brainz disables apps,
 plugins, hooks, shell tools, computer control, web search and delegation.
 By default, workers draft, compare, plan and answer from supplied text.
@@ -121,6 +142,8 @@ work**. Turn on either option. Both start off for each Brain. Keep Brainz
 running with that Brain open and Codex signed in. The avatar menu can stay
 closed. These options use your Codex account. They appear on the local
 Codex route only. Look under **All** for work without a project assignment.
+
+![Background switches and failed task controls with sample data](images/avatar-background.png)
 
 **Auto-prep** needs Calendar access. Brainz checks roughly every 20 seconds.
 In the ten minutes before a timed meeting it looks for relevant Markdown
@@ -230,7 +253,7 @@ For repeating titles the newest note wins. With Auto-prep enabled too,
 the next brief includes the previous decisions and a reminder to check
 open assignments. The combined source text is capped at 7,200 characters.
 
-**Background work → Open latest MyMan meeting notes** opens the newest
+**Background work → MyMan notes** opens the newest
 exported meeting Markdown file locally. It never starts recording or
 uploads the transcript. Bring selected notes into the paired Brain for
 automatic follow-up. **Use text** appears on screenshots with recognized text in MyMan’s local
@@ -250,8 +273,9 @@ Calendar tiles open Calendar. A supported HTTPS Google Docs, Sheets,
 Slides, Drive or Notion link adds a separate open button. A Meet URL alone
 does not. **Prep with Codex** creates an unassigned agenda task for an
 eligible meeting. An explicitly paired bridge with Prep support shows
-**Prep with Dot** instead. Both receive only the title and start time,
-without invite notes or attendees. When disconnected **Prep** keeps the
+**Prep with Dot** instead. Both receive the title and start time,
+without invite notes or attendees. The local Codex route also looks up
+matching Brain notes. When disconnected **Prep** keeps the
 existing Brainz flow.
 
 On a disposable screenshot, choose Trash and then Cancel. Confirm the

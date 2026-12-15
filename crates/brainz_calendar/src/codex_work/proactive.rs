@@ -249,6 +249,97 @@ fn terms(text: &str) -> HashSet<String> {
         .collect()
 }
 
+fn preferences_for(brain: &Path) -> Result<BrainConfig> {
+    match brain.join(CONFIG_FILE).symlink_metadata() {
+        Ok(_) => Ok(toml::from_str::<BrainConfig>(
+            &read(&brain.join(CONFIG_FILE)).context("Could not read Brain preferences")?,
+        )?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BrainConfig::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn matching_notes(brain: &Path, question: &str) -> Result<Option<String>> {
+    let config = preferences_for(brain)?;
+    let mut keys = terms(question);
+    let filler = "what who which how are was were will have that this about from into our can could you please tell give show find summary summarize prepare draft brain work";
+    keys.retain(|word| {
+        !filler.split_whitespace().any(|filler| filler == word)
+            && !config
+                .stop_words
+                .iter()
+                .any(|stop| stop.eq_ignore_ascii_case(word))
+    });
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    ensure!(brain.is_dir(), "Brain unavailable");
+    let mut files = notes(brain, &config);
+    files.sort_by_cached_key(|(modified, path)| {
+        std::cmp::Reverse((
+            terms(&path.to_string_lossy()).intersection(&keys).count(),
+            *modified,
+        ))
+    });
+    let mut matches = Vec::new();
+    for (_, path) in files.into_iter().take(600) {
+        let Some(note) = read(&brain.join(&path)) else {
+            continue;
+        };
+        let name = path.to_string_lossy();
+        let title_hits = terms(&name).intersection(&keys).count();
+        let mut best = (0, 0);
+        let mut found = HashSet::new();
+        let lower = note.to_lowercase();
+        if title_hits == 0 && keys.iter().all(|term| !lower.contains(term)) {
+            continue;
+        }
+        let mut hits = HashSet::new();
+        for (index, line) in lower.lines().enumerate() {
+            hits.clear();
+            for word in line
+                .split(|ch: char| !ch.is_alphanumeric())
+                .filter(|word| word.len() >= 3)
+            {
+                if keys.contains(word) {
+                    hits.insert(word);
+                    found.insert(word);
+                }
+            }
+            let count = hits.len();
+            if count > best.0 {
+                best = (count, index);
+            }
+        }
+        if title_hits == 0 && found.len() < keys.len().min(2) {
+            continue;
+        }
+        let excerpt = note
+            .lines()
+            .skip(best.1.saturating_sub(2))
+            .take(24)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if excerpt.trim().is_empty() {
+            continue;
+        }
+        let score = title_hits * 3 + found.len() + best.0;
+        matches.push((
+            score,
+            format!("{name}\n{}", excerpt.chars().take(1250).collect::<String>()),
+        ));
+    }
+    matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    let mut text = matches
+        .into_iter()
+        .take(3)
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    text.truncate(text.floor_char_boundary(5000));
+    Ok((!text.is_empty()).then_some(text))
+}
+
 fn context(brain: &Path, files: &[(SystemTime, PathBuf)], title: &str) -> Option<String> {
     let keys = terms(title);
     if keys.is_empty() {
@@ -458,13 +549,7 @@ pub fn tick(
             return Ok(());
         }
     }
-    let config = if brain.join(CONFIG_FILE).symlink_metadata().is_ok() {
-        toml::from_str::<BrainConfig>(
-            &read(&brain.join(CONFIG_FILE)).context("Could not read Brain preferences")?,
-        )?
-    } else {
-        BrainConfig::default()
-    };
+    let config = preferences_for(&brain)?;
     let mut files = notes(&brain, &config);
     files.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
     let recaps = if settings.followups {
