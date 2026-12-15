@@ -5,6 +5,7 @@
 //! child of the avatar's window, so it travels with the avatar when dragged.
 
 mod workbench;
+mod worker_faces;
 use crate::codex_work::{self, proactive};
 
 use std::{
@@ -316,6 +317,7 @@ fn notice_key(event: &CalendarEvent) -> String {
 
 #[derive(Default)]
 struct MenuState {
+    worker_faces: worker_faces::Faces,
     work_root: Option<PathBuf>,
     decisions: usize,
     latest_artifact: Option<uuid::Uuid>,
@@ -1137,6 +1139,8 @@ pub struct MenuView {
     dot_feedback: Option<&'static str>,
     dot_submitting: bool,
     dot_frame: usize,
+    worker_scroll: gpui::ScrollHandle,
+    selected_worker: Option<uuid::Uuid>,
     dot_changed: HashSet<uuid::Uuid>,
     dot_pending_stops: HashSet<uuid::Uuid>,
     _dot_refresh: gpui::Task<()>,
@@ -1272,8 +1276,17 @@ impl MenuView {
                                                 .iter()
                                                 .any(|work| work.id == *id && work.status.active())
                                         });
+                                        cx.default_global::<MenuState>()
+                                            .worker_faces
+                                            .update(&this.dot_root, next);
+                                        this.selected_worker = this.selected_worker.filter(|id| {
+                                            next.items.iter().any(|work| {
+                                                work.id == *id && worker_faces::running(work)
+                                            })
+                                        });
                                     } else {
                                         this.dot_pending_stops.clear();
+                                        this.selected_worker = None;
                                     }
                                     this.dot_inbox = inbox;
                                     this.dot_frame = if !cx.reduce_motion()
@@ -1371,6 +1384,8 @@ impl MenuView {
             dot_feedback: None,
             dot_submitting: false,
             dot_frame: 12,
+            worker_scroll: gpui::ScrollHandle::new(),
+            selected_worker: None,
             dot_changed: HashSet::new(),
             dot_pending_stops: HashSet::new(),
             _dot_refresh: dot_refresh,
