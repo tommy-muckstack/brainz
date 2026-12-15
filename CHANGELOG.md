@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.93 (2026-12-15)
+
 ### Added
 
 - Stickies: ⌘B makes words bold and ⌘U underlines them. Select words first, or put the cursor in a word, or press it and start typing; press it again to undo.
