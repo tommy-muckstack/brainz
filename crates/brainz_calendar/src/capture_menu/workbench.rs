@@ -569,6 +569,15 @@ impl MenuView {
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.background_edit = !this.background_edit;
+                if this.background_edit {
+                    match codex_work::grants::Grants::load(&this.dot_root) {
+                        Ok(grants) => {
+                            this.research_sources = grants.sources(&this.dot_root);
+                            this.grants = grants;
+                        }
+                        Err(error) => this.error = Some(error.to_string()),
+                    }
+                }
                 cx.notify();
             })),
         );
@@ -578,7 +587,45 @@ impl MenuView {
                 .child(self.background_switch(true,cx))
                 .child(small("Draft clear commitments from new meeting notes. Ask first if uncertain. Up to two per day. Dismiss to see fewer like it."))
                 .child(self.background_switch(false,cx))
-                .child(small("Follow-ups share up to 3,500 characters with Codex and expire after 24 hours. No MCP access."));
+                .child(self.research_controls(cx))
+                .child(small("Follow-ups share up to 3,500 characters with Codex and expire after 24 hours. Meeting briefs stay Brain-only."));
+        }
+        panel
+    }
+
+    fn research_controls(&self, cx: &Context<Self>) -> impl IntoElement {
+        use codex_work::grants::{Access, Grants};
+        let mut panel=v_flex().gap_1().child(small("Follow-up MCP · Review asks every time. Auto-read lets Codex send short queries to selected services. Changes always ask."));
+        if self.research_sources.is_empty() {
+            panel = panel.child(small(
+                "Connect a compatible server in Codex to enable research.",
+            ));
+        }
+        for (name, available) in &self.research_sources {
+            let name = name.clone();
+            let (label, next) = match self.grants.access(&name) {
+                None => ("Off", Some(Access::Review)),
+                Some(Access::Review) if !available => ("Remove unavailable", None),
+                Some(Access::Review) => ("Review", Some(Access::Research)),
+                Some(Access::Research) => ("Auto-read", None),
+            };
+            panel = panel.child(
+                action(
+                    SharedString::from(format!("grant-{name}")),
+                    format!("{name} · {label}"),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    match Grants::set(&this.dot_root, &name, next) {
+                        Ok(grants) => {
+                            this.research_sources = grants.sources(&this.dot_root);
+                            this.grants = grants;
+                            this.error = None;
+                        }
+                        Err(error) => this.error = Some(error.to_string()),
+                    }
+                    cx.notify();
+                })),
+            );
         }
         panel
     }
@@ -610,7 +657,7 @@ impl MenuView {
         let mut panel = v_flex().gap_1();
         if let Some((token, arguments)) = &work.approval {
             let token = *token;
-            let suggestion = work.temporary_until.is_some();
+            let suggestion = work.temporary_until.is_some() && arguments.is_empty();
             if !arguments.is_empty() {
                 panel = panel.child(
                     div()

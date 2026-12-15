@@ -167,8 +167,24 @@ check the service before trying again. Stopping cannot undo an external action.
 
 Raw tool responses and pending grants stay in memory. The task's saved
 result may include information from the connector. After restarting Brainz,
-start a new task to select connectors again. Automatic work and Quick Ask
-have no MCP access.
+start a new task to select connectors again. Quick Ask and meeting briefs have no MCP access.
+
+### Authorize follow-up research
+
+In **Background work**, enable meeting follow-ups. Each eligible Codex
+connector starts **Off** for this Brain. Click its name to cycle through
+**Review** (every call pauses), **Auto-read** (up to three short recognized
+read-only calls without a prompt), then **Off**. An enabled server can
+receive query arguments derived from meeting notes. Review the server
+and its existing account scope before enabling it.
+
+Auto-read requires an allowlisted tool name, a read-only annotation and
+no destructive hint. Examples include Jira issue lookup, Granola meetings,
+Notion search and Canvas board listing. Other calls need **Allow once**.
+Use Steer to request a change, then inspect the exact proposal. Approval
+resumes that task. The grant stores a configuration fingerprint under the
+workspace queue. Reauthorize after changing connector configuration.
+Claude-only servers still need Codex setup.
 
 ![Reviewing a Canvas MCP request in the avatar](images/avatar-approval.png)
 
