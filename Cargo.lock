@@ -17513,6 +17513,7 @@ dependencies = [
  "agent_skills",
  "anyhow",
  "audio",
+ "brainz_ai",
  "client",
  "cloud_api_types",
  "codestral",

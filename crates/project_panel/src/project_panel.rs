@@ -7646,8 +7646,9 @@ impl Render for ProjectPanel {
                             .bg(cx.theme().colors().border),
                     )
                 })
-                .child(brainz_create)
-                .child(brainz_nav)
+                // Brainz: breathing room under Create and under the nav icons.
+                .child(div().pb_1().child(brainz_create))
+                .child(div().pb_2().child(brainz_nav))
                 .child(brainz_tree_heading)
                 .child(
             h_flex()

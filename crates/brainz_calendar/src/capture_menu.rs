@@ -713,7 +713,10 @@ pub fn sync_notice(cx: &mut App) {
             let changed = notice
                 .update(cx, |notice, _, cx| {
                     let changed = notice.kind.key() != kind.key();
-                    if changed || notice.actions != actions {
+                    if changed
+                        || notice.actions != actions
+                        || matches!(kind, NoticeKind::Free { .. })
+                    {
                         notice.kind = kind;
                         notice.actions = actions;
                         cx.notify();
@@ -999,6 +1002,34 @@ fn popup(bounds: Bounds<Pixels>, focus: bool, display_id: Option<DisplayId>) -> 
     }
 }
 
+/// Closes the menu, with its slide back into the avatar, if it is open.
+pub fn close_menu(cx: &mut App) {
+    if let Some(menu) = cx
+        .windows()
+        .into_iter()
+        .find_map(|window| window.downcast::<MenuView>())
+    {
+        menu.update(cx, |menu, window, cx| menu.close(window, cx))
+            .log_err();
+    }
+}
+
+pub(super) fn focus_input_panel(focus: FocusHandle, window: &mut Window, cx: &mut App) {
+    // Install the input handler on the first frame, even if AppKit delivers
+    // the key-window notification later. Opening over another app requires
+    // activating both the application and the panel.
+    window.focus(&focus, cx);
+    cx.activate(true);
+    window.activate_window();
+}
+
+pub(super) fn activate_on_press(_: &gpui::MouseDownEvent, window: &mut Window, cx: &mut App) {
+    if !window.is_window_active() {
+        cx.activate(true);
+        window.activate_window();
+    }
+}
+
 /// Opens the menu beside the avatar, or closes it when it is already open.
 pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) {
     if let Some(existing) = cx
@@ -1056,13 +1087,7 @@ pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) 
                         cx,
                     )
                 });
-                let focus = view.read(cx).focus_handle(cx);
-                window.focus(&focus, cx);
-                window.activate_window();
-                let editor = view.read(cx).editor.clone();
-                window.defer(cx, move |window, cx| {
-                    editor.update(cx, |editor, cx| editor.ensure_cursor_blinking(window, cx));
-                });
+                focus_input_panel(view.read(cx).focus_handle(cx), window, cx);
                 view
             })
             .log_err();
@@ -1149,7 +1174,7 @@ impl MenuView {
     ) -> Self {
         let editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Ask ChatGPT…", window, cx);
+            editor.set_placeholder_text("Ask Brainz…", window, cx);
             editor
         });
         let answer = cx.new(|cx| {
@@ -1309,9 +1334,8 @@ impl MenuView {
             if !window.is_window_active() {
                 cx.default_global::<MenuState>().closed_at = Some(Instant::now());
                 this.close(window, cx);
-            } else {
-                this.editor
-                    .update(cx, |editor, cx| editor.ensure_cursor_blinking(window, cx));
+            } else if window.focused(cx).is_none() {
+                window.focus(&this.editor.focus_handle(cx), cx);
             }
         });
         Self {
@@ -2713,6 +2737,7 @@ fn tile_strip(id: &'static str) -> Stateful<Div> {
         .pb_1()
         .items_start()
         .overflow_x_scroll()
+        .restrict_scroll_to_axis()
 }
 
 impl Render for MenuView {
@@ -2781,12 +2806,8 @@ impl Render for MenuView {
                         let happening_color = cx.theme().status().warning;
                         let mut day = String::new();
                         this.child(
-                            h_flex()
-                                .id("brainz-menu-event-tiles")
-                                .w_full()
-                                .gap_2()
-                                .pb_1()
-                                .overflow_x_scroll()
+                            tile_strip("brainz-menu-event-tiles")
+                                .items_stretch()
                                 .children(coming.into_iter().enumerate().map(
                                     |(index, (heading, event))| {
                                         if let Some(heading) = heading {
@@ -2814,6 +2835,9 @@ impl Render for MenuView {
                                         ));
                                         v_flex()
                                             .id(("brainz-menu-event", index))
+                                            .debug_selector(move || {
+                                                format!("calendar-tile-{index}")
+                                            })
                                             .tab_index(0)
                                             .tab_stop(true)
                                             .focus_visible(|style| style.border_2())
@@ -2977,6 +3001,7 @@ impl Render for MenuView {
             .shadow_lg()
             .id("brainz-avatar-panel")
             .key_context("BrainzQuickCapture")
+            .capture_any_mouse_down(activate_on_press)
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
                 match key.key.as_str() {
@@ -3022,6 +3047,7 @@ impl Render for MenuView {
             .flex_none()
             .max_h(MENU_HEIGHT - px(8.))
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .p_3()
             .child(contents);
         // The panel slides out of the avatar like a drawer: a clip anchored
@@ -3084,6 +3110,14 @@ impl Render for MenuView {
             .flex()
             .flex_col()
             .when(above, |this| this.justify_end())
+            // Escape closes the menu (with its slide back into the avatar)
+            // wherever focus is, even after a click left nothing focused.
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.close(window, cx);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.close(window, cx)),
@@ -3212,6 +3246,22 @@ fn urgency(event: &CalendarEvent, now: DateTime<Local>) -> Urgency {
     }
 }
 
+fn free_time_label(until: Option<DateTime<Local>>, now: DateTime<Local>) -> String {
+    let Some(until) = until else {
+        return "Free for the rest of today".into();
+    };
+    if until <= now {
+        return "Your next meeting is starting".into();
+    }
+    let minutes = ((until - now).num_milliseconds() + 59_999) / 60_000;
+    let duration = match (minutes / 60, minutes % 60) {
+        (0, minutes) => format!("{minutes} min"),
+        (hours, 0) => format!("{hours} hr"),
+        (hours, minutes) => format!("{hours}h {minutes}m"),
+    };
+    format!("{duration} free · {}", until.format("%-I:%M %p"))
+}
+
 impl Render for NoticeView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors();
@@ -3237,13 +3287,9 @@ impl Render for NoticeView {
                 countdown_label(event, now).into(),
             ),
             NoticeKind::Free { until, todo, .. } => (
-                IconName::BrainzCheckboxEmpty,
-                match until {
-                    Some(until) => format!("Free until {}", until.format("%-I:%M %p")),
-                    None => "Free for the rest of the day".to_owned(),
-                }
-                .into(),
-                format!("Next up: {todo}").into(),
+                IconName::Clock,
+                free_time_label(*until, now).into(),
+                todo.clone().into(),
             ),
             NoticeKind::WrapUp { .. } => (
                 IconName::Sparkle,
@@ -3344,7 +3390,16 @@ impl Render for NoticeView {
                     ),
             )
             .when(!buttons.is_empty(), |this| {
-                this.child(h_flex().pl(px(22.)).gap_1().children(buttons))
+                this.child(h_flex().pl(px(22.)).gap_1().children(buttons).when(
+                    matches!(self.kind, NoticeKind::Free { .. }),
+                    |row| {
+                        row.child(
+                            Label::new("One step at a time.")
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                    },
+                ))
             });
         // The window is see-through and exactly the notice's size; the inset
         // keeps the rounded border's corners from being clipped by its edge.
@@ -3405,6 +3460,83 @@ mod tests {
             organizer: None,
             attendee_emails: Vec::new(),
         }
+    }
+
+    #[gpui::test]
+    fn avatar_input_and_calendar_swipes(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let directory = tempfile::tempdir().expect("test folder");
+        let now = Local::now();
+        let mut events: Vec<_> = (0..5)
+            .map(|index| {
+                event(
+                    &format!("Meeting {index}"),
+                    now + chrono::Duration::minutes(30 * index),
+                    25,
+                    false,
+                )
+            })
+            .collect();
+        events[0].notes = Some("https://docs.google.com/document/d/abc/edit".into());
+        let (menu, cx) = cx.add_window_view(|window, cx| {
+            let menu = MenuView::new(
+                None,
+                events,
+                vec![],
+                vec![],
+                directory.path().to_owned(),
+                false,
+                false,
+                window,
+                cx,
+            );
+            focus_input_panel(menu.focus_handle(cx), window, cx);
+            menu
+        });
+        cx.simulate_resize(gpui::size(MENU_WIDTH, MENU_HEIGHT));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("a s k");
+        menu.read_with(cx, |menu, cx| {
+            assert_eq!(menu.editor.read(cx).text(cx), "ask")
+        });
+        menu.update_in(cx, |menu, window, cx| {
+            menu.dot_inbox = Some(DotInbox {
+                version: 1,
+                mode: DotMode::Codex,
+                items: vec![],
+                heartbeat_at: None,
+                supports_prep: true,
+                signed_in: true,
+            });
+            menu.dot_online = true;
+            menu.compose(None, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("d r a f t");
+        menu.read_with(cx, |menu, cx| {
+            assert_eq!(menu.dot_editor.read(cx).text(cx), "draft");
+            assert_eq!(menu.editor.read(cx).text(cx), "ask");
+        });
+        let first = cx.debug_bounds("calendar-tile-0").expect("document tile");
+        let second = cx.debug_bounds("calendar-tile-1").expect("plain tile");
+        assert_eq!(first.size.height, second.size.height);
+        assert_eq!(first.origin.y, second.origin.y);
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: second.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(-32.), px(-3.))),
+            touch_phase: gpui::TouchPhase::Started,
+            ..Default::default()
+        });
+        let moved = cx.debug_bounds("calendar-tile-1").expect("scrolled tile");
+        assert!(moved.origin.x < second.origin.x);
+        assert_eq!(moved.origin.y, second.origin.y);
     }
 
     #[gpui::test]
@@ -3671,6 +3803,23 @@ mod tests {
         assert_eq!(capture.title, "Recording · 1m 21s");
         assert_eq!(capture.thumbnail, None);
         assert!(parse_capture(CaptureKind::Recording, "# No front matter").is_none());
+    }
+
+    #[test]
+    fn free_time_counts_down_to_the_actual_next_meeting() {
+        let end = Some(at(12, 15));
+        assert_eq!(free_time_label(end, at(11, 0)), "1h 15m free · 12:15 PM");
+        assert_eq!(free_time_label(end, at(11, 15)), "1 hr free · 12:15 PM");
+        assert_eq!(
+            free_time_label(end, at(11, 28) + chrono::Duration::seconds(45)),
+            "47 min free · 12:15 PM"
+        );
+        assert_eq!(free_time_label(end, at(11, 29)), "46 min free · 12:15 PM");
+        assert!(!free_time_label(end, at(12, 15)).contains("free"));
+        assert_eq!(
+            free_time_label(None, at(15, 0)),
+            "Free for the rest of today"
+        );
     }
 
     #[test]
