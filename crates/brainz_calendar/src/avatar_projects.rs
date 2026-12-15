@@ -67,8 +67,8 @@ impl Projects {
         .collect()
     }
 
-    // Global snapshots are reserved for the local demo. A bridge must pair
-    // explicitly by provisioning its own inbox under this Brain's key.
+    // A bridge must provision its inbox under this Brain's key. Local Codex
+    // tasks never share a queue with an external connector.
     pub fn route(&self, root: PathBuf) -> (PathBuf, crate::dot_work::Mode) {
         if let Some(key) = self.file.as_ref().and_then(|path| path.file_stem()) {
             let paired = root.join("workspaces").join(key);
@@ -76,7 +76,12 @@ impl Projects {
                 return (paired, crate::dot_work::Mode::Bridge);
             }
         }
-        (root, crate::dot_work::Mode::Demo)
+        let key = self
+            .file
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .unwrap_or_else(|| std::ffi::OsStr::new("unassigned"));
+        (root.join("codex").join(key), crate::dot_work::Mode::Codex)
     }
 
     pub fn selected_pin(&self) -> Option<&Pin> {
@@ -188,6 +193,24 @@ pub fn checked_target(brain: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(file)
 }
 
+pub fn note_text(brain: &Path, relative: &Path) -> Result<String> {
+    use std::io::Read as _;
+    let path = checked_target(brain, relative)?;
+    ensure!(
+        path.extension().is_some_and(|ext| ext == "md"),
+        "Save a Markdown note first."
+    );
+    let mut text = String::new();
+    fs::File::open(path)?
+        .take(12_001)
+        .read_to_string(&mut text)?;
+    ensure!(
+        !text.trim().is_empty() && text.len() <= 12_000,
+        "Choose a nonempty note under 12 KB."
+    );
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,18 +227,15 @@ mod tests {
         fs::create_dir_all(&paired)?;
         fs::write(paired.join("inbox.json"), "{}")?;
         assert_eq!(projects.route(root.clone()).0, paired);
-        assert_eq!(
-            Projects::load(storage.path(), Some(other.path()))?
-                .route(root.clone())
-                .0,
-            root
-        );
+        let other_route = Projects::load(storage.path(), Some(other.path()))?.route(root.clone());
+        assert_eq!(other_route.1, crate::dot_work::Mode::Codex);
+        assert!(other_route.0.starts_with(root.join("codex")));
         projects.selected = Some("brainz".into());
         projects.edit(Change::First)?;
         projects.edit(Change::Color)?;
         fs::write(brain.path().join("Agenda.md"), "Sample")?;
         projects.edit(Change::Target("Agenda.md".into()))?;
-        assert!(checked_target(brain.path(), Path::new("Agenda.md")).is_ok());
+        assert_eq!(note_text(brain.path(), Path::new("Agenda.md"))?, "Sample");
         assert!(checked_target(brain.path(), Path::new("../Agenda.md")).is_err());
         #[cfg(unix)]
         {

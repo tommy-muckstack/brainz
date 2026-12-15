@@ -1,6 +1,6 @@
 # Work from the Brainz avatar
 
-![The Mac avatar with synthetic tasks, a decision, Calendar and Stickies](images/avatar-workbench.png)
+![The Mac avatar with live Codex tasks, a decision, Calendar and Stickies](images/avatar-workbench.png)
 
 ## Ask a quick question {#quick-ask}
 
@@ -54,42 +54,57 @@ hex SHA-256 digest of the canonical Brain directory path bytes. Pin IDs
 remain stable across changes to order, target and color. Moving the Brain
 to another directory selects a separate set of settings.
 
-## Try the synthetic crew {#demo}
+## Run background work with Codex {#codex}
 
-Use an isolated app data directory for the demo. From the checkout, after
-building the Mac app, start the sample worker and open the app.
+**New task** runs the [Codex CLI](https://developers.openai.com/codex/noninteractive)
+through Brainz's existing Codex sign-in. Start a Codex chat in Brainz and sign
+in with ChatGPT there if needed. The avatar checks that connection separately
+from Quick Ask. Use a current Codex CLI that supports JSON output, structured
+responses, ephemeral sessions and isolated permissions. The Mac build was
+tested with Codex CLI 0.177.4.
 
-```sh
-data="$(mktemp -d)"
-python3 script/brainz-dot-demo.py --root "$data/dot-work" &
-worker=$!
-"$HOME/Applications/Brainz.app/Contents/MacOS/brainz" --user-data-dir "$data"
-```
+1. Pick a project or leave **All** selected for an unassigned task. Choose
+   **New task**. Try “Draft a short release announcement. Ask me which date
+   to use before you write it.”
+2. To supply a project note, first save a Markdown tab to that project.
+   **Attach saved note** shows the exact saved text before you send.
+   **Remove note** clears it. This is optional, limited to 12 KB and
+   available only for new Codex tasks. The attachment stays with the task
+   for revisions. Project selection alone sends no files.
+3. Send the instruction and close the avatar. Keep Brainz running. Each
+   Brain can run five local Codex jobs at once. Additional requests queue
+   until a slot opens. Scroll the strip sideways to see more cards.
+4. Answer a question in **Needs you** with **Steer**. While a task runs,
+   steering interrupts its current attempt and reruns it under the same
+   task ID with the new direction. **Stop** requests an interrupt and
+   waits for the process to exit. A queued or waiting task stops locally.
+5. Expand **Ready**, then **Open** a result, **Copy result** or **Revise**.
+   **Show all results** reveals older outputs. Codex tasks consume account
+   usage. The avatar does not simulate progress.
 
-The default data location without an override is
-`~/Library/Application Support/Brainz`. The worker refuses to replace a
-non-demo inbox. It handles synthetic examples only. Keep its inputs
-fictional. It never needs an OpenAI login, reads notes or contacts Dot.
+Each attempt runs in a fresh temporary directory. Brainz disables apps,
+plugins, hooks, shell tools, computer control, web search and delegation.
+The worker can draft, compare, plan and answer from supplied text. It cannot
+change a repository, create tickets or read other notes. A Codex task is
+separate from your personal Dot.
 
-1. Open the avatar. A fresh demo has three working tasks, one decision and
-   one ready result. Scroll sideways for more cards. Workstream labels
-   identify the sample job. Only new milestone text animates.
-2. In Growth, expand **Ready** and open the sample result. Start a **New
-   task**. Switch to Global Agent and **Steer** the onboarding brief.
-   Start and steer requests produce a sample result after 30 idle seconds.
-3. **Stop** a different task. Wait for **Stop requested** to change to
-   **Stopped**. End the demo worker with `kill "$worker"` in the same
-   shell. After 45 seconds the last snapshot becomes offline and sending
-   is disabled. Restart the worker with the same directory to resume.
+Brainz keeps the last 32 task records per workspace in
+`dot-work/codex/<key>/tasks.json` under its local app data directory.
+These include instructions, explicitly attached text, decisions and results.
+Keep this directory private. The default location on macOS is
+`~/Library/Application Support/Brainz`. With no paired Brain, tasks use
+a separate unassigned queue. Interrupted work is marked failed on restart
+and requires an explicit retry. Quick Ask never enters this file.
 
 ## Calendar and screenshots {#calendar}
 
 Calendar tiles open Calendar. A supported HTTPS Google Docs, Sheets,
 Slides, Drive or Notion link adds a separate open button. A Meet URL alone
-does not. **Prep with Dot** appears for eligible upcoming meetings when
-the route supports it. Demo Prep uses a fixed fictional request. A paired
-bridge gets the meeting title and start time only, without invite notes or
-attendees. Otherwise **Prep** keeps the existing Brainz flow.
+does not. **Prep with Codex** creates an unassigned agenda task for an
+eligible meeting. An explicitly paired bridge with Prep support shows
+**Prep with Dot** instead. Both receive only the title and start time,
+without invite notes or attendees. When disconnected **Prep** keeps the
+existing Brainz flow.
 
 On a disposable screenshot, choose Trash and then Cancel. Confirm the
 file still exists. Repeat and confirm Trash. Check the image in macOS
@@ -97,15 +112,14 @@ Trash and verify the export note, thumbnail and recordings are intact.
 
 ## Local bridge contract {#bridge}
 
-There is no live connector in this build. The shared
-`dot-work/inbox.json` accepts only demo snapshots and uses
-`dot-work/demo-outbox/`. A trusted local connector must explicitly provision
-`dot-work/workspaces/<key>/inbox.json` for the paired Brain before opening
+There is no personal Dot transport in this build. A trusted local connector
+can override Codex for an explicitly paired Brain by provisioning
+`dot-work/workspaces/<key>/inbox.json` before opening
 the avatar. This selects bridge mode and its own sibling `outbox/`.
 A directory key selects a route and grants no authority.
 
 - Atomically replace a snapshot of at most 128 KiB with `version` 1,
-  `mode` (`demo` or `bridge`), RFC 3339 `heartbeat_at`, optional
+  `mode` set to `bridge`, RFC 3339 `heartbeat_at`, optional
   `supports_prep` and `items`. A missing or stale heartbeat disables
   submission. Refresh at least every 30 seconds.
 - Each item carries a stable UUID `id`, `title`, `status`, `milestone`
@@ -114,18 +128,18 @@ A directory key selects a route and grants no authority.
   `project_id`, a ChatGPT conversation `url` and an HTTPS `review_url`.
   Supply a concrete `decision`, `reason` and real review link for a
   decision. The avatar cannot approve on behalf of a user. The UI keeps
-  up to 16 items, active first, and shows up to three decisions and three
+  up to 16 items, active first, and shows up to five decisions and three
   recent results.
 - Requests are immutable `<uuid>.json` files with `version` 1, `id`,
   `created_at` and `action`. A `start` has an `instruction` and optional
   `project_id`. A `steer` has an `instruction` and `task_id`. A `stop`
   has a `task_id`. Deduplicate by request ID and confirm cooperative
-  cancellation through the snapshot. Never consume the demo queue.
+  cancellation through the snapshot. Keep the connector separate from the Codex store.
 - The connector must authenticate the user, verify the workspace binding
   and enforce separate, revocable grants for each Brain, repository,
   Jira site and project. Require explicit write authority for code or
   ticket changes. No Brain access, coding, ticket creation or live Dot
-  requests are provided by Quick Ask or the demo.
+  requests are provided by the Codex task runner or Quick Ask.
 
 ## Offline OAuth checks {#checks}
 

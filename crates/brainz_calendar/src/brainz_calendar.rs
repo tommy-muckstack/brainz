@@ -10,6 +10,8 @@ pub mod brain_match;
 mod canvas_folder_picker;
 #[cfg(target_os = "macos")]
 mod capture_menu;
+#[cfg(target_os = "macos")]
+mod codex_work;
 pub mod create;
 #[cfg(any(target_os = "macos", test))]
 mod dot_work;
