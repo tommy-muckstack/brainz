@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added
+
+- Ask Brainz answers open in their own floating note, with tables, follow-up questions and the Brain notes they used under Sources.
+- A finished task opens as an editable floating note. Your edits stay on this Mac and never change the original.
+- Click a worker to give it a task; when all five are busy, new work waits in line. Crew suggests up to two tasks from your notes.
+- Slack drafts: ask for one and copy it from the note. Brainz never sends or schedules anything in Slack.
+
+### Changed
+
+- Ask Brainz always looks up your paired Brain's notes for each question.
+- The gear in Crew opens background settings, and their switches now stick when clicked. Auto-prep and clear follow-ups you've turned on run in the background.
+
 ## 0.1.96 (2026-12-15)
 
 ### Changed
