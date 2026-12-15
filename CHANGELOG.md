@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- Ask a question in the Mac avatar with ChatGPT sign-in or an OpenAI API key. Closing the avatar clears the local session. Quick capture remains available separately.
+- Pin projects, resume a saved note or canvas and try the local Dot demo with tasks, decisions and results. A live Dot connector is still needed.
+- Open a linked document from a calendar tile and move a screenshot to Trash after confirming.
+
 ## 0.1.88 (2026-12-14)
 
 ### Changed

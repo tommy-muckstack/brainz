@@ -380,6 +380,50 @@ pub fn meeting_link(event: &CalendarEvent) -> Option<String> {
     .map(str::to_owned)
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub fn document_link(event: &CalendarEvent) -> Option<(&'static str, url::Url)> {
+    [
+        event.url.as_deref(),
+        event.notes.as_deref(),
+        event.location.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(document_link_in)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn document_link_in(text: &str) -> Option<(&'static str, url::Url)> {
+    text.split(|character: char| {
+        character.is_whitespace()
+            || matches!(character, '<' | '>' | '(' | ')' | '[' | ']' | '"' | '\'')
+    })
+    .find_map(|token| {
+        let link = url::Url::parse(token.trim_end_matches(['.', ',', ';', ':'])).ok()?;
+        if link.scheme() != "https"
+            || !link.username().is_empty()
+            || link.password().is_some()
+            || link.port().is_some()
+        {
+            return None;
+        }
+        let host = link.host_str()?;
+        let label = match host {
+            "docs.google.com" => match link.path_segments()?.next()? {
+                "document" => "Open doc",
+                "presentation" => "Open slides",
+                "spreadsheets" => "Open sheet",
+                _ => return None,
+            },
+            "drive.google.com" => "Open Drive",
+            "notion.so" | "www.notion.so" | "notion.site" => "Open Notion",
+            _ if host.ends_with(".notion.site") => "Open Notion",
+            _ => return None,
+        };
+        Some((label, link))
+    })
+}
+
 fn timed_today(
     events: &[CalendarEvent],
     now: DateTime<Local>,
@@ -463,6 +507,38 @@ mod tests {
             attendee_names: Vec::new(),
             organizer: None,
             attendee_emails: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn document_button_is_independent_of_the_call_link() {
+        let mut invite = event("planning", at(9, 0), 30);
+        invite.url = Some("https://meet.google.com/abc-defg-hij".into());
+        assert_eq!(document_link(&invite), None);
+        for (path, label) in [
+            ("docs.google.com/presentation/d/abc/edit", "Open slides"),
+            ("docs.google.com/document/d/abc/edit", "Open doc"),
+            ("docs.google.com/spreadsheets/d/abc/edit", "Open sheet"),
+            ("drive.google.com/file/d/abc/view", "Open Drive"),
+            ("team.notion.site/Agenda", "Open Notion"),
+            ("www.notion.so/Agenda", "Open Notion"),
+        ] {
+            let url = format!("https://{path}");
+            invite.notes = Some(format!("Agenda: [Notes]({url})."));
+            let document = document_link(&invite);
+            assert_eq!(
+                document.as_ref().map(|(name, url)| (*name, url.as_str())),
+                Some((label, url.as_str()))
+            );
+            assert_eq!(meeting_link(&invite), invite.url);
+        }
+        for link in [
+            "https://docs.google.com.example.org/document/d/abc",
+            "http://www.notion.so/Test",
+            "https://user@drive.google.com/test",
+            "https://notion.so:444/Agenda",
+        ] {
+            assert!(document_link_in(link).is_none());
         }
     }
 

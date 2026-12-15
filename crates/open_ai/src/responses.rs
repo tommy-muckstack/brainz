@@ -900,9 +900,7 @@ pub async fn stream_response(
                                     Ok(event) => Some(Ok(event)),
                                     Err(error) => {
                                         log::error!(
-                                            "Failed to parse OpenAI responses stream event: `{}`\nResponse: `{}`",
-                                            error,
-                                            line,
+                                            "Failed to parse OpenAI responses stream event"
                                         );
                                         Some(Err(anyhow!(error)))
                                     }
@@ -1024,11 +1022,7 @@ pub async fn stream_response(
                     Ok(futures::stream::iter(all_events.into_iter().map(Ok)).boxed())
                 }
                 Err(error) => {
-                    log::error!(
-                        "Failed to parse OpenAI non-streaming response: `{}`\nResponse: `{}`",
-                        error,
-                        body,
-                    );
+                    log::error!("Failed to parse OpenAI non-streaming response");
                     Err(RequestError::Other(anyhow!(error)))
                 }
             }

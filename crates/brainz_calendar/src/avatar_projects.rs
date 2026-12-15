@@ -1,0 +1,239 @@
+use anyhow::{Context as _, Result, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use std::{
+    fs,
+    path::{Component, Path, PathBuf},
+};
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Pin {
+    pub id: String,
+    pub name: String,
+    pub color: usize,
+    pub target: Option<PathBuf>,
+}
+
+impl Pin {
+    pub fn rgb(&self) -> u32 {
+        ui::BRAINZ_TAB_COLORS
+            .get(self.color)
+            .map_or(0x9aa5b1, |(_, color)| *color)
+    }
+}
+
+#[derive(Default)]
+pub struct Projects {
+    file: Option<PathBuf>,
+    pub pins: Vec<Pin>,
+    pub selected: Option<String>,
+    pub editing: bool,
+}
+
+impl Projects {
+    pub fn load(data: &Path, brain: Option<&Path>) -> Result<Self> {
+        let Some(brain) = brain else {
+            return Ok(Self::default());
+        };
+        let root = brain.canonicalize()?;
+        let key = Sha256::digest(root.as_os_str().as_encoded_bytes());
+        let file = data.join(format!("{key:x}.json"));
+        let pins = match fs::read(&file) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::examples(),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self {
+            file: Some(file),
+            pins,
+            ..Default::default()
+        })
+    }
+
+    pub fn examples() -> Vec<Pin> {
+        [
+            ("growth", "Growth", 2),
+            ("global-agent", "Global Agent", 3),
+            ("brainz", "Brainz", 0),
+        ]
+        .into_iter()
+        .map(|(id, name, color)| Pin {
+            id: id.into(),
+            name: name.into(),
+            color,
+            target: None,
+        })
+        .collect()
+    }
+
+    // Global snapshots are reserved for the local demo. A bridge must pair
+    // explicitly by provisioning its own inbox under this Brain's key.
+    pub fn route(&self, root: PathBuf) -> (PathBuf, crate::dot_work::Mode) {
+        if let Some(key) = self.file.as_ref().and_then(|path| path.file_stem()) {
+            let paired = root.join("workspaces").join(key);
+            if paired.join("inbox.json").exists() {
+                return (paired, crate::dot_work::Mode::Bridge);
+            }
+        }
+        (root, crate::dot_work::Mode::Demo)
+    }
+
+    pub fn selected_pin(&self) -> Option<&Pin> {
+        self.pins
+            .iter()
+            .find(|pin| Some(&pin.id) == self.selected.as_ref())
+    }
+
+    pub fn includes(&self, id: Option<&str>) -> bool {
+        self.selected
+            .as_deref()
+            .is_none_or(|active| Some(active) == id)
+    }
+
+    pub fn matches(&self, text: &str) -> bool {
+        self.selected.as_ref().is_some_and(|id| {
+            text.split_whitespace()
+                .any(|token| token.strip_prefix('#') == Some(id.as_str()))
+        })
+    }
+
+    pub fn edit(&mut self, change: Change) -> Result<()> {
+        let file = self
+            .file
+            .as_ref()
+            .context("Open a Brain to save projects.")?;
+        let mut pins = self.pins.clone();
+        let mut selected = self.selected.clone();
+        if let Change::Pin(target) = change {
+            ensure!(pins.len() < 8, "Unpin a project first.");
+            ensure!(
+                !pins.iter().any(|pin| pin.target.as_ref() == Some(&target)),
+                "This file already has a project."
+            );
+            let id = Uuid::new_v4().to_string();
+            let name = target
+                .file_stem()
+                .context("Choose a named note or canvas.")?
+                .to_string_lossy()
+                .chars()
+                .take(22)
+                .collect();
+            selected = Some(id.clone());
+            pins.push(Pin {
+                id,
+                name,
+                color: pins.len() % ui::BRAINZ_TAB_COLORS.len(),
+                target: Some(target),
+            });
+        } else {
+            let index = pins
+                .iter()
+                .position(|pin| Some(&pin.id) == selected.as_ref())
+                .context("Select a project first.")?;
+            let pin = pins.get_mut(index).context("Project unavailable")?;
+            match change {
+                Change::Target(target) => pin.target = Some(target),
+                Change::Color => {
+                    pin.color = pin.color.wrapping_add(1) % ui::BRAINZ_TAB_COLORS.len()
+                }
+                Change::First => {
+                    let project = pins.remove(index);
+                    pins.insert(0, project);
+                }
+                Change::Remove => {
+                    pins.remove(index);
+                    selected = None;
+                }
+                Change::Pin(_) => return Ok(()),
+            }
+        }
+        let directory = file.parent().context("Missing settings folder")?;
+        fs::create_dir_all(directory)?;
+        let pending = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(pending.as_file(), &pins)?;
+        pending.persist(file)?;
+        self.pins = pins;
+        self.selected = selected;
+        Ok(())
+    }
+}
+
+pub enum Change {
+    Pin(PathBuf),
+    Target(PathBuf),
+    Color,
+    First,
+    Remove,
+}
+
+pub fn checked_target(brain: &Path, relative: &Path) -> Result<PathBuf> {
+    ensure!(
+        relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_))),
+        "Choose a file inside this Brain."
+    );
+    let root = brain.canonicalize()?;
+    let file = root.join(relative).canonicalize()?;
+    ensure!(
+        file.starts_with(root)
+            && file.is_file()
+            && matches!(
+                file.extension().and_then(|extension| extension.to_str()),
+                Some("md" | "brainzboard")
+            ),
+        "Choose a Markdown note or canvas inside this Brain."
+    );
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pins_and_scoped_targets_survive_one_brain_only() -> Result<()> {
+        let storage = tempfile::tempdir()?;
+        let brain = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let mut projects = Projects::load(storage.path(), Some(brain.path()))?;
+        let root = storage.path().join("dot-work");
+        let paired = root
+            .join("workspaces")
+            .join(projects.file.as_ref().unwrap().file_stem().unwrap());
+        fs::create_dir_all(&paired)?;
+        fs::write(paired.join("inbox.json"), "{}")?;
+        assert_eq!(projects.route(root.clone()).0, paired);
+        assert_eq!(
+            Projects::load(storage.path(), Some(other.path()))?
+                .route(root.clone())
+                .0,
+            root
+        );
+        projects.selected = Some("brainz".into());
+        projects.edit(Change::First)?;
+        projects.edit(Change::Color)?;
+        fs::write(brain.path().join("Agenda.md"), "Sample")?;
+        projects.edit(Change::Target("Agenda.md".into()))?;
+        assert!(checked_target(brain.path(), Path::new("Agenda.md")).is_ok());
+        assert!(checked_target(brain.path(), Path::new("../Agenda.md")).is_err());
+        #[cfg(unix)]
+        {
+            fs::write(other.path().join("Elsewhere.md"), "Other")?;
+            std::os::unix::fs::symlink(
+                other.path().join("Elsewhere.md"),
+                brain.path().join("Alias.md"),
+            )?;
+            assert!(checked_target(brain.path(), Path::new("Alias.md")).is_err());
+        }
+        assert_eq!(
+            Projects::load(storage.path(), Some(brain.path()))?.pins,
+            projects.pins
+        );
+        assert_eq!(
+            Projects::load(storage.path(), Some(other.path()))?.pins,
+            Projects::examples()
+        );
+        Ok(())
+    }
+}

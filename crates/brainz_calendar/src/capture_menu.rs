@@ -1,8 +1,10 @@
-//! Brainz: the menu behind the floating avatar. It holds the quick capture
-//! field, the next calendar events, and the newest My Man screenshots and
+//! Brainz: the menu behind the floating avatar. It holds the Quick Ask
+//! question field, the next calendar events, and the newest My Man screenshots and
 //! recordings ready to copy. It also keeps a small notice beside the avatar
 //! from shortly before an event until it ends or is dismissed. The notice is a
 //! child of the avatar's window, so it travels with the avatar when dragged.
+
+mod workbench;
 
 use std::{
     collections::HashSet,
@@ -14,6 +16,7 @@ use std::{
 use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Local};
 use editor::Editor;
+use fs::Fs;
 use gpui::{
     Animation, AnimationExt as _, AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem,
     DisplayId, Entity, FocusHandle, Focusable, Global, Hsla, Image, ImageFormat, MouseButton,
@@ -26,6 +29,7 @@ use util::ResultExt as _;
 use crate::{
     CalendarEvent, LoadState,
     avatar_help::{self, NextStep, StepAction},
+    dot_work::{self, Command as DotCommand, Inbox as DotInbox, Mode as DotMode},
     myman::MyMan,
     quick_capture::{self, Reaction},
 };
@@ -189,6 +193,19 @@ fn recent_captures(myman: &MyMan) -> Vec<Capture> {
     }
     captures.sort_by_key(|capture| std::cmp::Reverse(capture.captured));
     captures
+}
+
+fn screenshot_file(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "heic" | "tiff"
+                )
+            })
 }
 
 fn age(captured: DateTime<Local>, now: DateTime<Local>) -> String {
@@ -876,6 +893,7 @@ pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) 
                         events,
                         captures,
                         steps,
+                        dot_work::root(),
                         above,
                         needs_permission,
                         window,
@@ -887,9 +905,7 @@ pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) 
                 window.activate_window();
                 let editor = view.read(cx).editor.clone();
                 window.defer(cx, move |window, cx| {
-                    if let Some(editor) = editor {
-                        editor.update(cx, |editor, cx| editor.ensure_cursor_blinking(window, cx));
-                    }
+                    editor.update(cx, |editor, cx| editor.ensure_cursor_blinking(window, cx));
                 });
                 view
             })
@@ -911,14 +927,36 @@ pub fn owns(window: gpui::AnyWindowHandle) -> bool {
 
 pub struct MenuView {
     brain: Option<PathBuf>,
-    editor: Option<Entity<Editor>>,
+    editor: Entity<Editor>,
+    answer: Entity<Editor>,
+    ask: Entity<brainz_ai::QuickAsk>,
+    _ask_observer: gpui::Subscription,
+    projects: crate::avatar_projects::Projects,
+    composing: bool,
+    steering: Option<uuid::Uuid>,
+    ready_expanded: bool,
+    dot_online: bool,
     events: Vec<CalendarEvent>,
     captures: Vec<Capture>,
     steps: Vec<NextStep>,
+    dot_root: PathBuf,
+    dot_inbox: Option<DotInbox>,
+    dot_detail: Option<uuid::Uuid>,
+    dot_editor: Entity<Editor>,
+    dot_expanded: bool,
+    dot_error: Option<String>,
+    dot_feedback: Option<&'static str>,
+    dot_submitting: bool,
+    dot_frame: usize,
+    dot_changed: HashSet<uuid::Uuid>,
+    dot_pending_stops: HashSet<uuid::Uuid>,
+    _dot_refresh: gpui::Task<()>,
     /// Whether the menu sits above the avatar, and so grows upward from it.
     above: bool,
     needs_permission: bool,
     copied: Option<usize>,
+    confirm_trash: Option<PathBuf>,
+    trashing: bool,
     /// A "Right now" to-do being ticked, shown checked while it saves.
     checking: Option<usize>,
     error: Option<String>,
@@ -935,38 +973,206 @@ impl MenuView {
         events: Vec<CalendarEvent>,
         captures: Vec<Capture>,
         steps: Vec<NextStep>,
+        dot_root: PathBuf,
         above: bool,
         needs_permission: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let editor = brain.is_some().then(|| {
-            cx.new(|cx| {
-                let mut editor = Editor::single_line(window, cx);
-                // The leading space keeps the cursor off the first letter.
-                editor.set_placeholder_text(" Capture a thought…", window, cx);
-                editor
-            })
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("Ask ChatGPT…", window, cx);
+            editor
+        });
+        let answer = cx.new(|cx| {
+            let mut editor = Editor::auto_height(1, 6, window, cx);
+            editor.set_read_only(true);
+            editor
+        });
+        let ask = cx.new(brainz_ai::QuickAsk::new);
+        let observer = cx.observe_in(&ask, window, |this, ask, window, cx| {
+            if this.closing {
+                return;
+            }
+            let text = ask.read(cx).answer.clone();
+            if this.answer.read(cx).text(cx) != text {
+                this.answer
+                    .update(cx, |editor, cx| editor.set_text(text, window, cx));
+            }
+            cx.notify();
+        });
+        let (projects, error) = match crate::avatar_projects::Projects::load(
+            &paths::data_dir().join("avatar-projects"),
+            brain.as_deref(),
+        ) {
+            Ok(projects) => (projects, None),
+            Err(error) => (
+                Default::default(),
+                Some(format!("Could not load projects: {error}")),
+            ),
+        };
+        let dot_editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("Task instructions…", window, cx);
+            editor
+        });
+        let (dot_root, mode) = projects.route(dot_root);
+        let refresh_root = dot_root.clone();
+        let dot_refresh = cx.spawn(async move |this, cx| {
+            loop {
+                let root = refresh_root.clone();
+                let loaded = cx
+                    .background_spawn(async move { dot_work::load_route(&root, mode) })
+                    .await;
+                let Some(animate) = this
+                    .update(cx, |this, cx| {
+                        match loaded {
+                            Ok(inbox) => {
+                                let online = inbox.as_ref().is_some_and(DotInbox::online);
+                                if this.dot_online != online {
+                                    this.dot_online = online;
+                                    cx.notify();
+                                }
+                                if this.brain.is_none()
+                                    && this.projects.pins.is_empty()
+                                    && inbox
+                                        .as_ref()
+                                        .is_some_and(|inbox| inbox.mode == DotMode::Demo)
+                                {
+                                    this.projects.pins =
+                                        crate::avatar_projects::Projects::examples();
+                                }
+                                if this.dot_inbox != inbox {
+                                    this.dot_feedback = None;
+                                    if this.dot_inbox.as_ref().map(|previous| previous.mode)
+                                        != inbox.as_ref().map(|next| next.mode)
+                                    {
+                                        this.dot_pending_stops.clear();
+                                        this.dot_detail = None;
+                                    }
+                                    this.dot_changed = inbox
+                                        .as_ref()
+                                        .filter(|_| this.dot_inbox.is_some())
+                                        .map(|next| {
+                                            next.items
+                                                .iter()
+                                                .filter(|work| {
+                                                    this.dot_inbox
+                                                        .as_ref()
+                                                        .and_then(|previous| {
+                                                            previous
+                                                                .items
+                                                                .iter()
+                                                                .find(|item| item.id == work.id)
+                                                        })
+                                                        .is_none_or(|previous| {
+                                                            previous.milestone != work.milestone
+                                                        })
+                                                })
+                                                .map(|work| work.id)
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    if let Some(next) = &inbox {
+                                        this.dot_pending_stops.retain(|id| {
+                                            next.items
+                                                .iter()
+                                                .any(|work| work.id == *id && work.status.active())
+                                        });
+                                    } else {
+                                        this.dot_pending_stops.clear();
+                                    }
+                                    this.dot_inbox = inbox;
+                                    this.dot_frame = if !cx.reduce_motion()
+                                        && this.dot_expanded
+                                        && !this.dot_changed.is_empty()
+                                    {
+                                        1
+                                    } else {
+                                        12
+                                    };
+                                    cx.notify();
+                                }
+                                if this.dot_error.take().is_some() {
+                                    cx.notify();
+                                }
+                            }
+                            Err(error) => {
+                                this.dot_online = false;
+                                let message = format!("Couldn't refresh Dot work: {error:#}");
+                                if this.dot_error.as_ref() != Some(&message) {
+                                    this.dot_error = Some(message);
+                                    cx.notify();
+                                }
+                            }
+                        }
+                        this.dot_frame == 1
+                    })
+                    .ok()
+                else {
+                    break;
+                };
+                if animate {
+                    for frame in 2..=12 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(38))
+                            .await;
+                        if this
+                            .update(cx, |this, cx| {
+                                this.dot_frame = frame;
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+            }
         });
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 cx.default_global::<MenuState>().closed_at = Some(Instant::now());
                 this.close(window, cx);
-            } else if let Some(editor) = this.editor.clone() {
-                editor.update(cx, |editor, cx| editor.ensure_cursor_blinking(window, cx));
+            } else {
+                this.editor
+                    .update(cx, |editor, cx| editor.ensure_cursor_blinking(window, cx));
             }
         });
         Self {
             brain,
             editor,
+            ask,
+            answer,
+            _ask_observer: observer,
+            projects,
+            composing: false,
+            steering: None,
+            ready_expanded: false,
+            dot_online: false,
             events,
             captures,
             steps,
+            dot_root,
+            dot_inbox: None,
+            dot_detail: None,
+            dot_editor,
+            dot_expanded: true,
+            dot_error: None,
+            dot_feedback: None,
+            dot_submitting: false,
+            dot_frame: 12,
+            dot_changed: HashSet::new(),
+            dot_pending_stops: HashSet::new(),
+            _dot_refresh: dot_refresh,
             above,
             needs_permission,
             copied: None,
+            confirm_trash: None,
+            trashing: false,
             checking: None,
-            error: None,
+            error,
             focus_handle: cx.focus_handle(),
             closing: false,
             _activation: activation,
@@ -980,7 +1186,15 @@ impl MenuView {
             return;
         }
         self.closing = true;
+        self.ask.update(cx, |ask, _| ask.clear());
+        for editor in [&self.editor, &self.answer] {
+            editor.update(cx, |editor, cx| editor.set_text("", window, cx));
+        }
         cx.notify();
+        if cx.reduce_motion() {
+            window.remove_window();
+            return;
+        }
         // The avatar swallows the menu back down.
         cx.defer(|cx| quick_capture::react(cx, Reaction::Gulp));
         cx.spawn_in(window, async move |_, cx| {
@@ -995,23 +1209,20 @@ impl MenuView {
     }
 
     fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(brain), Some(editor)) = (&self.brain, &self.editor) else {
-            return;
-        };
-        let text = editor.read(cx).text(cx);
-        if text.trim().is_empty() {
-            self.close(window, cx);
+        if self.closing {
             return;
         }
-        match crate::quick_capture::save_capture(brain, &text) {
-            Ok(()) => {
-                self.close(window, cx);
-                cx.defer(|cx| quick_capture::react(cx, Reaction::Wink));
-            }
-            Err(error) => {
-                self.error = Some(format!("Couldn't save to Inbox: {error:#}"));
-                cx.notify();
-            }
+        if self.composing
+            && self
+                .dot_editor
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+        {
+            self.queue_dot_command(self.steering, false, window, cx);
+        } else if self.editor.focus_handle(cx).contains_focused(window, cx) {
+            self.ask_question(window, cx);
+        } else {
+            cx.propagate();
         }
     }
 
@@ -1055,6 +1266,44 @@ impl MenuView {
         };
         let prompt = match step.action {
             StepAction::Prep { event_id, prompt } => {
+                if let Some(inbox) = self
+                    .dot_inbox
+                    .as_ref()
+                    .filter(|inbox| inbox.can_prep() && self.dot_error.is_none())
+                {
+                    let mode = inbox.mode;
+                    let instruction = if mode == DotMode::Demo {
+                        "Prepare a brief for a sample meeting.".to_owned()
+                    } else if let Some(event) =
+                        self.events.iter().find(|event| event.id == event_id)
+                    {
+                        format!(
+                            "Prepare a brief for my meeting {title:?} starting {start}. Find the calendar invite and relevant prior notes using approved sources. Highlight decisions, open promises, and useful questions. Do not contact anyone.",
+                            title = event.title.to_string(),
+                            start = event.start.to_rfc3339()
+                        )
+                    } else {
+                        self.error = Some(
+                            "Couldn't find this calendar event. Refresh the avatar and try again."
+                                .to_owned(),
+                        );
+                        cx.notify();
+                        return;
+                    };
+                    self.dot_expanded = true;
+                    self.submit_dot_command(
+                        mode,
+                        DotCommand::Start {
+                            instruction,
+                            project_id: None,
+                        },
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                    return;
+                }
                 let has_prep = crate::prep::state(cx).is_some_and(|state| {
                     state
                         .read(cx)
@@ -1147,6 +1396,96 @@ impl MenuView {
         // Fill the gap with the next best step.
         self.steps = next_steps(cx);
         cx.notify();
+    }
+
+    fn queue_dot_command(
+        &mut self,
+        target: Option<uuid::Uuid>,
+        stop: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mode) = self.dot_inbox.as_ref().map(|inbox| inbox.mode) else {
+            return;
+        };
+        if self.dot_submitting || self.dot_error.is_some() {
+            return;
+        }
+        let instruction = self.dot_editor.read(cx).text(cx);
+        let instruction = instruction.trim().to_owned();
+        let command = match (target, stop) {
+            (Some(task_id), true) => DotCommand::Stop { task_id },
+            (Some(task_id), false) => DotCommand::Steer {
+                task_id,
+                instruction: instruction.clone(),
+            },
+            (None, false) => DotCommand::Start {
+                project_id: self.projects.selected.clone(),
+                instruction: instruction.clone(),
+            },
+            (None, true) => return,
+        };
+        self.submit_dot_command(
+            mode,
+            command,
+            target.filter(|_| stop),
+            (!stop).then_some(instruction),
+            window,
+            cx,
+        );
+    }
+
+    fn submit_dot_command(
+        &mut self,
+        mode: DotMode,
+        command: DotCommand,
+        stop_target: Option<uuid::Uuid>,
+        clear_instruction: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dot_submitting || self.dot_error.is_some() {
+            return;
+        }
+        self.dot_submitting = true;
+        self.dot_feedback = None;
+        cx.notify();
+        let root = self.dot_root.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { dot_work::submit(&root, mode, command) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.dot_submitting = false;
+                match result {
+                    Ok(()) => {
+                        this.dot_feedback = Some(if let Some(task_id) = stop_target {
+                            this.dot_pending_stops.insert(task_id);
+                            "Stop requested. Waiting for confirmation."
+                        } else if mode == DotMode::Demo {
+                            "Sample request queued. Nothing sent to ChatGPT."
+                        } else {
+                            "Request queued. Waiting for the bridge."
+                        });
+                        this.error = None;
+                        if clear_instruction.as_ref().is_some_and(|previous| {
+                            this.dot_editor.read(cx).text(cx).trim() == previous
+                        }) {
+                            this.composing = false;
+                            this.steering = None;
+                            this.dot_editor
+                                .update(cx, |editor, cx| editor.set_text("", window, cx));
+                        }
+                    }
+                    Err(error) => {
+                        this.error = Some(format!("Couldn't queue Dot request: {error:#}"))
+                    }
+                }
+                cx.notify();
+            })
+            .log_err();
+        })
+        .detach();
     }
 
     fn render_steps(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1249,13 +1588,29 @@ impl MenuView {
                     )
                     .when(!is_todo, |this| {
                         this.child(
-                            Button::new(("brainz-menu-step-run", index), step.button)
-                                .style(ButtonStyle::Filled)
-                                .size(ButtonSize::Compact)
-                                .label_size(LabelSize::Small)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.run_step(index, window, cx)
-                                })),
+                            Button::new(
+                                ("brainz-menu-step-run", index),
+                                if self.dot_inbox.as_ref().is_some_and(DotInbox::can_prep)
+                                    && self.dot_error.is_none()
+                                    && matches!(step.action, StepAction::Prep { .. })
+                                {
+                                    "Prep with Dot"
+                                } else {
+                                    step.button
+                                },
+                            )
+                            .style(ButtonStyle::Filled)
+                            .tab_index(0_isize)
+                            .disabled(
+                                matches!(step.action, StepAction::Prep { .. })
+                                    && self.dot_inbox.as_ref().is_some_and(DotInbox::can_prep)
+                                    && self.dot_submitting,
+                            )
+                            .size(ButtonSize::Compact)
+                            .label_size(LabelSize::Small)
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| this.run_step(index, window, cx),
+                            )),
                         )
                     })
                     .child(
@@ -1304,6 +1659,9 @@ impl MenuView {
         // inside, so it reads as "a sticky could go here".
         let new_tile = div()
             .id("brainz-sticky-new")
+            .tab_index(0)
+            .tab_stop(true)
+            .focus_visible(|style| style.border_2())
             .flex()
             .flex_none()
             .rounded_lg()
@@ -1344,6 +1702,10 @@ impl MenuView {
         tile_strip("brainz-sticky-tiles")
             .children(stickies.into_iter().map(|sticky| {
                 let id = sticky.id;
+                let matched = self
+                    .projects
+                    .selected_pin()
+                    .filter(|_| self.projects.matches(&sticky.text));
                 let shown = sticky.shown;
                 let group = SharedString::from(format!("brainz-sticky-tile-{id}"));
                 let title = crate::sticky::title(&sticky.text);
@@ -1368,6 +1730,9 @@ impl MenuView {
                 };
                 v_flex()
                     .id(("brainz-sticky-row", id))
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .focus_visible(|style| style.border_2())
                     .group(group.clone())
                     .relative()
                     .flex_none()
@@ -1379,6 +1744,9 @@ impl MenuView {
                     .bg(paper)
                     .border_1()
                     .border_color(ink.opacity(0.08))
+                    .when_some(matched, |tile, pin| {
+                        tile.border_2().border_color(gpui::rgb(pin.rgb()))
+                    })
                     .shadow_sm()
                     .overflow_hidden()
                     .cursor_pointer()
@@ -1511,98 +1879,182 @@ impl MenuView {
                 let copied = self.copied == Some(index);
                 let group = SharedString::from(format!("brainz-capture-tile-{index}"));
                 let file = capture.file.clone();
-                let thumb = div()
-                    .relative()
-                    .w_full()
-                    .h(CAPTURE_THUMB_HEIGHT)
-                    .rounded_lg()
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(colors.border_variant)
-                    .bg(colors.element_background)
-                    .map(|this| match (&capture.thumbnail, capture.kind) {
-                        (Some(thumbnail), CaptureKind::Screenshot) => this.child(
-                            img(thumbnail.clone())
-                                .size_full()
-                                .object_fit(ObjectFit::Cover),
-                        ),
-                        // No thumbnail yet: the screenshot itself, never
-                        // a play button.
-                        (None, CaptureKind::Screenshot) => this.child(
-                            img(capture.file.clone())
-                                .size_full()
-                                .object_fit(ObjectFit::Cover),
-                        ),
-                        _ => this.flex().items_center().justify_center().child(
-                            div()
-                                .size(px(30.))
-                                .rounded_full()
-                                .bg(colors.elevated_surface_background)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::new(IconName::PlayFilled)
-                                        .size(IconSize::Small)
-                                        .color(Color::Default),
-                                ),
-                        ),
-                    })
-                    .child(
-                        h_flex()
-                            .absolute()
-                            .top_1()
-                            .right_1()
-                            .gap_0p5()
-                            .p_0p5()
-                            .rounded_md()
-                            .bg(colors.elevated_surface_background)
-                            .visible_on_hover(group.clone())
-                            .child(
-                                IconButton::new(("brainz-capture-copy", index), IconName::Copy)
-                                    .icon_size(IconSize::XSmall)
-                                    .tooltip(ui::Tooltip::text("Copy to clipboard"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.copy(index, cx)
-                                    })),
-                            )
-                            .child(
-                                IconButton::new(
-                                    ("brainz-capture-reveal", index),
-                                    IconName::FolderOpen,
-                                )
-                                .icon_size(IconSize::XSmall)
-                                .tooltip(ui::Tooltip::text("Show in Finder"))
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    crate::reveal_in_finder(&file, cx)
-                                }),
+                let selected_for_trash = self.confirm_trash.as_ref() == Some(&file);
+                let screenshot_can_trash =
+                    capture.kind == CaptureKind::Screenshot && screenshot_file(&file);
+                let file_name = file
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned());
+                let thumb =
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(CAPTURE_THUMB_HEIGHT)
+                        .rounded_lg()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(colors.border_variant)
+                        .bg(colors.element_background)
+                        .map(|this| match (&capture.thumbnail, capture.kind) {
+                            (Some(thumbnail), CaptureKind::Screenshot) => this.child(
+                                img(thumbnail.clone())
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover),
                             ),
-                    )
-                    .when(copied, |this| {
-                        this.child(
+                            // No thumbnail yet: the screenshot itself, never
+                            // a play button.
+                            (None, CaptureKind::Screenshot) => this.child(
+                                img(capture.file.clone())
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover),
+                            ),
+                            _ => this.flex().items_center().justify_center().child(
+                                div()
+                                    .size(px(30.))
+                                    .rounded_full()
+                                    .bg(colors.elevated_surface_background)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(IconName::PlayFilled)
+                                            .size(IconSize::Small)
+                                            .color(Color::Default),
+                                    ),
+                            ),
+                        })
+                        .child(
                             h_flex()
                                 .absolute()
-                                .bottom_1()
-                                .left_1()
-                                .gap_1()
-                                .px_1p5()
-                                .py_0p5()
+                                .top_1()
+                                .right_1()
+                                .gap_0p5()
+                                .p_0p5()
                                 .rounded_md()
                                 .bg(colors.elevated_surface_background)
+                                .when(screenshot_can_trash, |this| {
+                                    this.child(
+                                        IconButton::new(
+                                            ("brainz-capture-trash", index),
+                                            IconName::Trash,
+                                        )
+                                        .icon_size(IconSize::XSmall)
+                                        .tab_index(0_isize)
+                                        .aria_label(format!("Move {} to Trash", capture.title))
+                                        .tooltip(ui::Tooltip::text("Move screenshot to Trash"))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if !this.trashing {
+                                                    this.confirm_trash = this
+                                                        .captures
+                                                        .get(index)
+                                                        .map(|capture| capture.file.clone());
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                })
                                 .child(
-                                    Icon::new(IconName::Check)
-                                        .size(IconSize::XSmall)
-                                        .color(Color::Success),
+                                    IconButton::new(("brainz-capture-copy", index), IconName::Copy)
+                                        .icon_size(IconSize::XSmall)
+                                        .tooltip(ui::Tooltip::text("Copy to clipboard"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.copy(index, cx)
+                                        })),
                                 )
                                 .child(
-                                    Label::new("Copied")
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Success),
+                                    IconButton::new(
+                                        ("brainz-capture-reveal", index),
+                                        IconName::FolderOpen,
+                                    )
+                                    .icon_size(IconSize::XSmall)
+                                    .tooltip(ui::Tooltip::text("Show in Finder"))
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            crate::reveal_in_finder(&file, cx)
+                                        },
+                                    ),
                                 ),
                         )
-                    });
+                        .when(selected_for_trash, |this| {
+                            this.child(
+                                v_flex()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w_full()
+                                    .gap_0p5()
+                                    .p_1()
+                                    .bg(colors.elevated_surface_background)
+                                    .child(Label::new("Move to Trash?").size(LabelSize::XSmall))
+                                    .when_some(file_name, |this, name| {
+                                        this.child(
+                                            Label::new(name)
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Muted)
+                                                .truncate(),
+                                        )
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .child(
+                                                Button::new(
+                                                    ("brainz-capture-trash-cancel", index),
+                                                    "Cancel",
+                                                )
+                                                .size(ButtonSize::Compact)
+                                                .tab_index(0_isize)
+                                                .disabled(self.trashing)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.confirm_trash = None;
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(
+                                                    ("brainz-capture-trash-confirm", index),
+                                                    "Trash",
+                                                )
+                                                .size(ButtonSize::Compact)
+                                                .tab_index(0_isize)
+                                                .disabled(self.trashing)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.trash_screenshot(cx);
+                                                })),
+                                            ),
+                                    ),
+                            )
+                        })
+                        .when(copied && !selected_for_trash, |this| {
+                            this.child(
+                                h_flex()
+                                    .absolute()
+                                    .bottom_1()
+                                    .left_1()
+                                    .gap_1()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(colors.elevated_surface_background)
+                                    .child(
+                                        Icon::new(IconName::Check)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Success),
+                                    )
+                                    .child(
+                                        Label::new("Copied")
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Success),
+                                    ),
+                            )
+                        });
                 v_flex()
                     .id(("brainz-capture", index))
                     .group(group)
@@ -1629,6 +2081,60 @@ impl MenuView {
                     )
             },
         ))
+    }
+
+    fn trash_screenshot(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.confirm_trash.clone() else {
+            return;
+        };
+        if self.trashing
+            || !self
+                .captures
+                .iter()
+                .any(|capture| capture.file == path && capture.kind == CaptureKind::Screenshot)
+        {
+            return;
+        }
+        self.trashing = true;
+        cx.notify();
+        let filesystem = <dyn Fs>::global(cx);
+        cx.spawn(async move |this, cx| {
+            let check_path = path.clone();
+            let result = cx
+                .background_spawn(async move {
+                    anyhow::ensure!(
+                        screenshot_file(&check_path)
+                            && filesystem
+                                .metadata(&check_path)
+                                .await?
+                                .is_some_and(|metadata| !metadata.is_symlink
+                                    && !metadata.is_dir
+                                    && !metadata.is_fifo),
+                        "This is no longer a screenshot file",
+                    );
+                    filesystem
+                        .trash(&check_path, fs::RemoveOptions::default())
+                        .await
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.trashing = false;
+                this.confirm_trash = None;
+                match result {
+                    Ok(_) => {
+                        this.captures.retain(|capture| capture.file != path);
+                        this.copied = None;
+                        this.error = None;
+                    }
+                    Err(error) => {
+                        this.error = Some(format!("Couldn't move screenshot to Trash: {error:#}"))
+                    }
+                }
+                cx.notify();
+            })
+            .log_err();
+        })
+        .detach();
     }
 
     fn copy(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1711,10 +2217,7 @@ fn clipboard_item(capture: &Capture) -> Result<Option<ClipboardItem>> {
 
 impl Focusable for MenuView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        match &self.editor {
-            Some(editor) => editor.focus_handle(cx),
-            None => self.focus_handle.clone(),
-        }
+        self.editor.focus_handle(cx)
     }
 }
 
@@ -1778,7 +2281,7 @@ fn tile_title(
         .child(title);
     let frame = div().w_full().h(line_height).overflow_hidden();
     let room = TILE_WIDTH - TILE_PADDING * 2. - px(2.);
-    if width <= room {
+    if width <= room || cx.reduce_motion() {
         return frame.child(label).into_any_element();
     }
     let travel = f32::from(width - room) + 6.;
@@ -1826,6 +2329,7 @@ fn section_header(title: &'static str, count: Option<String>) -> impl IntoElemen
 fn tile_strip(id: &'static str) -> Stateful<Div> {
     h_flex()
         .id(id)
+        .flex_none()
         .w_full()
         .gap_2()
         .pb_1()
@@ -1843,61 +2347,19 @@ impl Render for MenuView {
             .into_any_element();
         let capture_tiles =
             (!self.captures.is_empty()).then(|| self.render_captures(now, cx).into_any_element());
+        let workbench = self.render_workbench(cx).into_any_element();
         let colors = cx.theme().colors();
         let coming = agenda(&self.events, now);
         let above = self.above;
-        let nothing_to_show =
-            self.editor.is_none() && self.events.is_empty() && self.captures.is_empty();
-        let panel = v_flex()
-            .key_context("BrainzQuickCapture")
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::confirm))
-            .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| this.close(window, cx)))
-            // Escape in the text field is the editor's Cancel, which it
-            // passes on when it has nothing of its own to cancel.
-            .on_action(
-                cx.listener(|this, _: &editor::actions::Cancel, window, cx| this.close(window, cx)),
-            )
-            // A press on the panel must not reach the see-through backdrop,
-            // which closes the menu.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .relative()
-            .w_full()
+        let contents = v_flex()
             .flex_none()
-            .max_h(MENU_HEIGHT - px(8.))
-            .overflow_hidden()
-            .p_3()
+            .w_full()
             .gap_1()
-            .rounded_xl()
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.elevated_surface_background)
-            .shadow_lg()
-            .when_some(self.editor.clone(), |this, editor| {
-                this.child(
-                    // Part of the panel, not a box on it: just the cursor
-                    // and placeholder, with a hairline underneath.
-                    h_flex()
-                        .h(px(44.))
-                        .px_1()
-                        .mb_1()
-                        .border_b_1()
-                        .border_color(colors.border_variant)
-                        .child(div().flex_1().child(editor)),
-                )
+            .child(workbench)
+            .when_some(self.error.clone(), |this, error| {
+                this.child(Label::new(error).size(LabelSize::Small).color(Color::Error))
             })
-            .when_some(steps, |this, steps| {
-                this.child(section_header("Right now", None)).child(steps)
-            })
-            .when(nothing_to_show, |this| {
-                this.child(
-                    div().h(px(40.)).px_1().flex().items_center().child(
-                        Label::new("Open a brain in Brainz to capture thoughts here.")
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    ),
-                )
-            })
+            .when_some(steps, |this, steps| this.child(steps))
             .when(self.brain.is_some() || !self.events.is_empty(), |this| {
                 this.child(section_header("Coming up", None))
                     .when(self.needs_permission, |this| {
@@ -1957,11 +2419,21 @@ impl Render for MenuView {
                                         } else {
                                             time_label(&event)
                                         };
+                                        let document = avatar_help::document_link(&event);
+                                        let event_title = event.title.clone();
+                                        let matched = self.projects.matches(&event.title)
+                                            || event
+                                                .notes
+                                                .as_deref()
+                                                .is_some_and(|notes| self.projects.matches(notes));
                                         let group = SharedString::from(format!(
                                             "brainz-menu-event-{index}"
                                         ));
                                         v_flex()
                                             .id(("brainz-menu-event", index))
+                                            .tab_index(0)
+                                            .tab_stop(true)
+                                            .focus_visible(|style| style.border_2())
                                             .group(group.clone())
                                             .relative()
                                             .flex_none()
@@ -1975,6 +2447,13 @@ impl Render for MenuView {
                                             } else {
                                                 colors.border_variant
                                             })
+                                            .when_some(
+                                                self.projects.selected_pin().filter(|_| matched),
+                                                |tile, pin| {
+                                                    tile.border_2()
+                                                        .border_color(gpui::rgb(pin.rgb()))
+                                                },
+                                            )
                                             .bg(colors.element_background)
                                             .cursor_pointer()
                                             // Hover lifts the tile: lighter
@@ -2028,6 +2507,23 @@ impl Render for MenuView {
                                                 window,
                                                 cx,
                                             ))
+                                            .when_some(document, |this, (label, link)| {
+                                                this.child(
+                                                    Button::new(("brainz-event-doc", index), label)
+                                                        .aria_label(format!(
+                                                            "{label} for {event_title}"
+                                                        ))
+                                                        .tab_index(0_isize)
+                                                        .size(ButtonSize::Compact)
+                                                        .tooltip(ui::Tooltip::text(
+                                                            link.as_str().to_owned(),
+                                                        ))
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.stop_propagation();
+                                                            cx.open_url(link.as_str());
+                                                        }),
+                                                )
+                                            })
                                     },
                                 )),
                         )
@@ -2044,10 +2540,62 @@ impl Render for MenuView {
                     Some(self.captures.len().to_string()),
                 ))
                 .child(tiles)
-            })
-            .when_some(self.error.clone(), |this, error| {
-                this.child(Label::new(error).size(LabelSize::Small).color(Color::Error))
             });
+        let panel = v_flex()
+            .rounded_xl()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.elevated_surface_background)
+            .shadow_lg()
+            .id("brainz-avatar-panel")
+            .key_context("BrainzQuickCapture")
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                match key.key.as_str() {
+                    "escape" => {
+                        cx.stop_propagation();
+                        this.close(window, cx);
+                    }
+                    "tab" => {
+                        cx.stop_propagation();
+                        if key.modifiers.shift {
+                            window.focus_prev(cx)
+                        } else {
+                            window.focus_next(cx)
+                        }
+                    }
+                    "enter"
+                        if this.editor.focus_handle(cx).contains_focused(window, cx)
+                            || (this.composing
+                                && this
+                                    .dot_editor
+                                    .focus_handle(cx)
+                                    .contains_focused(window, cx)) =>
+                    {
+                        cx.stop_propagation();
+                        this.confirm(&menu::Confirm, window, cx);
+                    }
+                    _ => {}
+                }
+            }))
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| this.close(window, cx)))
+            // Escape in the text field is the editor's Cancel, which it
+            // passes on when it has nothing of its own to cancel.
+            .on_action(
+                cx.listener(|this, _: &editor::actions::Cancel, window, cx| this.close(window, cx)),
+            )
+            // A press on the panel must not reach the see-through backdrop,
+            // which closes the menu.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .relative()
+            .w_full()
+            .flex_none()
+            .max_h(MENU_HEIGHT - px(8.))
+            .overflow_y_scroll()
+            .p_3()
+            .child(contents);
         // The panel slides out of the avatar like a drawer: a clip anchored
         // at the avatar's side grows to full height while the panel rides
         // its far edge, so the leading edge comes out first, then settles
@@ -2070,7 +2618,9 @@ impl Render for MenuView {
             .opacity((shown * 2.2).clamp(0., 1.))
             .top(px(if above { drift } else { -drift }))
         };
-        let clip = if self.closing {
+        let clip = if cx.reduce_motion() {
+            clip.into_any_element()
+        } else if self.closing {
             clip.with_animation(
                 "brainz-menu-close",
                 // Ease-in-out: it starts moving at once, glides, and
@@ -2425,6 +2975,191 @@ mod tests {
             attendee_names: Vec::new(),
             organizer: None,
             attendee_emails: Vec::new(),
+        }
+    }
+
+    #[gpui::test]
+    fn configured_prep_is_synthetic_and_waits_for_stop_acknowledgement(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let directory = tempfile::tempdir().expect("temporary Dot application data");
+        let root = directory.path();
+        let task_id = uuid::Uuid::new_v4();
+        let snapshot = |status: &str, milestone: &str| {
+            let inbox = serde_json::json!({
+                "version": 1, "mode": "demo","heartbeat_at":chrono::Utc::now(), "items": [{
+                    "id": task_id, "title": "First worker", "status": status,
+                    "milestone": milestone, "updated_at": "2026-01-01T00:00:00Z"
+                }]
+            });
+            std::fs::write(root.join("inbox.json"), inbox.to_string()).expect("write demo inbox");
+        };
+        let mut invite = event("Private planning", at(9, 30), 30, false);
+        invite.attendees = 2;
+        let steps = avatar_help::next_steps(
+            std::slice::from_ref(&invite),
+            &Default::default(),
+            at(9, 0),
+            &HashSet::new(),
+        );
+        assert_eq!(steps.first().map(|step| step.button), Some("Prep"));
+        let (menu, cx) = cx.add_window_view(|window, cx| {
+            MenuView::new(
+                None,
+                vec![invite],
+                vec![],
+                steps,
+                root.to_path_buf(),
+                false,
+                false,
+                window,
+                cx,
+            )
+        });
+        assert!(menu.read_with(cx, |menu, _| menu.dot_inbox.is_none()));
+        snapshot("working", "Checking");
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        menu.update_in(cx, |menu, window, cx| {
+            assert_eq!(
+                menu.dot_inbox.as_ref().map(|inbox| inbox.mode),
+                Some(DotMode::Demo)
+            );
+            menu.run_step(0, window, cx);
+        });
+        cx.run_until_parked();
+        let outbox = root.join("demo-outbox");
+        let request = std::fs::read_dir(&outbox)
+            .expect("demo outbox")
+            .next()
+            .expect("queued request")
+            .expect("request file");
+        let request = std::fs::read_to_string(request.path()).expect("serialized request");
+        assert!(request.contains("Prepare a brief for a sample meeting."));
+        assert!(!request.contains("Private planning"));
+        assert!(!root.join("outbox").exists());
+        menu.update_in(cx, |menu, window, cx| {
+            assert!(menu.dot_expanded);
+            menu.queue_dot_command(Some(task_id), true, window, cx);
+        });
+        cx.run_until_parked();
+        menu.read_with(cx, |menu, _| {
+            assert!(menu.dot_pending_stops.contains(&task_id));
+            assert!(
+                menu.dot_inbox
+                    .as_ref()
+                    .and_then(|inbox| inbox.items.first())
+                    .is_some_and(|work| work.status.active())
+            );
+        });
+        snapshot("stopped", "Stopped safely");
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        menu.read_with(cx, |menu, _| {
+            assert!(menu.dot_pending_stops.is_empty());
+            assert!(menu.dot_feedback.is_none());
+            assert!(menu.dot_changed.contains(&task_id));
+            assert!(menu.dot_frame < 12);
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(menu.read_with(cx, |menu, _| menu.dot_frame), 12);
+    }
+
+    #[gpui::test]
+    async fn trash_requires_a_confirmed_screenshot_and_preserves_related_files(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let filesystem = fs::FakeFs::new(cx.executor());
+        filesystem.insert_tree("/sample", serde_json::json!({
+            "shot.png": "disposable", "thumbnail.png": "preview", "shot.md": "export", "clip.mov": "recording"
+        })).await;
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            <dyn Fs>::set_global(filesystem.clone(), cx);
+        });
+        let directory = tempfile::tempdir().expect("temporary Dot application data");
+        let shot = PathBuf::from("/sample/shot.png");
+        let clip = PathBuf::from("/sample/clip.mov");
+        let captures = vec![
+            Capture {
+                kind: CaptureKind::Screenshot,
+                file: shot.clone(),
+                thumbnail: Some("/sample/thumbnail.png".into()),
+                title: "Screenshot".into(),
+                captured: at(9, 0),
+            },
+            Capture {
+                kind: CaptureKind::Recording,
+                file: clip.clone(),
+                thumbnail: None,
+                title: "Recording".into(),
+                captured: at(9, 5),
+            },
+        ];
+        let (menu, cx) = cx.add_window_view(|window, cx| {
+            MenuView::new(
+                None,
+                vec![],
+                captures,
+                vec![],
+                directory.path().to_owned(),
+                false,
+                false,
+                window,
+                cx,
+            )
+        });
+        menu.update(cx, |menu, cx| {
+            menu.trash_screenshot(cx);
+            assert!(!menu.trashing);
+            menu.confirm_trash = Some(clip.clone());
+            menu.trash_screenshot(cx);
+            assert!(!menu.trashing);
+            menu.confirm_trash = Some(shot.clone());
+            menu.trash_screenshot(cx);
+        });
+        cx.run_until_parked();
+        menu.read_with(cx, |menu, _| {
+            assert!(menu.error.is_none(), "{:?}", menu.error);
+            assert!(menu.confirm_trash.is_none());
+            assert_eq!(menu.captures.len(), 1);
+            assert_eq!(
+                menu.captures.first().map(|capture| &capture.file),
+                Some(&clip)
+            );
+        });
+        assert!(!filesystem.is_file(&shot).await);
+        for path in [
+            "/sample/thumbnail.png",
+            "/sample/shot.md",
+            "/sample/clip.mov",
+        ] {
+            assert!(filesystem.is_file(Path::new(path)).await);
+        }
+    }
+
+    #[test]
+    fn only_absolute_screenshot_paths_can_be_trashed() {
+        assert!(screenshot_file(Path::new("/tmp/sample.PNG")));
+        for path in [
+            "../sample.png",
+            "/tmp/sample.md",
+            "/tmp/sample.mov",
+            "/tmp/sample.png.mp4",
+        ] {
+            assert!(!screenshot_file(Path::new(path)));
         }
     }
 

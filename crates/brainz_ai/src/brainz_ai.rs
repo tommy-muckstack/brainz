@@ -1,3 +1,6 @@
+mod quick_ask;
+pub use quick_ask::QuickAsk;
+
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -519,6 +522,64 @@ mod tests {
             })
         });
         provider
+    }
+
+    #[gpui::test]
+    fn quick_ask_is_ephemeral_and_disconnect_cancels(cx: &mut TestAppContext) {
+        cx.update(language_model::init);
+        let openai = register(OPEN_AI_PROVIDER_ID, cx);
+        let model = openai.model("fake");
+        let ask = cx.new(QuickAsk::new);
+        ask.update(cx, |ask, _| ask.use_key = true);
+        cx.run_until_parked();
+        let submit = |cx: &mut TestAppContext, question: &str| {
+            ask.update(cx, |ask, cx| ask.ask(question.into(), cx));
+            cx.run_until_parked();
+        };
+        submit(cx, "Example");
+        let first = openai.pending_completions().remove(0);
+        assert_eq!(first.messages.len(), 2);
+        assert!(first.tools.is_empty());
+        openai.send_last_text(&model, "A longer example answer.");
+        cx.run_until_parked();
+        assert!(ask.read_with(cx, |ask, _| !ask.answer.is_empty() && ask.answer.len() < 24));
+        openai.end_last(&model);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(
+            ask.read_with(cx, |ask, _| ask.answer.clone()),
+            "A longer example answer."
+        );
+        cx.update(|cx| cx.set_reduce_motion(true));
+        submit(cx, "Explain");
+        assert_eq!(openai.pending_completions().remove(0).messages.len(), 4);
+        openai.send_last_text(&model, "Everything at once.");
+        cx.run_until_parked();
+        assert_eq!(
+            ask.read_with(cx, |ask, _| ask.answer.clone()),
+            "Everything at once."
+        );
+        openai.end_last(&model);
+        cx.run_until_parked();
+        submit(cx, "Again");
+        let pending = openai.pending_completions().remove(0);
+        assert_eq!(pending.messages.len(), 6);
+        ask.update(cx, |session, _| session.clear());
+        cx.run_until_parked();
+        assert!(openai.is_stream_closed(&model, &pending));
+        openai.end_last(&model);
+        submit(cx, "Fresh");
+        assert_eq!(openai.pending_completions().remove(0).messages.len(), 2);
+        cx.update(|cx| {
+            LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                registry.unregister_provider(OPEN_AI_PROVIDER_ID, cx)
+            })
+        });
+        cx.run_until_parked();
+        assert!(ask.read_with(cx, |ask, _| !ask.available
+            && !ask.running()
+            && ask.answer.is_empty()
+            && ask.retry.is_none()));
     }
 
     #[gpui::test]
