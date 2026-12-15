@@ -633,6 +633,16 @@ pub fn cursor_offset(window: AnyWindowHandle, cx: &mut App) -> Option<(f32, f32)
     native::cursor_offset(window, cx)
 }
 
+/// Where the pointer is within `window`, from its top-left corner in points.
+pub fn cursor_in_window(window: AnyWindowHandle, cx: &mut App) -> Option<(f32, f32)> {
+    native::cursor_in_window(window, cx)
+}
+
+/// Lets clicks fall through `window` to whatever is underneath, or not.
+pub fn set_click_through(window: AnyWindowHandle, through: bool, cx: &mut App) {
+    native::set_click_through(window, through, cx)
+}
+
 /// Runs `f` in the main Brainz window, brought to the front.
 fn in_workspace(cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) {
     let Some(workspace) = cx
@@ -654,7 +664,7 @@ fn in_workspace(cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) {
 #[cfg(target_os = "macos")]
 mod native {
     use cocoa::{
-        base::{YES, id, nil},
+        base::{NO, YES, id, nil},
         foundation::{NSPoint, NSRect, NSSize},
     };
     use gpui::{AnyWindowHandle, App, Pixels, Point, Size};
@@ -748,6 +758,29 @@ mod native {
             ))
         }
     }
+
+    pub(super) fn cursor_in_window(window: AnyWindowHandle, cx: &mut App) -> Option<(f32, f32)> {
+        let window = ns_window(window, cx)?;
+        // SAFETY: the window is live; mouseLocation is a class method.
+        unsafe {
+            let frame: NSRect = msg_send![window, frame];
+            let mouse: NSPoint = msg_send![class!(NSEvent), mouseLocation];
+            Some((
+                (mouse.x - frame.origin.x) as f32,
+                (frame.origin.y + frame.size.height - mouse.y) as f32,
+            ))
+        }
+    }
+
+    pub(super) fn set_click_through(window: AnyWindowHandle, through: bool, cx: &mut App) {
+        let Some(window) = ns_window(window, cx) else {
+            return;
+        };
+        // SAFETY: the window is live.
+        unsafe {
+            let _: () = msg_send![window, setIgnoresMouseEvents: if through { YES } else { NO }];
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -773,6 +806,12 @@ mod native {
     pub(super) fn cursor_offset(_: AnyWindowHandle, _: &mut App) -> Option<(f32, f32)> {
         None
     }
+
+    pub(super) fn cursor_in_window(_: AnyWindowHandle, _: &mut App) -> Option<(f32, f32)> {
+        None
+    }
+
+    pub(super) fn set_click_through(_: AnyWindowHandle, _: bool, _: &mut App) {}
 }
 
 fn store_events(state: LoadState, events: Vec<CalendarEvent>, cx: &mut App) {
@@ -957,6 +996,10 @@ pub struct MenuView {
     copied: Option<usize>,
     confirm_trash: Option<PathBuf>,
     trashing: bool,
+    /// Whether the sticky strip lists the archived notes instead.
+    show_archived: bool,
+    /// The sticky whose tile is showing the colour swatches.
+    coloring: Option<u64>,
     /// A "Right now" to-do being ticked, shown checked while it saves.
     checking: Option<usize>,
     error: Option<String>,
@@ -1171,6 +1214,8 @@ impl MenuView {
             copied: None,
             confirm_trash: None,
             trashing: false,
+            show_archived: false,
+            coloring: None,
             checking: None,
             error,
             focus_handle: cx.focus_handle(),
@@ -1653,8 +1698,10 @@ impl MenuView {
         now: DateTime<Local>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (paper, ink) = crate::sticky::paper_and_ink();
+        let (paper, _) = crate::sticky::paper_and_ink();
         let empty = stickies.is_empty();
+        let show_archived = self.show_archived;
+        let coloring = self.coloring;
         // Drawn in the sticky's own colour as a dashed outline, see-through
         // inside, so it reads as "a sticky could go here".
         let new_tile = div()
@@ -1707,6 +1754,9 @@ impl MenuView {
                     .selected_pin()
                     .filter(|_| self.projects.matches(&sticky.text));
                 let shown = sticky.shown;
+                let (paper, ink) =
+                    crate::sticky::paper_and_ink_of(crate::sticky::swatch_of(&sticky));
+                let own_color = sticky.color.clone();
                 let group = SharedString::from(format!("brainz-sticky-tile-{id}"));
                 let title = crate::sticky::title(&sticky.text);
                 let preview = crate::sticky::preview(&sticky.text);
@@ -1715,7 +1765,7 @@ impl MenuView {
                     (None, Some(edited)) => Some(crate::sticky::edited_label(edited, now)),
                     (None, None) => None,
                 };
-                let footer = match (shown, footer) {
+                let footer = match (shown || show_archived, footer) {
                     (true, footer) => footer,
                     (false, Some(footer)) => Some(format!("Hidden · {footer}")),
                     (false, None) => Some("Hidden".to_owned()),
@@ -1800,7 +1850,7 @@ impl MenuView {
                     .child(
                         h_flex()
                             .gap_1()
-                            .when(!shown, |this| {
+                            .when(!shown && !show_archived, |this| {
                                 this.child(
                                     Icon::new(IconName::EyeOff)
                                         .size(IconSize::XSmall)
@@ -1824,52 +1874,101 @@ impl MenuView {
                             .rounded_md()
                             .bg(paper)
                             .visible_on_hover(group)
-                            .child(
-                                corner_button(
-                                    ("brainz-sticky-toggle", id),
-                                    if shown {
-                                        IconName::EyeOff
-                                    } else {
-                                        IconName::Eye
-                                    },
-                                    if shown { "Hide" } else { "Show" },
+                            .when(!show_archived, |this| {
+                                this.child(
+                                    corner_button(
+                                        ("brainz-sticky-toggle", id),
+                                        if shown {
+                                            IconName::EyeOff
+                                        } else {
+                                            IconName::Eye
+                                        },
+                                        if shown { "Hide" } else { "Show" },
+                                    )
+                                    .on_click(cx.listener(
+                                        move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            crate::sticky::set_shown(id, !shown, cx)
+                                        },
+                                    )),
                                 )
-                                .on_click(cx.listener(
-                                    move |_, _, _, cx| {
-                                        cx.stop_propagation();
-                                        crate::sticky::set_shown(id, !shown, cx)
-                                    },
-                                )),
-                            )
-                            .child(
-                                corner_button(
-                                    ("brainz-sticky-copy", id),
-                                    IconName::Copy,
-                                    "Duplicate",
+                                .child(
+                                    corner_button(
+                                        ("brainz-sticky-copy", id),
+                                        IconName::Copy,
+                                        "Duplicate",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            crate::sticky::duplicate(id, cx)
+                                        },
+                                    )),
                                 )
-                                .on_click(cx.listener(
-                                    move |_, _, _, cx| {
-                                        cx.stop_propagation();
-                                        crate::sticky::duplicate(id, cx)
-                                    },
-                                )),
-                            )
-                            .child(
-                                corner_button(
-                                    ("brainz-sticky-remove", id),
-                                    IconName::Trash,
-                                    "Delete",
+                                .child(
+                                    corner_button(
+                                        ("brainz-sticky-color", id),
+                                        IconName::Swatch,
+                                        "Colour",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.coloring =
+                                                (this.coloring != Some(id)).then_some(id);
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
-                                .on_click(cx.listener(
-                                    move |_, _, _, cx| {
-                                        cx.stop_propagation();
-                                        crate::sticky::delete(id, cx)
-                                    },
-                                )),
-                            ),
+                                .child(
+                                    corner_button(
+                                        ("brainz-sticky-archive", id),
+                                        IconName::Archive,
+                                        "Archive",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.coloring = None;
+                                            crate::sticky::set_archived(id, true, cx)
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(show_archived, |this| {
+                                this.child(
+                                    corner_button(
+                                        ("brainz-sticky-unarchive", id),
+                                        IconName::Undo,
+                                        "Unarchive",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            crate::sticky::set_archived(id, false, cx)
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    corner_button(
+                                        ("brainz-sticky-remove", id),
+                                        IconName::Trash,
+                                        "Delete",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            crate::sticky::delete(id, cx)
+                                        },
+                                    )),
+                                )
+                            }),
                     )
+                    .when(coloring == Some(id), |this| {
+                        this.child(color_picker(id, own_color, paper, ink, cx))
+                    })
             }))
-            .child(new_tile)
+            .when(!show_archived, |this| this.child(new_tile))
     }
 
     fn render_captures(&self, now: DateTime<Local>, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2303,6 +2402,91 @@ fn tile_title(
 }
 
 /// A section's heading: its name, and how many it holds when that helps.
+/// Swatches laid over a sticky's tile: the avatar's palette, plus one to
+/// go back to following the avatar's colour.
+fn color_picker(
+    id: u64,
+    own: Option<String>,
+    paper: Hsla,
+    ink: Hsla,
+    cx: &mut Context<MenuView>,
+) -> impl IntoElement {
+    let swatch = |key: usize, fill: Hsla, chosen: bool, tip: SharedString| {
+        div()
+            .id(("brainz-sticky-swatch", id * 100 + key as u64))
+            .size(px(18.))
+            .rounded_full()
+            .bg(fill)
+            .border_2()
+            .border_color(if chosen { ink } else { ink.opacity(0.18) })
+            .cursor_pointer()
+            .hover(|this| this.border_color(ink.opacity(0.6)))
+            .tooltip(ui::Tooltip::text(tip))
+    };
+    let (avatar_paper, _) = crate::sticky::paper_and_ink();
+    v_flex()
+        .id(("brainz-sticky-colors", id))
+        .absolute()
+        .inset_0()
+        .p_2()
+        .gap_1p5()
+        .rounded_lg()
+        .bg(paper)
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(ink.opacity(0.62))
+                .child("Colour"),
+        )
+        .child(
+            h_flex()
+                .flex_wrap()
+                .gap_1p5()
+                .children(
+                    crate::sticky::COLORS
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (name, color))| {
+                            let name = *name;
+                            swatch(
+                                index,
+                                gpui::rgb(*color).into(),
+                                own.as_deref() == Some(name),
+                                name.into(),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.coloring = None;
+                                    crate::sticky::set_color(id, Some(name), cx);
+                                    cx.notify();
+                                },
+                            ))
+                        }),
+                )
+                .child(
+                    swatch(99, avatar_paper, own.is_none(), "Match the avatar".into())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(IconName::Link)
+                                .size(IconSize::XSmall)
+                                .color(Color::Custom(
+                                    crate::sticky::paper_and_ink().1.opacity(0.7),
+                                )),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.coloring = None;
+                            crate::sticky::set_color(id, None, cx);
+                            cx.notify();
+                        })),
+                ),
+        )
+}
+
 fn section_header(title: &'static str, count: Option<String>) -> impl IntoElement {
     h_flex()
         .h(px(28.))
@@ -2341,9 +2525,14 @@ impl Render for MenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Local::now();
         let steps = (!self.steps.is_empty()).then(|| self.render_steps(cx).into_any_element());
-        let sticky_count = crate::sticky::list(cx).len();
+        let sticky_count = crate::sticky::by_recent(false, cx).len();
+        let archived_count = crate::sticky::by_recent(true, cx).len();
+        if archived_count == 0 {
+            self.show_archived = false;
+        }
+        let show_archived = self.show_archived;
         let sticky_tiles = self
-            .render_stickies(crate::sticky::list(cx), now, cx)
+            .render_stickies(crate::sticky::by_recent(show_archived, cx), now, cx)
             .into_any_element();
         let capture_tiles =
             (!self.captures.is_empty()).then(|| self.render_captures(now, cx).into_any_element());
@@ -2529,10 +2718,55 @@ impl Render for MenuView {
                         )
                     })
             })
-            .child(section_header(
-                "Stickies",
-                (sticky_count > 0).then(|| sticky_count.to_string()),
-            ))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(section_header(
+                        if show_archived {
+                            "Archived stickies"
+                        } else {
+                            "Stickies"
+                        },
+                        if show_archived {
+                            Some(archived_count.to_string())
+                        } else {
+                            (sticky_count > 0).then(|| sticky_count.to_string())
+                        },
+                    ))
+                    .when(archived_count > 0, |this| {
+                        this.child(
+                            div().pt_2().child(
+                                Button::new(
+                                    "brainz-sticky-archive-toggle",
+                                    if show_archived {
+                                        "Back".to_owned()
+                                    } else {
+                                        format!("Archived {archived_count}")
+                                    },
+                                )
+                                .label_size(LabelSize::XSmall)
+                                .color(Color::Muted)
+                                .style(ButtonStyle::Transparent)
+                                .start_icon(
+                                    Icon::new(if show_archived {
+                                        IconName::ArrowLeft
+                                    } else {
+                                        IconName::Archive
+                                    })
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.show_archived = !this.show_archived;
+                                        this.coloring = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                        )
+                    }),
+            )
             .child(sticky_tiles)
             .when_some(capture_tiles, |this, tiles| {
                 this.child(section_header(

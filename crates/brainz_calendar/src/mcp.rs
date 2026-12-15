@@ -497,7 +497,7 @@ pub fn render_banner(workspace: &WeakEntity<Workspace>, cx: &mut App) -> Option<
                     )
                     .child(
                         div().min_w_0().flex_1().child(
-                            Label::new(server.clone())
+                            Label::new(server)
                                 .size(LabelSize::Small)
                                 .color(Color::Muted)
                                 .truncate(),

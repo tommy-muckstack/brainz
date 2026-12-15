@@ -28,6 +28,12 @@ pub struct Sticky {
     /// When its text last changed, in Unix seconds. Older notes lack it.
     #[serde(default)]
     pub edited: Option<i64>,
+    /// Put away: no window, and listed only under Archived in the menu.
+    #[serde(default)]
+    pub archived: bool,
+    /// Its own paper colour, by palette name; none follows the avatar's.
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 fn now_seconds() -> i64 {
@@ -106,9 +112,33 @@ pub fn edited_label(edited: i64, now: chrono::DateTime<chrono::Local>) -> String
 
 /// The note's paper and ink, which follow the avatar's colour.
 pub fn paper_and_ink() -> (gpui::Hsla, gpui::Hsla) {
-    let paper: gpui::Hsla = gpui::rgb(crate::quick_capture::avatar_swatch()).into();
+    paper_and_ink_of(crate::quick_capture::avatar_swatch())
+}
+
+/// The paper and ink for a note whose paper is `swatch`.
+pub fn paper_and_ink_of(swatch: u32) -> (gpui::Hsla, gpui::Hsla) {
+    let paper: gpui::Hsla = gpui::rgb(swatch).into();
     let ink = if paper.l < 0.3 { 0xf3f0e8 } else { 0x2b2b2b };
     (paper, gpui::rgb(ink).into())
+}
+
+/// The colours a sticky can be, the same palette as the avatar's.
+pub const COLORS: &[(&str, u32)] = ui::BRAINZ_TAB_COLORS;
+
+/// A note's paper colour: its own pick, or the avatar's when it has none.
+pub fn swatch_of(sticky: &Sticky) -> u32 {
+    sticky
+        .color
+        .as_deref()
+        .and_then(|name| COLORS.iter().find(|(color, _)| *color == name))
+        .map_or_else(crate::quick_capture::avatar_swatch, |(_, swatch)| *swatch)
+}
+
+/// The paper colour of the sticky with `id`.
+fn swatch_by_id(id: u64, cx: &App) -> u32 {
+    cx.try_global::<Stickies>()
+        .and_then(|state| state.saved.stickies.iter().find(|sticky| sticky.id == id))
+        .map_or_else(crate::quick_capture::avatar_swatch, swatch_of)
 }
 
 /// A line without its leading bullet, box or heading marks.
@@ -183,6 +213,21 @@ pub fn list(cx: &App) -> Vec<Sticky> {
         .unwrap_or_default()
 }
 
+/// The stickies in or out of the archive, the most recently edited first.
+/// Never-edited notes go last, newest of those first.
+pub fn by_recent(archived: bool, cx: &App) -> Vec<Sticky> {
+    let mut stickies: Vec<Sticky> = list(cx)
+        .into_iter()
+        .filter(|sticky| sticky.archived == archived)
+        .collect();
+    sort_by_recent(&mut stickies);
+    stickies
+}
+
+fn sort_by_recent(stickies: &mut [Sticky]) {
+    stickies.sort_by(|a, b| b.edited.cmp(&a.edited).then(b.id.cmp(&a.id)));
+}
+
 /// Changes the saved notes, writes them to disk, and returns the result.
 fn mutate<R>(cx: &mut App, change: impl FnOnce(&mut Saved) -> R) -> R {
     let state = cx.default_global::<Stickies>();
@@ -216,6 +261,8 @@ pub fn add(cx: &mut App) {
             width: DEFAULT_SIZE.0,
             height: DEFAULT_SIZE.1,
             edited: Some(now_seconds()),
+            archived: false,
+            color: None,
         });
     });
     crate::quick_capture::react(cx, crate::quick_capture::Reaction::PopIn);
@@ -249,6 +296,7 @@ pub fn duplicate(id: u64, cx: &mut App) {
             x: original.x + DUPLICATE_OFFSET,
             y: original.y + DUPLICATE_OFFSET,
             edited: Some(now_seconds()),
+            archived: false,
             ..original
         });
     });
@@ -276,9 +324,42 @@ pub fn set_shown(id: u64, shown: bool, cx: &mut App) {
     cx.defer(sync);
 }
 
-/// Shows a sticky if it is hidden, then brings it to the front with the
-/// cursor in its text.
+/// Puts a sticky away, closing its window, or brings it back as it was.
+pub fn set_archived(id: u64, archived: bool, cx: &mut App) {
+    mutate(cx, |saved| {
+        if let Some(sticky) = saved.stickies.iter_mut().find(|sticky| sticky.id == id) {
+            sticky.archived = archived;
+        }
+    });
+    if archived {
+        crate::quick_capture::react(cx, crate::quick_capture::Reaction::PopOut);
+        sync_after(
+            cx,
+            crate::quick_capture::ARM_REACH + crate::quick_capture::ARM_PUFF,
+        );
+    } else {
+        cx.defer(sync);
+    }
+}
+
+/// Gives a sticky its own paper colour, or none to follow the avatar's.
+pub fn set_color(id: u64, color: Option<&str>, cx: &mut App) {
+    mutate(cx, |saved| {
+        if let Some(sticky) = saved.stickies.iter_mut().find(|sticky| sticky.id == id) {
+            sticky.color = color.map(str::to_owned);
+        }
+    });
+    refresh(cx);
+}
+
+/// Shows a sticky if it is hidden or archived, then brings it to the front
+/// with the cursor in its text.
 pub fn open(id: u64, cx: &mut App) {
+    mutate(cx, |saved| {
+        if let Some(sticky) = saved.stickies.iter_mut().find(|sticky| sticky.id == id) {
+            sticky.archived = false;
+        }
+    });
     set_shown(id, true, cx);
     // `set_shown` opens the window on a deferred sync, so focus after it.
     #[cfg(target_os = "macos")]
@@ -559,6 +640,32 @@ mod tests {
         bullet_edits, checkboxes, checked_lines, join_completed, minimal_edit, move_line,
         split_completed, ticked_line_removals,
     };
+
+    #[test]
+    fn most_recently_edited_comes_first() {
+        let note = |id, edited| super::Sticky {
+            id,
+            text: String::new(),
+            shown: true,
+            x: 0.,
+            y: 0.,
+            width: 0.,
+            height: 0.,
+            edited,
+            archived: false,
+            color: None,
+        };
+        let mut stickies = vec![
+            note(1, Some(100)),
+            note(2, None),
+            note(3, Some(300)),
+            note(4, None),
+            note(5, Some(200)),
+        ];
+        super::sort_by_recent(&mut stickies);
+        let order: Vec<u64> = stickies.iter().map(|sticky| sticky.id).collect();
+        assert_eq!(order, [3, 5, 1, 4, 2]);
+    }
 
     #[test]
     fn dragging_a_row_moves_its_line() {
@@ -902,7 +1009,7 @@ mod windows {
         let avatar_up = crate::quick_capture::avatar_showing(cx);
         let wanted: Vec<Sticky> = super::list(cx)
             .into_iter()
-            .filter(|sticky| avatar_up && sticky.shown)
+            .filter(|sticky| avatar_up && sticky.shown && !sticky.archived)
             .collect();
         let open = open_windows(cx);
         for (id, handle) in &open {
@@ -940,7 +1047,18 @@ mod windows {
 
     pub fn refresh(cx: &mut App) {
         for (_, handle) in open_windows(cx) {
-            handle.update(cx, |_, window, _| window.refresh()).log_err();
+            let Some(handle) = handle.downcast::<StickyView>() else {
+                continue;
+            };
+            handle
+                .update(cx, |view, window, cx| {
+                    let id = view.id;
+                    view.editor
+                        .update(cx, |editor, cx| strike_checked(editor, id, cx));
+                    cx.notify();
+                    window.refresh();
+                })
+                .log_err();
         }
     }
 
@@ -978,14 +1096,14 @@ mod windows {
         .log_err();
     }
 
-    /// The ink for the note's text on the avatar's colour.
-    fn ink() -> Hsla {
-        let color: Hsla = rgb(crate::quick_capture::avatar_swatch()).into();
+    /// The ink for the note's text on its paper.
+    fn ink(id: u64, cx: &App) -> Hsla {
+        let color: Hsla = rgb(super::swatch_by_id(id, cx)).into();
         rgb(if color.l < 0.3 { LIGHT_INK } else { INK }).into()
     }
 
     /// Greys out and strikes through each checked line.
-    fn strike_checked(editor: &mut Editor, cx: &mut Context<Editor>) {
+    fn strike_checked(editor: &mut Editor, id: u64, cx: &mut Context<Editor>) {
         let text = editor.text(cx);
         let buffer = editor.buffer().read(cx).snapshot(cx);
         let ranges = super::checked_lines(&text)
@@ -1011,12 +1129,12 @@ mod windows {
             HighlightKey::BrainzStickyBoxes,
             glyphs,
             HighlightStyle {
-                color: Some(rgb(crate::quick_capture::avatar_swatch()).into()),
+                color: Some(rgb(super::swatch_by_id(id, cx)).into()),
                 ..Default::default()
             },
             cx,
         );
-        let faded = ink().opacity(0.5);
+        let faded = ink(id, cx).opacity(0.5);
         editor.clear_highlights(HighlightKey::Editor, cx);
         editor.highlight_text(
             HighlightKey::Editor,
@@ -1035,11 +1153,11 @@ mod windows {
 
     /// A link drawn as a chip: the site's logo and the name of what it
     /// points to. Clicking it opens the link.
-    fn chip_placeholder(link: String) -> FoldPlaceholder {
+    fn chip_placeholder(link: String, id: u64) -> FoldPlaceholder {
         FoldPlaceholder {
-            render: Arc::new(move |fold_id, _, _| {
+            render: Arc::new(move |fold_id, _, cx| {
                 let (site, label) = sticky_links::label(&link);
-                let ink = ink();
+                let ink = ink(id, cx);
                 let glyph = match site.logo() {
                     Some(path) => gpui::img(path).size(px(12.)).flex_none().into_any_element(),
                     None => Icon::new(site.icon())
@@ -1175,7 +1293,7 @@ mod windows {
                                         cx,
                                     );
                                 }
-                                strike_checked(editor, cx);
+                                strike_checked(editor, id, cx);
                             });
                         });
                     }
@@ -1195,7 +1313,7 @@ mod windows {
             });
             let styled = editor.clone();
             cx.defer_in(window, move |this, window, cx| {
-                styled.update(cx, |editor, cx| strike_checked(editor, cx));
+                styled.update(cx, |editor, cx| strike_checked(editor, id, cx));
                 this.fold_links(true, window, cx);
             });
             Self {
@@ -1275,8 +1393,7 @@ mod windows {
                 let text = editor.text(cx);
                 let last_box_end = super::checkboxes(&text)
                     .into_iter()
-                    .filter(|(_, checked)| !checked)
-                    .last()
+                    .rfind(|(_, checked)| !checked)
                     .map(|(start, _)| {
                         start + text[start..].find('\n').unwrap_or(text.len() - start)
                     });
@@ -1342,7 +1459,7 @@ mod windows {
                     }
                     creases.push(Crease::inline(
                         anchors,
-                        chip_placeholder(link),
+                        chip_placeholder(link, self.id),
                         |_, _, _, _, _| gpui::Empty,
                         |_, _, _, _| gpui::Empty,
                     ));
@@ -1613,7 +1730,7 @@ mod windows {
             let corner = px(RESIZE_HANDLE);
             let handle_group = SharedString::from(format!("brainz-sticky-{name}-{}", self.id));
             let note_group = SharedString::from(format!("brainz-sticky-{}", self.id));
-            let cue = ink().opacity(0.45);
+            let cue = ink(self.id, cx).opacity(0.45);
             let handle = div()
                 .id(SharedString::from(format!(
                     "brainz-sticky-resize-{name}-{}",
@@ -1736,7 +1853,7 @@ mod windows {
                                 svg()
                                     .path(IconName::ArrowDownRight.path())
                                     .size(px(10.))
-                                    .text_color(ink().opacity(0.35)),
+                                    .text_color(ink(self.id, cx).opacity(0.35)),
                             ),
                     ),
             }
@@ -1747,8 +1864,8 @@ mod windows {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let boxes = self.box_positions(window, cx);
             let rows = self.box_rows(window, cx);
-            // The avatar's colour, so the notes always match it.
-            let color: Hsla = rgb(crate::quick_capture::avatar_swatch()).into();
+            // Its own colour, or the avatar's when it has none.
+            let color: Hsla = rgb(super::swatch_by_id(self.id, cx)).into();
             let dark = color.l < 0.3;
             let mut edge = color;
             edge.l = if dark { color.l + 0.12 } else { color.l * 0.82 };
@@ -1816,7 +1933,7 @@ mod windows {
                                 .ok();
                         }
                     });
-                    let on_up = entity.clone();
+                    let on_up = entity;
                     window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture {
                             on_up
