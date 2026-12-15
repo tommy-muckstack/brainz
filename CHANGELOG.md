@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Turn on temporary meeting briefs and private follow-up drafts per Brain. The avatar learns from Start and Dismiss and shows pending decisions. Choose connected Codex MCP tools for a task and approve each call from the avatar.
+
 ## 0.1.90 (2026-12-15)
 
 ### Added

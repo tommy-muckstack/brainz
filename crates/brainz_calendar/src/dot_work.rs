@@ -55,6 +55,12 @@ impl Status {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Work {
+    #[serde(skip)]
+    pub meeting_id: Option<String>,
+    #[serde(skip)]
+    pub temporary_until: Option<DateTime<Utc>>,
+    #[serde(skip)]
+    pub approval: Option<(Uuid, String)>,
     pub result: Option<String>,
     pub id: Uuid,
     pub title: String,
@@ -109,6 +115,8 @@ pub fn external(value: &str) -> Option<url::Url> {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Command {
     Start {
+        #[serde(skip)]
+        connectors: Vec<String>,
         #[serde(skip)]
         note: Option<String>,
         instruction: String,
@@ -347,6 +355,7 @@ mod tests {
                     root.path(),
                     Mode::Bridge,
                     Command::Start {
+                        connectors: Vec::new(),
                         instruction: "Sample".into(),
                         note: None,
                         project_id: None

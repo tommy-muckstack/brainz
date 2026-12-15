@@ -84,9 +84,9 @@ tested with Codex CLI 0.177.4.
 
 Each attempt runs in a fresh temporary directory. Brainz disables apps,
 plugins, hooks, shell tools, computer control, web search and delegation.
-The worker can draft, compare, plan and answer from supplied text. It cannot
-change a repository, create tickets or read other notes. A Codex task is
-separate from your personal Dot.
+By default, workers draft, compare, plan and answer from supplied text.
+You can explicitly select MCP connectors for a manual task. A Codex task
+is separate from your personal Dot.
 
 Brainz keeps the last 32 task records per workspace in
 `dot-work/codex/<key>/tasks.json` under its local app data directory.
@@ -95,6 +95,82 @@ Keep this directory private. The default location on macOS is
 `~/Library/Application Support/Brainz`. With no paired Brain, tasks use
 a separate unassigned queue. Interrupted work is marked failed on restart
 and requires an explicit retry. Quick Ask never enters this file.
+
+## Meeting briefs and follow-ups {#background}
+
+On macOS open the paired Brain, click the avatar and expand **Background
+work**. Turn on either option. Both start off for each Brain. Keep Brainz
+running with that Brain open and Codex signed in. The avatar menu can stay
+closed. These options use your Codex account. They appear on the local
+Codex route only. Look under **All** for work without a project assignment.
+
+**Auto-prep** needs Calendar access. Brainz checks roughly every 20 seconds.
+In the ten minutes before a timed meeting it looks for relevant Markdown
+notes using words in the title. It skips all-day, free, canceled and declined
+events. Opening Brainz within the window can still start a brief. No match
+means no automatic request. Use manual Prep if you want a title-only draft.
+
+The search checks up to 600 recent notes, skips hidden folders, symlinks,
+nested repositories and configured exclusion paths, and ranks filename
+and content matches. Calendar supplies the title and start time. Up to
+four matching Brain excerpts of 1,800 characters each and their relative
+paths go to Codex. Invite notes, attendee lists, recordings and live MCP
+sources are excluded. Open the brief to see decisions, gaps and next steps.
+It expires at the meeting's end. Dismiss hides it for that occurrence while
+Brainz stays open. A changed or canceled meeting clears the old brief on
+the next successful refresh.
+
+**Meeting follow-ups** checks recently added or changed Markdown notes
+in this Brain. Use a meeting or Granola folder or filename, including
+`meetings/`, `Granola/` or `1-on-1/`. Import Granola notes into the Brain
+through your normal workflow. Brainz does not fetch them directly.
+
+- A bullet like “- [ ] @me draft the pilot memo” starts a private draft.
+  Explicit “Me” and the owner label from the first stop word in
+  `brainz.toml` also work with a colon before the action.
+- “- Could you draft the pilot memo?” appears in **Needs you** first.
+  **Start draft** sends the request, source path and the first 3,500
+  characters of the note to Codex. Automatic drafts use the same scope.
+  **Dismiss** skips it. Steer or revise a draft to adjust it.
+- The rule looks for specific verbs, skips completed checkboxes and shows
+  at most two new requests or drafts per rolling 24 hours. One follow-up
+  can be active at once. After a dismissal, the same verb from the same
+  folder needs a click. A second dismissal quiets that category for 30
+  days. Starting a suggested draft reverses one penalty. Feedback expires
+  after 30 days. A suggestion can never earn permission for an external action.
+
+Automatic work is held in memory only. Follow-ups expire after 24 hours.
+Quitting Brainz clears both kinds of work. Reopening during the prep window
+can regenerate a brief. Copy deliberately to keep the text. The local
+`background.json` beside the task queue stores the switches, timestamps,
+and hashes for deduplication and feedback. It contains no excerpts or
+drafts. Local expiry makes no guarantee about provider retention.
+
+![An automatic meeting brief and a pending follow-up](images/avatar-brief.png)
+
+## Review an MCP call {#mcp}
+
+Choose **New task** and select a Codex connector for that task. Brainz
+lists enabled HTTPS servers and local servers explicitly scoped to this
+Brain by a workspace argument or MyMan root. Claude-only connections need
+to be configured in Codex separately. The worker uses the existing
+[Codex app server](https://developers.openai.com/codex/app-server/) for
+tool discovery and invocation. It does not copy credentials.
+
+A number on the avatar shows pending local decisions. Click the avatar
+and review **Needs you**. Check the server, tool and arguments before
+choosing **Allow once** or **Deny**. Each call, including a read, requires
+a fresh approval. Allowing resumes the same task with the tool response.
+Deny stops it. The connector still enforces its own account permissions.
+If access fails, check the sign-in in Connectors. If a call was interrupted,
+check the service before trying again. Stopping cannot undo an external action.
+
+Raw tool responses and pending grants stay in memory. The task's saved
+result may include information from the connector. After restarting Brainz,
+start a new task to select connectors again. Automatic work and Quick Ask
+have no MCP access.
+
+![Reviewing a Canvas MCP request in the avatar](images/avatar-approval.png)
 
 ## Calendar and screenshots {#calendar}
 
@@ -138,8 +214,8 @@ A directory key selects a route and grants no authority.
 - The connector must authenticate the user, verify the workspace binding
   and enforce separate, revocable grants for each Brain, repository,
   Jira site and project. Require explicit write authority for code or
-  ticket changes. No Brain access, coding, ticket creation or live Dot
-  requests are provided by the Codex task runner or Quick Ask.
+  ticket changes. Quick Ask never sends a live Dot request. The local Codex route does
+  not grant itself repository write access or Jira permissions.
 
 ## Offline OAuth checks {#checks}
 

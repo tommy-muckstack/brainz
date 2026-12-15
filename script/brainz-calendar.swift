@@ -56,6 +56,8 @@ let list: [[String: Any]] = events.map { event in
         "start": iso.string(from: event.startDate),
         "end": iso.string(from: event.endDate),
         "all_day": event.isAllDay,
+        "skip_auto_prep": event.status == .canceled || event.availability == .free ||
+            (event.attendees ?? []).contains { $0.isCurrentUser && $0.participantStatus == .declined },
         "calendar": event.calendar.title,
         "attendees": event.attendees?.count ?? 0,
     ]

@@ -493,6 +493,7 @@ mod tests {
 
     fn event(id: &str, start: DateTime<Local>, minutes: i64) -> CalendarEvent {
         CalendarEvent {
+            skip_auto_prep: false,
             id: id.into(),
             title: id.to_owned().into(),
             start,
