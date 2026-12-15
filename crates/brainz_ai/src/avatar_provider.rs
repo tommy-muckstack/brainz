@@ -88,6 +88,10 @@ fn claude_client() -> Command {
     command
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a real 8 s cap on the external `claude auth status` process; there is no executor here"
+)]
 pub async fn claude_signed_in() -> bool {
     let mut command = smol::process::Command::from(claude_client());
     use futures::FutureExt as _;
