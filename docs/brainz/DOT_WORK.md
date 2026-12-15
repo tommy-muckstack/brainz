@@ -133,11 +133,24 @@ through your normal workflow. Brainz does not fetch them directly.
   characters of the note to Codex. Automatic drafts use the same scope.
   **Dismiss** skips it. Steer or revise a draft to adjust it.
 - The rule looks for specific verbs, skips completed checkboxes and shows
-  at most two new requests or drafts per rolling 24 hours. One follow-up
-  can be active at once. After a dismissal, the same verb from the same
-  folder needs a click. A second dismissal quiets that category for 30
+  by default at most two new requests or drafts per rolling 24 hours. One follow-up
+  can be active at once. After a dismissal, the same pattern needs a click. A second dismissal quiets that category for 30
   days. Starting a suggested draft reverses one penalty. Feedback expires
   after 30 days. A suggestion can never earn permission for an external action.
+
+**Background work** lets you cycle the rolling limit from zero to five
+and set a local overnight quiet window. Quiet hours hold new meeting
+follow-ups. They leave manual tasks, pending decisions and time-sensitive
+meeting briefs available. Notes more than a day old are skipped.
+
+Choose **Always draft**, **Ask first** or **Never suggest** under a
+suggestion or opened draft to control similar future requests. Patterns
+use the source folder and verb, explicit #project and @person tags and
+common deliverables such as memos, briefs and agendas. Feedback ranks
+related requests. Positive feedback alone cannot turn a question into an
+automatic draft. Repeated wording in a different note can surface again.
+**Reset learning** clears rules and scores for this Brain, keeping the
+daily cap, hours and duplicate protection.
 
 Automatic work is held in memory only. Follow-ups expire after 24 hours.
 Quitting Brainz clears both kinds of work. Reopening during the prep window
