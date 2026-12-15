@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.100 (2026-12-15)
+
 ### Added
 
 - Ask Brainz can save a reviewed message to Slack as an unsent draft and open the conversation using your connected Codex Slack app.
