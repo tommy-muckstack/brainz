@@ -91,6 +91,9 @@ impl Session {
     }
 }
 
+#[path = "slack.rs"]
+pub(crate) mod slack;
+
 struct Server {
     child: Child,
     lines: smol::io::Lines<BufReader<smol::process::ChildStdout>>,
@@ -104,12 +107,25 @@ impl Server {
         method: &str,
         params: Value,
     ) -> Result<Value> {
-        ensure!(
-            with_job(root, job.work.id, |current| current.work.status
-                == Status::Working
-                && current.revision == job.revision)?,
-            "Task changed"
-        );
+        self.exchange(method, params, || {
+            ensure!(
+                with_job(root, job.work.id, |current| current.work.status
+                    == Status::Working
+                    && current.revision == job.revision)?,
+                "Task changed"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    async fn exchange(
+        &mut self,
+        method: &str,
+        params: Value,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Value> {
+        check()?;
         self.sequence += 1;
         let id = self.sequence;
         let body = json!({"id":id,"method":method,"params":params});
@@ -117,14 +133,9 @@ impl Server {
         let start = Instant::now();
         loop {
             ensure!(start.elapsed() < Duration::from_secs(60), "MCP timeout");
-            ensure!(
-                with_job(root, job.work.id, |current| current.work.status
-                    == Status::Working
-                    && current.revision == job.revision)?,
-                "Task changed"
-            );
+            check()?;
             let Some(line) = self.lines.next().now_or_never() else {
-                std::thread::sleep(Duration::from_millis(50));
+                smol::Timer::after(Duration::from_millis(50)).await;
                 continue;
             };
             let reply: Value = serde_json::from_str(&line.context("MCP disconnected")??)?;

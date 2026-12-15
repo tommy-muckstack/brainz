@@ -51,14 +51,50 @@ Brain locally and sends matching excerpts with the question to the selected prov
 matches. With no paired Brain or no matches, only the question and recent
 turns are used. Changing Brains blocks further requests from the old note.
 
-Click outside, click the avatar again or press Escape to close the flyout and clear the unsent draft. Answer notes keep streaming
-independently. Close an answer note with its ×, Escape or Command-W to
+For a question about a meeting with a named person, the local search gives
+priority to their latest dated one-on-one recap. It recognizes paths like
+`people/alex-lee/1-1s/2026-12-15-alex-lee.md`, prefers a recap over the
+same day's transcript and honors an explicit matching YYYY-MM-DD date.
+Give the full name for people with the same first name. Check **Sources**
+to see what the provider received.
+
+Click outside, click the avatar again or press Escape to close the flyout
+and clear the unsent question. Answer notes keep streaming independently
+and stay visible across app switches. Close an answer note with its ×, Escape or Command-W to
 cancel that response and clear its local session. Brainz does not restore
 these notes after quit. Questions stay out of Inbox, saved chat, diagnostics
 and task queues. Provider retention policies still apply. Quick capture
 elsewhere in Brainz works as before.
 
 ![A sample answer with formatted steps and a table](images/avatar-answer-note.png)
+
+## Save an unsent Slack draft from Ask Brainz
+
+Try “Draft a Slack message for #pilot using my meeting with Alex Lee.”
+The completed answer opens for editing. A single #channel in your question
+prefills the destination. For other Slack questions choose **Slack draft…**.
+Use **Back** or Escape to return to the answer and its sources. Returning
+to draft review keeps your edits until you ask another question or close
+the note.
+
+1. Review the text, especially any private details from the meeting.
+2. Enter a channel name and choose **Find** or press Enter. You can also
+   paste a Slack channel or DM link, or a Slack ID. Check the destination.
+3. Choose **Save draft to …**. This submits the edited message and chosen
+   destination to Slack as an unsent draft. On confirmation, Brainz opens
+   the conversation in Slack. Only you can send it from Slack.
+
+The answer provider and Slack connection are separate. Slack requires a
+connected Slack app under the Brainz Codex sign-in, even for a Claude
+answer. Find uses `slack_list_user_conversations` for channel names.
+Only the explicit save action can call `slack_send_message_draft`.
+The model receives no Slack tools. This flow cannot post or schedule.
+It does not attach files or forward the source notes. For an existing
+draft or uncertain result, check **Drafts & Sent** before trying again.
+Without a connector, copy the message manually. Crew jobs still produce
+local results only.
+
+![Editable Slack draft review in Ask Brainz](images/avatar-slack-review.png)
 
 ## Local activity
 

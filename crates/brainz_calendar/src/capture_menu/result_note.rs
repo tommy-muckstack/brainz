@@ -126,7 +126,12 @@ impl MenuView {
     }
 }
 
-fn note_editor(text: &str, read_only: bool, window: &mut Window, cx: &mut App) -> Entity<Editor> {
+pub(super) fn note_editor(
+    text: &str,
+    read_only: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<Editor> {
     cx.new(|cx| {
         let buffer = cx.new(|cx| language::Buffer::local(text, cx));
         let buffer = cx.new(|cx| editor::MultiBuffer::singleton(buffer, cx));

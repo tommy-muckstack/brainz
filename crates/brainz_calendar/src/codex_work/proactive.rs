@@ -259,6 +259,92 @@ fn preferences_for(brain: &Path) -> Result<BrainConfig> {
     }
 }
 
+fn named_recap(files: &[(SystemTime, PathBuf)], question: &str) -> Option<PathBuf> {
+    let question = question.to_lowercase();
+    let words: HashSet<_> = question
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    if ![
+        "meeting",
+        "met",
+        "conversation",
+        "sync",
+        "recap",
+        "chat",
+        "call",
+        "spoke",
+        "talked",
+        "discussion",
+    ]
+    .iter()
+    .any(|word| words.contains(word))
+        && !["one-on-one", "one on one", "1:1", "1-1", "1 on 1"]
+            .iter()
+            .any(|phrase| question.contains(phrase))
+    {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    for (modified, path) in files {
+        let Some(folder) = path.parent() else {
+            continue;
+        };
+        if !matches!(
+            folder.file_name().and_then(|name| name.to_str()),
+            Some("1-1s" | "1-1" | "1-on-1" | "one-on-ones" | "1on1s")
+        ) {
+            continue;
+        }
+        let Some(person) = folder
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+        else {
+            continue;
+        };
+        let parts = person.to_lowercase();
+        let mut tokens = parts
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|term| !term.is_empty());
+        let Some(first) = tokens.next() else { continue };
+        if first.len() < 3 || !words.contains(first) {
+            continue;
+        }
+        let hits = 1 + tokens.filter(|term| words.contains(*term)).count();
+        let filename = path.file_stem().unwrap_or_default().to_string_lossy();
+        let date = filename
+            .get(..10)
+            .and_then(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok());
+        if let Some(date) = date {
+            let explicit = question.contains(&date.to_string());
+            candidates.push((
+                hits,
+                person,
+                explicit,
+                date,
+                !filename.ends_with("-transcript"),
+                *modified,
+                path,
+            ));
+        }
+    }
+    let best =
+        candidates
+            .iter()
+            .max_by_key(|(hits, _, explicit, date, summary, modified, _)| {
+                (*hits, *explicit, *date, *summary, *modified)
+            })?;
+    // Never break a tie between two people by whichever wrote more recently.
+    if candidates
+        .iter()
+        .any(|other| other.0 == best.0 && other.1 != best.1)
+    {
+        return None;
+    }
+    Some(best.6.clone())
+}
+
 pub(crate) fn matching_notes(brain: &Path, question: &str) -> Result<Option<String>> {
     let config = preferences_for(brain)?;
     let mut keys = terms(question);
@@ -275,8 +361,10 @@ pub(crate) fn matching_notes(brain: &Path, question: &str) -> Result<Option<Stri
     }
     ensure!(brain.is_dir(), "Brain unavailable");
     let mut files = notes(brain, &config);
+    let recap = named_recap(&files, question);
     files.sort_by_cached_key(|(modified, path)| {
         std::cmp::Reverse((
+            Some(path) == recap.as_ref(),
             terms(&path.to_string_lossy()).intersection(&keys).count(),
             *modified,
         ))
@@ -287,6 +375,7 @@ pub(crate) fn matching_notes(brain: &Path, question: &str) -> Result<Option<Stri
             continue;
         };
         let name = path.to_string_lossy();
+        let preferred = recap.as_ref() == Some(&path);
         let title_hits = terms(&name).intersection(&keys).count();
         let mut best = (0, 0);
         let mut found = HashSet::new();
@@ -314,19 +403,32 @@ pub(crate) fn matching_notes(brain: &Path, question: &str) -> Result<Option<Stri
         if title_hits == 0 && found.len() < keys.len().min(2) {
             continue;
         }
-        let excerpt = note
-            .lines()
-            .skip(best.1.saturating_sub(2))
-            .take(24)
-            .collect::<Vec<_>>()
-            .join("\n");
+        let excerpt = if preferred && !name.ends_with("-transcript.md") {
+            // Prioritize the actual discussion and commitments over sync metadata.
+            note.strip_prefix("---\n")
+                .and_then(|text| text.split_once("\n---\n"))
+                .map_or(note.as_str(), |(_, body)| body)
+                .to_owned()
+        } else {
+            note.lines()
+                .skip(best.1.saturating_sub(2))
+                .take(24)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         if excerpt.trim().is_empty() {
             continue;
         }
         let score = title_hits * 3 + found.len() + best.0;
         matches.push((
-            score,
-            format!("{name}\n{}", excerpt.chars().take(1250).collect::<String>()),
+            (preferred, score),
+            format!(
+                "{name}\n{}",
+                excerpt
+                    .chars()
+                    .take(if preferred { 3300 } else { 1250 })
+                    .collect::<String>()
+            ),
         ));
     }
     matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
@@ -805,6 +907,49 @@ mod tests {
     use super::*;
     use crate::codex_work::{Queue, attention};
     use std::time::Instant;
+
+    #[test]
+    fn named_meeting_prioritizes_the_latest_recap_over_a_keyword_heavy_plan() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let brain = folder.path().canonicalize()?;
+        let person = brain.join("personal/people/alex-lee/1-1s");
+        fs::create_dir_all(&person)?;
+        fs::write(person.join("2026-10-18-alex-lee.md"), "Older recap")?;
+        fs::write(
+            person.join("2026-12-15-alex-lee.md"),
+            "---\ntitle: metadata\n---\nLatest recap\n## Commitments\nConfirm timing.",
+        )?;
+        fs::write(
+            person.join("2026-12-15-alex-lee-transcript.md"),
+            "Full transcript",
+        )?;
+        fs::write(
+            brain.join("Slack message roadmap rollout plan.md"),
+            "Draft a Slack message for the rollout roadmap plan.",
+        )?;
+        let request =
+            "Use my meeting with Alex to draft a Slack message for the rollout roadmap plan";
+        let found = matching_notes(&brain, request)?.context("missing results")?;
+        assert!(
+            found.starts_with("personal/people/alex-lee/1-1s/2026-12-15-alex-lee.md\nLatest recap")
+        );
+        let files = notes(&brain, &BrainConfig::default());
+        assert!(
+            named_recap(&files, "Meeting with Alex 2026-10-18")
+                .is_some_and(|path| path.ends_with("2026-10-18-alex-lee.md"))
+        );
+        assert!(named_recap(&files, "Plan with Alex").is_none());
+        let other = brain.join("people/alex-wells/1-1s");
+        fs::create_dir_all(&other)?;
+        fs::write(other.join("2026-12-16-alex-wells.md"), "Another person")?;
+        let files = notes(&brain, &BrainConfig::default());
+        assert!(named_recap(&files, request).is_none());
+        assert!(
+            named_recap(&files, "Meeting with Alex Lee")
+                .is_some_and(|path| path.ends_with("2026-12-15-alex-lee.md"))
+        );
+        Ok(())
+    }
 
     #[test]
     fn ten_minute_window_and_changed_occurrences() {

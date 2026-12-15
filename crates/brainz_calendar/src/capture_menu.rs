@@ -844,6 +844,17 @@ mod native {
             .flatten()
     }
 
+    pub(super) fn keep_answer_visible(handle: AnyWindowHandle, cx: &mut App) {
+        if let Some(panel) = ns_window(handle, cx) {
+            // NSPanel otherwise hides on app deactivation, including a switch to Slack.
+            // SAFETY: ns_window resolves a live AppKit window on the main thread.
+            unsafe {
+                let _: () = msg_send![panel, setHidesOnDeactivate: NO];
+                let _: () = msg_send![panel, setCanHide: NO];
+            }
+        }
+    }
+
     // Focus can move during activation or keyboard app switching. Only a real
     // outside mouse press should dismiss the flyout. Never consume the press.
     pub(super) fn dismiss_on_outside_press(
@@ -1000,6 +1011,8 @@ mod native {
 #[cfg(not(target_os = "macos"))]
 mod native {
     use gpui::{AnyWindowHandle, App, Pixels, Point, Size};
+
+    pub(super) fn keep_answer_visible(_: AnyWindowHandle, _: &mut App) {}
 
     pub(super) fn attach(
         _: AnyWindowHandle,
