@@ -288,7 +288,9 @@ impl MenuView {
                             row.child(
                                 action("project-next", format!("Next · {short}"))
                                     .aria_label(format!("Open {title}"))
-                                    .tooltip(ui::Tooltip::text(title))
+                                    .when(id.is_none(), |button| {
+                                        button.tooltip(ui::Tooltip::text(title))
+                                    })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if let Some(link) = &link {
                                             cx.open_url(link.as_str());
@@ -1157,11 +1159,9 @@ impl MenuView {
             });
             if let Some((index, work)) = assignment {
                 let id = work.id;
-                let label = portrait.label(work);
                 crew = crew.child(
                     ui::ButtonLike::new(SharedString::from(format!("show-worker-{id}")))
-                        .aria_label(label.clone())
-                        .tooltip(ui::Tooltip::text(label))
+                        .aria_label(portrait.label(work))
                         .tab_index(0_isize)
                         .size(ButtonSize::None)
                         .width(px(32.))
@@ -1731,7 +1731,7 @@ impl MenuView {
                             .child(
                                 ui::ButtonLike::new(SharedString::from(format!("open-ready-{id}")))
                                     .aria_label(format!("Open result for {}", work.title))
-                                    .tooltip(ui::Tooltip::text(work.title.clone()))
+                                    .cursor_style(gpui::CursorStyle::PointingHand)
                                     .size(ButtonSize::None)
                                     .width(CARD_WIDTH - px(2.))
                                     .height(px(106.).into())

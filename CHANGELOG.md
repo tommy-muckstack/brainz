@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Hovering over a Ready card no longer covers the avatar with task instructions. Older meeting briefs show the meeting name.
+
 ## 0.1.98 (2026-12-15)
 
 ### Added

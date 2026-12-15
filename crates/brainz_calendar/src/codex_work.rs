@@ -237,6 +237,25 @@ impl Job {
         }
     }
 
+    fn display_work(&self) -> Work {
+        let mut work = self.work.clone();
+        // Older meeting jobs saved a truncated prompt as their title. Only
+        // recognize the generated template, never rewrite a user's task.
+        if work.title.starts_with("Prepare for ")
+            && let Some(prompt) = self.instructions.first()
+            && prompt.starts_with(&work.title)
+            && let Some((quoted, rest)) = prompt
+                .strip_prefix("Prepare for ")
+                .and_then(|text| text.rsplit_once(" at "))
+            && let Some((time, _)) = rest.split_once(". Draft a concise agenda")
+            && chrono::DateTime::parse_from_rfc3339(time).is_ok()
+            && let Ok(title) = serde_json::from_str::<String>(quoted)
+        {
+            work.title = format!("Brief · {title}");
+        }
+        work
+    }
+
     fn record(&self, root: &Path, event: &str) {
         let text = match &self.automatic {
             Some(proactive::Origin::FollowUp(..)) => "Meeting follow-up",
@@ -363,7 +382,7 @@ pub fn snapshot(root: &Path) -> Result<Inbox> {
         .jobs
         .iter()
         .filter(|job| !job.dismissed)
-        .map(|job| job.work.clone())
+        .map(Job::display_work)
         .collect();
     items.sort_by_key(|work| (!work.status.active(), std::cmp::Reverse(work.updated_at)));
     Ok(Inbox {
@@ -383,7 +402,7 @@ pub(super) fn ready_result(root: &Path, id: Uuid) -> Result<Work> {
     let queues = QUEUES
         .try_lock()
         .map_err(|_| anyhow::anyhow!("Tasks are updating. Try opening the result again."))?;
-    let work = queues
+    let job = queues
         .get(root)
         .and_then(|queue| {
             queue
@@ -391,13 +410,13 @@ pub(super) fn ready_result(root: &Path, id: Uuid) -> Result<Work> {
                 .iter()
                 .find(|job| job.work.id == id && !job.dismissed)
         })
-        .map(|job| &job.work)
-        .filter(|work| {
+        .filter(|job| {
+            let work = &job.work;
             work.status == Status::Ready
                 && work.temporary_until.is_none_or(|until| until > Utc::now())
         })
         .context("This result is no longer available.")?;
-    Ok(work.clone())
+    Ok(job.display_work())
 }
 
 pub(super) fn result_available(root: &Path, id: Uuid) -> bool {
@@ -1175,6 +1194,22 @@ mod tests {
         }
         assert!(child.status()?.success());
         Ok(())
+    }
+
+    #[test]
+    fn legacy_meeting_prompts_only_change_in_the_display_copy() {
+        let title = "Design at North \"Launch\"";
+        let prompt = format!(
+            "Prepare for {title:?} at 2026-12-15T14:30:00-05:00. Draft a concise agenda, decisions to make, and questions."
+        );
+        let job = Job::new(prompt.clone(), None, None);
+        let original = job.work.clone();
+        assert_eq!(job.display_work().title, format!("Brief · {title}"));
+        assert_eq!(job.work, original);
+        assert_eq!(job.instructions, [prompt]);
+
+        let manual = Job::new("Prepare for the kickoff at noon".into(), None, None);
+        assert_eq!(manual.display_work(), manual.work);
     }
 
     #[test]
