@@ -723,7 +723,14 @@ mod tests {
         });
         menu.update(cx, |menu, cx| {
             cx.set_reduce_motion(true);
-            let inbox = snapshot(&[(1, Ready), (2, Ready), (3, Ready)]);
+            let mut inbox = snapshot(&[(1, Ready), (2, Ready), (3, Ready)]);
+            menu.projects.pins = crate::avatar_projects::Projects::examples();
+            let brief = inbox.items.first_mut().expect("ready brief");
+            brief.project_id = None;
+            brief.title = "Brief · Team kickoff".into();
+            assert_eq!(menu.project_name(brief), "Meeting brief");
+            brief.project_id = Some("growth".into());
+            assert_eq!(menu.project_name(brief), "Growth");
             cx.default_global::<MenuState>()
                 .worker_faces
                 .update(&menu.dot_root, &inbox);
@@ -736,6 +743,17 @@ mod tests {
         let second = cx.debug_bounds("ready-card-1").expect("second result");
         assert_eq!(first.size, second.size);
         assert!(second.right() <= MENU_WIDTH);
+        cx.simulate_click(
+            point(first.right() - px(16.), first.bottom() - px(16.)),
+            Default::default(),
+        );
+        cx.run_until_parked();
+        menu.update(cx, |menu, cx| {
+            assert_eq!(menu.assigning_project, Some(Uuid::from_u128(1)));
+            menu.assigning_project = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
         cx.simulate_event(gpui::ScrollWheelEvent {
             position: second.center(),
             delta: gpui::ScrollDelta::Pixels(point(px(-32.), px(-3.))),

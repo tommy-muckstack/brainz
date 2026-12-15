@@ -89,6 +89,21 @@ A separate `#growth` token in a meeting title, notes or sticky marks a
 match for Growth. Use the corresponding ID for other projects. Calendar and
 Stickies keep showing everything.
 
+Local meeting briefs use a single clear project match. Put a label such as
+`[Growth]` in the title or a standalone `#growth` tag in the title or invite
+notes. This check stays local. Auto-prep also checks the Brain notes it
+already scans. A note with the exact meeting name as its filename stem or
+top-level heading can supply a project tag or match a saved project target.
+Conflicting evidence leaves the brief under **All** as **Meeting brief**.
+
+Click the folder on a Ready brief to choose a project or **No project**.
+When Calendar supplies a shared event ID, that choice overrides matches for
+the series in this Brain. The local queue stores the project choice and a
+hash of the calendar name and event ID in `meeting-projects.json`. The
+choice survives brief expiry. A different event ID or calendar name starts
+fresh. Ordinary tasks and older briefs without a series key can be filed
+individually. Opening a result still uses the main card.
+
 Settings live in `avatar-projects/<key>.json`. The key is the lowercase
 hex SHA-256 digest of the canonical Brain directory path bytes. Pin IDs
 remain stable across changes to order, target and color. Moving the Brain

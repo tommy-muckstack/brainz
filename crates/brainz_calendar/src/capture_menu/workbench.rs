@@ -159,6 +159,7 @@ impl MenuView {
                     this.projects.selected = None;
                     this.composing = false;
                     this.task_note = None;
+                    this.assigning_project = None;
                     this.followup_options = None;
                     cx.notify();
                 })),
@@ -178,6 +179,7 @@ impl MenuView {
                         this.projects.selected = Some(id.clone());
                         this.composing = false;
                         this.task_note = None;
+                        this.assigning_project = None;
                         this.followup_options = None;
                         cx.notify();
                     })),
@@ -416,7 +418,123 @@ impl MenuView {
             .iter()
             .find(|pin| Some(&pin.id) == work.project_id.as_ref())
             .map(|pin| pin.name.clone())
-            .unwrap_or_else(|| "Unassigned".into())
+            .unwrap_or_else(|| {
+                if work.prep_key.is_some()
+                    || work.meeting_id.is_some()
+                    || work.title.starts_with("Brief · ")
+                {
+                    "Meeting brief".into()
+                } else if work.temporary_until.is_some() {
+                    "Follow-up".into()
+                } else {
+                    "Task".into()
+                }
+            })
+    }
+
+    fn project_label(&self, work: &Work) -> impl IntoElement {
+        let project = self
+            .projects
+            .pins
+            .iter()
+            .find(|pin| Some(&pin.id) == work.project_id.as_ref());
+        h_flex()
+            .gap_1()
+            .when_some(project, |row, pin| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(gpui::rgb(pin.rgb())),
+                )
+            })
+            .child(
+                small(self.project_name(work))
+                    .color(Color::Default)
+                    .truncate(),
+            )
+    }
+
+    fn assign_project(&mut self, id: uuid::Uuid, project: Option<String>, cx: &mut Context<Self>) {
+        if !self.same_brain(cx) {
+            self.error = Some("Brain changed. Reopen the avatar.".into());
+        } else if let Err(error) = codex_work::assign_project(&self.dot_root, id, project.clone()) {
+            self.error = Some(format!("Couldn't save project. {error}"));
+        } else {
+            self.assigning_project = None;
+            if !self.projects.includes(project.as_deref()) {
+                self.projects.selected = project.clone();
+            }
+            if let Some(inbox) = &mut self.dot_inbox {
+                let series = inbox
+                    .items
+                    .iter()
+                    .find(|work| work.id == id)
+                    .and_then(|work| work.series_key.clone());
+                for work in &mut inbox.items {
+                    if work.id == id || series.is_some() && work.series_key == series {
+                        work.project_id = project.clone();
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn project_picker(&self, work: &Work, cx: &Context<Self>) -> impl IntoElement {
+        let id = work.id;
+        let mut choices = tile_strip("ready-projects").gap_0p5();
+        for pin in &self.projects.pins {
+            let project = pin.id.clone();
+            choices = choices.child(
+                action(
+                    SharedString::from(format!("assign-{project}")),
+                    pin.name.clone(),
+                )
+                .start_icon(
+                    Icon::new(IconName::Circle)
+                        .size(IconSize::XSmall)
+                        .color(Color::Custom(gpui::rgb(pin.rgb()).into())),
+                )
+                .toggle_state(work.project_id.as_ref() == Some(&project))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.assign_project(id, Some(project.clone()), cx)
+                })),
+            );
+        }
+        v_flex()
+            .gap_0p5()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(
+                        div().min_w_0().flex_1().child(
+                            small(format!(
+                                "{} · {}",
+                                if work.series_key.is_some() {
+                                    "Meeting series"
+                                } else {
+                                    "This result"
+                                },
+                                work.title.strip_prefix("Brief · ").unwrap_or(&work.title)
+                            ))
+                            .color(Color::Default)
+                            .truncate(),
+                        ),
+                    )
+                    .child(action("cancel-project", "Cancel").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.assigning_project = None;
+                            cx.notify();
+                        },
+                    ))),
+            )
+            .child(
+                choices.child(action("clear-project", "No project").on_click(
+                    cx.listener(move |this, _, _, cx| this.assign_project(id, None, cx)),
+                )),
+            )
     }
 
     fn failed_action(&mut self, id: uuid::Uuid, delete: bool, cx: &mut Context<Self>) {
@@ -1584,11 +1702,7 @@ impl MenuView {
             } else {
                 work.milestone.clone()
             };
-            let project = self
-                .projects
-                .pins
-                .iter()
-                .find(|pin| Some(&pin.id) == work.project_id.as_ref());
+
             strip = strip.child(
                 v_flex()
                     .debug_selector(move || format!("worker-card-{card_index}"))
@@ -1611,20 +1725,7 @@ impl MenuView {
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .when_some(project, |row, pin| {
-                                                row.child(
-                                                    div()
-                                                        .flex_none()
-                                                        .size(px(6.))
-                                                        .rounded_full()
-                                                        .bg(gpui::rgb(pin.rgb())),
-                                                )
-                                            })
-                                            .child(small(self.project_name(work)).truncate()),
-                                    )
+                                    .child(self.project_label(work))
                                     .child(
                                         small(
                                             if codex
@@ -1691,13 +1792,22 @@ impl MenuView {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.ready_expanded = !this.ready_expanded;
+                    this.assigning_project = None;
                     cx.notify();
                 })),
             );
             if self.ready_expanded {
+                if codex
+                    && let Some(work) = ready
+                        .iter()
+                        .find(|work| self.assigning_project == Some(work.id))
+                {
+                    panel = panel.child(self.project_picker(work, cx));
+                }
                 let mut strip = tile_strip("ready-cards").gap(CARD_GAP);
                 for (index, work) in ready.iter().enumerate() {
                     let id = work.id;
+
                     let face = cx
                         .try_global::<MenuState>()
                         .map(|state| state.worker_faces.result_face(id))
@@ -1750,10 +1860,7 @@ impl MenuView {
                                                         v_flex()
                                                             .flex_1()
                                                             .min_w_0()
-                                                            .child(
-                                                                small(self.project_name(work))
-                                                                    .truncate(),
-                                                            )
+                                                            .child(self.project_label(work))
                                                             .child(small(label)),
                                                     )
                                                     .child(
@@ -1763,9 +1870,14 @@ impl MenuView {
                                                     ),
                                             )
                                             .child(
-                                                Label::new(work.title.clone())
-                                                    .size(LabelSize::Small)
-                                                    .truncate(),
+                                                Label::new(
+                                                    work.title
+                                                        .strip_prefix("Brief · ")
+                                                        .unwrap_or(&work.title)
+                                                        .to_owned(),
+                                                )
+                                                .size(LabelSize::Small)
+                                                .truncate(),
                                             )
                                             .child(
                                                 div().h(px(34.)).overflow_hidden().child(
@@ -1790,6 +1902,34 @@ impl MenuView {
                                         .px_1()
                                         .pb_1()
                                         .child(self.work_actions(work, busy, cx))
+                                        .when(
+                                            !self.projects.pins.is_empty()
+                                                && (work.temporary_until.is_none()
+                                                    || work.meeting_id.is_some()),
+                                            |row| {
+                                                row.child(div().flex_1()).child(
+                                                    IconButton::new(
+                                                        SharedString::from(format!("project-{id}")),
+                                                        IconName::Folder,
+                                                    )
+                                                    .aria_label(format!(
+                                                        "Change project for {}",
+                                                        work.title
+                                                    ))
+                                                    .tab_index(0_isize)
+                                                    .toggle_state(
+                                                        self.assigning_project == Some(id),
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.assigning_project =
+                                                            (this.assigning_project != Some(id))
+                                                                .then_some(id);
+                                                        this.followup_options = None;
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                            },
+                                        )
                                         .when(
                                             work.temporary_until.is_some()
                                                 && work.meeting_id.is_none(),

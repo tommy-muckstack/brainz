@@ -61,6 +61,7 @@ struct Job {
 struct Queue {
     provider: AvatarProvider,
     highlights: Vec<String>,
+    series_projects: HashMap<String, Option<String>>,
     jobs: Vec<Job>,
     checked: Instant,
     authenticated: bool,
@@ -162,8 +163,27 @@ impl Queue {
             authenticated: authenticated(AvatarProvider::current()),
             checked: Instant::now(),
             highlights: Vec::new(),
+            series_projects: Self::load_projects(root)?,
             _lock: lock,
         })
+    }
+
+    fn load_projects(root: &Path) -> Result<HashMap<String, Option<String>>> {
+        match fs::read(root.join("meeting-projects.json")) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn display_work(&self, job: &Job) -> Work {
+        let mut work = job.display_work();
+        if let Some(key) = &work.series_key
+            && let Some(choice) = self.series_projects.get(key)
+        {
+            work.project_id = choice.clone();
+        }
+        work
     }
 
     fn save(&self, root: &Path) -> Result<()> {
@@ -230,6 +250,7 @@ impl Job {
                 edited_result: None,
                 worker_slot: None,
                 prep_key: None,
+                series_key: None,
             },
             instructions: vec![instruction],
             note,
@@ -382,7 +403,7 @@ pub fn snapshot(root: &Path) -> Result<Inbox> {
         .jobs
         .iter()
         .filter(|job| !job.dismissed)
-        .map(Job::display_work)
+        .map(|job| queue.display_work(job))
         .collect();
     items.sort_by_key(|work| (!work.status.active(), std::cmp::Reverse(work.updated_at)));
     Ok(Inbox {
@@ -402,21 +423,18 @@ pub(super) fn ready_result(root: &Path, id: Uuid) -> Result<Work> {
     let queues = QUEUES
         .try_lock()
         .map_err(|_| anyhow::anyhow!("Tasks are updating. Try opening the result again."))?;
-    let job = queues
-        .get(root)
-        .and_then(|queue| {
-            queue
-                .jobs
-                .iter()
-                .find(|job| job.work.id == id && !job.dismissed)
-        })
+    let queue = queues.get(root).context("Missing task queue")?;
+    let job = queue
+        .jobs
+        .iter()
+        .find(|job| job.work.id == id && !job.dismissed)
         .filter(|job| {
             let work = &job.work;
             work.status == Status::Ready
                 && work.temporary_until.is_none_or(|until| until > Utc::now())
         })
         .context("This result is no longer available.")?;
-    Ok(job.display_work())
+    Ok(queue.display_work(job))
 }
 
 pub(super) fn result_available(root: &Path, id: Uuid) -> bool {
@@ -430,6 +448,45 @@ pub(super) fn result_available(root: &Path, id: Uuid) -> bool {
             .iter()
             .any(|job| job.work.id == id && !job.dismissed)
     })
+}
+
+pub(super) fn assign_project(root: &Path, id: Uuid, project: Option<String>) -> Result<()> {
+    let mut queues = queues()?;
+    let queue = queues.get_mut(root).context("Missing task queue")?;
+    let job = queue
+        .jobs
+        .iter_mut()
+        .find(|job| job.work.id == id && !job.dismissed)
+        .context("This result is no longer available.")?;
+    ensure!(
+        job.work.status == Status::Ready
+            && job
+                .work
+                .temporary_until
+                .is_none_or(|until| until > Utc::now()),
+        "This result is no longer available."
+    );
+    if let Some(series) = &job.work.series_key {
+        // Only a hash and the user's choice outlive ephemeral briefs. A null choice
+        // explicitly clears a project even when a matching tag is present.
+        let mut projects = queue.series_projects.clone();
+        projects.insert(series.clone(), project);
+        let file = tempfile::NamedTempFile::new_in(root)?;
+        serde_json::to_writer(file.as_file(), &projects)?;
+        file.persist(root.join("meeting-projects.json"))?;
+        queue.series_projects = projects;
+    } else {
+        let previous = std::mem::replace(&mut job.work.project_id, project);
+        if job.automatic.is_none()
+            && let Err(error) = queue.save(root)
+        {
+            if let Some(job) = queue.jobs.iter_mut().find(|job| job.work.id == id) {
+                job.work.project_id = previous;
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn save_result_edit(root: &Path, id: Uuid, original: &str, text: &str) -> Result<()> {
@@ -566,6 +623,7 @@ pub fn submit(root: &Path, command: Command, brain: Option<PathBuf>) -> Result<(
         Command::Start {
             worker_slot,
             prep_key,
+            series_key,
             connectors,
             instruction,
             note,
@@ -603,6 +661,7 @@ pub fn submit(root: &Path, command: Command, brain: Option<PathBuf>) -> Result<(
                 job.work.title = format!("Brief · {title}");
             }
             job.work.prep_key = prep_key;
+            job.work.series_key = series_key;
             job.work.worker_slot = worker_slot;
             job.brain = brain;
             if !job.slack_draft() {
@@ -1259,6 +1318,7 @@ mod tests {
             authenticated: false,
             checked: Instant::now(),
             highlights: vec![],
+            series_projects: HashMap::new(),
             _lock: fs::File::create(root.join("tasks.lock"))?,
         };
         queues()?.insert(root.into(), queue);
@@ -1269,6 +1329,65 @@ mod tests {
         let persisted: Vec<Job> = serde_json::from_slice(&fs::read(root.join("tasks.json"))?)?;
         assert_eq!(persisted.len(), 1);
         assert_eq!(persisted.first().map(|job| job.work.id), Some(keep));
+        queues()?.remove(root);
+        Ok(())
+    }
+
+    #[test]
+    fn project_choices_are_local_and_do_not_persist_meeting_details() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let root = folder.path();
+        let mut brief = Job::new("Private title".into(), None, Some("brainz".into()));
+        brief.work.series_key = Some("hash".into());
+        brief.automatic = Some(proactive::Origin::Meeting("occurrence".into()));
+        brief.work.temporary_until = Some(Utc::now() + chrono::Duration::minutes(30));
+        brief.update(Status::Ready, "Private answer");
+        let id = brief.work.id;
+        let mut older = Job::new("Older task".into(), None, None);
+        older.update(Status::Ready, "Result");
+        let older_id = older.work.id;
+        let queue = Queue {
+            jobs: vec![brief, older],
+            provider: Default::default(),
+            authenticated: false,
+            checked: Instant::now(),
+            highlights: vec![],
+            series_projects: HashMap::new(),
+            _lock: fs::File::create(root.join("tasks.lock"))?,
+        };
+        queues()?.insert(root.to_owned(), queue);
+        assign_project(root, id, Some("growth".into()))?;
+        assert_eq!(
+            ready_result(root, id)?.project_id.as_deref(),
+            Some("growth")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("meeting-projects.json"))?,
+            r#"{"hash":"growth"}"#
+        );
+        assert!(!root.join("tasks.json").exists());
+        assert!(Queue::load_projects(&root.join("other"))?.is_empty());
+        let mut queue = queues()?.remove(root).context("test queue")?;
+        queue.series_projects = Queue::load_projects(root)?;
+        let mut next = Job::new("Next".into(), None, None);
+        next.work.series_key = Some("hash".into());
+        assert_eq!(
+            queue.display_work(&next).project_id.as_deref(),
+            Some("growth")
+        );
+        next.work.series_key = Some("other".into());
+        assert_eq!(queue.display_work(&next).project_id, None);
+        queues()?.insert(root.to_owned(), queue);
+        assign_project(root, id, None)?;
+        assert_eq!(ready_result(root, id)?.project_id, None);
+        assign_project(root, older_id, Some("global-agent".into()))?;
+        let saved: Vec<Job> = serde_json::from_slice(&fs::read(root.join("tasks.json"))?)?;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            saved.first().and_then(|job| job.work.project_id.as_deref()),
+            Some("global-agent")
+        );
+        assert!(assign_project(root, Uuid::new_v4(), None).is_err());
         queues()?.remove(root);
         Ok(())
     }
@@ -1293,6 +1412,7 @@ mod tests {
             authenticated: false,
             checked: Instant::now(),
             highlights: vec![],
+            series_projects: HashMap::new(),
             _lock: fs::File::create(root.join("tasks.lock"))?,
         };
         queues()?.insert(root.to_owned(), queue);
