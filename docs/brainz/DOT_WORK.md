@@ -88,6 +88,18 @@ tested with Codex CLI 0.177.4.
    **Show all results** reveals older outputs. Codex tasks consume account
    usage. The avatar does not simulate progress.
 
+The number on the floating avatar opens **Needs you**. It shows one
+decision at a time above Crew, even with the task strip collapsed. Use
+**Previous decision** and **Next decision** to cycle through all waiting
+items for the selected project. New activity keeps your current decision
+in view. Browsing the queue never approves a request or sends a reply.
+
+Clicking the badge with the menu already open returns to **All** unless
+you have the task composer open. In that case the current project and
+draft stay in place. Review each request before using **Allow once**,
+**Deny**, **Start draft** or **Dismiss**. For an external review, use
+**Open** to visit the linked service.
+
 The **Crew** row shows five faces at rest. A brighter face links to a
 running task in the selected project, including a task waiting for stop
 confirmation. Choose it to expand the strip and bring its card into view.

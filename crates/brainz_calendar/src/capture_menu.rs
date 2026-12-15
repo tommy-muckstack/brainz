@@ -1028,6 +1028,33 @@ pub(super) fn activate_on_press(_: &gpui::MouseDownEvent, window: &mut Window, c
     }
 }
 
+pub(super) fn show_decisions(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) {
+    let Some(existing) = cx
+        .windows()
+        .into_iter()
+        .find_map(|window| window.downcast::<MenuView>())
+    else {
+        // A new flyout already starts on All with decisions above the crew.
+        toggle(anchor, display, cx);
+        return;
+    };
+    existing
+        .update(cx, |menu, window, cx| {
+            if menu.closing {
+                return;
+            }
+            // Keep the destination of an unsent task or steering instruction intact.
+            if !menu.composing {
+                menu.projects.selected = None;
+                menu.projects.editing = false;
+            }
+            window.activate_window();
+            menu.decision_anchor.scroll_to(window, cx);
+            cx.notify();
+        })
+        .log_err();
+}
+
 /// Opens the menu beside the avatar, or closes it when it is already open.
 pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) {
     if let Some(existing) = cx
@@ -1136,6 +1163,9 @@ pub struct MenuView {
     worker_motion: Option<worker_faces::Motion>,
     _worker_idle: gpui::Task<()>,
     selected_worker: Option<uuid::Uuid>,
+    selected_decision: Option<uuid::Uuid>,
+    panel_scroll: gpui::ScrollHandle,
+    decision_anchor: gpui::ScrollAnchor,
     dot_changed: HashSet<uuid::Uuid>,
     dot_pending_stops: HashSet<uuid::Uuid>,
     _dot_refresh: gpui::Task<()>,
@@ -1217,6 +1247,7 @@ impl MenuView {
             editor.set_placeholder_text("Task instructions…", window, cx);
             editor
         });
+        let panel_scroll = gpui::ScrollHandle::new();
         let (dot_root, mode) = projects.route(dot_root);
         let refresh_root = dot_root.clone();
         let dot_refresh = cx.spawn(async move |this, cx| {
@@ -1393,6 +1424,9 @@ impl MenuView {
             worker_motion: None,
             _worker_idle: worker_faces::idle(cx),
             selected_worker: None,
+            selected_decision: None,
+            decision_anchor: gpui::ScrollAnchor::for_handle(panel_scroll.clone()),
+            panel_scroll,
             dot_changed: HashSet::new(),
             dot_pending_stops: HashSet::new(),
             _dot_refresh: dot_refresh,
@@ -3038,6 +3072,7 @@ impl Render for MenuView {
             .bg(colors.elevated_surface_background)
             .shadow_lg()
             .id("brainz-avatar-panel")
+            .track_scroll(&self.panel_scroll)
             .key_context("BrainzQuickCapture")
             .capture_any_mouse_down(activate_on_press)
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {

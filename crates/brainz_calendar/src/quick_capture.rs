@@ -654,6 +654,19 @@ mod native {
         dx * dx + dy * dy <= 1.
     }
 
+    const BADGE_SIZE: f32 = 20.;
+    const BADGE_TOP: f32 = AVATAR_HOP + 4.;
+    const BADGE_RIGHT: f32 = 6.;
+
+    pub(super) fn over_avatar(x: f32, y: f32, has_decisions: bool) -> bool {
+        // The 84 pt character column is centered in a 96 pt window.
+        let right = BODY_CENTER.0 + 42. - BADGE_RIGHT;
+        over_body(x, y)
+            || (has_decisions
+                && (right - BADGE_SIZE..right).contains(&x)
+                && (BADGE_TOP..BADGE_TOP + BADGE_SIZE).contains(&y))
+    }
+
     /// How long a jiggle plays, in seconds.
     const JIGGLE_SECONDS: f32 = 1.1;
     /// A flick: at least this far (points) between two 50 ms looks, so
@@ -713,12 +726,12 @@ mod native {
                 }
                 let target = offset.and_then(|(dx, dy)| cursor_look(dx, dy));
                 let pointer = cx.update(|cx| crate::capture_menu::cursor_in_window(window, cx));
-                // Only the character himself takes clicks; the rest of his
-                // window lets them through to whatever is underneath.
-                let through = this.update(cx, |avatar, _| {
+                let through = this.update(cx, |avatar, cx| {
                     let through = !avatar.palette_open
                         && avatar.pressed_at.is_none()
-                        && !pointer.is_some_and(|(x, y)| over_body(x, y));
+                        && !pointer.is_some_and(|(x, y)| {
+                            over_avatar(x, y, crate::capture_menu::decisions(cx) > 0)
+                        });
                     let changed = avatar.click_through != Some(through);
                     avatar.click_through = Some(through);
                     changed.then_some(through)
@@ -1663,27 +1676,6 @@ mod native {
                 .relative()
                 .child(character)
                 .when(has_news && decisions == 0, |this| this.child(news_dot))
-                .when(decisions > 0, |this| {
-                    this.child(
-                        div()
-                            .id("avatar-decisions")
-                            .aria_label(format!("{decisions} waiting for your decision"))
-                            .absolute()
-                            .top(px(AVATAR_HOP + 4.))
-                            .right(px(6.))
-                            .size(px(20.))
-                            .rounded_full()
-                            .border_2()
-                            .border_color(color)
-                            .bg(ink)
-                            .text_color(color)
-                            .text_size(px(11.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(decisions.to_string()),
-                    )
-                })
                 .with_animation(
                     ("brainz-avatar-alert", alerts),
                     Animation::new(AVATAR_SHAKE),
@@ -1731,7 +1723,38 @@ mod native {
                         .w(px(84.))
                         .h(px(74. + AVATAR_HOP))
                         .child(character)
-                        .child(hit),
+                        .child(hit)
+                        .when(decisions > 0, |this| {
+                            this.child(
+                                div()
+                                    .id("avatar-decisions")
+                                    .aria_label(format!("Review {decisions} waiting decisions"))
+                                    .absolute()
+                                    .top(px(BADGE_TOP))
+                                    .right(px(BADGE_RIGHT))
+                                    .size(px(BADGE_SIZE))
+                                    .rounded_full()
+                                    .border_2()
+                                    .border_color(color)
+                                    .bg(ink)
+                                    .text_color(color)
+                                    .text_size(px(11.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .occlude()
+                                    .on_click(|_, window, cx| {
+                                        let anchor = window.bounds();
+                                        let display =
+                                            window.display(cx).map(|display| display.id());
+                                        cx.defer(move |cx| {
+                                            crate::capture_menu::show_decisions(anchor, display, cx)
+                                        });
+                                    })
+                                    .child(decisions.to_string()),
+                            )
+                        }),
                 )
                 .child(
                     v_flex()
@@ -1922,8 +1945,12 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn only_the_body_takes_clicks() {
-        use native::over_body;
+    fn body_and_visible_decision_badge_take_clicks() {
+        use native::{over_avatar, over_body};
+        assert!(!over_avatar(79., 20., false));
+        assert!(over_avatar(79., 20., true));
+        assert!(!over_avatar(87., 20., true));
+        assert!(!over_avatar(79., 14., true));
         // The middle of him, and just inside each side.
         assert!(over_body(48., 48.5));
         assert!(over_body(14., 48.5));
