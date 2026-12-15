@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.98 (2026-12-15)
+
 ### Added
 
 - During a MyMan recording, matching notes appear as small question cards above the avatar: up to three, with Next, dismiss and a five-minute snooze. Needs the matching MyMan update with question cards turned on.
