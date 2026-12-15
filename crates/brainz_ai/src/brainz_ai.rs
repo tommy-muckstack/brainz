@@ -1,3 +1,5 @@
+mod avatar_provider;
+pub use avatar_provider::{AvatarProvider, claude_command, claude_signed_in};
 mod quick_ask;
 pub use quick_ask::QuickAsk;
 

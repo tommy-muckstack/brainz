@@ -129,7 +129,7 @@ impl Settings {
         let mut queues = queues()?;
         let queue = queues
             .get_mut(root)
-            .context("Reopen the avatar to connect Codex.")?;
+            .context("Reopen the avatar to connect the worker.")?;
         let mut settings = Self::load(root)?;
         if prep {
             settings.prep = enabled;
@@ -666,7 +666,7 @@ pub fn tick(
             if !auto {
                 job.work.decision = Some(format!("Draft this? {request}"));
                 job.work.reason = Some(format!(
-                    "From {name}. Start shares up to 3,500 characters from this note with Codex."
+                    "From {name}. Start shares up to 3,500 characters from this note with the worker."
                 ));
                 job.update(Status::NeedsYou, "Waiting for your choice.");
                 job.work.approval = Some((Uuid::new_v4(), String::new()));
@@ -746,6 +746,7 @@ pub fn dismiss(root: &Path, id: Uuid) -> Result<()> {
         settings.respond(category, false, Utc::now().timestamp());
         settings.save(root)?;
     }
+    job.record(root, "Dismissed");
     if matches!(job.automatic, Some(Origin::Meeting(_))) {
         job.dismissed = true;
         job.work.result = None;
@@ -918,6 +919,7 @@ mod tests {
             highlights: Vec::new(),
             jobs: vec![],
             checked: Instant::now(),
+            provider: Default::default(),
             authenticated: true,
             _lock: fs::File::create(root.join("tasks.lock"))?,
         };

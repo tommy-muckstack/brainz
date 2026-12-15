@@ -18,12 +18,15 @@ impl MenuView {
         }
         if !self.same_brain(cx) {
             self.error = Some("Brain changed. Reopen the avatar before asking.".into());
+        } else if self.ask.read(cx).provider != brainz_ai::AvatarProvider::current() {
+            self.error = Some("Provider changed. Reopen the avatar to ask.".into());
         } else if !self.ask.read(cx).configured() {
-            self.error = Some("Connect ChatGPT before asking.".into());
+            self.error = Some("Connect the provider before asking.".into());
         } else if question.len() > 8000 {
             self.error = Some("Shorten your question to 8 KB or less.".into());
         } else {
             let brain = self.brain.clone();
+            let root = self.dot_root.clone();
             let account = self.ask.read(cx).account.clone();
             let display = window.display(cx).map(|display| display.id());
             let mut bounds = Bounds::centered(display, gpui::size(px(620.), px(540.)), cx);
@@ -42,6 +45,7 @@ impl MenuView {
                 move |window, cx| {
                     let view = cx.new(|cx| {
                         let mut note = AnswerNote::new(brain, account, window, cx);
+                        note.log_root = Some(root);
                         note.submit(question, cx);
                         note
                     });
@@ -62,6 +66,7 @@ impl MenuView {
 }
 
 pub(super) struct AnswerNote {
+    log_root: Option<PathBuf>,
     brain: Option<PathBuf>,
     session: Entity<QuickAsk>,
     markdown: Entity<Markdown>,
@@ -85,6 +90,7 @@ impl AnswerNote {
         let session = cx.new(|_| {
             let mut ask = QuickAsk::default();
             ask.account = account;
+            ask.provider = brainz_ai::AvatarProvider::current();
             ask
         });
         let markdown = cx.new(|cx| {
@@ -116,6 +122,7 @@ impl AnswerNote {
         });
         cx.on_release(|this, cx| this.clear(cx)).detach();
         Self {
+            log_root: None,
             brain,
             session,
             markdown,
@@ -169,6 +176,21 @@ impl AnswerNote {
             return;
         }
         self.error = None;
+        if let Some(root) = &self.log_root {
+            crate::activity::record(
+                root,
+                self.session.read(cx).provider.name(),
+                if self.question.is_empty() {
+                    "Asked"
+                } else if self.question == question {
+                    "Asked again"
+                } else {
+                    "Follow-up"
+                },
+                None,
+                &question,
+            );
+        }
         self.question = question.clone();
         self.expanded = false;
         self.sources = None;
@@ -393,11 +415,9 @@ impl Render for AnswerNote {
                             ),
                     )
                     .child(
-                        Label::new(
-                            "Clears locally when you close this note · Provider policy applies",
-                        )
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
+                        Label::new("Questions in local Activity · Answer clears on close")
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
                     ),
             )
     }

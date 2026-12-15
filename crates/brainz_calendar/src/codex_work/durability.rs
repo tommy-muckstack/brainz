@@ -58,7 +58,7 @@ impl Usage {
         let mut usage = Self::load(root)?;
         ensure!(
             usage.limit.is_none_or(|limit| usage.runs < limit),
-            "Daily Codex run limit reached. Change it in Background work or retry tomorrow."
+            "Daily worker run limit reached. Change it in Background work or retry tomorrow."
         );
         usage.runs = usage.runs.saturating_add(1);
         if let Some(super::proactive::Origin::Meeting(key)) = &job.automatic
