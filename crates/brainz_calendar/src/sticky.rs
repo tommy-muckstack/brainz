@@ -194,6 +194,10 @@ fn load() -> Saved {
 }
 
 fn save(saved: &Saved) {
+    // Tests drive real sticky views; they must never touch the real file.
+    if cfg!(test) {
+        return;
+    }
     match serde_json::to_string_pretty(saved) {
         Ok(text) => {
             std::fs::write(file(), text).log_err();
@@ -417,9 +421,20 @@ const CONTINUED_MARKERS: [(&str, &str); 3] = [(BULLET, BULLET), (BOX, BOX), (CHE
 
 /// The byte offset where `new` gained one newline over `old`, if that is all
 /// that changed. Typing the newline is the only way the text grows that way.
-fn inserted_newline(old: &str, new: &str) -> Option<usize> {
+///
+/// Next to another line break the new one could be either of them ("a\nb"
+/// to "a\n\nb"), so `cursor`, where the caret ended up, says which: it sits
+/// just after the break that was typed.
+fn inserted_newline(old: &str, new: &str, cursor: Option<usize>) -> Option<usize> {
     if new.len() != old.len() + 1 {
         return None;
+    }
+    if let Some(typed) = cursor.and_then(|cursor| cursor.checked_sub(1))
+        && new.as_bytes().get(typed) == Some(&b'\n')
+        && new.as_bytes()[..typed] == old.as_bytes()[..typed]
+        && new.as_bytes()[typed + 1..] == old.as_bytes()[typed..]
+    {
+        return Some(typed);
     }
     let prefix = old
         .as_bytes()
@@ -437,6 +452,15 @@ fn inserted_newline(old: &str, new: &str) -> Option<usize> {
 /// empty item ends the list instead. Each edit is `(start, end, replacement)`
 /// in byte offsets of `new`.
 fn bullet_edits(old: &str, new: &str) -> Vec<(usize, usize, &'static str)> {
+    bullet_edits_at(old, new, None)
+}
+
+/// [`bullet_edits`], knowing where the caret is after the edit.
+fn bullet_edits_at(
+    old: &str,
+    new: &str,
+    cursor: Option<usize>,
+) -> Vec<(usize, usize, &'static str)> {
     let mut edits = Vec::new();
     let mut line_start = 0;
     for line in new.split('\n') {
@@ -495,7 +519,7 @@ fn bullet_edits(old: &str, new: &str) -> Vec<(usize, usize, &'static str)> {
             line_start += line.len() + 1;
         }
     }
-    if let Some(newline) = inserted_newline(old, new) {
+    if let Some(newline) = inserted_newline(old, new, cursor) {
         let previous_start = new[..newline].rfind('\n').map_or(0, |index| index + 1);
         let previous = &new[previous_start..newline];
         match CONTINUED_MARKERS
@@ -637,7 +661,7 @@ fn minimal_edit(old: &str, new: &str) -> (std::ops::Range<usize>, String) {
 #[cfg(test)]
 mod tests {
     use super::{
-        bullet_edits, checkboxes, checked_lines, join_completed, minimal_edit, move_line,
+        bullet_edits, bullet_edits_at, checkboxes, checked_lines, join_completed, minimal_edit, move_line,
         split_completed, ticked_line_removals,
     };
 
@@ -705,6 +729,14 @@ mod tests {
     #[test]
     fn enter_after_a_checkbox_starts_an_open_checkbox() {
         assert_eq!(bullet_edits("☑ a", "☑ a\n"), vec![(6, 6, "☐ ")]);
+    }
+
+    #[test]
+    fn enter_above_more_lines_uses_the_caret_to_find_the_new_break() {
+        // Typed at the end of "☐ a": the new line gets a box.
+        assert_eq!(bullet_edits_at("☐ a\nb", "☐ a\n\nb", Some(6)), vec![(6, 6, "☐ ")]);
+        // Typed at the start of "b": the box line is untouched.
+        assert_eq!(bullet_edits_at("☐ a\nb", "☐ a\n\nb", Some(7)), vec![]);
     }
 
     #[test]
@@ -798,6 +830,115 @@ mod tests {
 
 #[cfg(target_os = "macos")]
 mod windows {
+    #[cfg(test)]
+    mod editor_tests {
+        use super::StickyView;
+        use gpui::{Focusable as _, TestAppContext, VisualTestContext};
+
+        fn init(cx: &mut TestAppContext) {
+            cx.update(|cx| {
+                let settings = settings::SettingsStore::test(cx);
+                cx.set_global(settings);
+                theme_settings::init(theme::LoadThemes::JustBase, cx);
+                editor::init(cx);
+            });
+        }
+
+        fn open<'a>(text: &str, cx: &'a mut TestAppContext) -> (gpui::Entity<StickyView>, &'a mut VisualTestContext) {
+            let sticky = super::super::Sticky {
+                id: 1,
+                text: text.into(),
+                shown: true,
+                x: 0.,
+                y: 0.,
+                width: 240.,
+                height: 240.,
+                edited: None,
+                archived: false,
+                color: None,
+            };
+            let (view, cx) = cx.add_window_view(|window, cx| StickyView::new(sticky, window, cx));
+            cx.run_until_parked();
+            (view, cx)
+        }
+
+        fn text_and_cursor(view: &gpui::Entity<StickyView>, cx: &mut VisualTestContext) -> (String, usize) {
+            view.update_in(cx, |view, _, cx| {
+                view.editor.update(cx, |editor, cx| {
+                    let text = editor.text(cx);
+                    let snapshot = editor.display_snapshot(cx);
+                    let cursor = editor.selections.newest::<editor::MultiBufferOffset>(&snapshot).head().0;
+                    (text, cursor)
+                })
+            })
+        }
+
+        #[gpui::test]
+        fn enter_after_a_checkbox_puts_the_cursor_after_a_new_box(cx: &mut TestAppContext) {
+            init(cx);
+            let (view, cx) = open("☐ milk", cx);
+            view.update_in(cx, |view, window, cx| {
+                window.focus(&view.editor.focus_handle(cx), cx);
+                view.editor.update(cx, |editor, cx| {
+                    editor.move_to_end(&editor::actions::MoveToEnd, window, cx)
+                });
+            });
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            cx.simulate_input("eggs");
+            cx.run_until_parked();
+            let (text, cursor) = text_and_cursor(&view, cx);
+            assert_eq!(text, "☐ milk\n☐ eggs");
+            assert_eq!(cursor, text.len());
+        }
+
+        /// Enter on an item with more lines below it, including a blank one.
+        #[gpui::test]
+        fn enter_mid_list_carries_the_box_and_the_bullet(cx: &mut TestAppContext) {
+            init(cx);
+            for (start, typed, end) in [
+                ("☐ milk\nbread", "eggs", "☐ milk\n☐ eggs\nbread"),
+                ("☐ milk\n", "eggs", "☐ milk\n☐ eggs\n"),
+                ("☐ milk\n\n☐ jam", "eggs", "☐ milk\n☐ eggs\n\n☐ jam"),
+                ("• one\n\ntwo", "more", "• one\n• more\n\ntwo"),
+            ] {
+                let (view, cx) = open(start, cx);
+                view.update_in(cx, |view, window, cx| {
+                    window.focus(&view.editor.focus_handle(cx), cx);
+                    view.editor.update(cx, |editor, cx| {
+                        editor.move_to_beginning(&editor::actions::MoveToBeginning, window, cx);
+                        editor.move_to_end_of_line(&Default::default(), window, cx);
+                    });
+                });
+                cx.simulate_keystrokes("enter");
+                cx.run_until_parked();
+                cx.simulate_input(typed);
+                cx.run_until_parked();
+                let (text, _) = text_and_cursor(&view, cx);
+                assert_eq!(text, end, "starting from {start:?}");
+            }
+        }
+
+        /// Enter at the very start of a plain line under a checkbox only
+        /// moves that line down: no box appears on the line it opens.
+        #[gpui::test]
+        fn enter_before_a_plain_line_adds_no_box(cx: &mut TestAppContext) {
+            init(cx);
+            let (view, cx) = open("☐ milk\nbread", cx);
+            view.update_in(cx, |view, window, cx| {
+                window.focus(&view.editor.focus_handle(cx), cx);
+                view.editor.update(cx, |editor, cx| {
+                    editor.move_to_end(&editor::actions::MoveToEnd, window, cx);
+                    editor.move_to_beginning_of_line(&Default::default(), window, cx);
+                });
+            });
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            let (text, _) = text_and_cursor(&view, cx);
+            assert_eq!(text, "☐ milk\n\nbread");
+        }
+    }
+
     use editor::{Editor, EditorEvent};
     use gpui::{
         AnyWindowHandle, App, AppContext as _, Bounds, Context, CursorStyle, DispatchPhase, Entity,
@@ -863,7 +1004,7 @@ mod windows {
     use objc::{class, msg_send, sel, sel_impl};
     use raw_window_handle::RawWindowHandle;
 
-    use super::{Sticky, bullet_edits};
+    use super::{Sticky, bullet_edits_at};
 
     /// Which side or corner of the note is being dragged to resize it.
     #[derive(Clone, Copy, PartialEq)]
@@ -1271,7 +1412,15 @@ mod windows {
                         let text = editor.read(cx).text(cx);
                         let previous = std::mem::replace(&mut this.last_text, text.clone());
                         super::set_text(id, super::join_completed(&text, &this.completed), cx);
-                        let edits = bullet_edits(&previous, &text);
+                        let cursor = editor.update(cx, |editor, cx| {
+                            let snapshot = editor.display_snapshot(cx);
+                            editor
+                                .selections
+                                .newest::<MultiBufferOffset>(&snapshot)
+                                .head()
+                                .0
+                        });
+                        let edits = bullet_edits_at(&previous, &text, Some(cursor));
                         // A paste arrives as one big edit; typed links only
                         // become chips once something follows them.
                         let pasted = text.len() >= previous.len() + 10;
