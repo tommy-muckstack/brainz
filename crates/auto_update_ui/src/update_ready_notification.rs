@@ -92,11 +92,13 @@ impl UpdateReminder {
         self.deferred_since = None;
         self.visible = true;
         let reminder = cx.entity().downgrade();
+        let current = AutoUpdater::get(cx).map(|updater| updater.read(cx).current_version());
         show_app_notification(
             NotificationId::unique::<UpdateReadyNotification>(),
             cx,
             move |cx| {
                 cx.new(|cx| UpdateReadyNotification {
+                    current: current.clone(),
                     version: version.clone(),
                     reminder: reminder.clone(),
                     focus_handle: cx.focus_handle(),
@@ -120,6 +122,8 @@ impl UpdateReminder {
 }
 
 struct UpdateReadyNotification {
+    /// The version running now, shown before the one being installed.
+    current: Option<Version>,
     version: Version,
     reminder: WeakEntity<UpdateReminder>,
     focus_handle: FocusHandle,
@@ -135,59 +139,197 @@ impl Focusable for UpdateReadyNotification {
     }
 }
 
+/// One plain sentence about what the update brings, from the release notes.
+/// Prefers a bullet with no code or file paths; links keep their label and
+/// bold marks go. Never shows internals: falls back to a generic line.
+fn headline(notes: Option<&str>) -> String {
+    const FALLBACK: &str = "Improvements and fixes to make Brainz better.";
+    let bullets: Vec<String> = notes
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("- "))
+        .map(|bullet| unlink(bullet).replace("**", "").replace("__", ""))
+        .collect();
+    let looks_technical = |text: &str| {
+        text.contains('`')
+            || text
+                .split_whitespace()
+                .any(|word| word.contains('/') || word.starts_with('~') || word.contains("::"))
+    };
+    bullets
+        .iter()
+        .find(|bullet| !looks_technical(bullet) && bullet.len() >= 12)
+        .map(|bullet| {
+            let mut sentence = bullet.trim().to_owned();
+            if !sentence.ends_with(['.', '!', '?']) {
+                sentence.push('.');
+            }
+            sentence
+        })
+        .unwrap_or_else(|| FALLBACK.to_owned())
+}
+
+/// `[label](url)` becomes `label`.
+fn unlink(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        let tail = &rest[open..];
+        let Some(label_end) = tail.find("](") else {
+            break;
+        };
+        let Some(url_len) = tail[label_end..].find(')') else {
+            break;
+        };
+        out.push_str(&rest[..open]);
+        out.push_str(&tail[1..label_end]);
+        rest = &tail[label_end + url_len + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn short_version(version: &Version) -> String {
+    format!("{}.{}.{}", version.major, version.minor, version.patch)
+}
+
 impl Render for UpdateReadyNotification {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let notes: Vec<String> = AutoUpdater::get(cx)
-            .and_then(|updater| {
-                updater.read(cx).pending_release_notes().map(|notes| {
-                    notes
-                        .lines()
-                        .filter_map(|line| line.trim().strip_prefix("- ").map(str::to_owned))
-                        .take(2)
-                        .collect()
+        let updater = AutoUpdater::get(cx);
+        let headline = headline(
+            updater
+                .as_ref()
+                .and_then(|updater| updater.read(cx).pending_release_notes()),
+        );
+        let current = self.current.as_ref().map(short_version);
+        let next = short_version(&self.version);
+        let colors = cx.theme().colors();
+        let accent = colors.text_accent;
+        let later = cx.listener(|this, _, _, cx| {
+            this.reminder
+                .update(cx, |this, cx| this.snooze(cx))
+                .log_err();
+        });
+        let version_chip = |text: String, strong: bool| {
+            div()
+                .px_1p5()
+                .py_0p5()
+                .rounded_md()
+                .bg(if strong {
+                    accent.opacity(0.14)
+                } else {
+                    colors.element_background
                 })
-            })
-            .unwrap_or_default();
+                .child(Label::new(text).size(LabelSize::XSmall).color(if strong {
+                    Color::Accent
+                } else {
+                    Color::Muted
+                }))
+        };
         v_flex()
             .id("update-ready-notification")
             .occlude()
             .w_full()
-            .p_3()
-            .gap_2()
+            .p_4()
+            .gap_3()
+            .rounded_xl()
             .elevation_3(cx)
             .child(
                 h_flex()
-                    .gap_2()
-                    .child(Icon::new(IconName::ArrowCircle).color(Color::Accent))
-                    .child(Label::new(format!("Brainz {} is ready", self.version))),
-            )
-            .child(Label::new("Restart to use the new version.").color(Color::Muted))
-            .children(
-                notes
-                    .into_iter()
-                    .map(|note| Label::new(note).size(LabelSize::Small).color(Color::Muted)),
-            )
-            .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
+                    .items_start()
+                    .gap_3()
                     .child(
-                        Button::new("update-later", "Later")
-                            .tooltip(ui::Tooltip::text("Remind me in one hour"))
+                        div()
+                            .flex_none()
+                            .size(px(36.))
+                            .rounded_full()
+                            .bg(accent.opacity(0.14))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::Sparkle)
+                                    .size(IconSize::Medium)
+                                    .color(Color::Accent),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                Label::new("A new version of Brainz is ready")
+                                    .weight(gpui::FontWeight::SEMIBOLD),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .when_some(current, |this, current| {
+                                        this.child(version_chip(current, false)).child(
+                                            Label::new("→")
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted),
+                                        )
+                                    })
+                                    .child(version_chip(next, true)),
+                            ),
+                    )
+                    .child(
+                        IconButton::new("update-dismiss", IconName::Close)
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Muted)
+                            .tooltip(ui::Tooltip::text("Remind me in an hour"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.reminder
                                     .update(cx, |this, cx| this.snooze(cx))
                                     .log_err();
                             })),
-                    )
+                    ),
+            )
+            .child(
+                div()
+                    .pl(px(48.))
+                    .child(Label::new(headline).color(Color::Muted).line_clamp(2)),
+            )
+            .child(
+                h_flex()
+                    .pl(px(48.))
+                    .gap_2()
+                    .items_center()
                     .child(
-                        Button::new("update-and-restart", "Update & Restart")
-                            .style(ButtonStyle::Filled)
+                        // The one obvious action: a solid accent pill.
+                        h_flex()
+                            .id("update-and-restart")
+                            .h(px(30.))
+                            .px_3()
+                            .gap_1p5()
+                            .rounded_lg()
+                            .bg(accent)
+                            .cursor_pointer()
+                            .hover(|this| this.opacity(0.88))
+                            .child(
+                                Icon::new(IconName::ArrowCircle)
+                                    .size(IconSize::Small)
+                                    .color(Color::Custom(colors.editor_background)),
+                            )
+                            .child(
+                                Label::new("Restart to update")
+                                    .weight(gpui::FontWeight::SEMIBOLD)
+                                    .color(Color::Custom(colors.editor_background)),
+                            )
                             .on_click(|_, _, cx| {
                                 // Leave the prompt available if an unsaved-work or
                                 // restart confirmation is cancelled.
                                 workspace::reload(cx);
                             }),
+                    )
+                    .child(
+                        Button::new("update-later", "Later")
+                            .style(ButtonStyle::Subtle)
+                            .tooltip(ui::Tooltip::text("Remind me in an hour"))
+                            .on_click(later),
                     ),
             )
     }
@@ -197,6 +339,91 @@ impl Render for UpdateReadyNotification {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[test]
+    fn headline_is_one_clean_sentence_without_paths() {
+        let notes = "### Added\n\n- Settings moved to `data_dir/stickies.json`\n- Copy a **chat table** into [Google Docs](https://docs.google.com) as a real table\n";
+        assert_eq!(
+            headline(Some(notes)),
+            "Copy a chat table into Google Docs as a real table."
+        );
+        assert_eq!(
+            headline(Some("- Files now live in ~/Library/Brainz")),
+            "Improvements and fixes to make Brainz better."
+        );
+        assert_eq!(
+            headline(None),
+            "Improvements and fixes to make Brainz better."
+        );
+        assert_eq!(
+            headline(Some("- Sync retries once before it shows an error.")),
+            "Sync retries once before it shows an error."
+        );
+    }
+
+    /// Draws the card to `UPDATE_CARD_PNG` for a visual check:
+    /// `UPDATE_CARD_PNG=/tmp/card.png cargo test -p auto_update_ui --lib -- --ignored update_card_preview --test-threads=1`
+    #[test]
+    #[ignore]
+    fn update_card_preview() {
+        use gpui::{AppContext as _, HeadlessAppContext, WindowBounds, WindowOptions, point};
+        let Ok(path) = std::env::var("UPDATE_CARD_PNG") else {
+            return;
+        };
+        let mut cx = HeadlessAppContext::with_platform(
+            std::sync::Arc::new(gpui_wgpu::CosmicTextSystem::new("Helvetica")),
+            std::sync::Arc::new(assets::Assets),
+            gpui_platform::current_headless_renderer,
+        );
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::All(Box::new(assets::Assets)), cx);
+            assets::Assets.load_fonts(cx).unwrap();
+        });
+        let reminder = cx.update(|cx| cx.new(|_| UpdateReminder::default()));
+        let window = cx
+            .update(|cx| {
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(gpui::Bounds {
+                            origin: point(px(0.), px(0.)),
+                            size: gpui::size(px(400.), px(210.)),
+                        })),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        let card = cx.new(|cx| UpdateReadyNotification {
+                            current: Some(Version::new(0, 1, 88)),
+                            version: Version::new(0, 1, 90),
+                            reminder: reminder.downgrade(),
+                            focus_handle: cx.focus_handle(),
+                        });
+                        cx.new(|_| Preview(card))
+                    },
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let image = cx.capture_screenshot(window.into()).unwrap();
+        image.save(path).unwrap();
+
+        struct Preview(Entity<UpdateReadyNotification>);
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .p_4()
+                    .bg(cx.theme().colors().editor_background)
+                    .child(self.0.clone())
+            }
+        }
+    }
+
+    #[test]
+    fn versions_drop_build_metadata() {
+        let version: Version = "0.1.90+stable.123".parse().unwrap();
+        assert_eq!(short_version(&version), "0.1.90");
+    }
 
     #[gpui::test]
     fn update_prompt_waits_until_typing_pauses(cx: &mut TestAppContext) {

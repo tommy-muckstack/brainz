@@ -171,11 +171,16 @@ impl Render for UpdateVersion {
                     .on_dismiss(cx.listener(|this, _, _window, cx| this.dismiss(cx)))
                     .into_any_element()
             }
-            AutoUpdateStatus::Errored { error } => {
-                let error_str = error.to_string();
-                UpdateButton::errored(error_str)
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(workspace::OpenLog), cx);
+            // Brainz: no raw error (it can name disk images and folders); the
+            // updater already logs the details. Clicking simply tries again.
+            AutoUpdateStatus::Errored { .. } => {
+                UpdateButton::errored("Brainz couldn't finish updating. Click to try again.")
+                    .on_click(|_, _, cx| {
+                        if let Some(updater) = AutoUpdater::get(cx) {
+                            updater.update(cx, |updater, cx| {
+                                updater.poll(UpdateCheckType::Manual, cx)
+                            });
+                        }
                     })
                     .on_dismiss(cx.listener(|this, _, _window, cx| this.dismiss(cx)))
                     .into_any_element()

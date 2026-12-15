@@ -6,22 +6,23 @@
 
 - Turn on temporary meeting briefs and private follow-up drafts per Brain. The avatar learns from Start and Dismiss and shows pending decisions. Choose connected Codex MCP tools for a task and approve each call from the avatar.
 
-### Changed
-
-- Run up to five Codex tasks per Brain from the avatar. Attach a saved note, answer a question, steer or stop a task, and open or revise its result. Prep with Codex uses the meeting title and start time.
-
-## 0.1.89 (2026-12-15)
+## 0.1.90 (2026-12-15)
 
 ### Added
 
 - Ask a question in the Mac avatar with ChatGPT sign-in or an OpenAI API key. Closing the avatar clears the local session. Quick capture remains available separately.
-- Pin projects, resume a saved note or canvas and try the local Dot demo with tasks, decisions and results. A live Dot connector is still needed.
+- Run up to five Codex tasks per Brain from the avatar. Attach a saved note, answer a question, steer or stop a task, and open or revise its result. Prep with Codex uses the meeting title and start time.
+- Pin projects and resume a saved note or canvas from the avatar.
 - Open a linked document from a calendar tile and move a screenshot to Trash after confirming.
 - Archive stickies from the avatar menu and find them again under Archived.
 - Give each sticky its own colour from the avatar's palette, or keep it matching the avatar.
+- Copy a chat table and paste it into Google Docs or Word as a real table, or into Sheets and Excel as cells.
 
 ### Changed
 
+- A cleaner update card: the version you have and the one you are getting, one line about what is new, and a clear Restart to update button.
+- When an update cannot finish, Brainz says so plainly and offers to try again instead of showing a technical error.
+- Chat tables are readable in narrow panels: columns wrap and never shrink below a readable width, and wide tables scroll sideways.
 - Sticky tiles list the most recently edited note first.
 - Only the avatar's body takes clicks; clicks around him reach the app underneath.
 

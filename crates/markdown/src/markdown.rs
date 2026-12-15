@@ -1753,6 +1753,68 @@ pub struct MarkdownElement {
 /// Brainz: turns Markdown source into plain text for the clipboard: bold and
 /// code markers go, headings lose their hashes, links keep their text (and
 /// the URL in parentheses when it differs). Meant for emails and notes.
+/// Brainz: a GitHub-flavoured Markdown table as an HTML table, so it pastes
+/// as a real table (bold, links and all) into Google Docs, Word or Sheets.
+pub fn table_to_html(source: &str) -> String {
+    let options =
+        pulldown_cmark::Options::ENABLE_TABLES | pulldown_cmark::Options::ENABLE_STRIKETHROUGH;
+    let mut body = String::new();
+    pulldown_cmark::html::push_html(
+        &mut body,
+        pulldown_cmark::Parser::new_ext(source.trim(), options),
+    );
+    if !body.contains("<table>") {
+        return String::new();
+    }
+    let cell = "border:1px solid #bbb;padding:4px 8px;vertical-align:top;";
+    let body = body
+        .replace("<table>", "<table style=\"border-collapse:collapse;\">")
+        .replace("<th>", &format!("<th style=\"{cell}text-align:left;\">"))
+        .replace(
+            "<th style=\"text-align:",
+            &format!("<th style=\"{cell}text-align:"),
+        )
+        .replace("<td>", &format!("<td style=\"{cell}\">"))
+        .replace(
+            "<td style=\"text-align:",
+            &format!("<td style=\"{cell}text-align:"),
+        );
+    format!("<meta charset=\"utf-8\">{body}")
+}
+
+/// Brainz: puts a table on the clipboard as HTML for documents and as
+/// tab-separated text for spreadsheets and plain-text apps.
+fn copy_table(html: &str, tsv: &str, cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    if !html.is_empty() {
+        use cocoa::{
+            appkit::{NSPasteboard, NSPasteboardTypeString},
+            base::{id, nil},
+            foundation::{NSAutoreleasePool as _, NSString},
+        };
+        use objc::{msg_send, sel, sel_impl};
+        /// Allowed here because the string is autoreleased.
+        #[allow(clippy::disallowed_methods)]
+        unsafe fn ns_string(string: &str) -> id {
+            unsafe { NSString::alloc(nil).init_str(string).autorelease() }
+        }
+        // SAFETY: the general pasteboard and the autoreleased strings are
+        // only used on the main thread, within this call.
+        unsafe {
+            let pasteboard: id = NSPasteboard::generalPasteboard(nil);
+            pasteboard.clearContents();
+            let html_type = ns_string("public.html");
+            let html = ns_string(html);
+            let tsv = ns_string(tsv);
+            let _: bool = msg_send![pasteboard, setString: html forType: html_type];
+            let _: bool = msg_send![pasteboard, setString: tsv forType: NSPasteboardTypeString];
+        }
+        return;
+    }
+    let _ = html;
+    cx.write_to_clipboard(ClipboardItem::new_string(tsv.to_owned()));
+}
+
 /// A GitHub-flavoured Markdown table as tab-separated rows (header first,
 /// separator row dropped, inline formatting stripped), which spreadsheets
 /// paste as cells.
@@ -3332,16 +3394,25 @@ impl Element for MarkdownElement {
                             // Brainz: hovering a table shows a Copy button that
                             // puts it on the clipboard as tab-separated rows, so
                             // it pastes into Sheets or Excel as cells.
-                            let tsv = table_to_tsv(&parsed_markdown.source()[range.clone()]);
+                            let table_source = &parsed_markdown.source()[range.clone()];
+                            let tsv = table_to_tsv(table_source);
+                            let html = table_to_html(table_source);
                             let group_name =
                                 SharedString::from(format!("markdown-table-{}", range.start));
                             let copy_button = StickyTopRight::new(
                                 px(6.),
                                 div().when(tsv.is_empty(), |this| this.invisible()).child(
-                                    CopyButton::new(("markdown-table-copy", range.start), tsv)
-                                        .icon_size(IconSize::XSmall)
-                                        .tooltip_label("Copy table for Sheets or Excel")
-                                        .visible_on_hover(group_name.clone()),
+                                    CopyButton::new(
+                                        ("markdown-table-copy", range.start),
+                                        tsv.clone(),
+                                    )
+                                    .icon_size(IconSize::XSmall)
+                                    .tooltip_label("Copy table for Docs, Sheets or Excel")
+                                    .custom_on_click(move |_, cx| {
+                                        cx.stop_propagation();
+                                        copy_table(&html, &tsv, cx);
+                                    })
+                                    .visible_on_hover(group_name.clone()),
                                 ),
                             );
                             builder.push_div(
@@ -3363,8 +3434,11 @@ impl Element for MarkdownElement {
                                     .when(self.style.table_columns_min_size, |this| {
                                         this.w_full().grid_cols_min_content(column_count as u16)
                                     })
+                                    // Brainz: columns share the width and wrap, never
+                                    // narrower than 80px; a table with more columns
+                                    // than that fits scrolls sideways instead.
                                     .when(!self.style.table_columns_min_size, |this| {
-                                        this.grid_cols_max_content(column_count as u16)
+                                        this.grid_cols_readable(column_count as u16)
                                     })
                                     .mb_2()
                                     .border_1()
@@ -6835,6 +6909,22 @@ mod tests {
     }
 
     #[test]
+    fn table_to_html_keeps_cells_formatting_and_borders() {
+        let source =
+            "| Name | Notes |\n| --- | :---: |\n| **Ada** | [site](https://example.com) |\n";
+        let html = table_to_html(source);
+        assert!(
+            html.starts_with("<meta charset=\"utf-8\"><table style=\"border-collapse:collapse;\">")
+        );
+        assert!(html.contains("<th style=\"border:1px solid #bbb;padding:4px 8px;vertical-align:top;text-align:left;\">Name</th>"));
+        assert!(html.contains("<strong>Ada</strong>"));
+        assert!(html.contains("<a href=\"https://example.com\">site</a>"));
+        assert!(html.contains("text-align: center") || html.contains("text-align:center"));
+        assert!(!html.contains("<td>"));
+        assert_eq!(table_to_html("not a table"), "");
+    }
+
+    #[test]
     fn table_to_tsv_drops_separator_and_strips_formatting() {
         let source = "| Over four years | Acme | Globex |\n|---|---:|:---:|\n| **Equity** | ~$1.044M | $2M payout |\n| Target cash | $1.55M | a \\| b |\n";
         assert_eq!(
@@ -6960,7 +7050,9 @@ mod tests {
 
     #[gpui::test]
     fn test_table_never_renders_past_its_available_width(cx: &mut TestAppContext) {
-        for width in [800., 600., 500., 400., 300., 200.] {
+        // Five columns never go below 80px each; narrower than that the
+        // table scrolls sideways instead (see the wide-table test).
+        for width in [800., 600., 500., 420.] {
             let rendered = render_markdown_at_width(REVIEW_TABLE, px(width), cx);
             for (index, line) in rendered.lines.iter().enumerate() {
                 let bounds = line.layout.bounds();
@@ -8231,6 +8323,66 @@ mod tests {
             "code block line height ({code_line_height:?}) should follow the overridden \
              font size, expected ~{}",
             overridden_font_size * 1.5
+        );
+    }
+
+    #[gpui::test]
+    fn test_prose_table_columns_stay_readable_when_narrow(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+        let source = indoc::indoc! {r#"
+            | Option | What it does | Tradeoff |
+            | --- | --- | --- |
+            | Notarize once | Skips the second round trip to Apple for the disk image | First launch offline may be blocked by Gatekeeper |
+        "#};
+        let cells = [
+            "Notarize once",
+            "Skips the second round trip to Apple for the disk image",
+            "First launch offline may be blocked by Gatekeeper",
+        ];
+        let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
+        let rendered_text = Rc::new(RefCell::new(None));
+        let (_, cx) = cx.add_window_view({
+            let rendered_text = rendered_text.clone();
+            move |_, _| MarkdownTestView {
+                markdown,
+                style: MarkdownStyle::default(),
+                code_span_link: None,
+                rendered_text,
+            }
+        });
+        cx.simulate_resize(size(px(420.), px(400.)));
+        cx.run_until_parked();
+
+        let rendered_text = rendered_text.borrow();
+        let rendered_text = rendered_text.as_ref().expect("markdown should render");
+        let columns: Vec<(Pixels, Pixels)> = cells
+            .iter()
+            .map(|cell| {
+                let start = source.find(cell).expect("cell should be present");
+                let bounds = rendered_text.bounds_for_source_range(start..start + cell.len());
+                assert!(!bounds.is_empty(), "{cell} should be drawn");
+                let left = bounds
+                    .iter()
+                    .map(|b| b.left())
+                    .fold(px(f32::MAX), Pixels::min);
+                let right = bounds.iter().map(|b| b.right()).fold(px(0.), Pixels::max);
+                (left, right)
+            })
+            .collect();
+        for pair in columns.windows(2) {
+            assert!(
+                pair[0].1 <= pair[1].0,
+                "columns overlap: {:?} runs into {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        // The prose columns wrap to share the narrow width instead of
+        // running far off to the side.
+        assert!(
+            columns[2].1 < px(420. * 1.5),
+            "table should wrap, not stretch to {:?}",
+            columns[2].1
         );
     }
 

@@ -469,6 +469,13 @@ impl ToTaffy<taffy::style::Style> for Style {
                         )]
                     }
                     // grid-template-*: repeat(<number>, minmax(0, max-content))
+                    // grid-template-*: repeat(<number>, minmax(80px, max-content))
+                    crate::GridTemplateMinSize::Readable => {
+                        vec![repeat(
+                            template.repeat,
+                            vec![minmax(length(80.0_f32), max_content())],
+                        )]
+                    }
                     crate::GridTemplateMinSize::MaxContent => {
                         vec![repeat(
                             template.repeat,
