@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.91 (2026-12-15)
+
 ### Changed
 
 - Escape closes the avatar menu, sliding it back into the avatar, wherever you clicked last.
