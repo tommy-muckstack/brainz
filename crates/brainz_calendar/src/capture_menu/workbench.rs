@@ -424,7 +424,12 @@ impl MenuView {
         panel
     }
 
-    fn compose(&mut self, id: Option<uuid::Uuid>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn compose(
+        &mut self,
+        id: Option<uuid::Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.composing = true;
         self.selected_connectors.clear();
         if id.is_none()
@@ -573,6 +578,31 @@ impl MenuView {
             })),
         );
         if self.background_edit {
+            panel = panel.child(
+                action("open-myman-meeting", "Open latest MyMan meeting notes").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        let brain = this.brain.clone();
+                        cx.spawn(async move |this, cx| {
+                            let path = cx
+                                .background_spawn(async move {
+                                    MyMan::detect_for(brain.as_deref())
+                                        .context("Set up the MyMan export folder first.")?
+                                        .latest_transcript()
+                                })
+                                .await;
+                            this.update(cx, |this, cx| {
+                                match path {
+                                    Ok(path) => cx.open_with_system(&path),
+                                    Err(error) => this.error = Some(error.to_string()),
+                                }
+                                cx.notify();
+                            })
+                            .log_err();
+                        })
+                        .detach();
+                    }),
+                ),
+            );
             panel=panel.child(small("For this Brain only · Uses your Codex plan while Brainz is open."))
                 .child(small("10 min before meetings, send title, time and matching Brain excerpts to Codex. Briefs expire at meeting end."))
                 .child(self.background_switch(true,cx))
@@ -791,6 +821,33 @@ impl MenuView {
         if codex
             && self.composing
             && self.steering.is_none()
+            && let Some(note) = self
+                .task_note
+                .as_ref()
+                .filter(|text| text.starts_with("Screenshot text\n"))
+        {
+            panel = panel
+                .child(small(
+                    "Review before Send · Only this text goes to Codex and task history",
+                ))
+                .child(
+                    div()
+                        .id("screenshot-preview")
+                        .max_h(px(96.))
+                        .overflow_y_scroll()
+                        .child(small(note.clone()).color(Color::Default)),
+                )
+                .child(
+                    action("remove-screenshot", "Remove screenshot text").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.task_note = None;
+                            cx.notify();
+                        },
+                    )),
+                );
+        } else if codex
+            && self.composing
+            && self.steering.is_none()
             && let Some(path) = self
                 .projects
                 .selected_pin()
@@ -903,6 +960,16 @@ impl MenuView {
                         )
                     }),
             );
+        }
+        if codex && !self.composing && !inbox.highlights.is_empty() {
+            panel = panel
+                .child(small("From meetings · Check open items"))
+                .children(
+                    inbox
+                        .highlights
+                        .iter()
+                        .map(|line| small(line.clone()).color(Color::Default).line_clamp(2)),
+                );
         }
         let mut strip = tile_strip("workers").gap_1();
         let mut cards = 0;

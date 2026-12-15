@@ -853,3 +853,56 @@ mod tests {
 
     use chrono::TimeZone as _;
 }
+
+#[cfg(target_os = "macos")]
+impl MyMan {
+    pub(crate) fn latest_transcript(&self) -> Result<PathBuf> {
+        let root = self.root.canonicalize()?;
+        let catalog: Catalog = serde_json::from_slice(&std::fs::read(root.join("catalog.json"))?)?;
+        catalog
+            .exports
+            .into_iter()
+            .filter(|entry| entry.kind == "meetings")
+            .filter_map(|entry| {
+                let relative = std::path::Path::new(&entry.path);
+                if !relative.starts_with("meetings")
+                    || !relative
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)))
+                    || relative.extension()?.to_str()? != "md"
+                {
+                    return None;
+                }
+                let target = root.join(relative);
+                if !target.is_file() || target.canonicalize().ok()? != target {
+                    return None;
+                }
+                Some((parse_time(&entry.timestamp)?, target))
+            })
+            .max_by_key(|(date, _)| *date)
+            .map(|(_, path)| path)
+            .context("No exported MyMan meeting notes found.")
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn only_opens_local_meeting_markdown() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    std::fs::create_dir(root.join("meetings"))?;
+    std::fs::write(root.join("meetings/one.md"), "Sample")?;
+    std::fs::write(root.join("private.md"), "Other")?;
+    std::os::unix::fs::symlink(root.join("private.md"), root.join("meetings/link.md"))?;
+    std::fs::write(
+        root.join("catalog.json"),
+        r#"{"exports":[
+        {"kind":"meetings","path":"meetings/one.md","timestamp":"2026-12-01T00:00:00Z"},
+        {"kind":"meetings","path":"meetings/../private.md","timestamp":"2026-12-03T00:00:00Z"},
+        {"kind":"meetings","path":"meetings/link.md","timestamp":"2026-12-04T00:00:00Z"}
+    ]}"#,
+    )?;
+    let myman = MyMan { root: root.clone() };
+    assert_eq!(myman.latest_transcript()?, root.join("meetings/one.md"));
+    Ok(())
+}
