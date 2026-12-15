@@ -1,11 +1,7 @@
-use super::{
-    LanguageModelCompletionEvent, LanguageModelRegistry, LanguageModelRequest,
-    LanguageModelRequestMessage, MAX_RESPONSE_BYTES, OPEN_AI_PROVIDER_ID, REQUEST_TIMEOUT, Role,
-    background_model,
-};
+use super::{MAX_RESPONSE_BYTES, REQUEST_TIMEOUT};
 use anyhow::Context as _;
 use futures::{FutureExt as _, StreamExt as _};
-use gpui::{Context, Subscription, Task};
+use gpui::{Context, Task};
 use smol::{
     io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
     process::{Command, Stdio},
@@ -29,7 +25,7 @@ fn failure(code: Option<i32>) -> &'static str {
     match code {
         Some(2) => "Sign in again to use ChatGPT.",
         Some(3) => "ChatGPT plan permission is required.",
-        Some(6) => "Plan usage unavailable. Check Manage usage.",
+        Some(6) => "Check usage in Settings → AI → Ask Brainz.",
         Some(7) => "Could not verify sign-in. Try again.",
         Some(9) => "Sign-in was not completed. Try again.",
         Some(8) => "Signed out locally. Check access in ChatGPT settings.",
@@ -37,9 +33,9 @@ fn failure(code: Option<i32>) -> &'static str {
     }
 }
 
-async fn plan_stream(
-    input: Vec<serde_json::Value>,
-) -> anyhow::Result<futures::stream::LocalBoxStream<'static, anyhow::Result<String>>> {
+type AnswerStream = futures::stream::LocalBoxStream<'static, anyhow::Result<String>>;
+
+async fn plan_stream(input: Vec<serde_json::Value>) -> anyhow::Result<AnswerStream> {
     let mut child = helper("ask")?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -68,53 +64,18 @@ async fn plan_stream(
 pub struct QuickAsk {
     pub answer: String,
     pub error: Option<&'static str>,
-    pub available: bool,
-    pub use_key: bool,
     pub account: Option<String>,
     pub welcome: bool,
     pub connecting: bool,
-    pub loading_key: bool,
     pub retry: Option<String>,
     turns: Vec<(String, String)>,
     generation: u64,
     request: Option<Task<()>>,
-    authentication: Option<Task<()>>,
-    subscription: Option<Subscription>,
 }
 
 impl QuickAsk {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let mut session = Self::default();
-        if let Some(registry) = LanguageModelRegistry::try_global(cx) {
-            session.subscription = Some(cx.subscribe(&registry, |_, _, _, cx| {
-                let session = cx.weak_entity();
-                cx.defer(move |cx| {
-                    if let Some(session) = session.upgrade() {
-                        session.update(cx, |this, cx| this.check_connection(cx));
-                    }
-                });
-            }));
-            if let Some(provider) = registry.read(cx).provider(&OPEN_AI_PROVIDER_ID) {
-                let authentication = provider.authenticate(cx);
-                session.loading_key = true;
-                session.authentication = Some(cx.spawn(async move |this, cx| {
-                    let loaded = authentication.await.is_ok();
-                    if this
-                        .update(cx, |this, cx| {
-                            this.loading_key = false;
-                            this.check_connection(cx);
-                            if !loaded && this.use_key && !this.available {
-                                this.error = Some("Connect an OpenAI API key in Settings → AI.");
-                            }
-                            cx.notify();
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
-                }));
-            }
-        }
         if cfg!(target_os = "macos")
             && std::env::current_exe()
                 .is_ok_and(|path| path.with_file_name("brainz-chatgpt").is_file())
@@ -129,7 +90,6 @@ impl QuickAsk {
             return;
         }
         self.clear();
-        self.use_key = false;
         self.connecting = true;
         cx.notify();
         // Browser authorization outlives the popover that loses focus on browser activation.
@@ -175,27 +135,7 @@ impl QuickAsk {
     }
 
     pub fn configured(&self) -> bool {
-        if self.use_key {
-            self.available
-        } else {
-            self.account.is_some() && !self.welcome
-        }
-    }
-
-    fn check_connection(&mut self, cx: &mut Context<Self>) {
-        let available = LanguageModelRegistry::try_global(cx)
-            .and_then(|registry| registry.read(cx).provider(&OPEN_AI_PROVIDER_ID))
-            .is_some_and(|provider| provider.is_authenticated(cx));
-        if self.available != available {
-            self.available = available;
-            if !available && self.use_key {
-                self.clear();
-                self.error = Some("OpenAI disconnected. Check Settings → AI.");
-            } else if self.use_key {
-                self.error = None;
-            }
-            cx.notify();
-        }
+        self.account.is_some() && !self.welcome && !self.connecting
     }
 
     pub fn running(&self) -> bool {
@@ -233,57 +173,26 @@ impl QuickAsk {
             return;
         }
         self.retry = Some(question.clone());
-        let key_request = if self.use_key {
-            let Some(provider) = LanguageModelRegistry::try_global(cx)
-                .and_then(|registry| registry.read(cx).provider(&OPEN_AI_PROVIDER_ID))
-                .filter(|provider| provider.is_authenticated(cx))
-            else {
-                self.check_connection(cx);
-                self.error = Some("Set up OpenAI in Settings → AI → API Keys.");
-                cx.notify();
-                return;
-            };
+        let input = self.input(&question);
+        self.start(question, plan_stream(input), cx);
+    }
 
-            let Some(model) = background_model(&provider, cx) else {
-                self.error = Some("No OpenAI model available. Check your API key.");
-                cx.notify();
-                return;
-            };
-            let message = |role, text: String| LanguageModelRequestMessage {
-                role,
-                content: vec![text.into()],
-                cache: false,
-                reasoning_details: None,
-            };
-            let mut request = LanguageModelRequest {
-                messages: vec![message(
-                    Role::System,
-                    "Answer concisely in plain text. You have no tools or access to files, meetings, or tasks.".into(),
-                )],
-                max_output_tokens: Some(1024),
-                thinking_allowed: !model.supports_disabling_thinking(),
-                ..Default::default()
-            };
-            for (prompt, answer) in &self.turns {
-                request.messages.push(message(Role::User, prompt.clone()));
-                request
-                    .messages
-                    .push(message(Role::Assistant, answer.clone()));
-            }
-            request.messages.push(message(Role::User, question.clone()));
-
-            Some((provider, model, request))
-        } else {
-            None
-        };
+    fn input(&self, question: &str) -> Vec<serde_json::Value> {
         let mut input = Vec::new();
-        if !self.use_key {
-            for (prompt, answer) in &self.turns {
-                input.push(serde_json::json!({"role":"user","content":prompt}));
-                input.push(serde_json::json!({"role":"assistant","content":answer}));
-            }
-            input.push(serde_json::json!({"role":"user","content":question}));
+        for (prompt, answer) in &self.turns {
+            input.push(serde_json::json!({"role":"user","content":prompt}));
+            input.push(serde_json::json!({"role":"assistant","content":answer}));
         }
+        input.push(serde_json::json!({"role":"user","content":question}));
+        input
+    }
+
+    fn start(
+        &mut self,
+        question: String,
+        response: impl Future<Output = anyhow::Result<AnswerStream>> + 'static,
+        cx: &mut Context<Self>,
+    ) {
         self.generation += 1;
         let generation = self.generation;
         self.answer.clear();
@@ -292,18 +201,7 @@ impl QuickAsk {
             let result = {
                 let timeout = cx.background_executor().timer(REQUEST_TIMEOUT).fuse();
                 let completion = async {
-                    let mut stream = if let Some((provider, model, request)) = key_request {
-                        provider.stream_completion(&model, request, cx).await?
-                            .filter_map(|event| async move {
-                                match event {
-                                    Ok(LanguageModelCompletionEvent::Text(chunk)) => Some(Ok(chunk)),
-                                    Err(error) => Some(Err(anyhow::Error::from(error))),
-                                    _ => None,
-                                }
-                            }).boxed_local()
-                    } else {
-                        plan_stream(input).await?
-                    };
+                    let mut stream = response.await?;
                     let mut length = 0;
                     while let Some(chunk) = stream.next().await {
                         let chunk = chunk?;
@@ -350,13 +248,9 @@ impl QuickAsk {
                         }
                         this.retry = None;
                     } else {
-                        this.error = Some(if this.use_key {
-                            "No complete answer. Check the OpenAI key and connection."
-                        } else {
-                            result.err()
-                                .and_then(|error| error.downcast::<&'static str>().ok())
-                                .unwrap_or("Answer interrupted. Retry or sign in again.")
-                        });
+                        this.error = Some(result.err()
+                            .and_then(|error| error.downcast::<&'static str>().ok())
+                            .unwrap_or("Answer interrupted. Retry or sign in again."));
                         if this.error == Some(failure(Some(2))) {
                             this.account = None;
                         }
@@ -369,5 +263,72 @@ impl QuickAsk {
             }
         }));
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::AppContext as _;
+
+    #[gpui::test]
+    fn two_follow_ups_cancel_and_disconnect(cx: &mut gpui::TestAppContext) {
+        let ask = cx.new(|_| QuickAsk {
+            account: Some("Sample".into()),
+            ..Default::default()
+        });
+        let submit = |question: &str, cx: &mut gpui::TestAppContext| {
+            let (sender, receiver) = futures::channel::mpsc::unbounded();
+            ask.update(cx, |ask, cx| {
+                ask.start(
+                    question.to_owned(),
+                    async move { Ok(receiver.boxed_local()) },
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            sender
+        };
+        let first = submit("Example", cx);
+        first
+            .unbounded_send(Ok("A longer example answer.".into()))
+            .expect("open");
+        cx.run_until_parked();
+        assert!(ask.read_with(cx, |ask, _| !ask.answer.is_empty() && ask.answer.len() < 24));
+        drop(first);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(
+            ask.read_with(cx, |ask, _| ask.answer.clone()),
+            "A longer example answer."
+        );
+        assert_eq!(ask.read_with(cx, |ask, _| ask.input("Explain").len()), 3);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let second = submit("Explain", cx);
+        second
+            .unbounded_send(Ok("Everything at once.".into()))
+            .expect("open");
+        cx.run_until_parked();
+        assert_eq!(
+            ask.read_with(cx, |ask, _| ask.answer.clone()),
+            "Everything at once."
+        );
+        drop(second);
+        cx.run_until_parked();
+        assert_eq!(ask.read_with(cx, |ask, _| ask.input("Again").len()), 5);
+        let pending = submit("Again", cx);
+        ask.update(cx, |ask, _| ask.clear());
+        cx.run_until_parked();
+        assert!(pending.unbounded_send(Ok("Late".into())).is_err());
+        assert!(ask.read_with(cx, |ask, _| ask.answer.is_empty()
+            && ask.input("Fresh").len() == 1));
+        let disconnected = submit("Fresh", cx);
+        disconnected
+            .unbounded_send(Err(anyhow::anyhow!(failure(Some(2)))))
+            .expect("open");
+        cx.run_until_parked();
+        assert!(ask.read_with(cx, |ask, _| !ask.configured()
+            && !ask.running()
+            && ask.error.is_some()));
     }
 }

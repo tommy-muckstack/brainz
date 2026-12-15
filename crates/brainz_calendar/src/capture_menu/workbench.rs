@@ -83,86 +83,24 @@ impl MenuView {
                         },
                     ),
             );
-        if state.connecting {
-            panel = panel.child(small("Checking ChatGPT connection…"));
-        } else if let Some(account) = &state.account {
+        if state.account.is_none() && !state.connecting {
             panel = panel.child(
-                h_flex()
-                    .justify_between()
-                    .child(
-                        div()
-                            .id("account-email")
-                            .tooltip(ui::Tooltip::text(account.clone()))
-                            .child(small("Using ChatGPT plan")),
-                    )
-                    .child(
-                        action("ask-usage", "Manage usage")
-                            .on_click(|_, _, cx| cx.open_url("https://chatgpt.com/settings/usage")),
-                    )
-                    .child(action("ask-logout", "Sign out").on_click(cx.listener(
-                        |this, _, _, cx| this.ask.update(cx, |ask, cx| ask.connect("logout", cx)),
-                    ))),
+                h_flex().child(
+                    action("ask-connect", "Continue with ChatGPT")
+                        .style(ButtonStyle::Filled)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ask.update(cx, |ask, cx| ask.connect("login", cx))
+                        })),
+                ),
             );
-            if state.welcome {
-                panel = panel.child(
-                    v_flex().p_2().rounded_md().bg(cx.theme().colors().element_background)
-                        .child(Label::new("Welcome to Quick Ask").size(LabelSize::Small))
-                        .child(small("Eligible questions use your ChatGPT plan or credits. You can manage usage in ChatGPT settings."))
-                        .child(action("ask-welcome","Got it").on_click(cx.listener(|this,_,_,cx|this.ask.update(cx,|ask,cx|ask.connect("ack",cx)))))
-                );
-            }
-        } else {
+        } else if state.welcome {
             panel = panel.child(
-                h_flex()
-                    .justify_between()
-                    .child(
-                        action("ask-connect", "Continue with ChatGPT")
-                            .style(ButtonStyle::Filled)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ask.update(cx, |ask, cx| ask.connect("login", cx))
-                            })),
-                    )
-                    .when_else(
-                        state.use_key && state.available,
-                        |row| row.child(small("OpenAI API key")),
-                        |row| {
-                            row.child(
-                                action(
-                                    "ask-api",
-                                    if state.available {
-                                        "Use API key"
-                                    } else {
-                                        "API settings"
-                                    },
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        if this.ask.read(cx).available {
-                                            this.ask.update(cx, |ask, cx| {
-                                                ask.clear();
-                                                ask.use_key = true;
-                                                cx.notify();
-                                            });
-                                        } else {
-                                            in_workspace(cx, |window, cx| {
-                                                match cx.build_action(
-                                                    "zed::OpenSettingsPage",
-                                                    Some(serde_json::json!({"page":"AI"})),
-                                                ) {
-                                                    Ok(action) => {
-                                                        window.dispatch_action(action, cx)
-                                                    }
-                                                    Err(error) => log::error!(
-                                                        "Cannot open AI settings: {error}"
-                                                    ),
-                                                }
-                                            });
-                                        }
-                                    },
-                                )),
-                            )
-                        },
-                    ),
+                v_flex().p_2().rounded_md().bg(cx.theme().colors().element_background)
+                    .child(Label::new("Welcome to Ask Brainz").size(LabelSize::Small))
+                    .child(small("Questions use your ChatGPT plan or credits. Manage usage in Settings → AI → Ask Brainz."))
+                    .child(action("ask-welcome", "Got it").on_click(cx.listener(|this, _, _, cx| {
+                        this.ask.update(cx, |ask, cx| ask.connect("ack", cx))
+                    }))),
             );
         }
         if running && state.answer.is_empty() {
