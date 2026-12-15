@@ -326,7 +326,9 @@ mod native {
             .find_map(|window| window.downcast::<CaptureView>())
         {
             existing
-                .update(cx, |_, window, _| window.activate_window())
+                .update(cx, |view, window, cx| {
+                    crate::capture_menu::focus_input_panel(view.editor.focus_handle(cx), window, cx)
+                })
                 .log_err();
             return;
         }
@@ -359,9 +361,11 @@ mod native {
             },
             move |window, cx| {
                 let view = cx.new(|cx| CaptureView::new(brain, window, cx));
-                let focus = view.read(cx).editor.focus_handle(cx);
-                window.focus(&focus, cx);
-                window.activate_window();
+                crate::capture_menu::focus_input_panel(
+                    view.read(cx).editor.focus_handle(cx),
+                    window,
+                    cx,
+                );
                 view
             },
         )
@@ -1818,9 +1822,11 @@ mod native {
                 editor
             });
             // Clicking away is the same as Escape: the box only lives while in use.
-            let activation = cx.observe_window_activation(window, |_, window, _| {
+            let activation = cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     window.remove_window();
+                } else if window.focused(cx).is_none() {
+                    window.focus(&this.editor.focus_handle(cx), cx);
                 }
             });
             Self {
@@ -1866,6 +1872,7 @@ mod native {
             let colors = cx.theme().colors();
             v_flex()
                 .key_context("BrainzQuickCapture")
+                .capture_any_mouse_down(crate::capture_menu::activate_on_press)
                 .on_action(cx.listener(Self::confirm))
                 .on_action(cx.listener(Self::cancel))
                 // Escape in the text field is the editor's Cancel, which it

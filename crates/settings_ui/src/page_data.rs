@@ -8647,7 +8647,7 @@ fn collaboration_page() -> SettingsPage {
 }
 
 fn ai_page(cx: &App) -> SettingsPage {
-    fn general_section() -> [SettingsPageItem; 9] {
+    fn general_section() -> [SettingsPageItem; 10] {
         [
             SettingsPageItem::SectionHeader("General"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -8738,6 +8738,18 @@ fn ai_page(cx: &App) -> SettingsPage {
                 }),
                 metadata: None,
                 files: USER,
+            }),
+            SettingsPageItem::SubPageLink(SubPageLink {
+                title: "Ask Brainz".into(),
+                r#type: Default::default(),
+                json_path: Some("ask_brainz"),
+                description: Some(
+                    "Manage the ChatGPT account used for questions in the avatar.".into(),
+                ),
+                search_aliases: &["chatgpt", "quick ask", "sign out", "manage usage"],
+                in_json: false,
+                files: USER,
+                render: crate::pages::render_ask_brainz_page,
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
                 title: "API Keys (Optional)".into(),

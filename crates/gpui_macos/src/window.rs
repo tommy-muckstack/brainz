@@ -1017,7 +1017,11 @@ impl MacWindow {
                 // `AnchoredPopup` is rejected in `MacPlatform::open_window`, grouped here only
                 // for exhaustiveness.
                 WindowKind::PopUp | WindowKind::AnchoredPopup(_) => {
-                    style_mask |= NSWindowStyleMaskNonactivatingPanel;
+                    // A text-entry panel must be able to take keyboard focus from
+                    // another app. Passive overlays should leave it where it is.
+                    if !focus {
+                        style_mask |= NSWindowStyleMaskNonactivatingPanel;
+                    }
                     msg_send![PANEL_CLASS, alloc]
                 }
                 WindowKind::Floating | WindowKind::Dialog => {

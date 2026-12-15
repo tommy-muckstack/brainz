@@ -7,8 +7,8 @@
 Use the Mac app built with `script/brainz-local`. **Continue with ChatGPT**
 opens the system browser for [OpenAI's open-source sign-in flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in).
 Approve Brainz and the optional plan permission if available. Reopen the
-avatar and acknowledge the first-use message. **Manage usage** opens
-ChatGPT settings. Eligibility depends on the account, workspace policy and
+avatar and acknowledge the first-use message. Under **Settings → AI → Ask Brainz**, check the connected account,
+manage usage in ChatGPT or sign out. Eligibility depends on the account, workspace policy and
 granted scopes. The helper discovers an available model for that account
 and uses the [streaming Responses API](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
 with storage disabled.
@@ -20,11 +20,11 @@ private and out of backups shared with others. The helper uses a
 user-only file and directory (0600 and 0700). **Sign out** attempts
 revocation and clears local tokens. Sign in again to renew access.
 
-**API settings** opens the existing AI settings. With a configured OpenAI
-key, **Use API key** explicitly selects separately billed API access for
-this session. Brainz never switches providers automatically.
+Ask Brainz uses ChatGPT only. Optional API keys for other Brainz features
+remain in **Settings → AI → API Keys (Optional)**. The avatar does not
+read these keys or fall back to separately billed API calls.
 
-Enter submits **Ask ChatGPT…**. Ask a follow-up, use **Stop** to interrupt
+Enter submits **Ask Brainz…**. Ask a follow-up, use **Stop** to interrupt
 or **Retry** to try again. The last two completed exchanges provide
 context. Select text or **Copy** the full response to keep it. Closing the
 panel or pressing Escape clears the local draft, exchanges and answer.
@@ -173,6 +173,12 @@ have no MCP access.
 ![Reviewing a Canvas MCP request in the avatar](images/avatar-approval.png)
 
 ## Calendar and screenshots {#calendar}
+
+Calendar tiles share a height even when only one has a document link.
+Swipe along a row to see more cards or vertically to move through the panel.
+After a meeting, a free-time notice shows a clock and minutes remaining
+until the next meeting. With no later meeting it shows the rest of the day
+as free. Open To-Do shows the suggested task.
 
 Calendar tiles open Calendar. A supported HTTPS Google Docs, Sheets,
 Slides, Drive or Notion link adds a separate open button. A Meet URL alone
