@@ -233,8 +233,8 @@ open assignments. The combined source text is capped at 7,200 characters.
 **Background work → Open latest MyMan meeting notes** opens the newest
 exported meeting Markdown file locally. It never starts recording or
 uploads the transcript. Bring selected notes into the paired Brain for
-automatic follow-up. **Use text** on a MyMan screenshot runs local Vision
-OCR. Review or remove up to 3,500 characters in New task before pressing
+automatic follow-up. **Use text** appears on screenshots with recognized text in MyMan’s local
+export. Review or remove up to 3,500 characters in New task before pressing
 Send. Only the displayed text accompanies the task and enters its history.
 Recordings have no such action.
 
