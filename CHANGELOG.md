@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.94 (2026-12-15)
+
 ### Added
 
 - Ask Brainz and new tasks look up matching notes in your paired Brain and send short excerpts along, which you can preview first. Switch off Use Brain notes to leave them out.
