@@ -88,6 +88,12 @@ tested with Codex CLI 0.177.4.
    **Show all results** reveals older outputs. Codex tasks consume account
    usage. The avatar does not simulate progress.
 
+Each attempt runs in a fresh temporary directory. Brainz disables apps,
+plugins, hooks, shell tools, computer control, web search and delegation.
+By default, workers draft, compare, plan and answer from supplied text.
+You can explicitly select MCP connectors for a manual task. A Codex task
+is separate from your personal Dot.
+
 **Retry** on a failed manual text task reuses its instructions and searches
 the paired Brain again. **Delete** asks for confirmation and removes that
 failed record from the local queue. It does not remove a source note.
@@ -102,12 +108,6 @@ Hidden folders, nested repositories, symlinks and excluded prefixes in
 `brainz.toml` are skipped. Explicit attachments replace this lookup.
 Manual MCP tasks and external bridges receive no automatic excerpts.
 Retrieved text stays out of the task file, though saved results can quote it.
-
-Each attempt runs in a fresh temporary directory. Brainz disables apps,
-plugins, hooks, shell tools, computer control, web search and delegation.
-By default, workers draft, compare, plan and answer from supplied text.
-You can explicitly select MCP connectors for a manual task. A Codex task
-is separate from your personal Dot.
 
 Brainz keeps the last 32 task records per workspace in
 `dot-work/codex/<key>/tasks.json` under its local app data directory.
