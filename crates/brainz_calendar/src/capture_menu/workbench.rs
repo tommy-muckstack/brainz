@@ -938,10 +938,7 @@ impl MenuView {
                             .aria_label(format!("{accept} for {}", work.title))
                             .disabled(busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if crate::github_sync::state(cx)
-                                    .and_then(|state| state.read(cx).repo().cloned())
-                                    != this.brain
-                                {
+                                if !this.same_brain(cx) {
                                     this.error = Some(
                                         "Brain changed. Reopen the avatar to review this request."
                                             .into(),
