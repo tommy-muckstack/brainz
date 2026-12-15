@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.96 (2026-12-15)
+
 ### Changed
 
 - Click the number on the avatar to review everything waiting for you, one at a time, with project filters. It used to show only five.
