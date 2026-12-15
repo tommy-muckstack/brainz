@@ -86,6 +86,8 @@ pub struct Inbox {
     #[serde(default)]
     pub supports_prep: bool,
     #[serde(skip)]
+    pub run_usage: Option<(u32, u64, Option<u32>)>,
+    #[serde(skip)]
     pub signed_in: bool,
 }
 
