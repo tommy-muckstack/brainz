@@ -1126,7 +1126,8 @@ zed_actions = { codegen-units = 1 }
 [profile.release]
 debug = "limited"
 lto = "thin"
-codegen-units = 1
+# 16 units compile several times faster than 1; thin LTO keeps the app quick.
+codegen-units = 16
 
 [profile.release.package]
 zed = { codegen-units = 16 }

@@ -24,6 +24,9 @@ set -euo pipefail
 repository=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repository"
 
+# Prefix each step with the minutes elapsed, to see where the time goes.
+step() { printf '==> [%dm%02ds] %s\n' $((SECONDS / 60)) $((SECONDS % 60)) "$*"; }
+
 VERSION="$(script/brainz-version)"
 if [[ -n "${1:-}" && "$1" != --* ]]; then
     if [[ "$1" != "$VERSION" ]]; then
@@ -106,18 +109,18 @@ if [[ -z "$DEV_ID_IDENTITY" ]]; then
 fi
 echo "==> Brainz $VERSION (build $BUILD_NUMBER), signing as: $DEV_ID_IDENTITY"
 
-echo "==> Release build (this takes a while)..."
+step "Release build (this takes a while)..."
 export DEVELOPER_DIR="$CLT_DEV"
 export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 # Panic locations and debug paths otherwise embed the builder's home folder
 # and the checkout path in the shipped binary; map them to neutral roots.
 REMAP_FLAGS="--remap-path-prefix=$repository=/brainz --remap-path-prefix=${HOME}/.cargo=/cargo --remap-path-prefix=${HOME}=/home"
-BRAINZ_VERSION="$VERSION" ZED_BUILD_ID="$BUILD_NUMBER" ZED_COMMIT_SHA="$RELEASE_COMMIT" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-3}" \
+BRAINZ_VERSION="$VERSION" ZED_BUILD_ID="$BUILD_NUMBER" ZED_COMMIT_SHA="$RELEASE_COMMIT" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-7}" \
     RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$REMAP_FLAGS" \
     cargo +1.98.1 build --locked --release -p zed -p cli --bin brainz --bin cli \
     --features util/debug-embed,gpui_platform/runtime_shaders
 
-echo "==> Bundling $APP_NAME.app..."
+step "Bundling $APP_NAME.app..."
 mkdir -p "$DIST"
 BRAINZ_NO_OPEN=1 BRAINZ_APP_DIR="$APP_DIR" BRAINZ_BINARY="$repository/target/release/brainz" \
     BRAINZ_CLI_BINARY="$repository/target/release/cli" \
@@ -132,7 +135,7 @@ then
     exit 1
 fi
 
-echo "==> Signing with Developer ID and the hardened runtime..."
+step "Signing with Developer ID and the hardened runtime..."
 ENTITLEMENTS="$repository/crates/zed/resources/zed.entitlements"
 codesign --force --timestamp --options runtime --sign "$DEV_ID_IDENTITY" \
     "$APP_DIR/Contents/MacOS/brainz-calendar"
@@ -178,7 +181,7 @@ notarize() {
 if $SKIP_NOTARIZE; then
     echo "==> Skipping notarization (--skip-notarize)"
 else
-    echo "==> Notarizing app (2-10 minutes)..."
+    step "Notarizing app (2-10 minutes)..."
     ZIP_PATH="$DIST/$SLUG-notarize.zip"
     /usr/bin/ditto -c -k --keepParent "$APP_DIR" "$ZIP_PATH"
     notarize "$ZIP_PATH"
@@ -186,7 +189,7 @@ else
     DEVELOPER_DIR="$XCODE_DEV" xcrun stapler staple "$APP_DIR"
 fi
 
-echo "==> Creating DMG..."
+step "Creating DMG..."
 rm -f "$DMG_PATH"
 if ! create-dmg \
     --volname "$APP_NAME $VERSION" \
@@ -210,7 +213,7 @@ then
 fi
 
 if ! $SKIP_NOTARIZE; then
-    echo "==> Signing, notarizing, and stapling the DMG..."
+    step "Signing, notarizing, and stapling the DMG..."
     codesign --force --timestamp --sign "$DEV_ID_IDENTITY" "$DMG_PATH"
     notarize "$DMG_PATH"
     DEVELOPER_DIR="$XCODE_DEV" xcrun stapler staple "$DMG_PATH"
@@ -240,7 +243,7 @@ verify_download() {
 if $NO_UPLOAD; then
     echo "==> Upload skipped (--no-upload)"
 elif [[ -n "${BLOB_READ_WRITE_TOKEN:-}" ]]; then
-    echo "==> Uploading to Vercel Blob..."
+    step "Uploading to Vercel Blob..."
     npx --yes vercel@51.6.1 blob put "$DMG_PATH" --pathname "$SLUG-$VERSION.dmg" \
         --access public --allow-overwrite false --content-type application/x-apple-diskimage \
         --cache-control-max-age 31536000
@@ -277,6 +280,7 @@ if ! $NO_UPLOAD; then
 fi
 
 echo ""
+step "Done."
 echo "✓ Done."
 echo "  App:    $APP_DIR"
 echo "  DMG:    $DMG_PATH"
