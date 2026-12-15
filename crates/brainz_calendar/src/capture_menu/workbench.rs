@@ -774,3 +774,97 @@ impl MenuView {
         panel
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::avatar_projects::Projects;
+    use std::{cell::Cell, rc::Rc};
+
+    #[gpui::test]
+    async fn resume_reopens_the_saved_note_and_disconnected_prep_uses_the_workspace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            workspace::AppState::test(cx);
+            editor::init(cx);
+        });
+        let directory = tempfile::tempdir().expect("isolated settings");
+        let brain = directory.path().canonicalize().expect("root");
+        let notes = serde_json::json!({"Agenda.md":"Meeting","Draft.md":"Keep this draft"});
+        let fs = project::FakeFs::new(cx.executor());
+        fs.insert_tree(&brain, notes).await;
+        std::fs::write(brain.join("Agenda.md"), "Meeting").expect("test note");
+        let project = project::Project::test(fs, [brain.as_path()], cx).await;
+        let mut host_app = cx.clone();
+        let (host, host_cx) = host_app
+            .add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
+        let workspace = host.read_with(host_cx, |host, _| host.workspace().clone());
+        let prompted = Rc::new(Cell::new(false));
+        workspace.update(host_cx, |workspace, _| {
+            let prompted = prompted.clone();
+            workspace.register_action(move |_, _: &crate::prep::OpenClaudePrefilled, _, _| {
+                prompted.set(true);
+            });
+        });
+        let open = |name: &str, cx: &mut gpui::VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(brain.join(name), Default::default(), window, cx)
+            })
+        };
+        open("Agenda.md", host_cx).await.expect("agenda");
+        let (menu, menu_cx) = cx.add_window_view(|window, cx| {
+            MenuView::new(
+                Some(brain.clone()),
+                vec![],
+                vec![],
+                vec![],
+                brain.join("dot-work"),
+                false,
+                false,
+                window,
+                cx,
+            )
+        });
+        menu.update(menu_cx, |menu, cx| {
+            menu.projects = Projects::load(&brain, Some(&brain)).expect("load pins");
+            menu.projects.selected = Some("growth".into());
+            menu.save_active(false, cx);
+            assert!(menu.error.is_none(), "{:?}", menu.error);
+        });
+        open("Draft.md", host_cx).await.expect("other tab");
+        menu.update(menu_cx, |menu, cx| {
+            menu.projects = Projects::load(&brain, Some(&brain)).expect("reload pins");
+            menu.projects.selected = Some("growth".into());
+            menu.resume(cx).expect("resume");
+        });
+        menu_cx.run_until_parked();
+        workspace.read_with(host_cx, |workspace, cx| {
+            let path = workspace
+                .active_item(cx)
+                .and_then(|item| item.project_path(cx))
+                .expect("active note");
+            assert_eq!(
+                workspace.project().read(cx).absolute_path(&path, cx),
+                Some(brain.join("Agenda.md"))
+            );
+        });
+        menu.update_in(menu_cx, |menu, window, cx| {
+            menu.steps.push(NextStep {
+                key: "prep-demo".into(),
+                title: "Sample".into(),
+                why: "Meeting".into(),
+                button: "Prep",
+                action: StepAction::Prep {
+                    event_id: "sample".into(),
+                    prompt: "Sample prep".into(),
+                },
+            });
+            menu.run_step(0, window, cx);
+        });
+        menu_cx.run_until_parked();
+        assert!(prompted.get());
+        assert!(!brain.join("dot-work").exists());
+    }
+}
