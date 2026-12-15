@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.92 (2026-12-15)
+
 ### Added
 
 - Let meeting follow-ups look things up in connectors you allow (Jira, Notion, Granola, Canvas). Reads only; any change still asks you first.
