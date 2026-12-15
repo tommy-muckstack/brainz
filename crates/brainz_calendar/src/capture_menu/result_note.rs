@@ -446,3 +446,148 @@ mod tests {
         });
     }
 }
+
+pub(super) struct ActivityView {
+    root: PathBuf,
+    editor: Entity<Editor>,
+    confirm: bool,
+    _transparent: gpui::Subscription,
+}
+
+impl MenuView {
+    pub(super) fn open_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.dot_root.clone();
+        let display = window.display(cx).map(|d| d.id());
+        let bounds = Bounds::centered(display, gpui::size(px(540.), px(560.)), cx);
+        for handle in cx
+            .windows()
+            .into_iter()
+            .filter_map(|handle| handle.downcast::<ActivityView>())
+        {
+            if handle.read(cx).is_ok_and(|view| view.root == root)
+                && handle
+                    .update(cx, |view, window, cx| {
+                        view.refresh(false, window, cx);
+                        focus_input_panel(view.editor.focus_handle(cx), window, cx);
+                    })
+                    .is_ok()
+            {
+                return;
+            }
+        }
+        if cx
+            .open_window(
+                WindowOptions {
+                    is_movable: true,
+                    ..popup(bounds, true, display)
+                },
+                move |window, cx| {
+                    let view = cx.new(|cx| {
+                        let text = crate::activity::read(&root)
+                            .unwrap_or_else(|_| "Couldn’t load activity.".into());
+                        ActivityView {
+                            root,
+                            editor: note_editor(&text, true, window, cx),
+                            confirm: false,
+                            _transparent: keep_transparent(window, cx),
+                        }
+                    });
+                    focus_input_panel(view.read(cx).editor.focus_handle(cx), window, cx);
+                    view
+                },
+            )
+            .is_err()
+        {
+            self.error = Some("Couldn’t open local activity.".into());
+            cx.notify();
+        }
+    }
+}
+
+impl ActivityView {
+    fn refresh(&mut self, clear: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let text = if clear && crate::activity::clear(&self.root).is_err() {
+            "Couldn’t clear activity.".into()
+        } else {
+            crate::activity::read(&self.root).unwrap_or_else(|_| "Couldn’t load activity.".into())
+        };
+        self.editor = note_editor(&text, true, window, cx);
+        self.confirm = false;
+        cx.notify();
+    }
+}
+
+impl Render for ActivityView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        v_flex()
+            .id("local-activity")
+            .size_full()
+            .rounded_xl()
+            .overflow_hidden()
+            .bg(colors.editor_background)
+            .border_1()
+            .border_color(colors.border)
+            .capture_any_mouse_down(activate_on_press)
+            .capture_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if key.key == "escape" || (key.modifiers.platform && key.key == "w") {
+                    cx.stop_propagation();
+                    window.remove_window();
+                }
+            }))
+            .child(
+                h_flex()
+                    .px_3()
+                    .py_2()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(colors.border_variant)
+                    .child(div().flex_1().child(Label::new(if self.confirm {
+                        "Clear this Brain’s activity?"
+                    } else {
+                        "Activity  ·  On this Mac"
+                    })))
+                    .child(
+                        Button::new("refresh", if self.confirm { "Cancel" } else { "Refresh" })
+                            .tab_index(0_isize)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.refresh(false, window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new(
+                            "clear",
+                            if self.confirm {
+                                "Confirm clear"
+                            } else {
+                                "Clear…"
+                            },
+                        )
+                        .tab_index(0_isize)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.confirm {
+                                this.refresh(true, window, cx)
+                            } else {
+                                this.confirm = true;
+                                cx.notify()
+                            }
+                        })),
+                    )
+                    .child(
+                        IconButton::new("close", IconName::Close)
+                            .tab_index(0_isize)
+                            .aria_label("Close activity")
+                            .on_click(|_, window, _| window.remove_window()),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().p_3().child(self.editor.clone()))
+            .child(
+                h_flex().p_3().child(
+                    Label::new("Latest 500 events · Questions and tasks only · No answers")
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                ),
+            )
+    }
+}

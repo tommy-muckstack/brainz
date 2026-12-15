@@ -155,7 +155,10 @@ pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
     }
     if job.automatic.is_some() {
         ensure!(
-            super::grants::Grants::load(root)?.session(root)?.config == job.tools.config,
+            super::grants::Grants::load_for(root, job.provider)?
+                .session(root)?
+                .config
+                == job.tools.config,
             "MCP permission changed"
         );
     }
@@ -236,7 +239,7 @@ pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
     if let Some(call) = job.tools.approved.take() {
         ensure!(permitted(&catalog, &call), "Tool no longer available");
         if job.automatic.is_some() {
-            let grants = super::grants::Grants::load(root)?;
+            let grants = super::grants::Grants::load_for(root, job.provider)?;
             ensure!(
                 grants.session(root)?.config == job.tools.config,
                 "MCP permission changed"
@@ -246,8 +249,20 @@ pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
                 "Research permission revoked"
             );
         }
+        crate::activity::record(
+            root,
+            job.provider.name(),
+            "MCP request",
+            Some(job.work.id),
+            &format!(
+                "{} · {}",
+                call["server"].as_str().unwrap_or_default(),
+                call["tool"].as_str().unwrap_or_default()
+            ),
+        );
         let result=server.request(root,job,"mcpServer/tool/call",json!({"threadId":id,"server":call["server"],"tool":call["tool"],"arguments":call["arguments"]})).await?;
         ensure!(result["isError"] != true, "Connector returned an error");
+        job.record(root, "MCP response");
         let text = result["content"]
             .as_array()
             .context("Missing result")?

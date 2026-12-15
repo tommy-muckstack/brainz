@@ -237,7 +237,7 @@ pub fn submit_for_brain(
     if let Command::Start { instruction, .. } | Command::Steer { instruction, .. } = &command {
         ensure!(
             !crate::codex_work::mentions_slack(instruction),
-            "Slack drafts require local Codex. Nothing was queued."
+            "Slack drafts require a local worker. Nothing was queued."
         );
     }
     let inbox = load(root)?.context("Dot inbox isn't configured")?;
@@ -282,6 +282,15 @@ pub fn submit_for_brain(
     file.as_file().sync_all()?;
     file.persist_noclobber(path.join(format!("{}.json", request.id)))
         .map_err(|error| error.error)?;
+    #[cfg(target_os = "macos")]
+    {
+        let (action, id) = match request.command {
+            Command::Start { .. } => ("Start requested", request.id),
+            Command::Steer { task_id, .. } => ("Steer requested", task_id),
+            Command::Stop { task_id } => ("Stop requested", task_id),
+        };
+        crate::activity::record(root, "Bridge", action, Some(id), "");
+    }
     Ok(())
 }
 

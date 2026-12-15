@@ -1,5 +1,5 @@
 use crate::SettingsWindow;
-use brainz_ai::QuickAsk;
+use brainz_ai::{AvatarProvider, QuickAsk};
 use gpui::ScrollHandle;
 use ui::prelude::*;
 
@@ -9,7 +9,17 @@ pub(crate) fn render_ask_brainz_page(
     window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
-    let session = window.use_keyed_state("ask-brainz-account", cx, |_, cx| QuickAsk::new(cx));
+    let provider = AvatarProvider::current();
+    let session = window.use_keyed_state(
+        if provider == AvatarProvider::Claude {
+            "ask-brainz-claude"
+        } else {
+            "ask-brainz-account"
+        },
+        cx,
+        |_, cx| QuickAsk::new(cx),
+    );
+    let failed = window.use_keyed_state("ask-save-error", cx, |_, _| false);
     let state = session.read(cx);
     let mut page = v_flex()
         .id("ask-brainz-settings")
@@ -19,7 +29,42 @@ pub(crate) fn render_ask_brainz_page(
         .gap_3()
         .track_scroll(scroll_handle)
         .overflow_y_scroll()
-        .child(Label::new("ChatGPT for Ask Brainz"))
+        .child(Label::new("Avatar provider"))
+        .child(h_flex().gap_2().children([AvatarProvider::Codex,AvatarProvider::Claude].into_iter().map(|choice|{
+            let failed=failed.clone();
+            Button::new(choice.name(),choice.name()).tab_index(0_isize).toggle_state(choice==provider)
+                .on_click(cx.listener(move|_,_,_,cx|{
+                    let error=choice.select().is_err();
+                    failed.update(cx,|failed,_|*failed=error);
+                    cx.notify();
+                }))
+        })))
+        .when(*failed.read(cx),|page|page.child(Label::new("Couldn’t save the provider.").color(Color::Error)))
+        .child(Label::new("New questions, tasks and enabled background work share relevant Brain excerpts with this provider. Open answers and existing tasks keep their original provider.").size(LabelSize::Small))
+        .child(Label::new("Activity keeps submitted questions and task events on this Mac. Open Activity in Crew to review or clear them.").size(LabelSize::Small).color(Color::Muted));
+    if provider == AvatarProvider::Claude {
+        let check = session.clone();
+        return page
+            .child(Label::new(if state.connecting {
+                "Checking Claude…"
+            } else if state.configured() {
+                "Claude connected"
+            } else {
+                "Sign in to Claude in Brainz Chat, then check again."
+            }))
+            .child(
+                h_flex().child(
+                    Button::new("claude-check", "Check connection")
+                        .tab_index(0_isize)
+                        .disabled(state.connecting)
+                        .on_click(move |_, _, cx| {
+                            check.update(cx, |ask, cx| ask.connect("status", cx))
+                        }),
+                ),
+            )
+            .into_any_element();
+    }
+    page=page.child(Label::new("ChatGPT for Ask Brainz"))
         .child(Label::new("Questions use your ChatGPT plan or credits. Signing out here leaves Codex tasks and optional API keys connected.")
             .color(Color::Muted).size(LabelSize::Small));
     if state.connecting {

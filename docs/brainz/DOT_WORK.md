@@ -20,7 +20,22 @@ private and out of backups shared with others. The helper uses a
 user-only file and directory (0600 and 0700). **Sign out** attempts
 revocation and clears local tokens. Sign in again to renew access.
 
-Ask Brainz uses ChatGPT only. Optional API keys for other Brainz features
+**Settings → AI → Ask Brainz** selects the avatar provider on this Mac.
+Codex is the default and keeps the existing ChatGPT connection. Select
+**Claude** to use the Claude.ai sign-in from Brainz Chat. Check connection
+there after signing in. This affects new questions, manual tasks, meeting
+prep and enabled follow-ups, including relevant excerpts. Open answer notes
+and existing jobs stay with their original provider. Switch back to that
+provider to resume or revise an older task. The choice does not change your
+accounts or the separately paired bridge.
+
+Claude uses the Brainz Claude CLI or a compatible installed CLI in a temporary
+directory with built-in tools, native MCP and session persistence disabled.
+The existing Codex app server still brokers explicitly configured MCP calls.
+Follow-up connector grants are separate per Brain and provider. A grant to
+one provider does not authorize the other.
+
+Optional API keys for other Brainz features
 remain in **Settings → AI → API Keys (Optional)**. The avatar does not
 read these keys or fall back to separately billed API calls.
 
@@ -31,7 +46,7 @@ in the note. The last two completed exchanges provide context. Use
 the full response. Scroll wide tables sideways.
 
 For every question and follow-up, Brainz automatically searches the paired
-Brain locally and sends matching excerpts with the question to ChatGPT.
+Brain locally and sends matching excerpts with the question to the selected provider.
 **Sources** shows the exact excerpts included for that turn when there are
 matches. With no paired Brain or no matches, only the question and recent
 turns are used. Changing Brains blocks further requests from the old note.
@@ -44,6 +59,19 @@ and task queues. Provider retention policies still apply. Quick capture
 elsewhere in Brainz works as before.
 
 ![A sample answer with formatted steps and a table](images/avatar-answer-note.png)
+
+## Local activity
+
+Click the history icon in **Crew** to review the latest 500 events for
+this Brain. **Refresh** reads new events. **Clear…** asks for confirmation.
+Submitted questions and follow-ups remain here when an answer note closes.
+The log includes task titles and state changes, approvals and MCP tool names.
+Automatic work uses category labels in place of meeting details. The log
+excludes answers, attached excerpts, tool arguments and responses. Questions
+and task titles may contain sensitive information. The file is local plaintext
+with user-only permissions under the app data directory at
+`dot-work/activity/<key>/events.json`, outside the paired repo and bridge
+queues. It can be included in ordinary Mac backups.
 
 ## Organize a Brain {#projects}
 
@@ -66,9 +94,9 @@ hex SHA-256 digest of the canonical Brain directory path bytes. Pin IDs
 remain stable across changes to order, target and color. Moving the Brain
 to another directory selects a separate set of settings.
 
-## Run background work with Codex {#codex}
+## Run background work {#codex}
 
-Starting a task from **Crew** runs the [Codex CLI](https://developers.openai.com/codex/noninteractive)
+With Codex selected, starting a task from **Crew** runs the [Codex CLI](https://developers.openai.com/codex/noninteractive)
 through Brainz's existing Codex sign-in. Start a Codex chat in Brainz and sign
 in with ChatGPT there if needed. The avatar checks that connection separately
 from Quick Ask. Use a current Codex CLI that supports JSON output, structured
@@ -81,10 +109,10 @@ tested with Codex CLI 0.177.4.
 2. To supply a project note, first save a Markdown tab to that project.
    **Attach saved note** shows the exact saved text before you send.
    **Remove note** clears it. This is optional, limited to 12 KB and
-   available only for new Codex tasks. The attachment stays with the task
+   available only for new local tasks. The attachment stays with the task
    for revisions. Project selection alone sends no files.
 3. Start the task and close the avatar. Keep Brainz running. Each
-   Brain can run five local Codex jobs at once. Additional requests queue
+   Brain can run five local jobs at once. Additional requests queue
    until a slot opens. Scroll the strip sideways to see more cards.
 4. Answer a question in **Needs you** with **Steer**. While a task runs,
    steering interrupts its current attempt and reruns it under the same
@@ -155,7 +183,7 @@ A worker that receives no turn acknowledgement within 45 seconds stops.
 Manual text jobs can retry once within the daily limit. Connector actions
 never replay automatically.
 
-Ask Brainz and plain manual Codex jobs match keywords against up to 600
+Ask Brainz and plain manual jobs match keywords against up to 600
 Markdown notes, prioritizing filenames and then recent edits. At most
 three excerpts with relative paths (5,000 bytes combined) go to the model.
 Hidden folders, nested repositories, symlinks and excluded prefixes in
@@ -225,7 +253,7 @@ through your normal workflow. Brainz does not fetch them directly.
   `brainz.toml` also work with a colon before the action.
 - “- Could you draft the pilot memo?” appears in **Needs you** first.
   **Start draft** sends the request, source path and the first 3,500
-  characters of the note to Codex. Automatic drafts use the same scope.
+  characters of the note to the selected provider. Automatic drafts use the same scope.
   **Dismiss** skips it. Steer or revise a draft to adjust it.
 - The rule looks for specific verbs, skips completed checkboxes and shows
   by default at most two new requests or drafts per rolling 24 hours. One follow-up
@@ -292,6 +320,24 @@ workspace queue. Reauthorize after changing connector configuration.
 Claude-only servers still need Codex setup.
 
 ![Reviewing a Canvas MCP request in the avatar](images/avatar-approval.png)
+
+## Live question cards above the avatar
+
+Use the companion MyMan build with **Show question cards above the Brainz
+avatar** enabled in MyMan’s meeting settings. Related past context must
+also be on. Select the same Brain folder in MyMan’s Library and Brainz.
+While MyMan records, a short question from your microphone ending in a
+question mark can surface one prior note or meeting summary. Two matching
+words are required. A new match can appear at most every 15 seconds.
+These cards are visible to anyone viewing your screen.
+
+**Next** cycles through up to three cards. The close button dismisses one
+card. **Snooze 5 min** pauses the stack for this call. The flyout temporarily
+hides notices. Stopping or hiding the stream clears cards, as does loss of
+the local heartbeat for 15 seconds. Audio and live transcript stay in MyMan.
+The local Unix datagram carries a workspace digest, random identifiers, titles
+and short excerpts. Brainz displays plain text only. It does not forward cards
+to a provider, create tasks or add spoken questions to Activity.
 
 ## Meeting continuity and MyMan
 

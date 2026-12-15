@@ -58,11 +58,18 @@ impl MenuView {
         if state.account.is_none() && !state.connecting {
             panel = panel.child(
                 h_flex().child(
-                    action("ask-connect", "Continue with ChatGPT")
-                        .style(ButtonStyle::Filled)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.ask.update(cx, |ask, cx| ask.connect("login", cx))
-                        })),
+                    action(
+                        "ask-connect",
+                        if state.provider == brainz_ai::AvatarProvider::Claude {
+                            "Check Claude sign-in"
+                        } else {
+                            "Continue with ChatGPT"
+                        },
+                    )
+                    .style(ButtonStyle::Filled)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ask.update(cx, |ask, cx| ask.connect("login", cx))
+                    })),
                 ),
             );
         } else if state.welcome {
@@ -465,10 +472,9 @@ impl MenuView {
             .is_some_and(|inbox| inbox.mode == DotMode::Codex);
         if codex && work.status == Status::Failed && work.temporary_until.is_none() {
             let confirm = self.delete_task == Some(id);
-            let connector = work
-                .worker
-                .as_deref()
-                .is_some_and(|worker| worker.starts_with("Codex · "));
+            let connector = work.worker.as_deref().is_some_and(|worker| {
+                worker.starts_with("Codex · ") || worker.starts_with("Claude · ")
+            });
             return h_flex()
                 .gap_1()
                 .child(
@@ -687,7 +693,7 @@ impl MenuView {
                         .child(
                             action("daily-run-cap", cap)
                                 .style(ButtonStyle::Filled)
-                                .aria_label("Change daily Codex run limit")
+                                .aria_label("Change daily worker run limit")
                                 .tooltip(ui::Tooltip::text(
                                     "Every attempt counts. Resets at local midnight.",
                                 ))
@@ -705,7 +711,10 @@ impl MenuView {
         panel.child(
             h_flex()
                 .justify_between()
-                .child(small("This Brain · Uses Codex"))
+                .child(small(format!(
+                    "This Brain · {}",
+                    brainz_ai::AvatarProvider::current().name()
+                )))
                 .child(
                     action("open-myman-meeting", "MyMan notes ↗")
                         .aria_label("Open latest MyMan meeting notes")
@@ -1257,6 +1266,15 @@ impl MenuView {
                             })),
                     )
                     .child(crew)
+                    .child(
+                        IconButton::new("activity", IconName::HistoryRerun)
+                            .tab_index(0_isize)
+                            .aria_label("Open local activity")
+                            .tooltip(ui::Tooltip::text("Activity on this Mac"))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_activity(window, cx)),
+                            ),
+                    )
                     .when(codex && self.brain.is_some(), |row| {
                         row.child(self.background_button(cx))
                     }),
@@ -1450,7 +1468,7 @@ impl MenuView {
         {
             panel = panel
                 .child(small(
-                    "Review before starting · Only this text goes to Codex and task history",
+                    "Review before starting · Only this text goes to the worker and task history",
                 ))
                 .child(
                     div()
@@ -1515,7 +1533,7 @@ impl MenuView {
             );
             if let Some(text) = &self.task_note {
                 panel = panel
-                    .child(small("Included with this Codex task and its revisions"))
+                    .child(small("Included with this task and its revisions"))
                     .child(
                         div()
                             .id("task-preview")
@@ -1609,7 +1627,12 @@ impl MenuView {
                                     )
                                     .child(
                                         small(
-                                            if codex && work.worker.as_deref() == Some("Codex") {
+                                            if codex
+                                                && matches!(
+                                                    work.worker.as_deref(),
+                                                    Some("Codex" | "Claude")
+                                                )
+                                            {
                                                 format!(
                                                     "{status} · {}",
                                                     age(
@@ -1636,12 +1659,15 @@ impl MenuView {
                             .overflow_hidden()
                             .child(small(milestone).color(Color::Default).line_clamp(2)),
                     )
-                    .when(!codex || work.worker.as_deref() != Some("Codex"), |card| {
-                        card.child(small(format!(
-                            "{status} · {}",
-                            age(work.updated_at.with_timezone(&Local), Local::now())
-                        )))
-                    })
+                    .when(
+                        !codex || !matches!(work.worker.as_deref(), Some("Codex" | "Claude")),
+                        |card| {
+                            card.child(small(format!(
+                                "{status} · {}",
+                                age(work.updated_at.with_timezone(&Local), Local::now())
+                            )))
+                        },
+                    )
                     .child(self.work_actions(work, busy, cx)),
             );
         }

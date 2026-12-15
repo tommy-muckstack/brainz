@@ -1,6 +1,8 @@
 //! Brainz: a Calendar tab that shows the next seven days, read through the
 //! bundled `brainz-calendar` helper (a small EventKit program).
 
+#[cfg(target_os = "macos")]
+mod activity;
 mod avatar_help;
 #[cfg(target_os = "macos")]
 mod avatar_projects;
@@ -8,6 +10,8 @@ pub mod backup;
 pub mod brain_config;
 pub mod brain_match;
 mod canvas_folder_picker;
+#[cfg(target_os = "macos")]
+mod call_cards;
 #[cfg(target_os = "macos")]
 mod capture_menu;
 #[cfg(target_os = "macos")]

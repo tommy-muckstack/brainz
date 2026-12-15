@@ -315,6 +315,7 @@ fn notice_key(event: &CalendarEvent) -> String {
 
 #[derive(Default)]
 struct MenuState {
+    calls: crate::call_cards::Stack,
     worker_faces: worker_faces::Faces,
     work_root: Option<PathBuf>,
     decisions: usize,
@@ -466,6 +467,31 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
         }
     })
     .detach();
+    if let Ok(receiver) = crate::call_cards::Receiver::bind(&std::env::temp_dir()) {
+        cx.spawn(async move |cx| {
+            let mut previous = None;
+            let mut key = None;
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                cx.update(|cx| {
+                    let brain = crate::github_sync::state(cx)
+                        .and_then(|state| state.read(cx).repo().cloned());
+                    if brain != previous {
+                        key = brain.as_deref().and_then(crate::call_cards::key);
+                        previous = brain;
+                    }
+                    let state = cx.default_global::<MenuState>();
+                    let now = Instant::now();
+                    let before = state.calls.current(now - Duration::from_secs(1));
+                    receiver.poll(&mut state.calls, key.as_deref(), now);
+                    if before != state.calls.current(now) {
+                        sync_notice(cx)
+                    }
+                });
+            }
+        })
+        .detach();
+    }
     // The menu closing brings the notice back; the avatar closing takes it away.
     cx.on_window_closed(|cx, _| cx.defer(sync_notice)).detach();
 }
@@ -554,6 +580,7 @@ fn notice_event<'a>(
 /// What the card beside the avatar is about.
 #[derive(Debug, Clone)]
 enum NoticeKind {
+    Call(crate::call_cards::Card, usize, usize),
     Meeting(Arc<CalendarEvent>),
     /// Just out of a meeting with time to spare, and the to-do to spend it on.
     Free {
@@ -571,6 +598,7 @@ impl NoticeKind {
     fn key(&self) -> String {
         match self {
             Self::Meeting(event) => notice_key(event),
+            Self::Call(card, index, count) => format!("call-{}-{index}-{count}", card.id),
             Self::Free { key, .. } | Self::WrapUp { key } => key.clone(),
         }
     }
@@ -627,12 +655,18 @@ fn notice_actions(kind: &NoticeKind, cx: &App) -> NoticeActions {
     }
 }
 
-fn notice_size(_kind: &NoticeKind, _actions: &NoticeActions, cx: &App) -> Size<Pixels> {
+fn notice_size(kind: &NoticeKind, _actions: &NoticeActions, cx: &App) -> Size<Pixels> {
     use settings::Settings as _;
     // The text follows the UI font size, so the card grows with it.
     let scale =
         (f32::from(theme_settings::ThemeSettings::get_global(cx).ui_font_size(cx)) / 16.).max(1.);
     // Every card has a row of buttons: a meeting always has Join or Open.
+    if matches!(kind, NoticeKind::Call(..)) {
+        return Size {
+            width: (px(316.) * scale).round(),
+            height: (px(176.) * scale).round(),
+        };
+    }
     let height = NOTICE_HEIGHT;
     Size {
         width: (NOTICE_WIDTH * scale).round(),
@@ -658,6 +692,9 @@ pub fn sync_notice(cx: &mut App) {
     let state = cx.default_global::<MenuState>();
     let kind = (!menu_open)
         .then(|| {
+            if let Some((card, index, count)) = state.calls.current(Instant::now()) {
+                return Some(NoticeKind::Call(card, index, count));
+            }
             pick_notice(
                 &state.events,
                 state.top_today.as_deref(),
@@ -1188,6 +1225,7 @@ pub fn owns(window: gpui::AnyWindowHandle) -> bool {
     window.downcast::<MenuView>().is_some()
         || window.downcast::<NoticeView>().is_some()
         || window.downcast::<brain_lookup::AnswerNote>().is_some()
+        || window.downcast::<result_note::ActivityView>().is_some()
         || window.downcast::<result_note::ResultNote>().is_some()
 }
 
@@ -1807,7 +1845,7 @@ impl MenuView {
                             this.dot_pending_stops.insert(task_id);
                             "Stop requested. Waiting for confirmation."
                         } else if mode == DotMode::Codex {
-                            "Queued for Codex."
+                            "Task queued."
                         } else {
                             "Request queued. Waiting for the bridge."
                         });
@@ -3326,9 +3364,13 @@ impl NoticeView {
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.default_global::<MenuState>()
-            .dismissed
-            .insert(self.kind.key());
+        if let NoticeKind::Call(card, ..) = &self.kind {
+            cx.default_global::<MenuState>().calls.dismiss(card.id);
+        } else {
+            cx.default_global::<MenuState>()
+                .dismissed
+                .insert(self.kind.key());
+        }
         window.remove_window();
     }
 
@@ -3440,7 +3482,78 @@ impl Render for NoticeView {
             Urgency::Soon => Color::Warning,
             Urgency::Now => Color::Error,
         };
+        if let NoticeKind::Call(card, index, count) = &self.kind {
+            return v_flex()
+                .id("live-call-card")
+                .size_full()
+                .rounded_lg()
+                .bg(colors.elevated_surface_background)
+                .border_1()
+                .border_color(colors.text_accent)
+                .px_3()
+                .py_2()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Icon::new(IconName::Sparkle)
+                                .size(IconSize::Small)
+                                .color(Color::Accent),
+                        )
+                        .child(
+                            div().flex_1().child(
+                                Label::new(format!("For your question  ·  {index} of {count}"))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Accent),
+                            ),
+                        )
+                        .child(
+                            IconButton::new("dismiss-call", IconName::Close)
+                                .aria_label("Dismiss this match")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.dismiss(window, cx)),
+                                ),
+                        ),
+                )
+                .child(Label::new(card.title.clone()).truncate())
+                .child(
+                    div().flex_1().overflow_hidden().child(
+                        Label::new(card.excerpt.clone())
+                            .size(LabelSize::Small)
+                            .line_clamp(4),
+                    ),
+                )
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .child(
+                            Button::new("snooze-call", "Snooze 5 min")
+                                .size(ButtonSize::Compact)
+                                .cursor_style(gpui::CursorStyle::PointingHand)
+                                .on_click(|_, window, cx| {
+                                    cx.default_global::<MenuState>()
+                                        .calls
+                                        .snooze(Instant::now());
+                                    window.remove_window();
+                                }),
+                        )
+                        .when(*count > 1, |row| {
+                            row.child(
+                                Button::new("next-call", "Next →")
+                                    .size(ButtonSize::Compact)
+                                    .cursor_style(gpui::CursorStyle::PointingHand)
+                                    .on_click(|_, _, cx| {
+                                        cx.default_global::<MenuState>().calls.next();
+                                        cx.defer(sync_notice);
+                                    }),
+                            )
+                        }),
+                )
+                .into_any_element();
+        }
         let (icon, title, detail): (IconName, SharedString, SharedString) = match &self.kind {
+            NoticeKind::Call(..) => unreachable!(),
             NoticeKind::Meeting(event) => (
                 IconName::BrainzCalendar,
                 event.title.clone(),
@@ -3459,6 +3572,7 @@ impl Render for NoticeView {
         };
         let mut buttons = Vec::new();
         match &self.kind {
+            NoticeKind::Call(..) => unreachable!(),
             NoticeKind::Meeting(_) => {
                 if self.actions.join.is_some() {
                     buttons.push(
@@ -3467,7 +3581,9 @@ impl Render for NoticeView {
                             .size(ButtonSize::Compact)
                             .label_size(LabelSize::Small)
                             .start_icon(Icon::new(IconName::Screen).size(IconSize::XSmall))
-                            .tooltip(ui::Tooltip::text("Join the call"))
+                            .aria_label("Join the call")
+                            .tab_index(0_isize)
+                            .cursor_style(gpui::CursorStyle::PointingHand)
                             .on_click(cx.listener(|this, _, _, cx| this.join_call(cx))),
                     );
                 } else {
@@ -3587,6 +3703,7 @@ impl Render for NoticeView {
                     .into_any_element(),
             ),
         }
+        .into_any_element()
     }
 }
 
