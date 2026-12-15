@@ -1275,8 +1275,7 @@ mod windows {
                 let text = editor.text(cx);
                 let last_box_end = super::checkboxes(&text)
                     .into_iter()
-                    .filter(|(_, checked)| !checked)
-                    .last()
+                    .rfind(|(_, checked)| !checked)
                     .map(|(start, _)| {
                         start + text[start..].find('\n').unwrap_or(text.len() - start)
                     });
@@ -1816,7 +1815,7 @@ mod windows {
                                 .ok();
                         }
                     });
-                    let on_up = entity.clone();
+                    let on_up = entity;
                     window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture {
                             on_up
