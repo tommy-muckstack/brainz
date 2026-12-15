@@ -916,6 +916,11 @@ impl MenuView {
         if let Some((token, arguments)) = &work.approval {
             let token = *token;
             let suggestion = work.temporary_until.is_some() && arguments.is_empty();
+            let (accept, reject) = if suggestion {
+                ("Start draft", "Dismiss")
+            } else {
+                ("Allow once", "Deny")
+            };
             if !arguments.is_empty() {
                 panel = panel.child(
                     div()
@@ -929,29 +934,29 @@ impl MenuView {
                 h_flex()
                     .gap_1()
                     .child(
-                        action(
-                            SharedString::from(format!("permit-{id}")),
-                            if suggestion {
-                                "Start draft"
-                            } else {
-                                "Allow once"
-                            },
-                        )
-                        .disabled(busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Err(error) = codex_work::approve(&this.dot_root, id, token) {
-                                this.error = Some(error.to_string())
-                            }
-                            cx.notify();
-                        })),
+                        action(SharedString::from(format!("permit-{id}-{token}")), accept)
+                            .aria_label(format!("{accept} for {}", work.title))
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.same_brain(cx) {
+                                    this.error = Some(
+                                        "Brain changed. Reopen the avatar to review this request."
+                                            .into(),
+                                    );
+                                    cx.notify();
+                                    return;
+                                }
+                                if let Err(error) = codex_work::approve(&this.dot_root, id, token) {
+                                    this.error = Some(error.to_string())
+                                }
+                                cx.notify();
+                            })),
                     )
                     .child(
-                        action(
-                            SharedString::from(format!("deny-{id}")),
-                            if suggestion { "Dismiss" } else { "Deny" },
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
+                        action(SharedString::from(format!("deny-{id}-{token}")), reject)
+                            .aria_label(format!("{reject} {}", work.title))
+                            .disabled(self.dot_submitting)
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if suggestion {
                                     if let Err(error) = proactive::dismiss(&this.dot_root, id) {
                                         this.error = Some(error.to_string())
@@ -960,15 +965,134 @@ impl MenuView {
                                     this.queue_dot_command(Some(id), true, window, cx)
                                 }
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     ),
             );
         }
         panel
     }
 
-    pub(super) fn render_workbench(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn decision_card(
+        &self,
+        work: &Work,
+        decisions: &[&Work],
+        position: usize,
+        busy: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let face = cx
+            .try_global::<MenuState>()
+            .and_then(|state| state.worker_faces.get(work.id))
+            .map(|face| face.portrait(None));
+        let colors = cx.theme().colors();
+        let mut header = h_flex()
+            .gap_1()
+            .child(
+                Label::new("Needs you")
+                    .size(LabelSize::Small)
+                    .color(Color::Accent),
+            )
+            .child(div().flex_1());
+        if decisions.len() > 1 {
+            header = header.child(small(format!("{} of {}", position + 1, decisions.len())));
+            for (label, icon, target) in [
+                (
+                    "Previous",
+                    IconName::ChevronLeft,
+                    position
+                        .checked_sub(1)
+                        .and_then(|index| decisions.get(index))
+                        .or_else(|| decisions.last()),
+                ),
+                (
+                    "Next",
+                    IconName::ChevronRight,
+                    decisions.get(position + 1).or_else(|| decisions.first()),
+                ),
+            ] {
+                let Some(target) = target else { continue };
+                let target = target.id;
+                header = header.child(
+                    div()
+                        .debug_selector(move || format!("decision-{label}"))
+                        .child(
+                            IconButton::new(SharedString::from(format!("decision-{label}")), icon)
+                                .aria_label(format!("{label} decision"))
+                                .tooltip(ui::Tooltip::text(format!("{label} decision")))
+                                .tab_index(0_isize)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.selected_decision = Some(target);
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+        }
+        let destination = if self
+            .dot_inbox
+            .as_ref()
+            .is_some_and(|inbox| inbox.mode == DotMode::Codex)
+        {
+            "Answer via Steer"
+        } else if work
+            .review_url
+            .as_deref()
+            .and_then(dot_work::external)
+            .is_some()
+        {
+            "Open review"
+        } else {
+            "Check source"
+        };
+        v_flex()
+            .debug_selector(|| "decision-card".into())
+            .id("needs-you")
+            .anchor_scroll(Some(self.decision_anchor.clone()))
+            .rounded_lg()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.surface_background)
+            .px_2()
+            .py_1()
+            .gap_0p5()
+            .child(header)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .when_some(face, |row, face| row.child(face.render(20.)))
+                    .child(div().min_w_0().flex_1().child(
+                        small(format!("{} · {}", self.project_name(work), work.title)).truncate(),
+                    )),
+            )
+            .child(
+                Label::new(
+                    work.decision
+                        .clone()
+                        .unwrap_or_else(|| work.milestone.clone()),
+                )
+                .size(LabelSize::Small),
+            )
+            .when_some(work.reason.clone(), |row, reason| row.child(small(reason)))
+            .child(self.permission_row(work, busy, cx))
+            .when(
+                work.temporary_until.is_some() && work.meeting_id.is_none(),
+                |row| row.child(self.pattern_controls(work, cx)),
+            )
+            .when(work.approval.is_none(), |row| {
+                row.child(
+                    h_flex()
+                        .justify_between()
+                        .child(small(if self.dot_pending_stops.contains(&work.id) {
+                            "Stop requested"
+                        } else {
+                            destination
+                        }))
+                        .child(self.work_actions(work, busy, cx)),
+                )
+            })
+    }
+
+    pub(super) fn render_workbench(&mut self, cx: &Context<Self>) -> impl IntoElement {
         let mut panel = v_flex()
             .gap_1()
             .w_full()
@@ -988,6 +1112,19 @@ impl MenuView {
             .collect();
         let count = |status| tasks.iter().filter(|work| work.status == status).count();
         let codex = inbox.mode == DotMode::Codex;
+        // Inbox snapshots change order when other workers report progress.
+        // Keep the current question in place until it leaves this filter.
+        let decisions: Vec<_> = tasks
+            .iter()
+            .copied()
+            .filter(|work| work.status == Status::NeedsYou)
+            .collect();
+        let position = decisions
+            .iter()
+            .position(|work| Some(work.id) == self.selected_decision)
+            .unwrap_or_default();
+        let current = decisions.get(position).copied();
+        self.selected_decision = current.map(|work| work.id);
         let face_for = |work: &Work| {
             let face = cx.try_global::<MenuState>()?.worker_faces.get(work.id)?;
             let motion = self.worker_motion.filter(|motion| {
@@ -998,6 +1135,9 @@ impl MenuView {
             });
             Some(face.portrait(motion))
         };
+        if let Some(work) = current {
+            panel = panel.child(self.decision_card(work, &decisions, position, busy, cx));
+        }
         let running = self.running_workers(cx);
         const CARD_WIDTH: Pixels = px(163.);
         const CARD_GAP: Pixels = px(4.);
@@ -1257,69 +1397,6 @@ impl MenuView {
             panel = panel.child(small(feedback));
         }
         let colors = cx.theme().colors();
-        for work in tasks
-            .iter()
-            .filter(|work| work.status == Status::NeedsYou)
-            .take(5)
-        {
-            let destination = if codex {
-                "Answer via Steer"
-            } else if work
-                .review_url
-                .as_deref()
-                .and_then(dot_work::external)
-                .is_some()
-            {
-                "Open review"
-            } else {
-                "Check source"
-            };
-            panel = panel.child(
-                v_flex()
-                    .border_l_2()
-                    .border_color(colors.border)
-                    .pl_2()
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .when_some(face_for(work), |row, face| row.child(face.render(20.)))
-                            .child(
-                                small(format!(
-                                    "Needs you · {} · {}",
-                                    self.project_name(work),
-                                    work.title
-                                ))
-                                .truncate(),
-                            ),
-                    )
-                    .child(
-                        Label::new(
-                            work.decision
-                                .clone()
-                                .unwrap_or_else(|| work.milestone.clone()),
-                        )
-                        .size(LabelSize::Small),
-                    )
-                    .when_some(work.reason.clone(), |row, reason| row.child(small(reason)))
-                    .child(self.permission_row(work, busy, cx))
-                    .when(
-                        work.temporary_until.is_some() && work.meeting_id.is_none(),
-                        |row| row.child(self.pattern_controls(work, cx)),
-                    )
-                    .when(work.approval.is_none(), |row| {
-                        row.child(
-                            h_flex()
-                                .justify_between()
-                                .child(small(if self.dot_pending_stops.contains(&work.id) {
-                                    "Stop requested"
-                                } else {
-                                    destination
-                                }))
-                                .child(self.work_actions(work, busy, cx)),
-                        )
-                    }),
-            );
-        }
         if codex && !self.composing && !inbox.highlights.is_empty() {
             panel = panel
                 .child(small("From meetings · Check open items"))
@@ -1561,6 +1638,120 @@ mod tests {
     use super::*;
     use crate::avatar_projects::Projects;
     use std::{cell::Cell, rc::Rc};
+
+    #[gpui::test]
+    fn decision_queue_keeps_the_review_target_and_reaches_every_task(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use uuid::Uuid;
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let directory = tempfile::tempdir().expect("isolated tasks");
+        let (menu, cx) = cx.add_window_view(|window, cx| {
+            MenuView::new(
+                None,
+                vec![],
+                vec![],
+                vec![],
+                directory.path().into(),
+                false,
+                false,
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(MENU_WIDTH, MENU_HEIGHT));
+        cx.run_until_parked();
+        menu.update(cx, |menu, cx| {
+            let items = (1..=7).map(|number| serde_json::json!({
+                "id": Uuid::from_u128(number), "title": format!("Review {number}"),
+                "status":"needs_you", "milestone":"Waiting", "decision":"Which date should I use?",
+                "reason":"The launch email needs a date.", "updated_at":"2026-12-15T10:00:00Z",
+                "project_id": if number == 7 { "brainz" } else { "growth" }
+            })).collect::<Vec<_>>();
+            let inbox = serde_json::json!({"version":1, "mode":"codex", "items":items});
+            menu.dot_inbox = Some(serde_json::from_value(inbox).expect("sample decisions"));
+            menu.dot_expanded = false;
+            menu.dot_online = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let card = cx
+            .debug_bounds("decision-card")
+            .expect("visible even with Crew collapsed");
+        assert!(card.left() >= px(0.) && card.right() <= MENU_WIDTH);
+        assert!(card.bottom() <= MENU_HEIGHT);
+        for number in 1..=7 {
+            menu.read_with(cx, |menu, _| {
+                assert_eq!(menu.selected_decision, Some(Uuid::from_u128(number)))
+            });
+            let next = cx.debug_bounds("decision-Next").expect("next decision");
+            cx.simulate_click(next.center(), Default::default());
+            cx.run_until_parked();
+        }
+        menu.read_with(cx, |menu, _| {
+            assert_eq!(menu.selected_decision, Some(Uuid::from_u128(1)))
+        });
+        let previous = cx
+            .debug_bounds("decision-Previous")
+            .expect("previous decision");
+        cx.simulate_click(previous.center(), Default::default());
+        cx.run_until_parked();
+        menu.update(cx, |menu, cx| {
+            assert_eq!(menu.selected_decision, Some(Uuid::from_u128(7)));
+            menu.dot_inbox.as_mut().expect("tasks").items.rotate_left(2);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        menu.update(cx, |menu, cx| {
+            assert_eq!(menu.selected_decision, Some(Uuid::from_u128(7)));
+            menu.projects.selected = Some("growth".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        menu.update(cx, |menu, cx| {
+            assert_eq!(menu.selected_decision, Some(Uuid::from_u128(3)));
+            for task in &mut menu.dot_inbox.as_mut().expect("tasks").items {
+                if task.project_id.as_deref() == Some("growth") {
+                    task.status = Status::Ready;
+                }
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("decision-card").is_none());
+        cx.cx
+            .update(|cx| show_decisions(Bounds::default(), None, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("decision-card").is_some());
+        assert!(cx.debug_bounds("decision-Next").is_none());
+        menu.read_with(cx, |menu, _| {
+            assert!(menu.projects.selected.is_none());
+            assert_eq!(menu.selected_decision, Some(Uuid::from_u128(7)));
+            assert!(!menu.closing);
+        });
+        menu.update_in(cx, |menu, window, cx| {
+            menu.projects.selected = Some("brainz".into());
+            menu.compose(Some(Uuid::from_u128(7)), window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("d r a f t");
+        cx.cx
+            .update(|cx| show_decisions(Bounds::default(), None, cx));
+        cx.run_until_parked();
+        menu.read_with(cx, |menu, cx| {
+            assert_eq!(menu.projects.selected.as_deref(), Some("brainz"));
+            assert_eq!(menu.steering, Some(Uuid::from_u128(7)));
+            assert_eq!(menu.dot_editor.read(cx).text(cx), "draft");
+        });
+        assert!(!directory.path().join("outbox").exists());
+    }
 
     #[gpui::test]
     async fn resume_reopens_the_saved_note_and_disconnected_prep_uses_the_workspace(
