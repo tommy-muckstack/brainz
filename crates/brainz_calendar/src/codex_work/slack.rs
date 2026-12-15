@@ -161,6 +161,10 @@ async fn invoke(action: Action<'_>) -> Result<Value> {
         .await
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a real 40 s cap on the external Codex process; there is no executor here"
+)]
 async fn call(action: Action<'_>) -> Result<Value> {
     smol::future::race(invoke(action), async {
         smol::Timer::after(Duration::from_secs(40)).await;

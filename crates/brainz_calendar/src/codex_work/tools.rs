@@ -119,6 +119,10 @@ impl Server {
         .await
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "polls an external Codex process off the gpui executor"
+    )]
     async fn exchange(
         &mut self,
         method: &str,
