@@ -47,6 +47,8 @@ struct Job {
     connector_task: bool,
     #[serde(skip)]
     tools: tools::Session,
+    #[serde(skip)]
+    brain: Option<PathBuf>,
     work: Work,
     instructions: Vec<String>,
     note: Option<String>,
@@ -69,6 +71,27 @@ fn queues() -> Result<MutexGuard<'static, HashMap<PathBuf, Queue>>> {
         .map_err(|_| anyhow::anyhow!("Codex task storage unavailable"))
 }
 
+fn prepare_child_signals(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+
+    // A dispatch thread can pass its blocked signals through exec. Codex
+    // needs SIGCHLD to reap startup helpers and SIGINT for cooperative Stop.
+    // SAFETY: Only async-signal-safe operations run in the forked child.
+    unsafe {
+        command.pre_exec(|| {
+            let mut signals: libc::sigset_t = 0;
+            if libc::sigemptyset(&mut signals) != 0
+                || libc::sigaddset(&mut signals, libc::SIGCHLD) != 0
+                || libc::sigaddset(&mut signals, libc::SIGINT) != 0
+                || libc::sigprocmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut()) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 fn cli() -> Process {
     let client = McpClient::Codex;
     let mut binary = client.binary();
@@ -76,7 +99,9 @@ fn cli() -> Process {
     if binary == "codex" && local.is_file() {
         binary = local.to_string_lossy().into_owned();
     }
-    let mut command = Process::new(binary);
+    let mut child = std::process::Command::new(binary);
+    prepare_child_signals(&mut child);
+    let mut command = Process::from(child);
     command.kill_on_drop(true);
     command
         .envs(client.env())
@@ -164,6 +189,7 @@ impl Job {
             dismissed: false,
             connector_task: false,
             tools: Default::default(),
+            brain: None,
             work: Work {
                 meeting_id: None,
                 temporary_until: None,
@@ -349,7 +375,57 @@ pub fn approve(root: &Path, id: Uuid, token: Uuid) -> Result<()> {
     commit(root, queue, jobs, id, true)
 }
 
-pub fn submit(root: &Path, command: Command) -> Result<()> {
+pub fn delete_failed(root: &Path, id: Uuid) -> Result<()> {
+    let mut queues = queues()?;
+    let queue = queues.get_mut(root).context("Missing task queue")?;
+    let mut jobs = queue.jobs.clone();
+    let index = jobs
+        .iter()
+        .position(|job| {
+            job.work.id == id && job.automatic.is_none() && job.work.status == Status::Failed
+        })
+        .context("Only a failed manual task can be deleted.")?;
+    jobs.remove(index);
+    commit(root, queue, jobs, id, false)
+}
+
+pub fn retry_failed(root: &Path, id: Uuid, brain: Option<PathBuf>) -> Result<()> {
+    let mut queues = queues()?;
+    let queue = queues.get_mut(root).context("Missing task queue")?;
+    ensure!(queue.authenticated, "Sign in to Codex in Brainz first.");
+    ensure!(
+        queue
+            .jobs
+            .iter()
+            .filter(|job| job.work.status.active())
+            .count()
+            < 16,
+        "Finish an active task first."
+    );
+    let mut jobs = queue.jobs.clone();
+    let job = jobs
+        .iter_mut()
+        .find(|job| {
+            job.work.id == id && job.automatic.is_none() && job.work.status == Status::Failed
+        })
+        .context("Task is no longer failed.")?;
+    ensure!(
+        !job.connector_task,
+        "Check prior actions and start a new task to reconnect tools."
+    );
+    ensure!(
+        !durability::duplicate(&queue.jobs, job),
+        "This task is already running."
+    );
+    job.brain = brain;
+    job.resume = false;
+    job.recovered = false;
+    job.revision += 1;
+    job.update(Status::Queued, "Waiting to retry.");
+    commit(root, queue, jobs, id, true)
+}
+
+pub fn submit(root: &Path, command: Command, brain: Option<PathBuf>) -> Result<()> {
     let mut queues = queues()?;
     let queue = queues
         .get_mut(root)
@@ -377,6 +453,7 @@ pub fn submit(root: &Path, command: Command) -> Result<()> {
                 jobs.remove(oldest);
             }
             let mut job = Job::new(instruction, note, project_id);
+            job.brain = brain;
             job.tools = tools::Session::select(connectors, root)?;
             if !job.tools.servers.is_empty() {
                 job.connector_task = true;
@@ -398,6 +475,7 @@ pub fn submit(root: &Path, command: Command) -> Result<()> {
                 .iter_mut()
                 .find(|job| job.work.id == task_id)
                 .context("Task unavailable")?;
+            job.brain = brain;
             (task_id, job.edit(Some(instruction))?)
         }
         Command::Stop { task_id } => {
@@ -496,10 +574,28 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
                     queue.save(root)?;
                     return Ok(());
                 }
-                job.update(Status::Working, "Starting Codex.");
+                job.update(
+                    Status::Working,
+                    if job.recovered {
+                        "Restarting Codex…"
+                    } else {
+                        "Starting Codex…"
+                    },
+                );
                 let attempt = job.clone();
                 job.tools.approved = None;
                 job.tools.research = false;
+                if attempt.automatic.is_none()
+                    && let Err(error) = queue.save(root)
+                {
+                    if let Some(current) = queue.jobs.iter_mut().find(|entry| entry.work.id == id) {
+                        current.update(
+                            Status::Failed,
+                            "Could not save this task. Check available disk space.",
+                        );
+                    }
+                    return Err(error);
+                }
                 Some(attempt)
             }
         };
@@ -508,6 +604,12 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
             continue;
         };
         let output = smol::block_on(execute(root, &mut job));
+        let startup_timeout = output
+            .as_ref()
+            .is_err_and(|error| error.is::<StartupTimeout>());
+        let lookup_failed = output
+            .as_ref()
+            .is_err_and(|error| error.is::<BrainUnavailable>());
         let restart = with_job(root, id, |current| {
             if current.dismissed || current.work.status == Status::Stopped {
                 return false;
@@ -540,6 +642,21 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
                 } else {
                     current.update(Status::Ready, &answer.summary);
                 }
+            } else if lookup_failed {
+                current.update(
+                    Status::Failed,
+                    "Could not read the paired Brain. Check its folder and brainz.toml.",
+                );
+            } else if startup_timeout {
+                if !job.connector_task && job.automatic.is_none() && !job.recovered {
+                    current.recovered = true;
+                    current.update(Status::Queued, "Codex did not start. Trying once more.");
+                    return true;
+                }
+                current.update(
+                    Status::Failed,
+                    "Codex did not acknowledge this request within 45 seconds.",
+                );
             } else if !job.connector_task
                 && job.automatic.is_none()
                 && !job.recovered
@@ -576,7 +693,45 @@ struct Answer {
     result: String,
 }
 
+#[derive(Debug)]
+struct StartupTimeout;
+impl std::fmt::Display for StartupTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Codex startup timeout")
+    }
+}
+impl std::error::Error for StartupTimeout {}
+
+#[derive(Debug)]
+struct BrainUnavailable;
+impl std::fmt::Display for BrainUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Brain unavailable")
+    }
+}
+impl std::error::Error for BrainUnavailable {}
+
+fn local_reference(root: &Path, job: &Job) -> Result<Option<String>> {
+    let Some(brain) = &job.brain else {
+        return Ok(None);
+    };
+    if job.automatic.is_some() || job.connector_task || job.note.is_some() {
+        return Ok(None);
+    }
+    ensure!(
+        proactive::route(brain)?.as_deref() == Some(root),
+        "Brain pairing changed."
+    );
+    let instruction = job.instructions.first().context("Missing question")?;
+    let query = instruction
+        .strip_prefix("Prepare for ")
+        .and_then(|text| text.split_once(" at "))
+        .map_or(instruction.as_str(), |(title, _)| title);
+    proactive::matching_notes(brain, query)
+}
+
 async fn execute(root: &Path, job: &mut Job) -> Result<Answer> {
+    let reference = local_reference(root, job).map_err(|_| BrainUnavailable)?;
     let catalog = tools::discover(root, job).await?;
     let directory = tempfile::tempdir()?;
     let schema = directory.path().join("answer.json");
@@ -588,7 +743,7 @@ async fn execute(root: &Path, job: &mut Job) -> Result<Answer> {
         shape["required"] = json!(["summary", "decision", "reason", "result", "request"]);
     }
     fs::write(&schema, shape.to_string())?;
-    let context = json!({"attached_note":job.note,"instructions":job.instructions,"previous_result":job.work.result,"previous_question":job.work.decision});
+    let context = json!({"attached_note":job.note.as_ref().or(reference.as_ref()),"instructions":job.instructions,"previous_result":job.work.result,"previous_question":job.work.decision});
     let scope = if catalog.is_empty() {
         "Do not use tools or claim any external actions. You have only the supplied text."
             .to_owned()
@@ -638,21 +793,23 @@ async fn execute(root: &Path, job: &mut Job) -> Result<Answer> {
         .stdout(Stdio::piped())
         .spawn()?;
     let result = async {
-        child
-            .stdin
-            .take()
-            .context("No input")?
-            .write_all(prompt.as_bytes())
-            .await?;
+        let mut input = child.stdin.take().context("No input")?;
+        input.write_all(prompt.as_bytes()).await?;
+        input.close().await?;
+        drop(input);
         let output = child.stdout.take().context("No output")?;
         let mut events = BufReader::new(output).lines();
         let started = Instant::now();
         let mut answer = None;
         let mut completed = false;
+        let mut accepted = false;
         loop {
             let interrupt = with_job(root, job.work.id, |current| {
                 current.work.status != Status::Working || current.revision != job.revision
             })?;
+            if !interrupt && !accepted && started.elapsed() > Duration::from_secs(45) {
+                return Err(StartupTimeout.into());
+            }
             if interrupt || started.elapsed() > Duration::from_secs(600) {
                 if child.try_status()?.is_none() {
                     Process::new("/bin/kill")
@@ -681,7 +838,14 @@ async fn execute(root: &Path, job: &mut Job) -> Result<Answer> {
             let event: Value = serde_json::from_str(&line)?;
             let mut milestone = None;
             match event["type"].as_str() {
-                Some("turn.started") => milestone = Some("Codex accepted the task."),
+                Some("turn.started") => {
+                    accepted = true;
+                    milestone = Some(if reference.is_some() {
+                        "Codex is using matching Brain notes."
+                    } else {
+                        "Codex accepted the task."
+                    });
+                }
                 Some("item.completed") if event["item"]["type"] == "agent_message" => {
                     let text = event["item"]["text"].as_str().context("Missing answer")?;
                     if event["item"]["phase"] == "commentary" {
@@ -703,6 +867,7 @@ async fn execute(root: &Path, job: &mut Job) -> Result<Answer> {
                     }
                 }
                 Some("turn.failed") => anyhow::bail!("Codex failed"),
+                Some("error") => milestone = Some("Codex reported a connection error."),
                 _ => {}
             }
             if let Some(text) = milestone {
@@ -751,6 +916,98 @@ async fn execute(root: &Path, job: &mut Job) -> Result<Answer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_unblocks_child_exit_and_interrupt_signals() -> Result<()> {
+        use std::os::unix::process::CommandExt as _;
+        let mut child = std::process::Command::new("/usr/bin/true");
+        // SAFETY: Both checks use only signal-safe calls before exec and leave
+        // the test process's own signal mask alone.
+        unsafe {
+            child.pre_exec(|| {
+                let mut blocked: libc::sigset_t = 0;
+                if libc::sigaddset(&mut blocked, libc::SIGCHLD) != 0
+                    || libc::sigaddset(&mut blocked, libc::SIGINT) != 0
+                    || libc::sigprocmask(libc::SIG_BLOCK, &blocked, std::ptr::null_mut()) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+            prepare_child_signals(&mut child);
+            child.pre_exec(|| {
+                let mut mask: libc::sigset_t = 0;
+                if libc::sigprocmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask) != 0
+                    || libc::sigismember(&mask, libc::SIGCHLD) != 0
+                    || libc::sigismember(&mask, libc::SIGINT) != 0
+                {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                Ok(())
+            });
+        }
+        assert!(child.status()?.success());
+        Ok(())
+    }
+
+    #[test]
+    fn paired_brain_supplies_context_without_crossing_boundaries() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let brain = directory.path().canonicalize()?;
+        fs::write(brain.join("brainz.toml"), "exclude_prefixes=['private']")?;
+        fs::create_dir(brain.join("private"))?;
+        fs::write(brain.join("private/Ira.md"), "Ira private record")?;
+        fs::write(
+            brain.join("Ira.md"),
+            "Ira will review the H1 activation workstreams on Monday.",
+        )?;
+        fs::write(brain.join("viral.md"), "viral spiral calendar")?;
+        let root = proactive::route(&brain)?.context("Missing Brain route")?;
+        let mut job = Job::new("prep for meeting with Ira".into(), None, None);
+        job.brain = Some(brain.clone());
+        let context = local_reference(&root, &job)?.context("No match for name")?;
+        assert!(context.contains("Monday"));
+        assert!(!context.contains("private") && !context.contains("viral"));
+        assert!(!serde_json::to_string(&job)?.contains("Monday"));
+        assert!(local_reference(&brain, &job).is_err());
+        job.connector_task = true;
+        assert!(local_reference(&root, &job)?.is_none());
+        job.connector_task = false;
+        job.note = Some("Explicit note".into());
+        assert!(local_reference(&root, &job)?.is_none());
+        let answer =
+            proactive::matching_notes(&brain, "What activation workstreams are we proposing?")?;
+        assert!(answer.is_some_and(|text| text.contains("H1 activation")));
+        assert!(proactive::matching_notes(&brain, "How are you?")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn only_failed_manual_tasks_can_be_removed() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let mut failed = Job::new("Remove".into(), None, None);
+        failed.update(Status::Failed, "Stopped");
+        let id = failed.work.id;
+        let other = Job::new("Keep".into(), None, None);
+        let keep = other.work.id;
+        let queue = Queue {
+            jobs: vec![failed, other],
+            authenticated: false,
+            checked: Instant::now(),
+            highlights: vec![],
+            _lock: fs::File::create(root.join("tasks.lock"))?,
+        };
+        queues()?.insert(root.into(), queue);
+        assert!(delete_failed(root, keep).is_err());
+        delete_failed(root, id)?;
+        assert!(delete_failed(root, id).is_err());
+        let persisted: Vec<Job> = serde_json::from_slice(&fs::read(root.join("tasks.json"))?)?;
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted.first().map(|job| job.work.id), Some(keep));
+        queues()?.remove(root);
+        Ok(())
+    }
 
     #[test]
     fn five_slots_include_stopping_workers_until_they_exit() -> Result<()> {

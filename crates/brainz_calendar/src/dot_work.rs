@@ -199,13 +199,23 @@ fn parse(bytes: &[u8]) -> Result<Inbox> {
     Ok(inbox)
 }
 
+#[cfg(test)]
 pub fn submit(root: &Path, expected_mode: Mode, command: Command) -> Result<()> {
+    submit_for_brain(root, expected_mode, command, None)
+}
+
+pub fn submit_for_brain(
+    root: &Path,
+    expected_mode: Mode,
+    command: Command,
+    brain: Option<PathBuf>,
+) -> Result<()> {
     if expected_mode == Mode::Codex {
         if let Command::Start { instruction, .. } | Command::Steer { instruction, .. } = &command {
             validate_instruction(instruction)?;
         }
         #[cfg(target_os = "macos")]
-        return crate::codex_work::submit(root, command);
+        return crate::codex_work::submit(root, command, brain);
         #[cfg(not(target_os = "macos"))]
         anyhow::bail!("Codex tasks require macOS.");
     }
