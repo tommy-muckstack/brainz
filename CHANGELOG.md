@@ -7,6 +7,13 @@
 - Ask a question in the Mac avatar with ChatGPT sign-in or an OpenAI API key. Closing the avatar clears the local session. Quick capture remains available separately.
 - Pin projects, resume a saved note or canvas and try the local Dot demo with tasks, decisions and results. A live Dot connector is still needed.
 - Open a linked document from a calendar tile and move a screenshot to Trash after confirming.
+- Archive stickies from the avatar menu and find them again under Archived.
+- Give each sticky its own colour from the avatar's palette, or keep it matching the avatar.
+
+### Changed
+
+- Sticky tiles list the most recently edited note first.
+- Only the avatar's body takes clicks; clicks around him reach the app underneath.
 
 ## 0.1.88 (2026-12-14)
 
