@@ -4,7 +4,7 @@
 //! avatar is on screen, and they take the avatar's color, so changing the
 //! avatar's color recolors them too.
 
-use std::path::PathBuf;
+use std::{ops::Range, path::PathBuf};
 
 use gpui::{App, Global};
 use serde::{Deserialize, Serialize};
@@ -151,7 +151,7 @@ fn clean_line(line: &str) -> String {
             .or_else(|| line.starts_with('#').then(|| line.trim_start_matches('#')));
         match stripped {
             Some(rest) => line = rest.trim_start(),
-            None => return line.to_owned(),
+            None => return strip_marks(line),
         }
     }
 }
@@ -415,6 +415,183 @@ pub fn refresh(cx: &mut App) {
 const BULLET: &str = "• ";
 pub(crate) const BOX: &str = "☐ ";
 pub(crate) const CHECKED: &str = "☑ ";
+/// Bold (⌘B) or underline (⌘U). Kept in the text as Markdown-friendly
+/// markers, `**words**` and `<u>words</u>`, which are hidden on screen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Mark {
+    Bold,
+    Underline,
+}
+
+impl Mark {
+    fn open(self) -> &'static str {
+        match self {
+            Mark::Bold => "**",
+            Mark::Underline => "<u>",
+        }
+    }
+
+    fn close(self) -> &'static str {
+        match self {
+            Mark::Bold => "**",
+            Mark::Underline => "</u>",
+        }
+    }
+}
+
+/// A run of bold or underlined words: the hidden markers on either side and
+/// the words between them, as byte ranges of the whole note.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Styled {
+    pub mark: Mark,
+    pub open: Range<usize>,
+    pub inner: Range<usize>,
+    pub close: Range<usize>,
+}
+
+/// Every bold and underlined run in `text`. A run never spans lines, and
+/// markers pair up left to right; an unpaired one stays plain text.
+pub(crate) fn styled_runs(text: &str) -> Vec<Styled> {
+    let mut runs = Vec::new();
+    let mut line_start = 0;
+    for line in text.split('\n') {
+        for mark in [Mark::Bold, Mark::Underline] {
+            let mut from = 0;
+            while let Some(open) = line[from..].find(mark.open()).map(|at| from + at) {
+                let inner_start = open + mark.open().len();
+                let Some(close) = line[inner_start..]
+                    .find(mark.close())
+                    .map(|at| inner_start + at)
+                else {
+                    break;
+                };
+                let close_end = close + mark.close().len();
+                runs.push(Styled {
+                    mark,
+                    open: line_start + open..line_start + inner_start,
+                    inner: line_start + inner_start..line_start + close,
+                    close: line_start + close..line_start + close_end,
+                });
+                from = close_end;
+            }
+        }
+        line_start += line.len() + 1;
+    }
+    runs.sort_by_key(|run| run.open.start);
+    runs
+}
+
+/// `line` with its bold and underline markers taken out, for titles,
+/// previews and finished items.
+pub(crate) fn strip_marks(line: &str) -> String {
+    let runs = styled_runs(line);
+    let mut out = String::with_capacity(line.len());
+    let mut at = 0;
+    let mut cuts: Vec<Range<usize>> = runs
+        .into_iter()
+        .flat_map(|run| [run.open, run.close])
+        .collect();
+    cuts.sort_by_key(|cut| cut.start);
+    for cut in cuts {
+        if cut.start >= at {
+            out.push_str(&line[at..cut.start]);
+            at = cut.end;
+        }
+    }
+    out.push_str(&line[at..]);
+    out
+}
+
+/// What ⌘B or ⌘U does to `text` with `selection`: the edits, in order, as
+/// `(range, replacement)`, and where the selection ends up afterwards.
+///
+/// - Inside a run of that style it is taken off, except that with the caret
+///   at the very end of the run it steps out, so what you type next is plain.
+/// - A selection gets wrapped, one run per line, leaving out list markers
+///   and the spaces around the words.
+/// - A bare caret wraps the word it is in, or, between words, starts an
+///   empty run to type into.
+pub(crate) fn toggle_mark(
+    text: &str,
+    selection: Range<usize>,
+    mark: Mark,
+) -> (Vec<(Range<usize>, String)>, Range<usize>) {
+    let (open, close) = (mark.open(), mark.close());
+    if let Some(run) = styled_runs(text).into_iter().find(|run| {
+        run.mark == mark && run.inner.start <= selection.start && selection.end <= run.inner.end
+    }) {
+        if selection.is_empty() && selection.start == run.inner.end && !run.inner.is_empty() {
+            return (Vec::new(), run.close.end..run.close.end);
+        }
+        let shift = |at: usize| at - open.len();
+        return (
+            vec![
+                (run.open.clone(), String::new()),
+                (run.close, String::new()),
+            ],
+            shift(selection.start)..shift(selection.end),
+        );
+    }
+    if selection.is_empty() {
+        let at = selection.start;
+        let is_word = |c: char| c.is_alphanumeric() || c == '\'' || c == '_';
+        let start = text[..at]
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| is_word(*c))
+            .last()
+            .map_or(at, |(index, _)| index);
+        let end = text[at..]
+            .char_indices()
+            .find(|(_, c)| !is_word(*c))
+            .map_or(text.len(), |(index, _)| at + index);
+        let caret = at + open.len();
+        if start == end {
+            return (vec![(at..at, format!("{open}{close}"))], caret..caret);
+        }
+        return (
+            vec![
+                (start..start, open.to_owned()),
+                (end..end, close.to_owned()),
+            ],
+            caret..caret,
+        );
+    }
+    let mut edits = Vec::new();
+    let mut line_start = 0;
+    for line in text.split('\n') {
+        let line_end = line_start + line.len();
+        let from = selection.start.max(line_start);
+        let to = selection.end.min(line_end);
+        if from < to {
+            let mut part = &text[from..to];
+            let mut start = from;
+            if from == line_start {
+                for marker in [BULLET, BOX, CHECKED] {
+                    if let Some(rest) = part.strip_prefix(marker) {
+                        start += marker.len();
+                        part = rest;
+                    }
+                }
+            }
+            let trimmed = part.trim_start();
+            start += part.len() - trimmed.len();
+            let end = start + trimmed.trim_end().len();
+            if start < end {
+                edits.push((start..start, open.to_owned()));
+                edits.push((end..end, close.to_owned()));
+            }
+        }
+        line_start = line_end + 1;
+    }
+    let added: usize = edits.iter().map(|(_, marker)| marker.len()).sum();
+    let selection = match edits.as_slice() {
+        [(first, _), (last, _)] => first.start + open.len()..last.start + open.len(),
+        _ => selection.start..selection.end + added,
+    };
+    (edits, selection)
+}
+
 /// Lines that carry their marker onto the next line when Enter is pressed,
 /// with the marker the new line starts with.
 const CONTINUED_MARKERS: [(&str, &str); 3] = [(BULLET, BULLET), (BOX, BOX), (CHECKED, BOX)];
@@ -451,6 +628,7 @@ fn inserted_newline(old: &str, new: &str, cursor: Option<usize>) -> Option<usize
 /// checkbox onto the next line when Enter is pressed after one. Enter on an
 /// empty item ends the list instead. Each edit is `(start, end, replacement)`
 /// in byte offsets of `new`.
+#[cfg(test)]
 fn bullet_edits(old: &str, new: &str) -> Vec<(usize, usize, &'static str)> {
     bullet_edits_at(old, new, None)
 }
@@ -661,8 +839,8 @@ fn minimal_edit(old: &str, new: &str) -> (std::ops::Range<usize>, String) {
 #[cfg(test)]
 mod tests {
     use super::{
-        bullet_edits, bullet_edits_at, checkboxes, checked_lines, join_completed, minimal_edit, move_line,
-        split_completed, ticked_line_removals,
+        bullet_edits, bullet_edits_at, checkboxes, checked_lines, join_completed, minimal_edit,
+        move_line, split_completed, ticked_line_removals,
     };
 
     #[test]
@@ -732,9 +910,65 @@ mod tests {
     }
 
     #[test]
+    fn bold_and_underline_runs_are_found_per_line() {
+        use super::{Mark, styled_runs};
+        let runs = styled_runs("a **b** <u>c</u>\n**open");
+        assert_eq!(runs.len(), 2);
+        assert_eq!((runs[0].mark, runs[0].inner.clone()), (Mark::Bold, 4..5));
+        assert_eq!(
+            (runs[1].mark, runs[1].inner.clone()),
+            (Mark::Underline, 11..12)
+        );
+        assert_eq!(super::title("**Big** <u>day</u>"), "Big day");
+    }
+
+    #[test]
+    fn command_b_wraps_unwraps_and_steps_out() {
+        use super::{Mark, toggle_mark};
+        let apply = |text: &str, selection: std::ops::Range<usize>, mark| {
+            let (edits, selection) = toggle_mark(text, selection, mark);
+            let mut text = text.to_owned();
+            for (range, replacement) in edits.into_iter().rev() {
+                text.replace_range(range, &replacement);
+            }
+            (text, selection)
+        };
+        // A selection is wrapped and stays selected.
+        assert_eq!(
+            apply("say hi now", 4..6, Mark::Bold),
+            ("say **hi** now".into(), 6..8)
+        );
+        // Again on the same words takes it off.
+        assert_eq!(
+            apply("say **hi** now", 6..8, Mark::Bold),
+            ("say hi now".into(), 4..6)
+        );
+        // A caret in a word wraps the word.
+        assert_eq!(
+            apply("say hi", 5..5, Mark::Underline),
+            ("say <u>hi</u>".into(), 8..8)
+        );
+        // A caret between words starts an empty run to type into.
+        assert_eq!(apply("say ", 4..4, Mark::Bold), ("say ****".into(), 6..6));
+        // At the end of a run it steps out instead.
+        assert_eq!(
+            apply("**hi** x", 4..4, Mark::Bold),
+            ("**hi** x".into(), 6..6)
+        );
+        // Lines are wrapped one by one, without their boxes or bullets.
+        assert_eq!(
+            apply("☐ milk\n• eggs", 0..17, Mark::Bold).0,
+            "☐ **milk**\n• **eggs**"
+        );
+    }
+
+    #[test]
     fn enter_above_more_lines_uses_the_caret_to_find_the_new_break() {
         // Typed at the end of "☐ a": the new line gets a box.
-        assert_eq!(bullet_edits_at("☐ a\nb", "☐ a\n\nb", Some(6)), vec![(6, 6, "☐ ")]);
+        assert_eq!(
+            bullet_edits_at("☐ a\nb", "☐ a\n\nb", Some(6)),
+            vec![(6, 6, "☐ ")]
+        );
         // Typed at the start of "b": the box line is untouched.
         assert_eq!(bullet_edits_at("☐ a\nb", "☐ a\n\nb", Some(7)), vec![]);
     }
@@ -844,7 +1078,10 @@ mod windows {
             });
         }
 
-        fn open<'a>(text: &str, cx: &'a mut TestAppContext) -> (gpui::Entity<StickyView>, &'a mut VisualTestContext) {
+        fn open<'a>(
+            text: &str,
+            cx: &'a mut TestAppContext,
+        ) -> (gpui::Entity<StickyView>, &'a mut VisualTestContext) {
             let sticky = super::super::Sticky {
                 id: 1,
                 text: text.into(),
@@ -862,12 +1099,19 @@ mod windows {
             (view, cx)
         }
 
-        fn text_and_cursor(view: &gpui::Entity<StickyView>, cx: &mut VisualTestContext) -> (String, usize) {
+        fn text_and_cursor(
+            view: &gpui::Entity<StickyView>,
+            cx: &mut VisualTestContext,
+        ) -> (String, usize) {
             view.update_in(cx, |view, _, cx| {
                 view.editor.update(cx, |editor, cx| {
                     let text = editor.text(cx);
                     let snapshot = editor.display_snapshot(cx);
-                    let cursor = editor.selections.newest::<editor::MultiBufferOffset>(&snapshot).head().0;
+                    let cursor = editor
+                        .selections
+                        .newest::<editor::MultiBufferOffset>(&snapshot)
+                        .head()
+                        .0;
                     (text, cursor)
                 })
             })
@@ -917,6 +1161,81 @@ mod windows {
                 let (text, _) = text_and_cursor(&view, cx);
                 assert_eq!(text, end, "starting from {start:?}");
             }
+        }
+
+        /// Where the caret is painted with it at byte `offset`, from left.
+        /// Unlike the editor's text measure, this counts how wide each fold
+        /// is really drawn.
+        fn x_at(view: &gpui::Entity<StickyView>, offset: usize, cx: &mut VisualTestContext) -> f32 {
+            use workspace::item::Item as _;
+            view.update_in(cx, |view, window, cx| {
+                view.editor.update(cx, |editor, cx| {
+                    editor.change_selections(Default::default(), window, cx, |selections| {
+                        selections
+                            .select_ranges([editor::MultiBufferOffset(offset)
+                                ..editor::MultiBufferOffset(offset)])
+                    });
+                });
+            });
+            // Paint twice: a fold learns its drawn width on the first paint.
+            for _ in 0..2 {
+                cx.update(|window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                });
+                cx.run_until_parked();
+            }
+            view.update_in(cx, |view, _, cx| {
+                f32::from(view.editor.read(cx).pixel_position_of_cursor(cx).unwrap().x)
+            })
+        }
+
+        #[gpui::test]
+        fn bold_typed_after_command_b_hides_its_markers(cx: &mut TestAppContext) {
+            init(cx);
+            let (view, cx) = open("", cx);
+            view.update_in(cx, |view, window, cx| {
+                window.focus(&view.editor.focus_handle(cx), cx);
+            });
+            cx.simulate_input("Buy ");
+            cx.simulate_keystrokes("cmd-b");
+            cx.run_until_parked();
+            cx.simulate_input("milk");
+            cx.run_until_parked();
+            cx.simulate_keystrokes("cmd-b");
+            cx.run_until_parked();
+            cx.simulate_input(" now");
+            cx.run_until_parked();
+            let (text, _) = text_and_cursor(&view, cx);
+            assert_eq!(text, "Buy **milk** now");
+            // The markers take no room: "milk" starts where "**" does, and
+            // " now" where the closing "**" does.
+            assert_eq!(x_at(&view, 4, cx), x_at(&view, 6, cx));
+            assert_eq!(x_at(&view, 10, cx), x_at(&view, 12, cx));
+            assert!(x_at(&view, 6, cx) < x_at(&view, 10, cx));
+        }
+
+        #[gpui::test]
+        fn command_u_underlines_the_selection_and_undoes(cx: &mut TestAppContext) {
+            init(cx);
+            let (view, cx) = open("call mom", cx);
+            view.update_in(cx, |view, window, cx| {
+                window.focus(&view.editor.focus_handle(cx), cx);
+                view.editor.update(cx, |editor, cx| {
+                    editor.change_selections(Default::default(), window, cx, |selections| {
+                        selections.select_ranges([
+                            editor::MultiBufferOffset(5)..editor::MultiBufferOffset(8)
+                        ])
+                    });
+                });
+            });
+            cx.simulate_keystrokes("cmd-u");
+            cx.run_until_parked();
+            assert_eq!(text_and_cursor(&view, cx), ("call <u>mom</u>".into(), 11));
+            assert_eq!(x_at(&view, 5, cx), x_at(&view, 8, cx));
+            cx.simulate_keystrokes("cmd-u");
+            cx.run_until_parked();
+            assert_eq!(text_and_cursor(&view, cx).0, "call mom");
         }
 
         /// Enter at the very start of a plain line under a checkbox only
@@ -1275,6 +1594,41 @@ mod windows {
             },
             cx,
         );
+        // Bold and underlined words; their markers are folded away.
+        let runs = super::styled_runs(&text);
+        for (key, mark, style) in [
+            (
+                HighlightKey::BrainzStickyBold,
+                super::Mark::Bold,
+                HighlightStyle {
+                    font_weight: Some(gpui::FontWeight::BOLD),
+                    ..Default::default()
+                },
+            ),
+            (
+                HighlightKey::BrainzStickyUnderline,
+                super::Mark::Underline,
+                HighlightStyle {
+                    underline: Some(gpui::UnderlineStyle {
+                        thickness: px(1.),
+                        color: Some(ink(id, cx)),
+                        wavy: false,
+                    }),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let ranges = runs
+                .iter()
+                .filter(|run| run.mark == mark && !run.inner.is_empty())
+                .map(|run| {
+                    buffer.anchor_after(MultiBufferOffset(run.inner.start))
+                        ..buffer.anchor_before(MultiBufferOffset(run.inner.end))
+                })
+                .collect::<Vec<_>>();
+            editor.clear_highlights(key, cx);
+            editor.highlight_text(key, ranges, style, cx);
+        }
         let faded = ink(id, cx).opacity(0.5);
         editor.clear_highlights(HighlightKey::Editor, cx);
         editor.highlight_text(
@@ -1429,6 +1783,7 @@ mod windows {
                         let editor = editor.clone();
                         cx.defer_in(window, move |this, window, cx| {
                             this.fold_links(pasted, window, cx);
+                            this.fold_marks(window, cx);
                             editor.update(cx, |editor, cx| {
                                 if !edits.is_empty() {
                                     editor.edit(
@@ -1464,6 +1819,7 @@ mod windows {
             cx.defer_in(window, move |this, window, cx| {
                 styled.update(cx, |editor, cx| strike_checked(editor, id, cx));
                 this.fold_links(true, window, cx);
+                this.fold_marks(window, cx);
             });
             Self {
                 id,
@@ -1575,6 +1931,75 @@ mod windows {
             self.editor.update(cx, |editor, cx| {
                 editor.move_to_end(&editor::actions::MoveToEnd, window, cx)
             });
+        }
+
+        /// Hides the `**` and `<u>` markers around bold and underlined words.
+        /// They are folded again from scratch after every edit.
+        fn fold_marks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+            struct MarkFold;
+            self.editor.update(cx, |editor, cx| {
+                let text = editor.text(cx);
+                let buffer = editor.buffer().read(cx).snapshot(cx);
+                editor.remove_folds_with_type(
+                    &[MultiBufferOffset(0)..MultiBufferOffset(text.len())],
+                    std::any::TypeId::of::<MarkFold>(),
+                    false,
+                    cx,
+                );
+                let creases = super::styled_runs(&text)
+                    .into_iter()
+                    .flat_map(|run| [run.open, run.close])
+                    .map(|range| {
+                        Crease::inline(
+                            buffer.anchor_after(MultiBufferOffset(range.start))
+                                ..buffer.anchor_before(MultiBufferOffset(range.end)),
+                            FoldPlaceholder {
+                                render: Arc::new(|_, _, _| gpui::Empty.into_any_element()),
+                                constrain_width: false,
+                                merge_adjacent: false,
+                                type_tag: Some(std::any::TypeId::of::<MarkFold>()),
+                                ..Default::default()
+                            },
+                            |_, _, _, _, _| gpui::Empty,
+                            |_, _, _, _| gpui::Empty,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                editor.fold_creases(creases, false, window, cx);
+            });
+        }
+
+        /// ⌘B or ⌘U: bolds or underlines the selection, or takes it off.
+        fn toggle_mark(&mut self, mark: super::Mark, window: &mut Window, cx: &mut Context<Self>) {
+            self.editor.update(cx, |editor, cx| {
+                let text = editor.text(cx);
+                let snapshot = editor.display_snapshot(cx);
+                let selection = editor
+                    .selections
+                    .newest::<MultiBufferOffset>(&snapshot)
+                    .range();
+                let (edits, selection) =
+                    super::toggle_mark(&text, selection.start.0..selection.end.0, mark);
+                editor.transact(window, cx, |editor, window, cx| {
+                    if !edits.is_empty() {
+                        editor.edit(
+                            edits.into_iter().rev().map(|(range, replacement)| {
+                                (
+                                    MultiBufferOffset(range.start)..MultiBufferOffset(range.end),
+                                    replacement,
+                                )
+                            }),
+                            cx,
+                        );
+                    }
+                    editor.change_selections(Default::default(), window, cx, |selections| {
+                        selections
+                            .select_ranges([MultiBufferOffset(selection.start)
+                                ..MultiBufferOffset(selection.end)])
+                    });
+                });
+            });
+            self.fold_marks(window, cx);
         }
 
         /// Folds each link in the text into a chip naming what it points to.
@@ -2194,7 +2619,7 @@ mod windows {
                                 .text_size(font_size)
                                 .text_color(ink.opacity(0.5))
                                 .line_through()
-                                .child(words.clone()),
+                                .child(super::strip_marks(words)),
                         )
                         .child(
                             div()
@@ -2406,12 +2831,29 @@ mod windows {
                 .when(dragging, |this| this.cursor(CursorStyle::ClosedHand))
                 .group(group.clone())
                 .key_context("BrainzSticky")
-                .capture_key_down(|event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "enter" {
-                        window.dispatch_action(Box::new(editor::actions::Newline), cx);
-                        cx.stop_propagation();
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    let keystroke = &event.keystroke;
+                    let modifiers = keystroke.modifiers;
+                    let command_only = modifiers.platform
+                        && !modifiers.shift
+                        && !modifiers.alt
+                        && !modifiers.control;
+                    match keystroke.key.as_str() {
+                        "enter" => {
+                            window.dispatch_action(Box::new(editor::actions::Newline), cx);
+                            cx.stop_propagation();
+                        }
+                        "b" if command_only => {
+                            this.toggle_mark(super::Mark::Bold, window, cx);
+                            cx.stop_propagation();
+                        }
+                        "u" if command_only => {
+                            this.toggle_mark(super::Mark::Underline, window, cx);
+                            cx.stop_propagation();
+                        }
+                        _ => {}
                     }
-                })
+                }))
                 .size_full()
                 .relative()
                 .bg(color)

@@ -166,8 +166,12 @@ pub enum HighlightKey {
     ColorizeBracket(usize),
     SemanticToken(u32),
     // below is sorted lexicographically, as there is no relevant ordering for these aside from coming after the above
+    /// Brainz: bold words in a sticky.
+    BrainzStickyBold,
     /// Brainz: sticky checkbox glyphs, hidden under drawn checkboxes.
     BrainzStickyBoxes,
+    /// Brainz: underlined words in a sticky.
+    BrainzStickyUnderline,
     BufferSearchHighlights,
     ConsoleAnsiHighlight(usize),
     DebugStackFrameLine,
