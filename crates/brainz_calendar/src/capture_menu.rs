@@ -1242,6 +1242,7 @@ pub struct MenuView {
     task_note: Option<String>,
     steering: Option<uuid::Uuid>,
     ready_expanded: bool,
+    assigning_project: Option<uuid::Uuid>,
     dot_online: bool,
     events: Vec<CalendarEvent>,
     captures: Vec<Capture>,
@@ -1496,6 +1497,7 @@ impl MenuView {
             task_note: None,
             steering: None,
             ready_expanded: true,
+            assigning_project: None,
             dot_online: false,
             events,
             captures,
@@ -1627,7 +1629,7 @@ impl MenuView {
                     .filter(|inbox| inbox.can_prep() && self.dot_error.is_none())
                 {
                     let mode = inbox.mode;
-                    let (instruction, prep_key) = if let Some(event) =
+                    let (instruction, prep_key, series_key, project_id) = if let Some(event) =
                         self.events.iter().find(|event| event.id == event_id)
                     {
                         (
@@ -1637,6 +1639,16 @@ impl MenuView {
                                 start = event.start.to_rfc3339()
                             ),
                             proactive::key(event),
+                            proactive::series_key(event),
+                            if mode == DotMode::Codex {
+                                self.projects.suggest_project(
+                                    &event.title,
+                                    event.notes.as_deref(),
+                                    &[],
+                                )
+                            } else {
+                                None
+                            },
                         )
                     } else {
                         self.error = Some(
@@ -1655,10 +1667,11 @@ impl MenuView {
                         DotCommand::Start {
                             worker_slot: self.requested_slot,
                             prep_key: Some(prep_key),
+                            series_key,
                             connectors: Vec::new(),
                             instruction,
                             note: None,
-                            project_id: None,
+                            project_id,
                         },
                         None,
                         None,
@@ -1785,8 +1798,15 @@ impl MenuView {
             (None, false) => DotCommand::Start {
                 worker_slot: self.requested_slot,
                 prep_key: None,
+                series_key: None,
                 connectors: self.selected_connectors.clone(),
-                project_id: self.projects.selected.clone(),
+                project_id: self.projects.selected.clone().or_else(|| {
+                    if mode == DotMode::Codex {
+                        self.projects.suggest_project(&instruction, None, &[])
+                    } else {
+                        None
+                    }
+                }),
                 note: self.task_note.clone(),
                 instruction: instruction.clone(),
             },

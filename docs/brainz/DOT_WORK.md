@@ -75,7 +75,10 @@ queues. It can be included in ordinary Mac backups.
 
 ## Organize a Brain {#projects}
 
-**All** includes unassigned work. The example pins use IDs `growth`,
+The avatar opens with all projects together. Use the gear beside **Crew** to
+manage projects or focus on one temporarily. Closing the gear returns to all
+work. New local tasks can use an explicit tag such as `#growth` or a label
+such as `[Growth]` without picking a project. The example pins use IDs `growth`,
 `global-agent` and `brainz`. Select a project and **Save current tab**
 to pair it with an open Markdown note or canvas in this Brain. **Edit**
 lets you pin the current file as another project, cycle tab colors, move
@@ -88,6 +91,21 @@ Skydive. A project filters the crew, decisions and results together.
 A separate `#growth` token in a meeting title, notes or sticky marks a
 match for Growth. Use the corresponding ID for other projects. Calendar and
 Stickies keep showing everything.
+
+Local meeting briefs use a single clear project match. Put a label such as
+`[Growth]` in the title or a standalone `#growth` tag in the title or invite
+notes. This check stays local. Auto-prep also checks the Brain notes it
+already scans. A note with the exact meeting name as its filename stem or
+top-level heading can supply a project tag or match a saved project target.
+Conflicting evidence leaves the brief under **All** as **Meeting brief**.
+
+Click the folder on a Ready brief to choose a project or **No project**.
+When Calendar supplies a shared event ID, that choice overrides matches for
+the series in this Brain. The local queue stores the project choice and a
+hash of the calendar name and event ID in `meeting-projects.json`. The
+choice survives brief expiry. A different event ID or calendar name starts
+fresh. Ordinary tasks and older briefs without a series key can be filed
+individually. Opening a result still uses the main card.
 
 Settings live in `avatar-projects/<key>.json`. The key is the lowercase
 hex SHA-256 digest of the canonical Brain directory path bytes. Pin IDs
@@ -103,7 +121,7 @@ from Quick Ask. Use a current Codex CLI that supports JSON output, structured
 responses, ephemeral sessions and isolated permissions. The Mac build was
 tested with Codex CLI 0.177.4.
 
-1. Pick a project or leave **All** selected for an unassigned task. Choose
+1. Choose
    a colorful face and type your instructions. Try “Draft a short release announcement. Ask me which date
    to use before you write it.”
 2. To supply a project note, first save a Markdown tab to that project.

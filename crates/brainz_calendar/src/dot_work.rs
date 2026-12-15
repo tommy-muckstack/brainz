@@ -68,6 +68,8 @@ pub struct Work {
     pub worker_slot: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prep_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_key: Option<String>,
     pub id: Uuid,
     pub title: String,
     pub worker: Option<String>,
@@ -129,6 +131,8 @@ pub enum Command {
         worker_slot: Option<usize>,
         #[serde(skip)]
         prep_key: Option<String>,
+        #[serde(skip)]
+        series_key: Option<String>,
         #[serde(skip)]
         connectors: Vec<String>,
         #[serde(skip)]
@@ -197,6 +201,7 @@ fn parse(bytes: &[u8]) -> Result<Inbox> {
         work.edited_result = None;
         work.worker_slot = None;
         work.prep_key = None;
+        work.series_key = None;
         !work.title.trim().is_empty()
             && work.title.chars().count() <= 120
             && work.milestone.chars().count() <= 220
@@ -401,6 +406,7 @@ mod tests {
                     Command::Start {
                         worker_slot: None,
                         prep_key: None,
+                        series_key: None,
                         connectors: Vec::new(),
                         instruction: "Sample".into(),
                         note: None,

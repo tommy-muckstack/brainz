@@ -103,6 +103,34 @@ impl Projects {
         })
     }
 
+    pub fn suggest_project(
+        &self,
+        title: &str,
+        invite_notes: Option<&str>,
+        evidence: &[(PathBuf, String)],
+    ) -> Option<String> {
+        // A label must stand alone. "Growth" inside "Career growth" isn't a project.
+        let mut matches = self.pins.iter().filter(|pin| {
+            let tagged = |text: &str| {
+                text.split_whitespace().any(|word| {
+                    word.trim_end_matches([',', '.', ';'])
+                        .strip_prefix('#')
+                        .is_some_and(|tag| tag.eq_ignore_ascii_case(&pin.id))
+                })
+            };
+            tagged(title)
+                || invite_notes.is_some_and(tagged)
+                || title
+                    .split(['[', ']', ':', '|', '·', '–', '—'])
+                    .any(|part| part.trim().eq_ignore_ascii_case(&pin.name))
+                || evidence
+                    .iter()
+                    .any(|(path, text)| pin.target.as_ref() == Some(path) || tagged(text))
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then(|| first.id.clone())
+    }
+
     pub fn edit(&mut self, change: Change) -> Result<()> {
         let file = self
             .file
@@ -214,6 +242,37 @@ pub fn note_text(brain: &Path, relative: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn meeting_projects_require_a_single_explicit_match() {
+        let mut projects = Projects {
+            pins: Projects::examples(),
+            ..Default::default()
+        };
+        let matched = |title, notes| projects.suggest_project(title, notes, &[]);
+        assert_eq!(matched("[Growth] Review", None).as_deref(), Some("growth"));
+        assert_eq!(
+            matched("Team #global-agent", None).as_deref(),
+            Some("global-agent")
+        );
+        assert_eq!(matched("Team", Some("#brainz")).as_deref(), Some("brainz"));
+        assert_eq!(matched("Career growth", None), None);
+        assert_eq!(matched("Review #growth-team", None), None);
+        assert_eq!(matched("Growth: Review", Some("#brainz")), None);
+        let target = PathBuf::from("Weekly.md");
+        projects.pins.first_mut().expect("Growth").target = Some(target.clone());
+        let evidence = [(target, String::new())];
+        assert_eq!(
+            projects
+                .suggest_project("Weekly", None, &evidence)
+                .as_deref(),
+            Some("growth")
+        );
+        assert_eq!(
+            projects.suggest_project("[Brainz] Weekly", None, &evidence),
+            None
+        );
+    }
+
     #[test]
     fn pins_and_scoped_targets_survive_one_brain_only() -> Result<()> {
         let storage = tempfile::tempdir()?;
