@@ -2506,6 +2506,7 @@ dependencies = [
  "picker",
  "project",
  "pulldown-cmark 0.13.4",
+ "rand 0.9.4",
  "raw-window-handle",
  "schemars 1.0.4",
  "serde",

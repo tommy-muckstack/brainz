@@ -1,0 +1,577 @@
+use super::*;
+use crate::dot_work::{Status, Work};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy)]
+enum Character {
+    Cloud,
+    Cat,
+    Ghost,
+    Bunny,
+    Gumdrop,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Face {
+    character: Character,
+    body: &'static str,
+    color: &'static str,
+    eye_y: f32,
+}
+
+pub(super) const FACES: [Face; 5] = [
+    Face {
+        character: Character::Cloud,
+        body: "icons/brainz/avatar-body.svg",
+        color: "Sky",
+        eye_y: 48.,
+    },
+    Face {
+        character: Character::Cat,
+        body: "icons/brainz/avatar-cat.svg",
+        color: "Coral",
+        eye_y: 53.,
+    },
+    Face {
+        character: Character::Ghost,
+        body: "icons/brainz/avatar-ghost.svg",
+        color: "Lilac",
+        eye_y: 40.,
+    },
+    Face {
+        character: Character::Bunny,
+        body: "icons/brainz/avatar-bunny.svg",
+        color: "Sage",
+        eye_y: 55.,
+    },
+    Face {
+        character: Character::Gumdrop,
+        body: "icons/brainz/avatar-gumdrop.svg",
+        color: "Amber",
+        eye_y: 47.,
+    },
+];
+
+pub(super) fn running(work: &Work) -> bool {
+    matches!(work.status, Status::Working | Status::Stopping)
+}
+
+#[derive(Default)]
+pub(super) struct Faces {
+    scope: Option<(PathBuf, DotMode)>,
+    slots: [Option<Uuid>; FACES.len()],
+}
+
+impl Faces {
+    pub(super) fn update(&mut self, root: &Path, inbox: &DotInbox) {
+        if !self
+            .scope
+            .as_ref()
+            .is_some_and(|(path, mode)| path == root && *mode == inbox.mode)
+        {
+            self.scope = Some((root.to_owned(), inbox.mode));
+            self.slots.fill(None);
+        }
+
+        let status = |id: Uuid| {
+            inbox
+                .items
+                .iter()
+                .find(|work| work.id == id)
+                .map(|work| work.status)
+        };
+        for slot in &mut self.slots {
+            if slot.and_then(status).is_none() {
+                *slot = None;
+            }
+        }
+        // Keep the same face on decisions and results until a live job needs it.
+        for work in inbox.items.iter().filter(|work| running(work)) {
+            if self.slots.contains(&Some(work.id)) {
+                continue;
+            }
+            let available = self
+                .slots
+                .iter_mut()
+                .filter_map(|slot| {
+                    let priority = match slot.and_then(status) {
+                        Some(Status::Working | Status::Stopping) => return None,
+                        Some(Status::NeedsYou | Status::Queued) => 2,
+                        Some(_) => 1,
+                        None => 0,
+                    };
+                    Some((priority, slot))
+                })
+                .min_by_key(|(priority, _)| *priority);
+            if let Some((_, slot)) = available {
+                *slot = Some(work.id);
+            }
+        }
+    }
+
+    pub(super) fn position(&self, id: Uuid) -> usize {
+        self.slots
+            .iter()
+            .position(|slot| *slot == Some(id))
+            .unwrap_or(FACES.len())
+    }
+
+    pub(super) fn get(&self, id: Uuid) -> Option<Face> {
+        FACES.get(self.position(id)).copied()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Motion {
+    pub(super) id: Uuid,
+    phase: f32,
+    direction: f32,
+    blink: bool,
+}
+
+impl MenuView {
+    pub(super) fn running_workers(&self, cx: &App) -> Vec<&Work> {
+        let mut jobs: Vec<_> = self
+            .dot_inbox
+            .iter()
+            .flat_map(|inbox| &inbox.items)
+            .filter(|work| running(work) && self.projects.includes(work.project_id.as_deref()))
+            .collect();
+        if let Some(state) = cx.try_global::<MenuState>() {
+            jobs.sort_by_key(|work| state.worker_faces.position(work.id));
+        }
+        jobs
+    }
+
+    fn idle_workers<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = Uuid> + 'a {
+        let strip = &self.worker_scroll;
+        let viewport = strip.bounds();
+        self.running_workers(cx)
+            .into_iter()
+            .enumerate()
+            .filter(move |(index, work)| {
+                self.dot_online
+                    && self.dot_expanded
+                    && !self.closing
+                    && !cx.reduce_motion()
+                    && work.status == Status::Working
+                    && !self.dot_pending_stops.contains(&work.id)
+                    && cx
+                        .try_global::<MenuState>()
+                        .is_some_and(|state| state.worker_faces.get(work.id).is_some())
+                    && strip.bounds_for_item(*index).is_some_and(|card| {
+                        let center = card.center().x + strip.offset().x;
+                        center >= viewport.left() && center <= viewport.right()
+                    })
+            })
+            .map(|(_, work)| work.id)
+    }
+}
+
+// Let just one visible card move at a time so the rest of the flyout stays quiet.
+pub(super) fn idle(cx: &mut Context<MenuView>) -> gpui::Task<()> {
+    use rand::seq::IteratorRandom as _;
+    cx.spawn(async move |this, cx| {
+        let mut seen = HashSet::new();
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(rand::random_range(1400..=3400)))
+                .await;
+            let Ok(next) = this.update(cx, |menu, cx| {
+                let mut choices = menu
+                    .idle_workers(cx)
+                    .filter(|id| !seen.contains(id))
+                    .choose(&mut rand::rng());
+                if choices.is_none() {
+                    seen.clear();
+                    choices = menu.idle_workers(cx).choose(&mut rand::rng());
+                }
+                choices
+            }) else {
+                break;
+            };
+            let Some(id) = next else { continue };
+            seen.insert(id);
+            let mut motion = Motion {
+                id,
+                phase: 0.,
+                direction: if rand::random() { 1. } else { -1. },
+                blink: rand::random_ratio(1, 4),
+            };
+            let start = cx.background_executor().now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
+                motion.phase = cx
+                    .background_executor()
+                    .now()
+                    .duration_since(start)
+                    .as_secs_f32();
+                let Ok(playing) = this.update(cx, |menu, cx| {
+                    let playing =
+                        motion.phase < 1. && menu.idle_workers(cx).any(|worker| worker == id);
+                    menu.worker_motion = playing.then_some(motion);
+                    cx.notify();
+                    playing
+                }) else {
+                    return;
+                };
+                if !playing {
+                    break;
+                }
+            }
+        }
+    })
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Pose {
+    lift: f32,
+    glance: f32,
+    look_up: f32,
+    left_lid: f32,
+    right_lid: f32,
+    blush: f32,
+}
+
+impl Character {
+    fn pose(self, motion: Motion) -> Pose {
+        let time = motion.phase;
+        if time <= 0. || time >= 1. {
+            return Pose::default();
+        }
+        let pulse = |center: f32, half_width: f32| {
+            let weight = (1. - (time - center).abs() / half_width).clamp(0., 1.);
+            weight * weight * (3. - 2. * weight)
+        };
+        let mut pose = Pose::default();
+        let glance = motion.direction * pulse(0.5, 0.48);
+        if motion.blink {
+            pose.left_lid = pulse(0.45, 0.13);
+            pose.right_lid = pose.left_lid;
+            pose.glance = glance * 4.;
+            return pose;
+        }
+        match self {
+            Self::Cloud => {
+                pose.lift = 7. * pulse(0.5, 0.5);
+                pose.glance = glance * 9.;
+                pose.look_up = 5. * pulse(0.5, 0.4);
+            }
+            Self::Cat => {
+                pose.glance = glance * 6.;
+                pose.left_lid = (pulse(0.5, 0.3) * 1.8).min(1.);
+                pose.blush = 0.4 * pulse(0.5, 0.45);
+            }
+            Self::Ghost => {
+                pose.lift = 6. * pulse(0.45, 0.45);
+                pose.glance = motion.direction * 9. * (pulse(0.28, 0.28) - pulse(0.72, 0.28));
+                pose.left_lid = -0.3 * pulse(0.5, 0.45);
+                pose.right_lid = pose.left_lid;
+            }
+            Self::Bunny => {
+                pose.lift = 10. * pulse(0.3, 0.28) + 6. * pulse(0.75, 0.22);
+                pose.left_lid = pulse(0.55, 0.13) + pulse(0.9, 0.09);
+                pose.right_lid = pose.left_lid;
+            }
+            Self::Gumdrop => {
+                pose.blush = pulse(0.5, 0.5);
+                pose.lift = -4. * pose.blush;
+                pose.left_lid = (1.4 * pose.blush).min(1.);
+                pose.right_lid = pose.left_lid;
+                pose.look_up = 4. * pose.blush;
+            }
+        }
+        pose
+    }
+}
+
+pub(super) struct Portrait {
+    face: Face,
+    pose: Pose,
+}
+
+impl Face {
+    pub(super) fn portrait(self, motion: Option<Motion>) -> Portrait {
+        Portrait {
+            face: self,
+            pose: motion
+                .map(|motion| self.character.pose(motion))
+                .unwrap_or_default(),
+        }
+    }
+}
+
+impl Portrait {
+    pub(super) fn label(&self, work: &Work) -> String {
+        format!(
+            "Show {} · {:?} · {}",
+            work.title,
+            self.face.character,
+            work.status.label()
+        )
+    }
+
+    pub(super) fn render(self, width: f32) -> Div {
+        let Self { face, pose } = self;
+        let scale = width / 120.;
+        let color = ui::BRAINZ_TAB_COLORS
+            .iter()
+            .find(|(name, _)| *name == face.color)
+            .map_or(0x9aa5b1, |(_, color)| *color);
+        let oval = |x: f32, y: f32, w: f32, h: f32, fill: u32| {
+            div()
+                .absolute()
+                .left(px(x * scale))
+                .top(px((y - pose.lift) * scale))
+                .w(px(w * scale))
+                .h(px(h * scale))
+                .rounded_full()
+                .bg(gpui::rgb(fill))
+        };
+        let eye = |x: f32, lid: f32| {
+            let height = 20. - 15. * lid;
+            oval(
+                x + pose.glance,
+                face.eye_y + 10. - height / 2. - pose.look_up,
+                11.,
+                height,
+                0x2b2b2b,
+            )
+        };
+        div()
+            .relative()
+            .flex_none()
+            .w(px(width))
+            .h(px(100. * scale))
+            .child(
+                gpui::svg()
+                    .absolute()
+                    .top(px(-pose.lift * scale))
+                    .size_full()
+                    .path(face.body)
+                    .text_color(gpui::rgb(color)),
+            )
+            .child(oval(38., face.eye_y - 19., 19., 9., 0xfff9e6).opacity(0.56))
+            .child(eye(39., pose.left_lid))
+            .child(eye(70., pose.right_lid))
+            .children([25., 80.].map(|x| {
+                oval(x, face.eye_y + 19., 15., 7. + 3. * pose.blush, 0xf17970)
+                    .opacity(0.6 + 0.4 * pose.blush)
+            }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Status::*;
+
+    fn snapshot(items: &[(u128, Status)]) -> DotInbox {
+        let items: Vec<_> = items
+            .iter()
+            .map(|(id, status)| {
+                serde_json::json!({
+                    "id":Uuid::from_u128(*id), "title":format!("Job {id}"), "status":status,
+                    "milestone":"Reviewing", "updated_at":"2026-12-15T10:00:00Z",
+                    "project_id":if *id==2 {"brainz"} else {"growth"}
+                })
+            })
+            .collect();
+        let mut inbox: DotInbox = serde_json::from_value(serde_json::json!({
+            "version":1,"mode":"codex","items":items
+        }))
+        .expect("test worker snapshot");
+        inbox.signed_in = true;
+        inbox
+    }
+
+    #[test]
+    fn gestures_are_distinct_and_settle_back_to_the_same_resting_face() {
+        let mut poses = Vec::new();
+        for face in FACES {
+            let at = |phase, blink| {
+                face.portrait(Some(Motion {
+                    id: Uuid::nil(),
+                    phase,
+                    direction: 1.,
+                    blink,
+                }))
+                .pose
+            };
+            let rest = face.portrait(None).pose;
+            for blink in [true, false] {
+                assert_eq!(at(0., blink), rest);
+                assert_eq!(at(1., blink), rest);
+            }
+            assert_eq!(at(0.45, true).left_lid, 1.);
+            let gesture = at(0.4, false);
+            assert_ne!(gesture, rest);
+            assert!(!poses.contains(&gesture));
+            poses.push(gesture);
+        }
+    }
+
+    #[test]
+    fn reserves_distinct_faces_for_continuing_jobs_within_a_brain() {
+        let mut faces = Faces::default();
+        let root = Path::new("one");
+        let mut inbox = snapshot(&[
+            (1, Working),
+            (2, Working),
+            (3, Working),
+            (4, Working),
+            (5, Stopping),
+            (6, Queued),
+        ]);
+        faces.update(root, &inbox);
+        let assigned: Vec<_> = inbox
+            .items
+            .iter()
+            .filter_map(|work| faces.get(work.id))
+            .collect();
+        assert_eq!(assigned.len(), 5);
+        assert_eq!(
+            assigned
+                .iter()
+                .map(|face| face.body)
+                .collect::<HashSet<_>>()
+                .len(),
+            5
+        );
+        assert_eq!(
+            assigned
+                .iter()
+                .map(|face| face.color)
+                .collect::<HashSet<_>>()
+                .len(),
+            5
+        );
+        assert!(faces.get(Uuid::from_u128(6)).is_none());
+        let original = faces.slots;
+        inbox.items.reverse();
+        faces.update(root, &inbox);
+        assert_eq!(faces.slots, original);
+
+        faces.update(
+            root,
+            &snapshot(&[
+                (1, NeedsYou),
+                (2, Ready),
+                (3, Working),
+                (4, Working),
+                (5, Working),
+                (6, Working),
+            ]),
+        );
+        assert_eq!(faces.position(Uuid::from_u128(1)), 0);
+        assert_eq!(faces.position(Uuid::from_u128(6)), 1);
+        assert!(faces.get(Uuid::from_u128(2)).is_none());
+        faces.update(root, &snapshot(&[(2, Working), (6, Working)]));
+        assert_eq!(faces.position(Uuid::from_u128(6)), 1);
+        assert_eq!(faces.position(Uuid::from_u128(2)), 0);
+        faces.update(Path::new("two"), &snapshot(&[(6, Working)]));
+        assert_eq!(faces.position(Uuid::from_u128(6)), 0);
+        assert!(faces.get(Uuid::from_u128(2)).is_none());
+    }
+
+    #[gpui::test]
+    fn five_portraits_fit_and_open_the_matching_card(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let directory = tempfile::tempdir().expect("test folder");
+        let (menu, cx) = cx.add_window_view(|window, cx| {
+            MenuView::new(
+                None,
+                vec![],
+                vec![],
+                vec![],
+                directory.path().into(),
+                false,
+                false,
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(MENU_WIDTH, MENU_HEIGHT));
+        cx.run_until_parked();
+        menu.update(cx, |menu, cx| {
+            let inbox = snapshot(&[
+                (1, Working),
+                (2, Working),
+                (3, Working),
+                (4, Working),
+                (5, Working),
+                (6, Queued),
+            ]);
+            cx.default_global::<MenuState>()
+                .worker_faces
+                .update(&menu.dot_root, &inbox);
+            menu.dot_inbox = Some(inbox);
+            menu.dot_online = true;
+            menu.dot_expanded = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        menu.read_with(cx, |menu, cx| assert_eq!(menu.idle_workers(cx).count(), 0));
+        let first = cx.debug_bounds("crew-portrait-0").expect("first worker");
+        let last = cx.debug_bounds("crew-portrait-4").expect("last worker");
+        assert_eq!(first.top(), last.top());
+        assert!(last.right() <= MENU_WIDTH);
+        assert!(cx.debug_bounds("crew-portrait-5").is_none());
+        cx.simulate_click(last.center(), Default::default());
+        cx.run_until_parked();
+        menu.read_with(cx, |menu, _| {
+            assert_eq!(menu.selected_worker, Some(Uuid::from_u128(5)))
+        });
+        let card = cx.debug_bounds("worker-card-4").expect("fifth task");
+        assert!(
+            card.right() <= MENU_WIDTH && card.left() >= px(0.),
+            "{card:?}"
+        );
+        cx.simulate_click(first.center(), Default::default());
+        cx.run_until_parked();
+        let card = cx.debug_bounds("worker-card-0").expect("first task");
+        assert!(
+            card.left() >= px(0.) && card.right() <= MENU_WIDTH,
+            "{card:?}"
+        );
+        menu.read_with(cx, |menu, cx| assert_eq!(menu.idle_workers(cx).count(), 0));
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        menu.read_with(cx, |menu, cx| {
+            assert_eq!(
+                menu.idle_workers(cx).collect::<Vec<_>>(),
+                [Uuid::from_u128(1), Uuid::from_u128(2)]
+            )
+        });
+        menu.update(cx, |menu, cx| {
+            menu.projects.selected = Some("brainz".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("crew-idle-0").is_some());
+        assert!(cx.debug_bounds("crew-portrait-1").is_some());
+        assert!(cx.debug_bounds("crew-idle-4").is_some());
+        menu.read_with(cx, |menu, cx| {
+            assert_eq!(
+                menu.idle_workers(cx).collect::<Vec<_>>(),
+                [Uuid::from_u128(2)]
+            )
+        });
+        menu.update(cx, |menu, cx| {
+            menu.dot_online = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("crew-portrait-1").is_none());
+        assert!(cx.debug_bounds("crew-idle-1").is_some());
+        menu.read_with(cx, |menu, cx| assert_eq!(menu.idle_workers(cx).count(), 0));
+    }
+}

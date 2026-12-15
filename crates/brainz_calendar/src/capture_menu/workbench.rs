@@ -760,11 +760,69 @@ impl MenuView {
             .collect();
         let count = |status| tasks.iter().filter(|work| work.status == status).count();
         let codex = inbox.mode == DotMode::Codex;
-        let label = match (codex, self.dot_online) {
-            (true, true) => "Codex · ChatGPT",
-            (false, true) => "Dot · local bridge",
-            (true, false) => "Codex offline · Sign in via Chat",
-            (false, false) => "Bridge offline · last update",
+        let face_for = |work: &Work| {
+            let face = cx.try_global::<MenuState>()?.worker_faces.get(work.id)?;
+            let motion = self.worker_motion.filter(|motion| {
+                motion.id == work.id
+                    && work.status == Status::Working
+                    && self.dot_online
+                    && !cx.reduce_motion()
+            });
+            Some(face.portrait(motion))
+        };
+        let running = self.running_workers(cx);
+        const CARD_WIDTH: Pixels = px(163.);
+        const CARD_GAP: Pixels = px(4.);
+        let mut crew = h_flex().gap_1();
+        let state = cx.try_global::<MenuState>();
+        for (slot, face) in worker_faces::FACES.into_iter().enumerate() {
+            let portrait = face.portrait(None);
+            let assignment = running.iter().enumerate().find(|(_, work)| {
+                self.dot_online
+                    && state.is_some_and(|state| state.worker_faces.position(work.id) == slot)
+            });
+            if let Some((index, work)) = assignment {
+                let id = work.id;
+                let label = portrait.label(work);
+                crew = crew.child(
+                    ui::ButtonLike::new(SharedString::from(format!("show-worker-{id}")))
+                        .aria_label(label.clone())
+                        .tooltip(ui::Tooltip::text(label))
+                        .tab_index(0_isize)
+                        .size(ButtonSize::None)
+                        .width(px(28.))
+                        .height(px(26.).into())
+                        .toggle_state(self.selected_worker == Some(id) && self.dot_expanded)
+                        .child(
+                            portrait
+                                .render(27.)
+                                .debug_selector(move || format!("crew-portrait-{slot}")),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dot_expanded = true;
+                            // A collapsed strip has no layout yet. GPUI clamps the last card at the edge.
+                            let x = (CARD_WIDTH + CARD_GAP) * index as f32;
+                            this.worker_scroll.set_offset(gpui::point(-x, px(0.)));
+                            this.selected_worker = Some(id);
+                            cx.notify();
+                        })),
+                );
+            } else {
+                crew = crew.child(
+                    h_flex()
+                        .w(px(28.))
+                        .h(px(26.))
+                        .justify_center()
+                        .opacity(0.48)
+                        .debug_selector(move || format!("crew-idle-{slot}"))
+                        .child(portrait.render(27.)),
+                );
+            }
+        }
+        let label = if self.dot_expanded {
+            "▾ Crew"
+        } else {
+            "▸ Crew"
         };
         panel = panel
             .child(
@@ -778,10 +836,18 @@ impl MenuView {
                                 cx.notify();
                             })),
                     )
+                    .child(crew)
                     .child(action("new-task", "New task").disabled(busy).on_click(
                         cx.listener(|this, _, window, cx| this.compose(None, window, cx)),
                     )),
             )
+            .when(!self.dot_online, |panel| {
+                panel.child(small(if codex {
+                    "Offline · Sign in via Chat"
+                } else {
+                    "Bridge offline · Last update"
+                }))
+            })
             .child(small(format!(
                 "{} {} · {} needs you · {} ready{}",
                 count(Status::Working),
@@ -994,12 +1060,17 @@ impl MenuView {
                     .border_color(colors.border)
                     .pl_2()
                     .child(
-                        small(format!(
-                            "Needs you · {} · {}",
-                            self.project_name(work),
-                            work.title
-                        ))
-                        .truncate(),
+                        h_flex()
+                            .gap_1()
+                            .when_some(face_for(work), |row, face| row.child(face.render(20.)))
+                            .child(
+                                small(format!(
+                                    "Needs you · {} · {}",
+                                    self.project_name(work),
+                                    work.title
+                                ))
+                                .truncate(),
+                            ),
                     )
                     .child(
                         Label::new(
@@ -1039,25 +1110,20 @@ impl MenuView {
                         .map(|line| small(line.clone()).color(Color::Default).line_clamp(2)),
                 );
         }
-        let mut strip = tile_strip("workers").gap_1();
+        let mut strip = tile_strip("workers")
+            .gap(CARD_GAP)
+            .track_scroll(&self.worker_scroll);
         let mut cards = 0;
-        let mut showed_finished = false;
-        for work in tasks.iter().filter(|work| {
-            matches!(
-                work.status,
-                Status::Working
-                    | Status::Stopping
-                    | Status::Queued
-                    | Status::Failed
-                    | Status::Stopped
-            )
-        }) {
-            if !work.status.active() {
-                if showed_finished {
-                    continue;
-                }
-                showed_finished = true;
-            }
+        let queued = tasks
+            .iter()
+            .copied()
+            .filter(|work| work.status == Status::Queued);
+        let last_finished = tasks
+            .iter()
+            .copied()
+            .find(|work| matches!(work.status, Status::Failed | Status::Stopped));
+        for work in running.into_iter().chain(queued).chain(last_finished) {
+            let card_index = cards;
             cards += 1;
             let status = if self.dot_pending_stops.contains(&work.id) {
                 "Stop requested"
@@ -1078,33 +1144,51 @@ impl MenuView {
                 .find(|pin| Some(&pin.id) == work.project_id.as_ref());
             strip = strip.child(
                 v_flex()
+                    .debug_selector(move || format!("worker-card-{card_index}"))
                     .flex_none()
-                    .w(px(163.))
+                    .w(CARD_WIDTH)
                     .rounded_lg()
                     .p_1p5()
                     .border_1()
-                    .border_color(colors.border_variant)
+                    .border_color(if self.selected_worker == Some(work.id) {
+                        colors.text_accent
+                    } else {
+                        colors.border_variant
+                    })
                     .bg(colors.element_background)
                     .child(
                         h_flex()
                             .gap_1()
-                            .when_some(project, |row, pin| {
-                                row.child(
-                                    div()
-                                        .flex_none()
-                                        .size(px(6.))
-                                        .rounded_full()
-                                        .bg(gpui::rgb(pin.rgb())),
-                                )
-                            })
-                            .child(small(self.project_name(work)).truncate()),
+                            .when_some(face_for(work), |row, face| row.child(face.render(34.)))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .when_some(project, |row, pin| {
+                                                row.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .size(px(6.))
+                                                        .rounded_full()
+                                                        .bg(gpui::rgb(pin.rgb())),
+                                                )
+                                            })
+                                            .child(small(self.project_name(work)).truncate()),
+                                    )
+                                    .child(
+                                        small(work.worker.clone().unwrap_or_else(|| "Task".into()))
+                                            .truncate(),
+                                    ),
+                            ),
                     )
                     .child(
                         Label::new(work.title.clone())
                             .size(LabelSize::Small)
                             .truncate(),
                     )
-                    .child(small(work.worker.clone().unwrap_or_else(|| "Task".into())).truncate())
                     .child(
                         div()
                             .h(px(34.))
@@ -1128,12 +1212,17 @@ impl MenuView {
             if let Some(until) = work.temporary_until {
                 panel = panel
                     .child(
-                        small(format!(
-                            "{} · Until {}",
-                            work.title,
-                            until.with_timezone(&Local).format("%H:%M")
-                        ))
-                        .color(Color::Default),
+                        h_flex()
+                            .gap_1()
+                            .when_some(face_for(work), |row, face| row.child(face.render(20.)))
+                            .child(
+                                small(format!(
+                                    "{} · Until {}",
+                                    work.title,
+                                    until.with_timezone(&Local).format("%H:%M")
+                                ))
+                                .color(Color::Default),
+                            ),
                     )
                     .child(self.work_actions(work, busy, cx));
                 if self.dot_detail == Some(work.id) && work.meeting_id.is_none() {
@@ -1207,6 +1296,8 @@ impl MenuView {
                     panel = panel.child(
                         h_flex()
                             .justify_between()
+                            .gap_1()
+                            .when_some(face_for(work), |row, face| row.child(face.render(20.)))
                             .child(
                                 div().flex_1().min_w_0().child(
                                     small(format!("{} · {}", self.project_name(work), work.title))
