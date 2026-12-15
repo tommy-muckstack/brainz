@@ -4,7 +4,18 @@
 
 ### Added
 
+- Ask Brainz and new tasks look up matching notes in your paired Brain and send short excerpts along, which you can preview first. Switch off Use Brain notes to leave them out.
+- Delete or retry a failed task from the avatar, even offline. Retry looks up the notes again and counts toward your daily limit.
 - The avatar shows up to five running jobs as little worker faces (Cloud, Cat, Ghost, Bunny and Gumdrop). Click one to jump to its task.
+
+### Changed
+
+- The avatar menu stays open when another app or a system window takes focus, so what you typed stays put. Escape, the new close button or clicking the avatar closes it.
+- Meeting settings are grouped into switches, with follow-up permissions and daily usage shown on their own.
+
+### Fixed
+
+- Codex tasks could hang at startup without ever answering. Brainz now starts Codex so it can finish its startup, and gives up after 45 seconds with no reply.
 
 ## 0.1.93 (2026-12-15)
 

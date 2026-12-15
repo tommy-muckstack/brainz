@@ -918,6 +918,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::disallowed_methods, reason = "a test may wait on /usr/bin/true")]
     fn worker_unblocks_child_exit_and_interrupt_signals() -> Result<()> {
         use std::os::unix::process::CommandExt as _;
         let mut child = std::process::Command::new("/usr/bin/true");
