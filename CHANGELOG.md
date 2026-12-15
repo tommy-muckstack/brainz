@@ -2,9 +2,17 @@
 
 ## Unreleased
 
+### Added
+
+- Stickies: ⌘B makes words bold and ⌘U underlines them. Select words first, or put the cursor in a word, or press it and start typing; press it again to undo.
+
+### Fixed
+
+- Stickies: Enter after a checkbox or bullet starts a new one on the next line even when there are more lines below. It only worked on the last line before.
+
 ### Changed
 
-- Says "color" instead of "color" throughout, including the sticky color button.
+- American spelling throughout, so the sticky's color button now reads "Color".
 
 ## 0.1.92 (2026-12-15)
 
