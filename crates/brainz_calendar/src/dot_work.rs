@@ -77,6 +77,8 @@ pub struct Work {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Inbox {
+    #[serde(skip)]
+    pub highlights: Vec<String>,
     pub version: u32,
     pub mode: Mode,
     pub items: Vec<Work>,

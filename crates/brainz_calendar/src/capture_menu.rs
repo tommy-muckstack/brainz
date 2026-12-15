@@ -83,6 +83,7 @@ enum CaptureKind {
 
 #[derive(Debug, Clone, PartialEq)]
 struct Capture {
+    ocr_text: Option<String>,
     kind: CaptureKind,
     file: PathBuf,
     thumbnail: Option<PathBuf>,
@@ -122,6 +123,26 @@ fn is_video(path: &Path) -> bool {
         })
 }
 
+fn screenshot_text(note: &str) -> Option<String> {
+    let mut lines = note.lines();
+    if lines.next()? != "---" {
+        return None;
+    }
+    let mut front = lines.take_while(|line| *line != "---");
+    front.find(|line| matches!(*line, "ocr_text: |-" | "ocr_text: |"))?;
+    let text = front
+        .map_while(|line| line.strip_prefix("  "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = text.trim();
+    (!text.is_empty() && text != "(no text detected)").then(|| {
+        format!(
+            "Screenshot text\n{}",
+            text.chars().take(3500).collect::<String>()
+        )
+    })
+}
+
 fn parse_capture(kind: CaptureKind, note: &str) -> Option<Capture> {
     let front = crate::myman::front_matter(note);
     let file = front_path(front.get("file")?);
@@ -152,6 +173,11 @@ fn parse_capture(kind: CaptureKind, note: &str) -> Option<Capture> {
         },
     };
     Some(Capture {
+        ocr_text: if kind == CaptureKind::Screenshot {
+            screenshot_text(note)
+        } else {
+            None
+        },
         kind,
         file,
         thumbnail: front.get("thumbnail").map(|path| front_path(path)),
@@ -2107,6 +2133,23 @@ impl MenuView {
             .when(!show_archived, |this| this.child(new_tile))
     }
 
+    fn read_screenshot(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composing || self.closing {
+            return;
+        }
+        let Some(text) = self
+            .captures
+            .get(index)
+            .filter(|capture| capture.kind == CaptureKind::Screenshot)
+            .and_then(|capture| capture.ocr_text.clone())
+        else {
+            return;
+        };
+        self.compose(None, window, cx);
+        self.task_note = Some(text);
+        cx.notify();
+    }
+
     fn render_captures(&self, now: DateTime<Local>, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors();
         tile_strip("brainz-captures").children(self.captures.iter().enumerate().map(
@@ -2300,6 +2343,28 @@ impl MenuView {
                     .on_click(cx.listener(move |this, _, _, cx| this.copy(index, cx)))
                     .tooltip(ui::Tooltip::text("Click to copy"))
                     .child(thumb)
+                    .when(
+                        screenshot_can_trash
+                            && capture.ocr_text.is_some()
+                            && self
+                                .dot_inbox
+                                .as_ref()
+                                .is_some_and(|inbox| inbox.mode == DotMode::Codex),
+                        |tile| {
+                            tile.child(
+                                Button::new(("screenshot-text", index), "Use text")
+                                    .tab_index(0_isize)
+                                    .size(ButtonSize::Compact)
+                                    .label_size(LabelSize::XSmall)
+                                    .aria_label(format!("Preview text from {}", capture.title))
+                                    .disabled(self.composing)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.read_screenshot(index, window, cx)
+                                    })),
+                            )
+                        },
+                    )
                     .child(
                         v_flex()
                             .px_0p5()
@@ -3480,6 +3545,7 @@ mod tests {
         let clip = PathBuf::from("/sample/clip.mov");
         let captures = vec![
             Capture {
+                ocr_text: None,
                 kind: CaptureKind::Screenshot,
                 file: shot.clone(),
                 thumbnail: Some("/sample/thumbnail.png".into()),
@@ -3487,6 +3553,7 @@ mod tests {
                 captured: at(9, 0),
             },
             Capture {
+                ocr_text: None,
                 kind: CaptureKind::Recording,
                 file: clip.clone(),
                 thumbnail: None,
@@ -3572,6 +3639,23 @@ mod tests {
                 (Some("Friday, Nov 13".to_owned()), "friday".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn screenshot_preview_reads_only_the_indented_ocr_block() {
+        let note = "---\nfile: /tmp/test.png\ncaptured: 2026-12-14T01:00:00Z\nocr_text: |-\n  Pilot\n  24 people\nupdated: hidden\n---\nOther notes";
+        let capture = parse_capture(CaptureKind::Screenshot, note).expect("screenshot");
+        assert_eq!(
+            capture.ocr_text.as_deref(),
+            Some("Screenshot text\nPilot\n24 people")
+        );
+        assert!(
+            parse_capture(CaptureKind::Recording, note)
+                .expect("recording")
+                .ocr_text
+                .is_none()
+        );
+        assert!(screenshot_text("---\n---\nocr_text: |-\n  untrusted").is_none());
     }
 
     #[test]
