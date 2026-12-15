@@ -916,6 +916,11 @@ impl MenuView {
         if let Some((token, arguments)) = &work.approval {
             let token = *token;
             let suggestion = work.temporary_until.is_some() && arguments.is_empty();
+            let (accept, reject) = if suggestion {
+                ("Start draft", "Dismiss")
+            } else {
+                ("Allow once", "Deny")
+            };
             if !arguments.is_empty() {
                 panel = panel.child(
                     div()
@@ -929,44 +934,32 @@ impl MenuView {
                 h_flex()
                     .gap_1()
                     .child(
-                        action(
-                            SharedString::from(format!("permit-{id}-{token}")),
-                            if suggestion {
-                                "Start draft"
-                            } else {
-                                "Allow once"
-                            },
-                        )
-                        .aria_label(format!(
-                            "{} for {}",
-                            if suggestion {
-                                "Start draft"
-                            } else {
-                                "Allow once"
-                            },
-                            work.title
-                        ))
-                        .disabled(busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Err(error) = codex_work::approve(&this.dot_root, id, token) {
-                                this.error = Some(error.to_string())
-                            }
-                            cx.notify();
-                        })),
+                        action(SharedString::from(format!("permit-{id}-{token}")), accept)
+                            .aria_label(format!("{accept} for {}", work.title))
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if crate::github_sync::state(cx)
+                                    .and_then(|state| state.read(cx).repo().cloned())
+                                    != this.brain
+                                {
+                                    this.error = Some(
+                                        "Brain changed. Reopen the avatar to review this request."
+                                            .into(),
+                                    );
+                                    cx.notify();
+                                    return;
+                                }
+                                if let Err(error) = codex_work::approve(&this.dot_root, id, token) {
+                                    this.error = Some(error.to_string())
+                                }
+                                cx.notify();
+                            })),
                     )
                     .child(
-                        action(
-                            SharedString::from(format!("deny-{id}-{token}")),
-                            if suggestion { "Dismiss" } else { "Deny" },
-                        )
-                        .aria_label(format!(
-                            "{} {}",
-                            if suggestion { "Dismiss" } else { "Deny" },
-                            work.title
-                        ))
-                        .disabled(self.dot_submitting)
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
+                        action(SharedString::from(format!("deny-{id}-{token}")), reject)
+                            .aria_label(format!("{reject} {}", work.title))
+                            .disabled(self.dot_submitting)
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if suggestion {
                                     if let Err(error) = proactive::dismiss(&this.dot_root, id) {
                                         this.error = Some(error.to_string())
@@ -975,8 +968,7 @@ impl MenuView {
                                     this.queue_dot_command(Some(id), true, window, cx)
                                 }
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     ),
             );
         }
@@ -1746,6 +1738,20 @@ mod tests {
             assert!(menu.projects.selected.is_none());
             assert_eq!(menu.selected_decision, Some(Uuid::from_u128(7)));
             assert!(!menu.closing);
+        });
+        menu.update_in(cx, |menu, window, cx| {
+            menu.projects.selected = Some("brainz".into());
+            menu.compose(Some(Uuid::from_u128(7)), window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("d r a f t");
+        cx.cx
+            .update(|cx| show_decisions(Bounds::default(), None, cx));
+        cx.run_until_parked();
+        menu.read_with(cx, |menu, cx| {
+            assert_eq!(menu.projects.selected.as_deref(), Some("brainz"));
+            assert_eq!(menu.steering, Some(Uuid::from_u128(7)));
+            assert_eq!(menu.dot_editor.read(cx).text(cx), "draft");
         });
         assert!(!directory.path().join("outbox").exists());
     }
