@@ -968,6 +968,18 @@ fn popup(bounds: Bounds<Pixels>, focus: bool, display_id: Option<DisplayId>) -> 
     }
 }
 
+/// Closes the menu, with its slide back into the avatar, if it is open.
+pub fn close_menu(cx: &mut App) {
+    if let Some(menu) = cx
+        .windows()
+        .into_iter()
+        .find_map(|window| window.downcast::<MenuView>())
+    {
+        menu.update(cx, |menu, window, cx| menu.close(window, cx))
+            .log_err();
+    }
+}
+
 /// Opens the menu beside the avatar, or closes it when it is already open.
 pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) {
     if let Some(existing) = cx
@@ -3010,6 +3022,14 @@ impl Render for MenuView {
             .flex()
             .flex_col()
             .when(above, |this| this.justify_end())
+            // Escape closes the menu (with its slide back into the avatar)
+            // wherever focus is, even after a click left nothing focused.
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.close(window, cx);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.close(window, cx)),

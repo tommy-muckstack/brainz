@@ -125,6 +125,9 @@ pub enum Reaction {
     Toss(f32, f32),
     /// Puffs up, swallows the menu back down with eyes shut, and jiggles.
     Gulp,
+    /// Shaken by a sudden flick of the pointer: wobbles, bounces twice and
+    /// glances the way it went, each axis from -1 to 1.
+    Jiggle(f32, f32),
 }
 
 /// How long the arm takes to reach out to a sticky. A new sticky's window opens
@@ -647,16 +650,63 @@ mod native {
         dx * dx + dy * dy <= 1.
     }
 
+    /// How long a jiggle plays, in seconds.
+    const JIGGLE_SECONDS: f32 = 1.1;
+    /// A flick: at least this far (points) between two 50 ms looks, so
+    /// about 3,600 points a second.
+    const FLICK_DISTANCE: f32 = 180.;
+    /// No new jiggle sooner than this after the last one.
+    const FLICK_COOLDOWN: Duration = Duration::from_millis(1800);
+
+    /// Which way the pointer flicked, each axis from -1 to 1, when it moved
+    /// at least [`FLICK_DISTANCE`] between two looks.
+    pub(super) fn flick(from: (f32, f32), to: (f32, f32)) -> Option<(f32, f32)> {
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let distance = (dx * dx + dy * dy).sqrt();
+        (distance >= FLICK_DISTANCE).then(|| (dx / distance, dy / distance))
+    }
+
     fn follow_cursor(
         window: gpui::AnyWindowHandle,
         cx: &mut Context<AvatarView>,
     ) -> gpui::Task<()> {
         cx.spawn(async move |this, cx| {
+            let mut last_offset: Option<(f32, f32)> = None;
+            let mut last_jiggle: Option<Instant> = None;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(50))
                     .await;
                 let offset = cx.update(|cx| crate::capture_menu::cursor_offset(window, cx));
+                // A sudden burst of pointer movement shakes him up.
+                let flicked = last_offset
+                    .zip(offset)
+                    .and_then(|(from, to)| flick(from, to))
+                    .filter(|_| last_jiggle.is_none_or(|at| at.elapsed() >= FLICK_COOLDOWN));
+                last_offset = offset;
+                if let Some((x, y)) = flicked {
+                    let jiggled = this.update(cx, |avatar, cx| {
+                        // Not while he is being dragged or mid-reaction to
+                        // something that matters more, like the menu.
+                        let busy = avatar.pressed_at.is_some()
+                            || avatar.reaction.is_some_and(|(reaction, at)| {
+                                !matches!(reaction, super::Reaction::Jiggle(..))
+                                    && at.elapsed().as_secs_f32() < 1.2
+                            });
+                        if busy || cx.reduce_motion() {
+                            return false;
+                        }
+                        avatar.reaction = Some((
+                            super::Reaction::Jiggle(x.clamp(-1., 1.), y.clamp(-1., 1.)),
+                            Instant::now(),
+                        ));
+                        cx.notify();
+                        true
+                    });
+                    if matches!(jiggled, Ok(true)) {
+                        last_jiggle = Some(Instant::now());
+                    }
+                }
                 let target = offset.and_then(|(dx, dy)| cursor_look(dx, dy));
                 let pointer = cx.update(|cx| crate::capture_menu::cursor_in_window(window, cx));
                 // Only the character himself takes clicks; the rest of his
@@ -702,6 +752,7 @@ mod native {
             PopIn | PopOut => arm_reach(elapsed),
             Toss(..) => hold(elapsed, 0., 1.6, 0.2),
             Gulp => hold(elapsed, 0., 0.95, 0.1),
+            Jiggle(..) => hold(elapsed, 0., JIGGLE_SECONDS, 0.08),
         }
     }
 
@@ -737,6 +788,15 @@ mod native {
                 pose.shut = pose.shut.max(pulse(t, 0.14, 0.42));
                 pose.brows = pose.brows.max(pulse(t, 0., 0.2));
                 pose.squint = pose.squint.max(pulse(t, 0.4, 0.95) * 0.8);
+            }
+            super::Reaction::Jiggle(..) => {
+                // A springy wobble that settles, with two little bounces.
+                if t < JIGGLE_SECONDS {
+                    let fade = 1. - t / JIGGLE_SECONDS;
+                    pose.squash += (t * 4.5 * TAU).sin() * fade * fade * 0.7;
+                }
+                pose.hop += pulse(t, 0., 0.32) * 10. + pulse(t, 0.32, 0.6) * 5.;
+                pose.brows = pose.brows.max(pulse(t, 0., 0.7));
             }
             _ => {}
         }
@@ -1376,6 +1436,7 @@ mod native {
                                 super::Reaction::PopIn | super::Reaction::PopOut => (None, 0.6, 0.),
                                 super::Reaction::Toss(x, y) => (Some((x, y)), 0.5, 0.),
                                 super::Reaction::Gulp => (None, 0., 0.),
+                                super::Reaction::Jiggle(x, y) => (Some((x, y)), 0.9, 0.3),
                             };
                             if let Some((x, y)) = target {
                                 look_x = lerp(look_x, x, weight);
@@ -1654,6 +1715,12 @@ mod native {
                 .id("brainz-avatar-window")
                 .size_full()
                 .items_center()
+                .on_key_down(|event: &gpui::KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        cx.defer(crate::capture_menu::close_menu);
+                    }
+                })
                 .child(
                     div()
                         .relative()
@@ -1832,6 +1899,19 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sudden_flick_jiggles_him_but_ordinary_movement_does_not() {
+        use native::flick;
+        // A normal glide of 40 points in 50 ms does nothing.
+        assert_eq!(flick((0., 0.), (40., 0.)), None);
+        // A fast flick up and to the right points that way.
+        let (x, y) = flick((0., 0.), (150., -150.)).unwrap();
+        assert!(x > 0.6 && y < -0.6);
+        // Straight up.
+        assert_eq!(flick((10., 300.), (10., 0.)), Some((0., -1.)));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changed
+
+- Escape closes the avatar menu, sliding it back into the avatar, wherever you clicked last.
+- Flick the pointer fast and the avatar wobbles, bounces and glances the way it went.
+- A little more space under Create and under the sidebar's icons.
+
 ## 0.1.90 (2026-12-15)
 
 ### Added
