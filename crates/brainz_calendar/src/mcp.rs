@@ -28,7 +28,7 @@ impl McpClient {
     }
 
     /// The CLI the ACP adapter installed, falling back to whatever is on PATH.
-    fn binary(self) -> String {
+    pub(crate) fn binary(self) -> String {
         let registry = paths::data_dir().join("external_agents/registry/npx");
         let bundled = match self {
             McpClient::Claude => registry.join(
@@ -48,7 +48,7 @@ impl McpClient {
         }
     }
 
-    fn env(self) -> collections::HashMap<String, String> {
+    pub(crate) fn env(self) -> collections::HashMap<String, String> {
         let (variable, dir) = match self {
             McpClient::Claude => ("CLAUDE_CONFIG_DIR", "claude"),
             McpClient::Codex => ("CODEX_HOME", "codex"),

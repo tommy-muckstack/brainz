@@ -1,8 +1,11 @@
+> [!IMPORTANT]
+> Remove this line to confirm you've reviewed this PR before submitting.
+
 # Brainz
 
 Canvas assistant development: [local CLI, MCP, and reviewable proposals](docs/brainz/CANVAS_AGENTS.md).
 Canvas persistence development: [incremental saves and external images](docs/brainz/CANVAS_STORAGE.md).
-Explore the [avatar workbench, ChatGPT setup and local Dot demo](docs/brainz/DOT_WORK.md).
+Explore the [avatar workbench, Quick Ask and background Codex tasks](docs/brainz/DOT_WORK.md).
 
 A personal desktop workspace for a Markdown notes repo (your "brain"). Files on the left,
 Markdown reading in the center, and a terminal below, with Gellix typography and
