@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- The avatar shows up to five running jobs as little worker faces (Cloud, Cat, Ghost, Bunny and Gumdrop). Click one to jump to its task.
+
 ## 0.1.93 (2026-12-15)
 
 ### Added
