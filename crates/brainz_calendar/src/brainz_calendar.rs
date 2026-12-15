@@ -9,9 +9,9 @@ mod avatar_projects;
 pub mod backup;
 pub mod brain_config;
 pub mod brain_match;
-mod canvas_folder_picker;
 #[cfg(target_os = "macos")]
 mod call_cards;
+mod canvas_folder_picker;
 #[cfg(target_os = "macos")]
 mod capture_menu;
 #[cfg(target_os = "macos")]
