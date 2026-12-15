@@ -492,7 +492,7 @@ pub fn tick(
     Ok(())
 }
 
-fn enqueue(root: &Path, job: Job, launch: bool) -> Result<()> {
+fn enqueue(root: &Path, mut job: Job, launch: bool) -> Result<()> {
     let mut queues = queues()?;
     let queue = queues.get_mut(root).context("Missing task queue")?;
     let mut settings = Settings::load(root)?;
@@ -508,9 +508,11 @@ fn enqueue(root: &Path, job: Job, launch: bool) -> Result<()> {
     match &job.automatic {
         Some(Origin::Meeting(_)) if settings.prep => {}
         Some(Origin::FollowUp(id, _)) if settings.followups => {
+            let id = id.clone();
+            super::grants::attach(&mut job, root)?;
             let now = Utc::now().timestamp();
             settings.seen.retain(|_, time| *time > now - 30 * 86400);
-            if settings.seen.insert(id.clone(), now).is_some() {
+            if settings.seen.insert(id, now).is_some() {
                 return Ok(());
             }
             settings.save(root)?;

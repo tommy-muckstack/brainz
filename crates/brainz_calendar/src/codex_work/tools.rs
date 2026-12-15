@@ -17,7 +17,8 @@ use uuid::Uuid;
 #[derive(Default, Clone)]
 pub(super) struct Session {
     pub servers: Vec<String>,
-    config: String,
+    pub config: String,
+    pub research: bool,
     pub pending: Option<Value>,
     pub approved: Option<Value>,
     pub history: Vec<Value>,
@@ -152,6 +153,12 @@ pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
     if job.tools.servers.is_empty() {
         return Ok(Vec::new());
     }
+    if job.automatic.is_some() {
+        ensure!(
+            super::grants::Grants::load(root)?.session(root)?.config == job.tools.config,
+            "MCP permission changed"
+        );
+    }
     let directory = tempfile::tempdir()?;
     let mut cmd = cli();
     cmd.current_dir(directory.path()).args([
@@ -221,12 +228,23 @@ pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
             {
                 continue;
             }
-            catalog.push(json!({"server":name,"tool":tool,"description":schema["description"],"input":schema["inputSchema"]}));
+            catalog.push(json!({"server":name,"tool":tool,"annotations":schema["annotations"],"description":schema["description"],"input":schema["inputSchema"]}));
         }
     }
     ensure!(!catalog.is_empty(), "No permitted tools");
     if let Some(call) = job.tools.approved.take() {
         ensure!(permitted(&catalog, &call), "Tool no longer available");
+        if job.automatic.is_some() {
+            let grants = super::grants::Grants::load(root)?;
+            ensure!(
+                grants.session(root)?.config == job.tools.config,
+                "MCP permission changed"
+            );
+            ensure!(
+                !job.tools.research || grants.automatic(&call, &catalog),
+                "Research permission revoked"
+            );
+        }
         let result=server.request(root,job,"mcpServer/tool/call",json!({"threadId":id,"server":call["server"],"tool":call["tool"],"arguments":call["arguments"]})).await?;
         ensure!(result["isError"] != true, "Connector returned an error");
         let text = result["content"]
