@@ -767,6 +767,16 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Sets the grid columns to share the width, each up to its content and
+    /// never below a readable 80px, so text wraps rather than being crushed.
+    fn grid_cols_readable(mut self, cols: u16) -> Self {
+        self.style().grid_cols = Some(GridTemplate {
+            repeat: cols,
+            min_size: GridTemplateMinSize::Readable,
+        });
+        self
+    }
+
     /// Sets the grid columns with max-content maximum sizing for content-based column widths.
     fn grid_cols_max_content(mut self, cols: u16) -> Self {
         self.style().grid_cols = Some(GridTemplate {

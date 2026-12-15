@@ -150,6 +150,9 @@ pub enum GridTemplateMinSize {
     MinContent,
     /// The column or row size can be determined by the max content
     MaxContent,
+    /// At least a readable floor (80px), up to the max content, so text
+    /// wraps instead of being squeezed into slivers
+    Readable,
 }
 
 /// A simplified representation of the grid-template-* value
