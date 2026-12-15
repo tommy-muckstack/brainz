@@ -134,7 +134,7 @@ impl UpdateButton {
     }
 
     pub fn errored(error: impl Into<SharedString>) -> Self {
-        Self::new(IconName::Warning, "Failed to Update")
+        Self::new(IconName::Warning, "Update didn't finish")
             .icon_color(Color::Warning)
             .tooltip(error)
             .with_dismiss()

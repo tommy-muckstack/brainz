@@ -16,6 +16,8 @@
 
 ### Changed
 
+- A cleaner update card: the version you have and the one you are getting, one line about what is new, and a clear Restart to update button.
+- When an update cannot finish, Brainz says so plainly and offers to try again instead of showing a technical error.
 - Chat tables are readable in narrow panels: columns wrap and never shrink below a readable width, and wide tables scroll sideways.
 - Sticky tiles list the most recently edited note first.
 - Only the avatar's body takes clicks; clicks around him reach the app underneath.
