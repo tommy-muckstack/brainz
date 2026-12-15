@@ -346,7 +346,12 @@ pub fn tick(
     let inbox = snapshot(root)?;
     let readable = events.is_some();
     let events = events.unwrap_or_default();
-    let mut alive = HashSet::new();
+    let usage = super::Usage::load(root)?;
+    let mut alive: HashSet<_> = events
+        .iter()
+        .map(key)
+        .filter(|id| usage.started(id))
+        .collect();
     let mut followup = false;
     if let Some(queue) = queues()?.get_mut(root) {
         queue.jobs.retain(|job| match &job.automatic {
@@ -420,6 +425,7 @@ pub fn tick(
             None,
         );
         job.work.title = format!("Brief · {}", event.title);
+        job.start_before = Some(event.start.to_utc());
         job.work.meeting_id = Some(event.id.clone());
         job.automatic = Some(Origin::Meeting(key(event)));
         job.work.temporary_until = Some(event.end.to_utc());

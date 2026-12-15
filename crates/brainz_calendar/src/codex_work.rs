@@ -25,10 +25,19 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(crate) mod durability;
+use durability::Usage;
+
 const MAX_CONCURRENT_TASKS: usize = 5;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Job {
+    #[serde(default)]
+    recovered: bool,
+    #[serde(skip)]
+    resume: bool,
+    #[serde(skip)]
+    start_before: Option<chrono::DateTime<Utc>>,
     #[serde(skip)]
     automatic: Option<proactive::Origin>,
     #[serde(skip)]
@@ -111,23 +120,7 @@ impl Queue {
             Err(error) => return Err(error.into()),
         };
         for job in &mut jobs {
-            if job.connector_task && job.work.status == Status::NeedsYou
-                || matches!(
-                    job.work.status,
-                    Status::Queued | Status::Working | Status::Stopping
-                )
-            {
-                job.work.decision = None;
-                job.work.reason = None;
-                job.update(
-                    Status::Failed,
-                    if job.connector_task {
-                        "MCP session ended. Check for changes before starting a new task."
-                    } else {
-                        "Brainz closed during this task. Retry to run again."
-                    },
-                );
-            }
+            durability::restore(job, Utc::now());
         }
         Ok(Self {
             jobs,
@@ -161,6 +154,9 @@ impl Job {
             .take(90)
             .collect();
         Self {
+            resume: false,
+            recovered: false,
+            start_before: None,
             automatic: None,
             dismissed: false,
             connector_task: false,
@@ -211,6 +207,8 @@ impl Job {
                 self.instructions.len() < 24,
                 "Start a new task after 24 instructions."
             );
+            self.resume = false;
+            self.recovered = false;
             self.instructions.push(instruction);
             self.revision += 1;
             if matches!(self.work.status, Status::Working | Status::Queued) {
@@ -275,6 +273,25 @@ pub fn snapshot(root: &Path) -> Result<Inbox> {
             .temporary_until
             .is_none_or(|until| until > Utc::now())
     });
+    if queue.authenticated {
+        let waiting: Vec<_> = queue
+            .jobs
+            .iter()
+            .filter(|job| job.resume && job.work.status == Status::Queued)
+            .map(|job| job.work.id)
+            .collect();
+        for id in waiting {
+            let mut jobs = queue.jobs.clone();
+            let Some(job) = jobs.iter_mut().find(|job| job.work.id == id) else {
+                continue;
+            };
+            job.resume = false;
+            job.recovered = true;
+            job.update(Status::Queued, "Resuming after restart.");
+            commit(root, queue, jobs, id, true)?;
+        }
+    }
+    let usage = Usage::load(root)?;
     let mut items: Vec<_> = queue
         .jobs
         .iter()
@@ -287,6 +304,7 @@ pub fn snapshot(root: &Path) -> Result<Inbox> {
         mode: Mode::Codex,
         items,
         heartbeat_at: None,
+        run_usage: Some((usage.runs, usage.tokens, usage.limit)),
         supports_prep: true,
         signed_in: queue.authenticated,
     })
@@ -358,6 +376,10 @@ pub fn submit(root: &Path, command: Command) -> Result<()> {
                 job.connector_task = true;
                 job.work.worker = Some(format!("Codex · {}", job.tools.servers.join(", ")));
             }
+            ensure!(
+                !durability::duplicate(&jobs, &job),
+                "This task is already active in this project."
+            );
             let id = job.work.id;
             jobs.push(job);
             (id, true)
@@ -440,7 +462,8 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
         let pending = {
             let mut queues = queues()?;
             let queue = queues.get_mut(root).context("Missing task queue")?;
-            let available = slot_available(&queue.jobs);
+            let available =
+                slot_available(&queue.jobs) && durability::next(&queue.jobs) == Some(id);
             let Some(job) = queue.jobs.iter_mut().find(|job| job.work.id == id) else {
                 return Ok(());
             };
@@ -452,9 +475,21 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
             {
                 return Ok(());
             }
+            if job
+                .start_before
+                .is_some_and(|deadline| Utc::now() >= deadline)
+            {
+                job.update(Status::Stopped, "Meeting already started.");
+                return Ok(());
+            }
             if !available {
                 None
             } else {
+                if let Err(error) = Usage::reserve(root, job) {
+                    job.update(Status::Failed, &error.to_string());
+                    queue.save(root)?;
+                    return Ok(());
+                }
                 job.update(Status::Working, "Starting Codex.");
                 let attempt = job.clone();
                 job.tools.approved = None;
@@ -492,6 +527,14 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
                 } else {
                     current.update(Status::Ready, &answer.summary);
                 }
+            } else if !job.connector_task
+                && job.automatic.is_none()
+                && !job.recovered
+                && job.work.updated_at + chrono::Duration::minutes(10) < Utc::now()
+            {
+                current.recovered = true;
+                current.update(Status::Queued, "Resuming after timeout.");
+                return true;
             } else {
                 current.update(
                     Status::Failed,
@@ -632,7 +675,18 @@ async fn execute(root: &Path, job: &mut Job) -> Result<Answer> {
                         answer = Some(serde_json::from_str::<Answer>(text)?);
                     }
                 }
-                Some("turn.completed") => completed = true,
+                Some("turn.completed") => {
+                    completed = true;
+                    let tokens = event["usage"]["input_tokens"]
+                        .as_u64()
+                        .unwrap_or_default()
+                        .saturating_add(
+                            event["usage"]["output_tokens"].as_u64().unwrap_or_default(),
+                        );
+                    if Usage::record(root, tokens).is_err() {
+                        log::warn!("Unable to update Codex usage totals");
+                    }
+                }
                 Some("turn.failed") => anyhow::bail!("Codex failed"),
                 _ => {}
             }

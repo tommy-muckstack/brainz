@@ -93,8 +93,26 @@ Brainz keeps the last 32 task records per workspace in
 These include instructions, explicitly attached text, decisions and results.
 Keep this directory private. The default location on macOS is
 `~/Library/Application Support/Brainz`. With no paired Brain, tasks use
-a separate unassigned queue. Interrupted work is marked failed on restart
-and requires an explicit retry. Quick Ask never enters this file.
+a separate unassigned queue. After restart, the paired workspace can resume an interrupted
+local text task once if it is less than a day old and Codex is signed in.
+A timed-out local text task gets one recovery attempt. Stop requests stay
+stopped. Connector tasks require a new task after interruption so a write
+cannot replay. Active duplicates in the same project are rejected. Quick Ask never enters this file.
+
+## Queue and usage
+
+Queued briefs get the next available slot in meeting order. A queued brief
+that misses the start time is skipped. Work already running keeps its slot.
+
+Open **Background work** for the current Brain's daily Codex runs and
+reported input plus output tokens. The daily limit cycles through off,
+5, 10, 25 and 50 starts. Each attempt reserves a start before launch,
+including retries and tool continuations. A failed launch still counts.
+A task blocked by the cap stays failed until deliberately retried. Counters
+reset at local midnight. The private usage file stores counts, the cap and
+time-limited meeting hashes. Unreported usage is absent from token totals.
+This is a run cap. It does not measure charges or cover Quick Ask, other
+Codex clients or the separate bridge.
 
 ## Meeting briefs and follow-ups {#background}
 
@@ -140,8 +158,7 @@ through your normal workflow. Brainz does not fetch them directly.
   after 30 days. A suggestion can never earn permission for an external action.
 
 Automatic work is held in memory only. Follow-ups expire after 24 hours.
-Quitting Brainz clears both kinds of work. Reopening during the prep window
-can regenerate a brief. Copy deliberately to keep the text. The local
+Quitting Brainz clears both kinds of work. Reopening during the prep window skips an already started brief. A hash of the occurrence stays in the usage file until expiry and cleanup. Copy deliberately to keep the text. The local
 `background.json` beside the task queue stores the switches, timestamps,
 and hashes for deduplication and feedback. It contains no excerpts or
 drafts. Local expiry makes no guarantee about provider retention.

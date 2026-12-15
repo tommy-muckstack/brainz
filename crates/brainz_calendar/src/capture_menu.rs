@@ -340,6 +340,11 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
                             .flatten()
                             .map(|root| (brain, root))
                     });
+                    if let Some((_, root)) = &pair
+                        && root.join("tasks.json").is_file()
+                    {
+                        codex_work::snapshot(root).log_err();
+                    }
                     let prefs = pair
                         .as_ref()
                         .and_then(|(_, root)| proactive::Settings::load(root).log_err())

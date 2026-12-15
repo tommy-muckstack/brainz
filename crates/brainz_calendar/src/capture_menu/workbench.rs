@@ -724,6 +724,20 @@ impl MenuView {
         if codex && self.brain.is_some() {
             panel = panel.child(self.background_controls(cx));
         }
+        if self.background_edit
+            && let Some((runs, tokens, limit)) = inbox.run_usage
+        {
+            let cap = limit.map_or_else(|| "Off".to_string(), |limit| limit.to_string());
+            panel=panel.child(small(format!("Today · {runs} Codex runs · {tokens} reported tokens")))
+                .child(action("daily-run-cap",format!("Daily run limit · {cap}")).on_click(cx.listener(|this,_,_,cx|{
+                    match crate::codex_work::durability::Usage::cycle(&this.dot_root){
+                        Ok(usage)=>{if let Some(inbox)=this.dot_inbox.as_mut(){inbox.run_usage=Some((usage.runs,usage.tokens,usage.limit));}this.error=None;}
+                        Err(error)=>this.error=Some(error.to_string())
+                    }
+                    cx.notify();
+                })))
+                .child(small("Each attempt counts, including revisions and resumed tasks. Resets at local midnight."));
+        }
         if !self.dot_expanded {
             return panel;
         }
