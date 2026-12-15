@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.95 (2026-12-15)
+
 ### Changed
 
 - Chat tables use the full width of the conversation, with visible borders, compact ID columns and sideways scrolling when a table is too wide.
