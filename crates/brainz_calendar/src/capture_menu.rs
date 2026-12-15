@@ -3507,14 +3507,12 @@ mod tests {
             assert_eq!(menu.editor.read(cx).text(cx), "ask")
         });
         menu.update_in(cx, |menu, window, cx| {
-            menu.dot_inbox = Some(DotInbox {
-                version: 1,
-                mode: DotMode::Codex,
-                items: vec![],
-                heartbeat_at: None,
-                supports_prep: true,
-                signed_in: true,
-            });
+            let mut inbox: DotInbox = serde_json::from_value(serde_json::json!({
+                "version": 1, "mode": "codex", "items": []
+            }))
+            .expect("empty task snapshot");
+            inbox.signed_in = true;
+            menu.dot_inbox = Some(inbox);
             menu.dot_online = true;
             menu.compose(None, window, cx);
         });
