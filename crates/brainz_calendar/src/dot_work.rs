@@ -62,6 +62,12 @@ pub struct Work {
     #[serde(skip)]
     pub approval: Option<(Uuid, String)>,
     pub result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_slot: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prep_key: Option<String>,
     pub id: Uuid,
     pub title: String,
     pub worker: Option<String>,
@@ -119,6 +125,10 @@ pub fn external(value: &str) -> Option<url::Url> {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Command {
     Start {
+        #[serde(skip)]
+        worker_slot: Option<usize>,
+        #[serde(skip)]
+        prep_key: Option<String>,
         #[serde(skip)]
         connectors: Vec<String>,
         #[serde(skip)]
@@ -182,7 +192,11 @@ fn parse(bytes: &[u8]) -> Result<Inbox> {
     let mut inbox: Inbox = serde_json::from_slice(bytes).context("invalid Dot inbox")?;
     ensure!(inbox.version == 1, "unsupported Dot inbox version");
     let mut ids = HashSet::new();
-    inbox.items.retain(|work| {
+    inbox.items.retain_mut(|work| {
+        // Only a local task can own a local edit.
+        work.edited_result = None;
+        work.worker_slot = None;
+        work.prep_key = None;
         !work.title.trim().is_empty()
             && work.title.chars().count() <= 120
             && work.milestone.chars().count() <= 220
@@ -369,6 +383,8 @@ mod tests {
                     root.path(),
                     Mode::Bridge,
                     Command::Start {
+                        worker_slot: None,
+                        prep_key: None,
                         connectors: Vec::new(),
                         instruction: "Sample".into(),
                         note: None,

@@ -59,6 +59,7 @@ pub(super) fn running(work: &Work) -> bool {
 #[derive(Default)]
 pub(super) struct Faces {
     scope: Option<(PathBuf, DotMode)>,
+    completed: std::collections::HashMap<Uuid, Face>,
     slots: [Option<Uuid>; FACES.len()],
 }
 
@@ -71,6 +72,7 @@ impl Faces {
         {
             self.scope = Some((root.to_owned(), inbox.mode));
             self.slots.fill(None);
+            self.completed.clear();
         }
 
         let status = |id: Uuid| {
@@ -80,9 +82,38 @@ impl Faces {
                 .find(|work| work.id == id)
                 .map(|work| work.status)
         };
+        // Preserve the portrait before a new job takes this worker's slot.
+        self.completed.retain(|id, _| status(*id).is_some());
+        for (id, face) in self.slots.iter().zip(FACES) {
+            if let Some(id) = id
+                && status(*id) == Some(Status::Ready)
+            {
+                self.completed.insert(*id, face);
+            }
+        }
         for slot in &mut self.slots {
             if slot.and_then(status).is_none() {
                 *slot = None;
+            }
+        }
+        // Local workers claim a slot when the scheduler actually starts them.
+        for work in inbox.items.iter().filter(|work| running(work)) {
+            if let Some(slot) = work.worker_slot.filter(|slot| *slot < FACES.len()) {
+                for existing in &mut self.slots {
+                    if *existing == Some(work.id) {
+                        *existing = None;
+                    }
+                }
+                self.slots[slot] = Some(work.id);
+            }
+        }
+        for work in inbox
+            .items
+            .iter()
+            .filter(|work| work.status == Status::Ready)
+        {
+            if let Some(face) = work.worker_slot.and_then(|slot| FACES.get(slot)) {
+                self.completed.insert(work.id, *face);
             }
         }
         // Keep the same face on decisions and results until a live job needs it.
@@ -114,6 +145,17 @@ impl Faces {
             .iter()
             .position(|slot| *slot == Some(id))
             .unwrap_or(FACES.len())
+    }
+
+    pub(super) fn result_face(&self, id: Uuid) -> Face {
+        self.completed
+            .get(&id)
+            .copied()
+            .or_else(|| self.get(id))
+            .unwrap_or_else(|| {
+                // Older tasks may have finished before this avatar session started.
+                FACES[id.as_u128() as usize % FACES.len()]
+            })
     }
 
     pub(super) fn get(&self, id: Uuid) -> Option<Face> {
@@ -293,6 +335,10 @@ pub(super) struct Portrait {
 }
 
 impl Face {
+    pub(super) fn name(self) -> String {
+        format!("{:?}", self.character)
+    }
+
     pub(super) fn portrait(self, motion: Option<Motion>) -> Portrait {
         Portrait {
             face: self,
@@ -314,12 +360,20 @@ impl Portrait {
     }
 
     pub(super) fn render(self, width: f32) -> Div {
+        self.render_tinted(width, false)
+    }
+
+    pub(super) fn render_tinted(self, width: f32, busy: bool) -> Div {
         let Self { face, pose } = self;
         let scale = width / 120.;
-        let color = ui::BRAINZ_TAB_COLORS
-            .iter()
-            .find(|(name, _)| *name == face.color)
-            .map_or(0x9aa5b1, |(_, color)| *color);
+        let color = if busy {
+            0x92969c
+        } else {
+            ui::BRAINZ_TAB_COLORS
+                .iter()
+                .find(|(name, _)| *name == face.color)
+                .map_or(0x9aa5b1, |(_, color)| *color)
+        };
         let oval = |x: f32, y: f32, w: f32, h: f32, fill: u32| {
             div()
                 .absolute()
@@ -357,8 +411,14 @@ impl Portrait {
             .child(eye(39., pose.left_lid))
             .child(eye(70., pose.right_lid))
             .children([25., 80.].map(|x| {
-                oval(x, face.eye_y + 19., 15., 7. + 3. * pose.blush, 0xf17970)
-                    .opacity(0.6 + 0.4 * pose.blush)
+                oval(
+                    x,
+                    face.eye_y + 19.,
+                    15.,
+                    7. + 3. * pose.blush,
+                    if busy { 0x686d74 } else { 0xf17970 },
+                )
+                .opacity(0.6 + 0.4 * pose.blush)
             }))
     }
 }
@@ -468,12 +528,14 @@ mod tests {
         assert_eq!(faces.position(Uuid::from_u128(1)), 0);
         assert_eq!(faces.position(Uuid::from_u128(6)), 1);
         assert!(faces.get(Uuid::from_u128(2)).is_none());
+        assert_eq!(faces.result_face(Uuid::from_u128(2)).body, FACES[1].body);
         faces.update(root, &snapshot(&[(2, Working), (6, Working)]));
         assert_eq!(faces.position(Uuid::from_u128(6)), 1);
         assert_eq!(faces.position(Uuid::from_u128(2)), 0);
         faces.update(Path::new("two"), &snapshot(&[(6, Working)]));
         assert_eq!(faces.position(Uuid::from_u128(6)), 0);
         assert!(faces.get(Uuid::from_u128(2)).is_none());
+        assert!(faces.completed.is_empty());
     }
 
     #[gpui::test]
@@ -521,6 +583,20 @@ mod tests {
         });
         cx.run_until_parked();
         menu.read_with(cx, |menu, cx| assert_eq!(menu.idle_workers(cx).count(), 0));
+        let plus = cx
+            .debug_bounds("queue-task-plus")
+            .expect("queue while full");
+        assert!(plus.right() <= MENU_WIDTH);
+        cx.simulate_click(plus.center(), Default::default());
+        cx.run_until_parked();
+        menu.update(cx, |menu, cx| {
+            assert!(menu.composing);
+            assert!(menu.requested_slot.is_none());
+            menu.composing = false;
+            menu.dot_expanded = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
         let first = cx.debug_bounds("crew-portrait-0").expect("first worker");
         let last = cx.debug_bounds("crew-portrait-4").expect("last worker");
         assert_eq!(first.top(), last.top());
@@ -564,6 +640,39 @@ mod tests {
                 menu.idle_workers(cx).collect::<Vec<_>>(),
                 [Uuid::from_u128(2)]
             )
+        });
+        menu.update(cx, |menu, cx| {
+            let inbox = snapshot(&[(1, Ready), (2, Ready), (3, Ready)]);
+            cx.default_global::<MenuState>()
+                .worker_faces
+                .update(&menu.dot_root, &inbox);
+            menu.projects.selected = None;
+            menu.dot_inbox = Some(inbox);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let first = cx.debug_bounds("ready-card-0").expect("first result");
+        let second = cx.debug_bounds("ready-card-1").expect("second result");
+        assert_eq!(first.size, second.size);
+        assert!(second.right() <= MENU_WIDTH);
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: second.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(-32.), px(-3.))),
+            touch_phase: gpui::TouchPhase::Started,
+            ..Default::default()
+        });
+        let moved = cx.debug_bounds("ready-card-1").expect("scrolled result");
+        assert!(moved.origin.x < second.origin.x);
+        assert_eq!(moved.origin.y, second.origin.y);
+        let idle = cx.debug_bounds("crew-idle-1").expect("available cat");
+        cx.simulate_click(idle.center(), Default::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("p l a n");
+        menu.update(cx, |menu, cx| {
+            assert_eq!(menu.requested_slot, Some(1));
+            assert_eq!(menu.dot_editor.read(cx).text(cx), "plan");
+            menu.composing = false;
+            cx.notify();
         });
         menu.update(cx, |menu, cx| {
             menu.dot_online = false;

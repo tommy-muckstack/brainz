@@ -448,7 +448,7 @@ fn ask(line: &str, owner: &str) -> Option<(bool, String, String)> {
     Some((explicit.is_some() && !line.contains('?'), line, category))
 }
 
-fn key(event: &CalendarEvent) -> String {
+pub(crate) fn key(event: &CalendarEvent) -> String {
     digest(&format!(
         "{}|{}|{}|{}|{}",
         event.calendar, event.id, event.start, event.end, event.title
@@ -515,6 +515,11 @@ pub fn tick(
             None => true,
         });
         for job in &queue.jobs {
+            if let Some(key) = &job.work.prep_key
+                && (job.work.status.active() || job.work.status == Status::Ready)
+            {
+                alive.insert(key.clone());
+            }
             match &job.automatic {
                 Some(Origin::Meeting(id)) => {
                     alive.insert(id.clone());
@@ -591,6 +596,7 @@ pub fn tick(
         job.work.title = format!("Brief · {}", event.title);
         job.start_before = Some(event.start.to_utc());
         job.work.meeting_id = Some(event.id.clone());
+        job.work.prep_key = Some(key(event));
         job.automatic = Some(Origin::Meeting(key(event)));
         job.work.temporary_until = Some(event.end.to_utc());
         enqueue(root, job, true)?;
@@ -667,6 +673,14 @@ pub fn tick(
     Ok(())
 }
 
+pub(super) fn has_prep(jobs: &[Job], key: &str) -> bool {
+    jobs.iter().any(|job| {
+        !job.dismissed
+            && job.work.prep_key.as_deref() == Some(key)
+            && (job.work.status.active() || job.work.status == Status::Ready)
+    })
+}
+
 fn enqueue(root: &Path, mut job: Job, launch: bool) -> Result<()> {
     let mut queues = queues()?;
     let queue = queues.get_mut(root).context("Missing task queue")?;
@@ -686,7 +700,7 @@ fn enqueue(root: &Path, mut job: Job, launch: bool) -> Result<()> {
         return Ok(());
     }
     match &job.automatic {
-        Some(Origin::Meeting(_)) if settings.prep => {}
+        Some(Origin::Meeting(key)) if settings.prep && !has_prep(&queue.jobs, key) => {}
         Some(Origin::FollowUp(id, _)) if settings.followups => {
             let id = id.clone();
             super::grants::attach(&mut job, root)?;
