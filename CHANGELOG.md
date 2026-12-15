@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added
+
+- Let meeting follow-ups look things up in connectors you allow (Jira, Notion, Granola, Canvas). Reads only; any change still asks you first.
+- Meeting highlights and decisions carry into the next brief for a recurring meeting; preview the text of a MyMan screenshot before sending it in a task.
+- Follow-up rules (always draft, ask first, never suggest), quiet hours, and a limit on how many follow-ups start on their own.
+- Daily run limits and usage totals for each Brain's Codex tasks.
+- A free-time countdown in place of the checkbox.
+
+### Changed
+
+- Typing goes to the avatar's menu as soon as it opens, not to the app underneath. Brainz comes forward when the menu opens.
+- Ask Brainz account details, usage and sign-out moved to Settings → AI → Ask Brainz.
+- Interrupted Codex tasks resume once on their own, and meeting briefs run in start-time order.
+- Calendar tiles in a row line up at the same height.
+
 ## 0.1.91 (2026-12-15)
 
 ### Changed
