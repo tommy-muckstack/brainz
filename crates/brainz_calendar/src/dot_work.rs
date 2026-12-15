@@ -233,6 +233,13 @@ pub fn submit_for_brain(
         #[cfg(not(target_os = "macos"))]
         anyhow::bail!("Codex tasks require macOS.");
     }
+    #[cfg(target_os = "macos")]
+    if let Command::Start { instruction, .. } | Command::Steer { instruction, .. } = &command {
+        ensure!(
+            !crate::codex_work::mentions_slack(instruction),
+            "Slack drafts require local Codex. Nothing was queued."
+        );
+    }
     let inbox = load(root)?.context("Dot inbox isn't configured")?;
     ensure!(
         inbox.mode == expected_mode,

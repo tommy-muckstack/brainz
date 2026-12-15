@@ -53,12 +53,6 @@ impl MenuView {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.ask_question(window, cx)),
                             ),
-                    )
-                    .child(
-                        IconButton::new("close-flyout", IconName::Close)
-                            .tab_index(0_isize)
-                            .aria_label("Close avatar")
-                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                     ),
             );
         if state.account.is_none() && !state.connecting {
@@ -303,6 +297,70 @@ impl MenuView {
         panel
     }
 
+    fn crew_suggestions(&self, cx: &Context<Self>) -> impl IntoElement {
+        let mut row = tile_strip("crew-suggestions").gap_1();
+        for (index, step) in self
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| !matches!(step.action, StepAction::Prep { .. }))
+            .take(2)
+        {
+            let title = step.title.clone();
+            let key = step.key.clone();
+            let instruction = match &step.action {
+                StepAction::Claude { prompt } => prompt.clone(),
+                _ => format!(
+                    "Draft a first pass for this to-do using relevant Brain context. Keep the result private and leave the original to-do open. Task: {title}"
+                ),
+            };
+            row = row.child(
+                h_flex()
+                    .flex_none()
+                    .rounded_md()
+                    .bg(cx.theme().colors().element_background)
+                    .child(
+                        ui::ButtonLike::new(("suggest-work", index))
+                            .aria_label(format!("Review suggested task {title}"))
+                            .tooltip(ui::Tooltip::text(format!("{title} · {}", step.why)))
+                            .tab_index(0_isize)
+                            .size(ButtonSize::Compact)
+                            .child(
+                                h_flex()
+                                    .debug_selector(move || format!("suggested-task-{index}"))
+                                    .max_w(px(125.))
+                                    .gap_1()
+                                    .child(
+                                        Icon::new(IconName::Sparkle)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Accent),
+                                    )
+                                    .child(div().min_w_0().child(
+                                        Label::new(title).size(LabelSize::Small).truncate(),
+                                    )),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.choose_worker(None, window, cx);
+                                this.suggestion_key = Some(key.clone());
+                                this.dot_editor.update(cx, |editor, cx| {
+                                    editor.insert(&instruction, window, cx)
+                                });
+                            })),
+                    )
+                    .child(
+                        IconButton::new(("skip-suggestion", index), IconName::Close)
+                            .icon_size(IconSize::XSmall)
+                            .tab_index(0_isize)
+                            .aria_label(format!("Dismiss suggestion {}", step.title))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.dismiss_step(index, cx)),
+                            ),
+                    ),
+            );
+        }
+        row
+    }
+
     fn choose_worker(&mut self, slot: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         if !self.composing {
             self.compose(None, window, cx);
@@ -321,6 +379,7 @@ impl MenuView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.suggestion_key = None;
         self.composing = true;
         self.requested_slot = None;
         self.selected_connectors.clear();
@@ -573,9 +632,7 @@ impl MenuView {
                     .child(self.background_switch(false, cx)),
             ),
         );
-        if self.background.followups {
-            panel = panel.child(self.followup_preferences(cx));
-        }
+        panel = panel.child(self.followup_preferences(cx));
         panel = panel.child(
             h_flex()
                 .justify_between()
@@ -737,7 +794,7 @@ impl MenuView {
                 "Meeting follow-ups",
                 IconName::Sparkle,
                 self.background.followups,
-                "Draft from up to 3,500 characters of notes. Ask when unsure. Clears in 24h.",
+                "New meeting notes · Up to 3,500 characters. Drafts expire in 24h.",
             )
         };
         h_flex()
@@ -756,20 +813,32 @@ impl MenuView {
                     .child(small(detail)),
             )
             .child(
-                ui::Switch::new(name, active.into())
-                    .tab_index(0_isize)
-                    .aria_label(name)
-                    .aria_description(detail)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        match proactive::Settings::toggle(&this.dot_root, prep) {
-                            Ok(settings) => {
-                                this.background = settings;
-                                this.error = None;
+                div().debug_selector(move || name.into()).child(
+                    ui::Switch::new(name, active.into())
+                        .tab_index(0_isize)
+                        .aria_label(name)
+                        .aria_description(detail)
+                        .on_click(cx.listener(move |this, state: &ui::ToggleState, _, cx| {
+                            cx.stop_propagation();
+                            if !this.same_brain(cx) {
+                                this.error = Some("Brain changed. Reopen the avatar.".into());
+                                cx.notify();
+                                return;
                             }
-                            Err(error) => this.error = Some(error.to_string()),
-                        }
-                        cx.notify();
-                    })),
+                            match proactive::Settings::set_enabled(
+                                &this.dot_root,
+                                prep,
+                                *state == ui::ToggleState::Selected,
+                            ) {
+                                Ok(settings) => {
+                                    this.background = settings;
+                                    this.error = None;
+                                }
+                                Err(error) => this.error = Some(error.to_string()),
+                            }
+                            cx.notify();
+                        })),
+                ),
             )
     }
 
@@ -789,6 +858,11 @@ impl MenuView {
         use proactive::Choice;
         let prefs = &self.background.preferences;
         v_flex()
+            .child(small(if self.background.followups {
+                "New asks appear in All → Ready or Needs you."
+            } else {
+                "Enable to draft clear asks and review uncertain ones."
+            }))
             .child(small("Follow-ups per day · Local quiet hours"))
             .child(
                 h_flex()
@@ -1163,10 +1237,12 @@ impl MenuView {
                     ),
             );
         }
-        let label = if self.dot_expanded {
-            "▾ Crew"
+        let label = if !self.dot_expanded {
+            "▸ Crew".to_owned()
+        } else if self.dot_online && count(Status::Working) > 0 {
+            format!("▾ Crew ({})", count(Status::Working))
         } else {
-            "▸ Crew"
+            "▾ Crew".to_owned()
         };
         panel = panel
             .child(
@@ -1207,12 +1283,26 @@ impl MenuView {
                     panel.child(small(counts.join(" · ")))
                 })
             });
-        if codex && self.brain.is_some() && self.background_edit {
+        if codex && self.background_edit {
             panel = panel.child(self.background_controls(cx));
         }
         if !self.dot_expanded {
             return panel;
         }
+        if self.prep_in_crew()
+            && !self.composing
+            && !self.background_edit
+            && !busy
+            && self.projects.selected.is_none()
+            && self
+                .steps
+                .iter()
+                .any(|step| !matches!(step.action, StepAction::Prep { .. }))
+        {
+            panel = panel.child(self.crew_suggestions(cx));
+        }
+        let instruction = self.dot_editor.read(cx).text(cx);
+        let slack = codex && self.composing && codex_work::mentions_slack(&instruction);
         if self.composing {
             let target = self
                 .steering
@@ -1247,8 +1337,12 @@ impl MenuView {
                                 "task-send",
                                 if full && self.steering.is_none() {
                                     "Queue"
+                                } else if slack {
+                                    "Draft"
+                                } else if self.steering.is_some() {
+                                    "Update"
                                 } else {
-                                    "Send"
+                                    "Start"
                                 },
                             )
                             .disabled(busy)
@@ -1267,7 +1361,22 @@ impl MenuView {
                             },
                         ))),
                 );
+            if slack {
+                panel = panel.child(small("Slack draft only · No connectors or delivery"));
+            } else if codex && self.steering.is_none() && instruction.trim().is_empty() {
+                panel = panel.child(action("draft-slack", "Draft Slack message").on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.selected_connectors.clear();
+                        this.dot_editor.update(cx, |editor, cx| {
+                            editor.insert("Draft a Slack message to ", window, cx)
+                        });
+                        window.focus(&this.dot_editor.focus_handle(cx), cx);
+                        cx.notify();
+                    }),
+                ));
+            }
             if self.steering.is_none()
+                && instruction.trim().is_empty()
                 && self.task_note.is_none()
                 && self.selected_connectors.is_empty()
                 && let Some((index, title)) = self.prep_shortcut()
@@ -1302,7 +1411,12 @@ impl MenuView {
         {
             panel = panel.child(small("Uses matching notes from this Brain."));
         }
-        if codex && self.composing && self.steering.is_none() && !self.connectors.is_empty() {
+        if codex
+            && self.composing
+            && !slack
+            && self.steering.is_none()
+            && !self.connectors.is_empty()
+        {
             panel = panel
                 .child(small(
                     "MCP · Optional for this task. Review each call in Needs you.",
@@ -1336,7 +1450,7 @@ impl MenuView {
         {
             panel = panel
                 .child(small(
-                    "Review before Send · Only this text goes to Codex and task history",
+                    "Review before starting · Only this text goes to Codex and task history",
                 ))
                 .child(
                     div()

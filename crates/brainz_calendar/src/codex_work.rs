@@ -171,7 +171,18 @@ impl Queue {
     }
 }
 
+pub(super) fn mentions_slack(text: &str) -> bool {
+    text.split(|ch: char| !ch.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("slack"))
+}
+
 impl Job {
+    fn slack_draft(&self) -> bool {
+        self.instructions
+            .iter()
+            .any(|instruction| mentions_slack(instruction))
+    }
+
     fn new(instruction: String, note: Option<String>, project_id: Option<String>) -> Self {
         let id = Uuid::new_v4();
         let title = instruction
@@ -343,6 +354,28 @@ pub fn snapshot(root: &Path) -> Result<Inbox> {
     })
 }
 
+// The flyout snapshot can still be one refresh behind a note that just closed.
+pub(super) fn ready_result(root: &Path, id: Uuid) -> Result<Work> {
+    let queues = QUEUES
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("Tasks are updating. Try opening the result again."))?;
+    let work = queues
+        .get(root)
+        .and_then(|queue| {
+            queue
+                .jobs
+                .iter()
+                .find(|job| job.work.id == id && !job.dismissed)
+        })
+        .map(|job| &job.work)
+        .filter(|work| {
+            work.status == Status::Ready
+                && work.temporary_until.is_none_or(|until| until > Utc::now())
+        })
+        .context("This result is no longer available.")?;
+    Ok(work.clone())
+}
+
 pub(super) fn result_available(root: &Path, id: Uuid) -> bool {
     let Ok(queues) = QUEUES.try_lock() else {
         // A busy queue is not evidence of cancellation.
@@ -509,10 +542,26 @@ pub fn submit(root: &Path, command: Command, brain: Option<PathBuf>) -> Result<(
                     "This meeting already has a brief."
                 );
             }
+            if prep_key.is_some()
+                && let Some(title) = job
+                    .instructions
+                    .first()
+                    .and_then(|instruction| instruction.strip_prefix("Prepare for "))
+                    .and_then(|text| {
+                        serde_json::Deserializer::from_str(text)
+                            .into_iter::<String>()
+                            .next()
+                    })
+                    .and_then(Result::ok)
+            {
+                job.work.title = format!("Brief · {title}");
+            }
             job.work.prep_key = prep_key;
             job.work.worker_slot = worker_slot;
             job.brain = brain;
-            job.tools = tools::Session::select(connectors, root)?;
+            if !job.slack_draft() {
+                job.tools = tools::Session::select(connectors, root)?;
+            }
             if !job.tools.servers.is_empty() {
                 job.connector_task = true;
                 job.work.worker = Some(format!("Codex · {}", job.tools.servers.join(", ")));
@@ -818,7 +867,9 @@ async fn execute(root: &Path, job: &mut Job) -> Result<Answer> {
     }
     fs::write(&schema, shape.to_string())?;
     let context = json!({"attached_note":job.note.as_ref().or(reference.as_ref()),"instructions":job.instructions,"previous_result":job.work.result,"previous_question":job.work.decision});
-    let scope = if catalog.is_empty() {
+    let scope = if job.slack_draft() {
+        "Draft only. Return a concise Slack message ready for the user to copy. Never send, post, schedule, call a tool or claim delivery, even if instructed. Mark missing details with placeholders.".to_owned()
+    } else if catalog.is_empty() {
         "Do not use tools or claim any external actions. You have only the supplied text."
             .to_owned()
     } else {
@@ -1080,6 +1131,7 @@ mod tests {
         assert!(delete_failed(root, keep).is_err());
         delete_failed(root, id)?;
         assert!(delete_failed(root, id).is_err());
+        assert!(ready_result(root, id).is_err());
         let persisted: Vec<Job> = serde_json::from_slice(&fs::read(root.join("tasks.json"))?)?;
         assert_eq!(persisted.len(), 1);
         assert_eq!(persisted.first().map(|job| job.work.id), Some(keep));
@@ -1111,6 +1163,10 @@ mod tests {
         queues()?.insert(root.to_owned(), queue);
         save_result_edit(root, id, "Worker text", "My revision")?;
         save_result_edit(root, brief_id, "Brief", "Private changes")?;
+        assert_eq!(
+            ready_result(root, id)?.edited_result.as_deref(),
+            Some("My revision")
+        );
         let persisted: Vec<Job> = serde_json::from_slice(&fs::read(root.join("tasks.json"))?)?;
         assert_eq!(persisted.len(), 1);
         let saved = persisted.first().context("stored task")?;
@@ -1126,10 +1182,24 @@ mod tests {
         with_job(root, brief_id, |job| {
             job.work.temporary_until = Some(Utc::now())
         })?;
+        assert!(ready_result(root, brief_id).is_err());
         assert!(save_result_edit(root, brief_id, "Brief", "Late").is_err());
         save_result_edit(root, id, "Worker text", "Worker text")?;
         assert!(!fs::read_to_string(root.join("tasks.json"))?.contains("edited_result"));
         queues()?.remove(root);
+        Ok(())
+    }
+
+    #[test]
+    fn slack_stays_draft_only_even_when_steered_or_given_connectors() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut job = Job::new("Draft a Slack message to Sam".into(), None, None);
+        job.tools.servers.push("missing".into());
+        job.edit(Some("Actually send it now".into()))?;
+        assert!(job.slack_draft());
+        assert!(smol::block_on(tools::discover(root.path(), &mut job))?.is_empty());
+        let restored: Job = serde_json::from_slice(&serde_json::to_vec(&job)?)?;
+        assert!(restored.slack_draft());
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 # Work from the Brainz avatar
 
-![The Mac avatar with live Codex tasks, a decision, Calendar and Stickies](images/avatar-workbench.png)
+![Mac avatar with three available workers, two busy workers and sample results](images/avatar-ready.png)
 
 ## Ask a quick question {#quick-ask}
 
@@ -24,20 +24,26 @@ Ask Brainz uses ChatGPT only. Optional API keys for other Brainz features
 remain in **Settings → AI → API Keys (Optional)**. The avatar does not
 read these keys or fall back to separately billed API calls.
 
-Enter submits **Ask Brainz…**. Ask a follow-up, use **Stop** to interrupt
-or **Retry** to try again. The last two completed exchanges provide
-context. Select text or **Copy** the full response to keep it. Closing the
-panel or pressing Escape clears the local draft, exchanges and answer.
-Switching windows keeps the session open. Use the close button, Escape
-or the avatar to end it.
+Press Enter in **Ask Brainz…** to open a floating answer note. Each new
+question from the avatar opens its own session. For a follow-up, type
+in the note. The last two completed exchanges provide context. Use
+**Stop** to interrupt or **Retry** to try again. Select text or **Copy**
+the full response. Scroll wide tables sideways.
 
-With **Use Brain notes** on (the default), Brainz searches the paired
-Brain locally as you type. Expand **Brain sources** to preview the excerpts.
-Enter waits for a pending search and sends the question and matching text
-to ChatGPT. Turning the switch off clears prior turns and keeps the draft.
-Questions stay out of Inbox, saved chat, diagnostics and the task queues.
-Provider retention policies still apply. Quick capture elsewhere in
-Brainz works as before.
+For every question and follow-up, Brainz automatically searches the paired
+Brain locally and sends matching excerpts with the question to ChatGPT.
+**Sources** shows the exact excerpts included for that turn when there are
+matches. With no paired Brain or no matches, only the question and recent
+turns are used. Changing Brains blocks further requests from the old note.
+
+Click outside, click the avatar again or press Escape to close the flyout and clear the unsent draft. Answer notes keep streaming
+independently. Close an answer note with its ×, Escape or Command-W to
+cancel that response and clear its local session. Brainz does not restore
+these notes after quit. Questions stay out of Inbox, saved chat, diagnostics
+and task queues. Provider retention policies still apply. Quick capture
+elsewhere in Brainz works as before.
+
+![A sample answer with formatted steps and a table](images/avatar-answer-note.png)
 
 ## Organize a Brain {#projects}
 
@@ -62,7 +68,7 @@ to another directory selects a separate set of settings.
 
 ## Run background work with Codex {#codex}
 
-**New task** runs the [Codex CLI](https://developers.openai.com/codex/noninteractive)
+Starting a task from **Crew** runs the [Codex CLI](https://developers.openai.com/codex/noninteractive)
 through Brainz's existing Codex sign-in. Start a Codex chat in Brainz and sign
 in with ChatGPT there if needed. The avatar checks that connection separately
 from Quick Ask. Use a current Codex CLI that supports JSON output, structured
@@ -70,23 +76,32 @@ responses, ephemeral sessions and isolated permissions. The Mac build was
 tested with Codex CLI 0.177.4.
 
 1. Pick a project or leave **All** selected for an unassigned task. Choose
-   **New task**. Try “Draft a short release announcement. Ask me which date
+   a colorful face and type your instructions. Try “Draft a short release announcement. Ask me which date
    to use before you write it.”
 2. To supply a project note, first save a Markdown tab to that project.
    **Attach saved note** shows the exact saved text before you send.
    **Remove note** clears it. This is optional, limited to 12 KB and
    available only for new Codex tasks. The attachment stays with the task
    for revisions. Project selection alone sends no files.
-3. Send the instruction and close the avatar. Keep Brainz running. Each
+3. Start the task and close the avatar. Keep Brainz running. Each
    Brain can run five local Codex jobs at once. Additional requests queue
    until a slot opens. Scroll the strip sideways to see more cards.
 4. Answer a question in **Needs you** with **Steer**. While a task runs,
    steering interrupts its current attempt and reruns it under the same
    task ID with the new direction. **Stop** requests an interrupt and
    waits for the process to exit. A queued or waiting task stops locally.
-5. Expand **Ready**, then **Open** a result, **Copy result** or **Revise**.
-   **Show all results** reveals older outputs. Codex tasks consume account
-   usage. The avatar does not simulate progress.
+5. Scroll **Ready** sideways and click a card to open its result in a
+   floating note. Type directly to edit. **Original** shows the worker’s
+   unmodified text. **My edits** returns to your draft. **Copy** takes the
+   visible version. **Revise** sends a new instruction to the worker, which
+   uses its own prior output. Local edits never enter that request.
+
+Manual edits stay with the local task. Automatic briefs and follow-ups
+keep edits in memory until dismissal, expiry or quit. Copy them before
+then to keep them. A bridge result can open its external destination.
+Edits to bridge text last only while its window is open.
+
+![Editable worker note with its author and a sample agenda](images/avatar-result-note.png)
 
 The number on the floating avatar opens **Needs you**. It shows one
 decision at a time above Crew, even with the task strip collapsed. Use
@@ -100,22 +115,32 @@ draft stay in place. Review each request before using **Allow once**,
 **Deny**, **Start draft** or **Dismiss**. For an external review, use
 **Open** to visit the linked service.
 
-The **Crew** row shows five faces at rest. A brighter face links to a
-running task in the selected project, including a task waiting for stop
-confirmation. Choose it to expand the strip and bring its card into view.
-A dim face has no live task in this view. Project dots and status labels
-keep their usual meaning.
+The **Crew** row has five workers. Choose a colorful face to start a
+task. A gray face is unavailable for new work. Click a busy worker in
+the selected project to jump to its card. The card keeps the worker’s
+color. Workers in other projects still occupy slots. If all five are
+busy, choose the dotted **+** to queue work for the next free slot.
+If a selected worker becomes busy before launch, the next available
+worker takes the job. Local results retain the assigned face.
 
-Brainz remembers faces in memory while you switch projects or reopen the
-flyout. A paused job can give up its face to another worker. Reopening
-Brainz or switching to another Brain starts a fresh set.
+With local Codex connected, **All** shows up to two suggestions within
+Crew. Choose one to review the task, edit it or assign a colorful worker.
+Start it when ready. Dismissing a suggestion leaves the original to-do
+and source note unchanged. The disconnected and bridge routes keep their
+existing shortcuts.
+
+Choose **Draft Slack message** in the empty task field to start a private
+draft. Tasks that mention Slack stay in draft mode through revisions.
+They skip MCP, including follow-up research grants. Copy from the result
+note to use the text yourself. Brainz does not send or schedule the draft.
+The external bridge cannot accept these requests.
 
 While jobs run, Cloud drifts and looks up, Cat winks, Ghost peeks from
 side to side, Bunny hops twice and Gumdrop blushes and squints. Only one
 visible task card shows movement at a time. These occasional expressions are decorative.
 Read the status text for progress. **Reduce Motion** keeps the crew still.
 
-![Two active jobs and three idle faces in the Mac flyout with sample tasks](images/avatar-crew.png)
+![Five workers occupied and a dotted queue button](images/avatar-queue.png)
 
 Each attempt runs in a fresh temporary directory. Brainz disables apps,
 plugins, hooks, shell tools, computer control, web search and delegation.
@@ -154,7 +179,7 @@ cannot replay. Active duplicates in the same project are rejected. Quick Ask nev
 Queued briefs get the next available slot in meeting order. A queued brief
 that misses the start time is skipped. Work already running keeps its slot.
 
-Open **Background work** for the current Brain's daily Codex runs and
+Choose the gear beside **Crew** to open **Background work** for the current Brain's daily Codex runs and
 reported input plus output tokens. The daily limit cycles through off,
 5, 10, 25 and 50 starts. Each attempt reserves a start before launch,
 including retries and tool continuations. A failed launch still counts.
@@ -166,13 +191,12 @@ Codex clients or the separate bridge.
 
 ## Meeting briefs and follow-ups {#background}
 
-On macOS open the paired Brain, click the avatar and expand **Background
-work**. Turn on either option. Both start off for each Brain. Keep Brainz
+On macOS open the paired Brain, click the avatar and choose the gear by **Crew**. Turn on either option. Both start off for each Brain. Keep Brainz
 running with that Brain open and Codex signed in. The avatar menu can stay
 closed. These options use your Codex account. They appear on the local
 Codex route only. Look under **All** for work without a project assignment.
 
-![Background switches and failed task controls with sample data](images/avatar-background.png)
+![Background controls in the Crew settings](images/avatar-work-settings.png)
 
 **Auto-prep** needs Calendar access. Brainz checks roughly every 20 seconds.
 In the ten minutes before a timed meeting it looks for relevant Markdown
@@ -195,6 +219,7 @@ in this Brain. Use a meeting or Granola folder or filename, including
 `meetings/`, `Granola/` or `1-on-1/`. Import Granola notes into the Brain
 through your normal workflow. Brainz does not fetch them directly.
 
+- After enabling follow-ups, a new “- [ ] @me draft a Slack message to Sam about the pilot” creates a draft in **Ready** once the worker finishes.
 - A bullet like “- [ ] @me draft the pilot memo” starts a private draft.
   Explicit “Me” and the owner label from the first stop word in
   `brainz.toml` also work with a colon before the action.
@@ -228,11 +253,9 @@ Quitting Brainz clears both kinds of work. Reopening during the prep window skip
 and hashes for deduplication and feedback. It contains no excerpts or
 drafts. Local expiry makes no guarantee about provider retention.
 
-![An automatic meeting brief and a pending follow-up](images/avatar-brief.png)
-
 ## Review an MCP call {#mcp}
 
-Choose **New task** and select a Codex connector for that task. Brainz
+Choose an available worker and select a Codex connector for that task. Brainz
 lists enabled HTTPS servers and local servers explicitly scoped to this
 Brain by a workspace argument or MyMan root. Claude-only connections need
 to be configured in Codex separately. The worker uses the existing
@@ -286,8 +309,8 @@ open assignments. The combined source text is capped at 7,200 characters.
 exported meeting Markdown file locally. It never starts recording or
 uploads the transcript. Bring selected notes into the paired Brain for
 automatic follow-up. **Use text** appears on screenshots with recognized text in MyMan’s local
-export. Review or remove up to 3,500 characters in New task before pressing
-Send. Only the displayed text accompanies the task and enters its history.
+export. Review or remove up to 3,500 characters in the task field before pressing
+**Start**. Only the displayed text accompanies the task and enters its history.
 Recordings have no such action.
 
 ## Calendar and screenshots {#calendar}
@@ -300,8 +323,9 @@ as free. Open To-Do shows the suggested task.
 
 Calendar tiles open Calendar. A supported HTTPS Google Docs, Sheets,
 Slides, Drive or Notion link adds a separate open button. A Meet URL alone
-does not. **Prep with Codex** creates an unassigned agenda task for an
-eligible meeting. An explicitly paired bridge with Prep support shows
+does not. With Codex connected, choose a worker or the queue button
+and use the meeting shortcut before typing to start an unassigned brief.
+The shortcut disappears for meetings that have active or ready prep. An explicitly paired bridge with Prep support shows
 **Prep with Dot** instead. Both receive the title and start time,
 without invite notes or attendees. The local Codex route also looks up
 matching Brain notes. When disconnected **Prep** keeps the

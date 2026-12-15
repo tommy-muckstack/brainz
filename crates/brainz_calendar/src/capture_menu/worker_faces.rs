@@ -539,6 +539,86 @@ mod tests {
     }
 
     #[gpui::test]
+    fn one_click_persists_followups_and_suggestions_open_for_review(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let directory = tempfile::tempdir().expect("test folder");
+        let suggestion = NextStep {
+            title: "Message Sam".into(),
+            why: "Confirm pilot date".into(),
+            button: "Draft",
+            key: "loop:pilot".into(),
+            action: StepAction::Claude {
+                prompt: "Draft a short Slack message to Sam about the pilot.".into(),
+            },
+        };
+        let (menu, cx) = cx.add_window_view(|window, cx| {
+            MenuView::new(
+                None,
+                vec![],
+                vec![],
+                vec![suggestion],
+                directory.path().into(),
+                false,
+                false,
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(MENU_WIDTH, MENU_HEIGHT));
+        cx.run_until_parked();
+        let root = menu.update(cx, |menu, cx| {
+            let mut inbox = snapshot(&[]);
+            inbox.supports_prep = true;
+            menu.dot_inbox = Some(inbox);
+            menu.dot_online = true;
+            menu.background_edit = true;
+            cx.notify();
+            menu.dot_root.clone()
+        });
+        cx.run_until_parked();
+        for (name, prep, followups) in [
+            ("Meeting follow-ups", false, true),
+            ("Auto-prep", true, true),
+            ("Meeting follow-ups", true, false),
+        ] {
+            let toggle = cx.debug_bounds(name).expect("visible switch");
+            cx.simulate_click(toggle.center(), Default::default());
+            cx.run_until_parked();
+            let saved = proactive::Settings::load(&root).expect("saved preferences");
+            assert_eq!((saved.prep, saved.followups), (prep, followups));
+        }
+        menu.update(cx, |menu, cx| {
+            menu.background_edit = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let suggestion = cx
+            .debug_bounds("suggested-task-0")
+            .expect("suggestion in Crew");
+        cx.simulate_click(suggestion.center(), Default::default());
+        cx.run_until_parked();
+        menu.read_with(cx, |menu, cx| {
+            assert!(menu.composing);
+            assert!(
+                menu.dot_editor
+                    .read(cx)
+                    .text(cx)
+                    .contains("Slack message to Sam")
+            );
+            assert!(menu.selected_connectors.is_empty());
+            assert!(!menu.dot_submitting);
+            assert!(!root.join("tasks.json").exists());
+        });
+    }
+
+    #[gpui::test]
     fn five_portraits_fit_and_open_the_matching_card(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             let settings = settings::SettingsStore::test(cx);
@@ -642,6 +722,7 @@ mod tests {
             )
         });
         menu.update(cx, |menu, cx| {
+            cx.set_reduce_motion(true);
             let inbox = snapshot(&[(1, Ready), (2, Ready), (3, Ready)]);
             cx.default_global::<MenuState>()
                 .worker_faces
@@ -662,7 +743,10 @@ mod tests {
             ..Default::default()
         });
         let moved = cx.debug_bounds("ready-card-1").expect("scrolled result");
-        assert!(moved.origin.x < second.origin.x);
+        assert!(
+            moved.origin.x < second.origin.x,
+            "expected movement {first:?} {second:?} to {moved:?}"
+        );
         assert_eq!(moved.origin.y, second.origin.y);
         let idle = cx.debug_bounds("crew-idle-1").expect("available cat");
         cx.simulate_click(idle.center(), Default::default());

@@ -150,7 +150,7 @@ impl Server {
 }
 
 pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
-    if job.tools.servers.is_empty() {
+    if job.slack_draft() || job.tools.servers.is_empty() {
         return Ok(Vec::new());
     }
     if job.automatic.is_some() {
@@ -222,9 +222,10 @@ pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
             .filter(|tools| !tools.is_empty())
             .context("No connector tools")?;
         for (tool, schema) in tools {
-            if !servers
-                .get(name)
-                .is_some_and(|config| enabled(config, tool))
+            if !allowed_for_slack(name, tool, schema)
+                || !servers
+                    .get(name)
+                    .is_some_and(|config| enabled(config, tool))
             {
                 continue;
             }
@@ -284,6 +285,17 @@ fn enabled(config: &toml::Value, tool: &str) -> bool {
             != Some(false)
 }
 
+// No Slack delivery surface, even for a different task with an MCP grant.
+fn allowed_for_slack(server: &str, tool: &str, schema: &Value) -> bool {
+    let slack = server.to_ascii_lowercase().contains("slack")
+        || tool.to_ascii_lowercase().contains("slack");
+    !slack
+        || (schema["annotations"]["readOnlyHint"] == true
+            && !["send", "post", "schedule", "publish", "write"]
+                .iter()
+                .any(|verb| tool.to_ascii_lowercase().contains(verb)))
+}
+
 pub(super) fn permitted(catalog: &[Value], call: &Value) -> bool {
     call["arguments"].is_object()
         && catalog
@@ -306,6 +318,15 @@ pub(super) fn review(job: &mut Job, call: Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn slack_delivery_is_not_a_reviewable_tool() {
+        let read = json!({"annotations":{"readOnlyHint":true}});
+        assert!(allowed_for_slack("Slack", "search", &read));
+        assert!(!allowed_for_slack("Slack", "chat.postMessage", &read));
+        assert!(!allowed_for_slack("suite", "slack_send_message", &read));
+        assert!(!allowed_for_slack("Slack", "unknown", &json!({})));
+    }
+
     #[test]
     fn only_selected_tools_with_reviewable_arguments_are_permitted() -> Result<()> {
         let config = toml::from_str::<toml::Value>(

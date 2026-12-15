@@ -807,6 +807,64 @@ mod native {
             .flatten()
     }
 
+    // Focus can move during activation or keyboard app switching. Only a real
+    // outside mouse press should dismiss the flyout. Never consume the press.
+    pub(super) fn dismiss_on_outside_press(
+        menu: gpui::WindowHandle<super::MenuView>,
+        cx: &mut App,
+    ) {
+        use std::ffi::c_void;
+        use util::ResultExt as _;
+        let Some(panel) = ns_window(menu.into(), cx) else {
+            return;
+        };
+        let avatar = cx
+            .default_global::<super::MenuState>()
+            .avatar
+            .and_then(|find| find(cx))
+            .and_then(|window| ns_window(window, cx));
+        let (sender, receiver) = smol::channel::bounded(1);
+        let outside = sender.clone();
+        let global = block2::RcBlock::new(move |_: *mut c_void| {
+            // Multiple presses can coalesce. A closed receiver means the menu is gone.
+            outside.try_send(()).ok();
+        });
+        let local = block2::RcBlock::new(move |event: *mut c_void| -> *mut c_void {
+            // SAFETY: AppKit supplies a live NSEvent for the callback.
+            let target: id = unsafe { msg_send![event as id, window] };
+            if target != panel && Some(target) != avatar {
+                sender.try_send(()).ok();
+            }
+            event
+        });
+        let global_handler = &*global as *const _ as *const c_void;
+        let local_handler = &*local as *const _ as *const c_void;
+        menu.update(cx, move |_, window, cx| {
+            // SAFETY: AppKit copies both blocks on the main thread. Monitor
+            // only mouse-down events, and unregister when this flyout dies.
+            const MOUSE_DOWN: usize = (1 << 1) | (1 << 3) | (1 << 25);
+            let tokens: [id; 2] = unsafe {
+                [
+                    msg_send![class!(NSEvent), addGlobalMonitorForEventsMatchingMask:MOUSE_DOWN handler:global_handler],
+                    msg_send![class!(NSEvent), addLocalMonitorForEventsMatchingMask:MOUSE_DOWN handler:local_handler],
+                ]
+            };
+            cx.on_release(move |_, _| {
+                for token in tokens {
+                    if token != nil {
+                        // SAFETY: each token belongs to this menu and is removed once.
+                        unsafe { let _: () = msg_send![class!(NSEvent), removeMonitor: token]; }
+                    }
+                }
+            }).detach();
+            cx.spawn_in(window, async move |view, cx| {
+                if receiver.recv().await.is_ok() && let Some(view) = view.upgrade() {
+                    view.update_in(cx, |menu, window, cx| menu.close(window, cx)).log_err();
+                }
+            }).detach();
+        }).log_err();
+    }
+
     /// Makes `child` a child window of `parent`, so AppKit moves it along
     /// whenever the parent moves, even mid-drag, then places it at `offset`
     /// from the parent's top-left corner.
@@ -1092,24 +1150,29 @@ pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) 
                 display,
                 cx,
             );
-            cx.open_window(popup(bounds, true, display), move |window, cx| {
-                let view = cx.new(|cx| {
-                    MenuView::new(
-                        brain,
-                        events,
-                        captures,
-                        steps,
-                        dot_work::root(),
-                        above,
-                        needs_permission,
-                        window,
-                        cx,
-                    )
-                });
-                focus_input_panel(view.read(cx).focus_handle(cx), window, cx);
-                view
-            })
-            .log_err();
+            let opened = cx
+                .open_window(popup(bounds, true, display), move |window, cx| {
+                    let view = cx.new(|cx| {
+                        MenuView::new(
+                            brain,
+                            events,
+                            captures,
+                            steps,
+                            dot_work::root(),
+                            above,
+                            needs_permission,
+                            window,
+                            cx,
+                        )
+                    });
+                    focus_input_panel(view.read(cx).focus_handle(cx), window, cx);
+                    view
+                })
+                .log_err();
+            #[cfg(target_os = "macos")]
+            if let Some(menu) = opened {
+                native::dismiss_on_outside_press(menu, cx);
+            }
             sync_notice(cx);
             mark_seen(cx);
             // The avatar looks up (or down) at the menu as it opens.
@@ -1136,6 +1199,8 @@ pub struct MenuView {
     projects: crate::avatar_projects::Projects,
     composing: bool,
     requested_slot: Option<usize>,
+    suggestion_key: Option<String>,
+    _task_input: gpui::Subscription,
     task_note: Option<String>,
     steering: Option<uuid::Uuid>,
     ready_expanded: bool,
@@ -1220,10 +1285,21 @@ impl MenuView {
             ),
         };
         let dot_editor = cx.new(|cx| {
-            let mut editor = Editor::single_line(window, cx);
+            let mut editor = Editor::auto_height(1, 4, window, cx);
             editor.set_placeholder_text("Task instructions…", window, cx);
             editor
         });
+        let task_input = cx.subscribe(
+            &dot_editor,
+            |this, editor, event: &editor::EditorEvent, cx| {
+                if matches!(event, editor::EditorEvent::BufferEdited) {
+                    if codex_work::mentions_slack(&editor.read(cx).text(cx)) {
+                        this.selected_connectors.clear();
+                    }
+                    cx.notify();
+                }
+            },
+        );
         let panel_scroll = gpui::ScrollHandle::new();
         let (dot_root, mode) = projects.route(dot_root);
         let refresh_root = dot_root.clone();
@@ -1377,6 +1453,8 @@ impl MenuView {
             projects,
             composing: false,
             requested_slot: None,
+            suggestion_key: None,
+            _task_input: task_input,
             task_note: None,
             steering: None,
             ready_expanded: true,
@@ -1737,6 +1815,12 @@ impl MenuView {
                         if clear_instruction.as_ref().is_some_and(|previous| {
                             this.dot_editor.read(cx).text(cx).trim() == previous
                         }) {
+                            if let Some(key) = this.suggestion_key.take() {
+                                cx.default_global::<MenuState>()
+                                    .dismissed
+                                    .insert(key.clone());
+                                this.steps.retain(|step| step.key != key);
+                            }
                             this.composing = false;
                             this.task_note = None;
                             this.steering = None;
@@ -2817,7 +2901,8 @@ fn tile_strip(id: &'static str) -> Stateful<Div> {
 impl Render for MenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Local::now();
-        let steps = (!self.steps.is_empty()).then(|| self.render_steps(cx).into_any_element());
+        let steps = (!self.steps.is_empty() && !self.prep_in_crew())
+            .then(|| self.render_steps(cx).into_any_element());
         let sticky_count = crate::sticky::by_recent(false, cx).len();
         let archived_count = crate::sticky::by_recent(true, cx).len();
         if archived_count == 0 {

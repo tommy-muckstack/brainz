@@ -55,7 +55,18 @@ impl MenuView {
             return;
         }
         let root = self.dot_root.clone();
-        let work = work.clone();
+        let work = if local {
+            match codex_work::ready_result(&root, id) {
+                Ok(work) => work,
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            work.clone()
+        };
         let project = self.project_name(&work);
         let face = cx
             .default_global::<MenuState>()
@@ -71,7 +82,26 @@ impl MenuView {
             {
                 let note = handle.read(cx)?;
                 if note.root == root && note.id == id {
-                    handle.update(cx, |note, window, cx| note.focus(window, cx))?;
+                    handle.update(cx, |note, window, cx| {
+                        // A revision may have finished while this note was open.
+                        if let Some(latest) = work.result.as_deref()
+                            && note.original != latest
+                            && note.save(cx)
+                        {
+                            let had_edits = note.editor.read(cx).text(cx) != note.original;
+                            note.original = latest.to_owned();
+                            note.source = note_editor(latest, true, window, cx);
+                            if !had_edits {
+                                note.editor.update(cx, |editor, cx| {
+                                    editor.set_text(latest.to_owned(), window, cx)
+                                });
+                            }
+                            note.viewing_original = had_edits;
+                            note.copied = false;
+                            cx.notify();
+                        }
+                        note.focus(window, cx)
+                    })?;
                     return Ok(());
                 }
             }
