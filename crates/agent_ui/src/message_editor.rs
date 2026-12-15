@@ -220,9 +220,9 @@ pub struct MessageEditor {
     /// composer re-renders once each one resolves.
     pending_image_previews: HashSet<CreaseId>,
     image_preview_scroll: gpui::ScrollHandle,
-    /// Brainz: solid bubble colour when this editor shows a sent message.
+    /// Brainz: solid bubble color when this editor shows a sent message.
     bubble_color: Option<gpui::Hsla>,
-    /// Brainz: the tab's colour for the composer's cursor and selection.
+    /// Brainz: the tab's color for the composer's cursor and selection.
     accent_color: Option<gpui::Hsla>,
     /// Brainz: OCR of each attached image, started as soon as it decodes.
     brainz_ocr: HashMap<CreaseId, Shared<Task<Result<Arc<OcrOutcome>, String>>>>,
@@ -1652,7 +1652,7 @@ impl MessageEditor {
         let preview = pasted_text_preview(content);
         let colors = cx.theme().colors();
         // Inside a sent bubble the card is a tint of the bubble's own text
-        // colour: the theme's dark card under that text is unreadable on a
+        // color: the theme's dark card under that text is unreadable on a
         // light bubble such as amber.
         let (ink, border, background) = if self.bubble_color.is_some() {
             let ink = self.bubble_text_color(cx);
@@ -2637,7 +2637,7 @@ impl Focusable for MessageEditor {
 }
 
 impl MessageEditor {
-    /// Brainz: paints a sent message on a solid bubble. Light colours get
+    /// Brainz: paints a sent message on a solid bubble. Light colors get
     /// near-black text so it stays readable.
     pub fn set_bubble_color(&mut self, color: Option<gpui::Hsla>) {
         self.bubble_color = color;
@@ -2841,7 +2841,7 @@ impl MessageEditor {
             )
             .child(
                 // Brainz: on a sent bubble the caption takes the bubble's ink
-                // colour; the muted grey was unreadable on amber.
+                // color; the muted grey was unreadable on amber.
                 Label::new(name)
                     .size(LabelSize::Small)
                     .color(if self.bubble_color.is_some() {
@@ -3171,7 +3171,7 @@ impl Render for MessageEditor {
                             .bubble_color
                             .unwrap_or_else(|| cx.theme().colors().editor_background),
                         // Brainz: the flashing cursor and selection take the
-                        // tab's colour, like the box outline and bubbles.
+                        // tab's color, like the box outline and bubbles.
                         local_player: {
                             let mut player = cx.theme().players().local();
                             if let Some(accent) = self.accent_color {
@@ -3182,7 +3182,7 @@ impl Render for MessageEditor {
                         },
                         text: text_style,
                         // Brainz: sent messages sit on a solid bubble, so
-                        // Markdown syntax colours would fight the ink.
+                        // Markdown syntax colors would fight the ink.
                         syntax: if self.bubble_color.is_some() {
                             Arc::new(theme::SyntaxTheme::default())
                         } else {

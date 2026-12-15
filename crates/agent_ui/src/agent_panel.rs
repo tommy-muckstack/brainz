@@ -1213,7 +1213,7 @@ impl PanelTab {
 
 const BRAINZ_PANEL_TABS_KEY: &str = "brainz-panel-tabs";
 
-/// Persisted tab strip: open tabs in order plus the colour picked for each.
+/// Persisted tab strip: open tabs in order plus the color picked for each.
 #[derive(Serialize, Deserialize, Default)]
 struct SerializedPanelTabs {
     tabs: Vec<String>,
@@ -1234,8 +1234,8 @@ fn brainz_tab_color(index: usize) -> Hsla {
     gpui::rgb(rgb).into()
 }
 
-/// A tab colour too dark to read as text on the dark chrome (Black, say)
-/// keeps its swatch but lets the title fall back to the normal text colour.
+/// A tab color too dark to read as text on the dark chrome (Black, say)
+/// keeps its swatch but lets the title fall back to the normal text color.
 fn brainz_tab_color_is_dark(color: Hsla) -> bool {
     color.l < 0.3
 }
@@ -6799,7 +6799,7 @@ impl AgentPanel {
     }
 }
 
-/// Brainz: the colour picker shown for a tab, from its swatch or a right-click.
+/// Brainz: the color picker shown for a tab, from its swatch or a right-click.
 fn build_tab_color_menu(
     panel: WeakEntity<AgentPanel>,
     tab: PanelTab,
@@ -6844,7 +6844,7 @@ impl AgentPanel {
         }
     }
 
-    /// Publishes thread colours so messages and thread lists match their tab.
+    /// Publishes thread colors so messages and thread lists match their tab.
     fn sync_thread_colors(&self, cx: &mut App) {
         let colors = self
             .tab_colors
@@ -7045,7 +7045,7 @@ impl AgentPanel {
 
     /// Replaces the active conversation with a fresh one on the same agent
     /// connection, so the model forgets the context but nothing reconnects.
-    /// The tab keeps its position and colour; the old conversation stays in
+    /// The tab keeps its position and color; the old conversation stays in
     /// the sidebar history.
     pub fn reset_active_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(old_tab @ PanelTab::Thread(old_thread_id)) = self.active_panel_tab(cx) else {

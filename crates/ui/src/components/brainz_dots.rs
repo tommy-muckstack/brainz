@@ -4,7 +4,7 @@ use gpui::{Animation, AnimationExt, Hsla};
 
 use crate::prelude::*;
 
-/// Brainz: the named colours offered wherever something can be tinted (chat
+/// Brainz: the named colors offered wherever something can be tinted (chat
 /// tabs, the floating avatar), tuned to the charcoal-and-amber theme.
 pub const BRAINZ_TAB_COLORS: &[(&str, u32)] = &[
     ("Amber", 0xe3c568),

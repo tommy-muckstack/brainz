@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Says "color" instead of "color" throughout, including the sticky color button.
+
 ## 0.1.92 (2026-12-15)
 
 ### Added
@@ -37,7 +41,7 @@
 - Pin projects and resume a saved note or canvas from the avatar.
 - Open a linked document from a calendar tile and move a screenshot to Trash after confirming.
 - Archive stickies from the avatar menu and find them again under Archived.
-- Give each sticky its own colour from the avatar's palette, or keep it matching the avatar.
+- Give each sticky its own color from the avatar's palette, or keep it matching the avatar.
 - Copy a chat table and paste it into Google Docs or Word as a real table, or into Sheets and Excel as cells.
 
 ### Changed
@@ -65,7 +69,7 @@
 ### Changed
 
 - Menu: closes with a smooth glide back into the avatar instead of snapping shut.
-- Coming up: no more colour dot beside the day; tiles light up on hover with an arrow showing they open the calendar.
+- Coming up: no more color dot beside the day; tiles light up on hover with an arrow showing they open the calendar.
 - Captures: videos are labelled Recording, and a screenshot without a thumbnail shows the picture instead of a play button.
 - Avatar: the hand is a little cartoon glove with fingers and a thumb.
 - Avatar: no shadow underneath; he floats with a gentle drift.
@@ -106,7 +110,7 @@
 
 ### Fixed
 
-- Stickies: the blinking cursor is drawn in the note's ink, so it stands out on the coloured paper.
+- Stickies: the blinking cursor is drawn in the note's ink, so it stands out on the colored paper.
 - Stickies: completed items no longer keep stray leading spaces.
 
 ## 0.1.83 (2026-12-10)
@@ -194,13 +198,13 @@
 
 ### Changed
 
-- Stickies are plain text in the interface font on the avatar's colour, with no line numbers or code look. Typing "- " or "* " makes a bullet, Enter carries the bullet onto the next line, and the bottom-right corner resizes a note. The buttons along the top are gone; duplicate, hide and delete are in the avatar menu.
+- Stickies are plain text in the interface font on the avatar's color, with no line numbers or code look. Typing "- " or "* " makes a bullet, Enter carries the bullet onto the next line, and the bottom-right corner resizes a note. The buttons along the top are gone; duplicate, hide and delete are in the avatar menu.
 
 ## 0.1.76 (2026-11-25)
 
 ### Added
 
-- Avatar: stickies. Choose "New sticky" in the avatar menu to pin a note over your screen. Drag it by its header, duplicate it, hide it or delete it. Stickies take the avatar's colour and only show while the avatar is on.
+- Avatar: stickies. Choose "New sticky" in the avatar menu to pin a note over your screen. Drag it by its header, duplicate it, hide it or delete it. Stickies take the avatar's color and only show while the avatar is on.
 
 ## 0.1.75 (2026-11-23)
 
@@ -277,7 +281,7 @@
 
 ### Fixed
 
-- Avatar menu and To-Do: titles on calendar and suggestion tiles use the theme's text colour instead of black, so they read on the dark background.
+- Avatar menu and To-Do: titles on calendar and suggestion tiles use the theme's text color instead of black, so they read on the dark background.
 
 ## 0.1.69 (2026-11-16)
 
@@ -319,11 +323,11 @@
 ### Fixed
 
 - Avatar: the area around the character is see-through again instead of a black box.
-- Chat: a pasted-text card inside a sent message is readable on every tab colour. On light colours such as amber it was dark text on a dark card.
+- Chat: a pasted-text card inside a sent message is readable on every tab color. On light colors such as amber it was dark text on a dark card.
 
 ### Improved
 
-- Avatar: an anchor button beside the rocket in the status bar turns the character on and off, and the choice is remembered. Right-clicking the character now opens its colour choices instead of hiding it, and the colours no longer appear on hover.
+- Avatar: an anchor button beside the rocket in the status bar turns the character on and off, and the choice is remembered. Right-clicking the character now opens its color choices instead of hiding it, and the colors no longer appear on hover.
 - Avatar: it moves far less often, with long still stretches between a blink, a glance or a wink.
 - Avatar menu: My Man rows show Copy and Show in Finder buttons on hover, and the Next up heading has a Calendar link that opens the Calendar tab. Clicking an event does the same.
 
@@ -331,13 +335,13 @@
 
 ### Improved
 
-- Avatar: its colours are now the same twelve offered for chat tabs.
+- Avatar: its colors are now the same twelve offered for chat tabs.
 
 ## 0.1.64 (2026-11-11)
 
 ### Added
 
-- Avatar: a small animated character now floats above every app while Brainz is open. It blinks and glances around, and hovering it shows a row of colours to pick from. Click it for a menu with a capture field (Enter saves to Inbox.md), your next calendar events, and the newest My Man screenshots and recordings, which copy to the clipboard with one click when My Man is installed. Drag the character to move it, or right-click to hide it until Brainz restarts.
+- Avatar: a small animated character now floats above every app while Brainz is open. It blinks and glances around, and hovering it shows a row of colors to pick from. Click it for a menu with a capture field (Enter saves to Inbox.md), your next calendar events, and the newest My Man screenshots and recordings, which copy to the clipboard with one click when My Man is installed. Drag the character to move it, or right-click to hide it until Brainz restarts.
 - Avatar: a notice appears beside the character about ten minutes before a calendar event starts.
 - Quick capture: the Create menu has a Quick capture entry that opens the same box as Control-Option-N.
 

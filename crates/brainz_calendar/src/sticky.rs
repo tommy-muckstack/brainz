@@ -1,8 +1,8 @@
 //! Brainz: stickies. Small notes that float over every app, like the avatar.
 //! They are kept in `stickies.json` under the data directory, with their text,
 //! where they sit, and whether they are shown. They only appear while the
-//! avatar is on screen, and they take the avatar's colour, so changing the
-//! avatar's colour recolours them too.
+//! avatar is on screen, and they take the avatar's color, so changing the
+//! avatar's color recolors them too.
 
 use std::path::PathBuf;
 
@@ -31,7 +31,7 @@ pub struct Sticky {
     /// Put away: no window, and listed only under Archived in the menu.
     #[serde(default)]
     pub archived: bool,
-    /// Its own paper colour, by palette name; none follows the avatar's.
+    /// Its own paper color, by palette name; none follows the avatar's.
     #[serde(default)]
     pub color: Option<String>,
 }
@@ -110,7 +110,7 @@ pub fn edited_label(edited: i64, now: chrono::DateTime<chrono::Local>) -> String
     }
 }
 
-/// The note's paper and ink, which follow the avatar's colour.
+/// The note's paper and ink, which follow the avatar's color.
 pub fn paper_and_ink() -> (gpui::Hsla, gpui::Hsla) {
     paper_and_ink_of(crate::quick_capture::avatar_swatch())
 }
@@ -122,10 +122,10 @@ pub fn paper_and_ink_of(swatch: u32) -> (gpui::Hsla, gpui::Hsla) {
     (paper, gpui::rgb(ink).into())
 }
 
-/// The colours a sticky can be, the same palette as the avatar's.
+/// The colors a sticky can be, the same palette as the avatar's.
 pub const COLORS: &[(&str, u32)] = ui::BRAINZ_TAB_COLORS;
 
-/// A note's paper colour: its own pick, or the avatar's when it has none.
+/// A note's paper color: its own pick, or the avatar's when it has none.
 pub fn swatch_of(sticky: &Sticky) -> u32 {
     sticky
         .color
@@ -134,7 +134,7 @@ pub fn swatch_of(sticky: &Sticky) -> u32 {
         .map_or_else(crate::quick_capture::avatar_swatch, |(_, swatch)| *swatch)
 }
 
-/// The paper colour of the sticky with `id`.
+/// The paper color of the sticky with `id`.
 fn swatch_by_id(id: u64, cx: &App) -> u32 {
     cx.try_global::<Stickies>()
         .and_then(|state| state.saved.stickies.iter().find(|sticky| sticky.id == id))
@@ -342,7 +342,7 @@ pub fn set_archived(id: u64, archived: bool, cx: &mut App) {
     }
 }
 
-/// Gives a sticky its own paper colour, or none to follow the avatar's.
+/// Gives a sticky its own paper color, or none to follow the avatar's.
 pub fn set_color(id: u64, color: Option<&str>, cx: &mut App) {
     mutate(cx, |saved| {
         if let Some(sticky) = saved.stickies.iter_mut().find(|sticky| sticky.id == id) {
@@ -400,7 +400,7 @@ pub fn sync(cx: &mut App) {
     let _ = cx;
 }
 
-/// Redraws every sticky, e.g. after the avatar's colour changes.
+/// Redraws every sticky, e.g. after the avatar's color changes.
 pub fn refresh(cx: &mut App) {
     #[cfg(target_os = "macos")]
     windows::refresh(cx);
@@ -1864,7 +1864,7 @@ mod windows {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let boxes = self.box_positions(window, cx);
             let rows = self.box_rows(window, cx);
-            // Its own colour, or the avatar's when it has none.
+            // Its own color, or the avatar's when it has none.
             let color: Hsla = rgb(super::swatch_by_id(self.id, cx)).into();
             let dark = color.l < 0.3;
             let mut edge = color;

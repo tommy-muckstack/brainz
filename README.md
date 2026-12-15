@@ -79,7 +79,7 @@ To-Do, Canvas, Themes, Connectors, each with a name, the current one marked by a
 bar that slides in. The file tree sits below it under a Notes heading and hides
 the plumbing (dotfiles, `brainz.toml`, the root folder itself). Lists arrive
 with a short fade-and-rise, later rows a beat after earlier ones; the newest
-chat turns do the same. The accent colour is kept for what is alive or yours:
+chat turns do the same. The accent color is kept for what is alive or yours:
 your messages, the current place in the sidebar, the prep banner, the pills.
 Headings are plain text, body and meta copy share one scale, and every tab
 reads in the same centred column as the chat.
@@ -181,7 +181,7 @@ with the next seven days, read from every account macOS Calendar knows about.
 It uses a small bundled helper built from `script/brainz-calendar.swift`, the
 standard EventKit approach. macOS asks for Calendar access the first
 time; the tab refreshes every five minutes and on demand. Sent messages sit on
-the right in the tab's colour; replies sit on the left. Hovering a reply or a
+the right in the tab's color; replies sit on the left. Hovering a reply or a
 quoted draft shows a copy button that rides along the top of the visible part
 of the text while you scroll, so a long email never needs scrolling back up.
 Plain-text and code blocks use the same sticky copy control and keep the
@@ -189,7 +189,7 @@ Plain-text and code blocks use the same sticky copy control and keep the
 Hovering one of your own messages shows a send-again button that posts the
 same text as a new message. The options drawer behind the sliders button has
 a reset button that starts a fresh conversation with the same agent in the
-same tab (position and colour kept) without reconnecting; the old
+same tab (position and color kept) without reconnecting; the old
 conversation stays in the sidebar. When an agent is waiting for permission
 while its tab is out of view, the corner popup has a **Yes** button that
 approves that one tool call in place, next to View and Dismiss. Routine popups

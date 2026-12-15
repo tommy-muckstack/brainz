@@ -225,7 +225,7 @@ impl EntryViewState {
         }
     }
 
-    /// Brainz: paints every user-message editor with the thread's bubble colour.
+    /// Brainz: paints every user-message editor with the thread's bubble color.
     pub fn set_bubble_color(&mut self, color: Option<gpui::Hsla>, cx: &mut App) {
         for entry in &self.entries {
             if let Some(editor) = entry.message_editor() {

@@ -2131,7 +2131,7 @@ impl MarkdownElement {
                 .and_then(|callback| callback(url.as_ref(), cx))
                 .unwrap_or_else(|| self.style.link.clone());
             // Brainz: a resolved file reads as a filled pill in the link
-            // colour, not underlined text on a faint tile.
+            // color, not underlined text on a faint tile.
             link_style.underline = Some(gpui::UnderlineStyle {
                 thickness: px(0.),
                 color: None,

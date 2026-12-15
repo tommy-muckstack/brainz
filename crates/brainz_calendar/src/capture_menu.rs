@@ -1148,7 +1148,7 @@ pub struct MenuView {
     trashing: bool,
     /// Whether the sticky strip lists the archived notes instead.
     show_archived: bool,
-    /// The sticky whose tile is showing the colour swatches.
+    /// The sticky whose tile is showing the color swatches.
     coloring: Option<u64>,
     /// A "Right now" to-do being ticked, shown checked while it saves.
     checking: Option<usize>,
@@ -1881,7 +1881,7 @@ impl MenuView {
         let empty = stickies.is_empty();
         let show_archived = self.show_archived;
         let coloring = self.coloring;
-        // Drawn in the sticky's own colour as a dashed outline, see-through
+        // Drawn in the sticky's own color as a dashed outline, see-through
         // inside, so it reads as "a sticky could go here".
         let new_tile = div()
             .id("brainz-sticky-new")
@@ -2088,7 +2088,7 @@ impl MenuView {
                                     corner_button(
                                         ("brainz-sticky-color", id),
                                         IconName::Swatch,
-                                        "Colour",
+                                        "Color",
                                     )
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
@@ -2621,7 +2621,7 @@ fn tile_title(
 
 /// A section's heading: its name, and how many it holds when that helps.
 /// Swatches laid over a sticky's tile: the avatar's palette, plus one to
-/// go back to following the avatar's colour.
+/// go back to following the avatar's color.
 fn color_picker(
     id: u64,
     own: Option<String>,
@@ -2655,7 +2655,7 @@ fn color_picker(
             div()
                 .text_size(px(10.))
                 .text_color(ink.opacity(0.62))
-                .child("Colour"),
+                .child("Color"),
         )
         .child(
             h_flex()
@@ -3413,7 +3413,7 @@ impl Render for NoticeView {
             Some(tint) => frame.child(
                 notice
                     .with_animation(
-                        // A new id per level restarts the pulse in the new colour.
+                        // A new id per level restarts the pulse in the new color.
                         ("brainz-event-notice-pulse", urgency as usize),
                         Animation::new(Duration::from_millis(2400))
                             .repeat()

@@ -1027,7 +1027,7 @@ pub fn render_banner(workspace: &WeakEntity<Workspace>, cx: &mut App) -> Option<
     let colors = cx.theme().colors();
     let amber = colors.text_accent;
     // Brainz: one quiet row in the sidebar, like a nav item, with a small
-    // pill for the action. Only a failure gets colour of its own.
+    // pill for the action. Only a failure gets color of its own.
     let ink = gpui::hsla(0., 0., 0.08, 1.);
     let warning = cx.theme().status().warning;
     let action = if pull_only {

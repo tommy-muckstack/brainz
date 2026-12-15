@@ -981,8 +981,8 @@ pub struct Editor {
     /// When inline assist editors are linked, they all render cursors because
     /// typing enters text into each of them, even the ones that aren't focused.
     pub(crate) show_cursor_when_unfocused: bool,
-    /// Brainz: draws the local cursor in this colour instead of the
-    /// theme's, for editors on coloured paper such as stickies.
+    /// Brainz: draws the local cursor in this color instead of the
+    /// theme's, for editors on colored paper such as stickies.
     pub(crate) cursor_color: Option<gpui::Hsla>,
     columnar_selection_state: Option<ColumnarSelectionState>,
     add_selections_state: Option<AddSelectionsState>,

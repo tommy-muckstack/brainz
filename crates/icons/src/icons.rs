@@ -213,7 +213,7 @@ pub enum IconName {
     BrainzClaude,
     /// Brainz: Codex mark (from the ACP registry).
     BrainzCodex,
-    /// Brainz: filled rounded square used as a tab colour swatch.
+    /// Brainz: filled rounded square used as a tab color swatch.
     Swatch,
     LocationEdit,
     Lock,

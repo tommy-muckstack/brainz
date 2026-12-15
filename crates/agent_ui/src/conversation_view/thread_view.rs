@@ -562,7 +562,7 @@ impl PermissionSelection {
     }
 }
 
-/// Brainz: tab colour per thread, kept in sync by the agent panel so message
+/// Brainz: tab color per thread, kept in sync by the agent panel so message
 /// bubbles can match the tab.
 #[derive(Default)]
 pub struct BrainzThreadColors(pub HashMap<ThreadId, gpui::Hsla>);
@@ -4617,7 +4617,7 @@ impl ThreadView {
                     .rounded(px(22.))
                     .border_1()
                     .border_color(if has_draft {
-                        // Brainz: the draft outline takes the tab's colour so the
+                        // Brainz: the draft outline takes the tab's color so the
                         // box and the bubbles it will produce match.
                         self.brainz_tab_color(cx)
                             .unwrap_or_else(|| cx.theme().colors().text_accent)
@@ -4743,7 +4743,7 @@ impl ThreadView {
         let queue_len = self.message_queue.len();
         let can_fast_track = self.message_queue.can_fast_track();
         let is_native = self.as_native_thread(cx).is_some();
-        // Brainz: the "next" dot wears the tab's colour, like the bubbles.
+        // Brainz: the "next" dot wears the tab's color, like the bubbles.
         let next_color = self
             .brainz_tab_color(cx)
             .map(Color::Custom)
@@ -5686,7 +5686,7 @@ impl ThreadView {
             .into_any_element()
     }
 
-    /// Brainz: the colour this thread's tab was given, if any.
+    /// Brainz: the color this thread's tab was given, if any.
     fn brainz_tab_color(&self, cx: &App) -> Option<gpui::Hsla> {
         cx.try_global::<BrainzThreadColors>()
             .and_then(|colors| colors.0.get(&self.root_thread_id).copied())
@@ -6836,7 +6836,7 @@ impl ThreadView {
                     self.agent_id.clone()
                 };
                 // Brainz: your messages sit on the right, tinted with the
-                // tab's colour, with a square bottom-right corner.
+                // tab's color, with a square bottom-right corner.
                 let bubble_color = cx
                     .try_global::<BrainzThreadColors>()
                     .and_then(|colors| colors.0.get(&self.root_thread_id).copied());
@@ -13795,7 +13795,7 @@ impl ThreadView {
 
 impl Render for ThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Brainz: keep sent-message bubbles in the tab's colour.
+        // Brainz: keep sent-message bubbles in the tab's color.
         let bubble_color = cx
             .try_global::<BrainzThreadColors>()
             .and_then(|colors| colors.0.get(&self.root_thread_id).copied());

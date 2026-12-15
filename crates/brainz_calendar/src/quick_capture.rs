@@ -155,7 +155,7 @@ pub fn refresh_avatar(cx: &mut gpui::App) {
 #[cfg(not(target_os = "macos"))]
 pub fn refresh_avatar(_: &mut gpui::App) {}
 
-/// The colour the avatar is drawn in, as RGB, for things that match it.
+/// The color the avatar is drawn in, as RGB, for things that match it.
 #[cfg(target_os = "macos")]
 pub fn avatar_swatch() -> u32 {
     native::avatar_swatch()
@@ -375,7 +375,7 @@ mod native {
     const AVATAR_WINDOW: Size<Pixels> = Size {
         width: px(96.),
         // Room above the character for its jump, and below it for the
-        // shape and colour palette.
+        // shape and color palette.
         height: px(144.),
     };
     const AVATAR_MARGIN: Pixels = px(28.);
@@ -471,7 +471,7 @@ mod native {
             .min(AVATAR_SHAPES.len() - 1)]
     }
 
-    /// The chosen colour's place in the palette; the default until one is
+    /// The chosen color's place in the palette; the default until one is
     /// picked, or when a saved name is no longer offered.
     fn avatar_color_index() -> usize {
         let index = AVATAR_COLOR.load(Ordering::Relaxed);
