@@ -979,6 +979,11 @@ impl Markdown {
         self.parsed_markdown.source()
     }
 
+    /// Whether the parsed text holds a table, so chat can widen its bubble.
+    pub fn has_table(&self) -> bool {
+        self.parsed_markdown.has_table()
+    }
+
     pub fn non_rendered_source_ranges(&self) -> Vec<Range<usize>> {
         if self.source != self.parsed_markdown.source {
             return Vec::new();

@@ -7039,9 +7039,8 @@ impl ThreadView {
                         |(chunk_ix, chunk)| match chunk {
                             AssistantMessageChunk::Message { block, .. } => {
                                 has_table |= block.blocks().any(|part| {
-                                    part.markdown().is_some_and(|markdown| {
-                                        markdown.read(cx).parsed_markdown().has_table()
-                                    })
+                                    part.markdown()
+                                        .is_some_and(|markdown| markdown.read(cx).has_table())
                                 });
                                 let this_is_blank = !block.visible_content(cx);
                                 is_blank = is_blank && this_is_blank;
