@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Turn on temporary meeting briefs and private follow-up drafts per Brain. The avatar learns from Start and Dismiss and shows pending decisions. Choose connected Codex MCP tools for a task and approve each call from the avatar.
+
 ### Changed
 
 - Run up to five Codex tasks per Brain from the avatar. Attach a saved note, answer a question, steer or stop a task, and open or revise its result. Prep with Codex uses the meeting title and start time.

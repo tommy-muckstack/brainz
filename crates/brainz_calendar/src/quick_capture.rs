@@ -1274,6 +1274,7 @@ mod native {
             let cursor = self.cursor;
             let sleepy = sleepy();
             let has_news = crate::capture_menu::has_unseen(cx);
+            let decisions = crate::capture_menu::decisions(cx);
             let news_color = cx.theme().colors().text_accent;
             let character = div()
                 .id("brainz-avatar")
@@ -1596,7 +1597,28 @@ mod native {
             let character = div()
                 .relative()
                 .child(character)
-                .when(has_news, |this| this.child(news_dot))
+                .when(has_news && decisions == 0, |this| this.child(news_dot))
+                .when(decisions > 0, |this| {
+                    this.child(
+                        div()
+                            .id("avatar-decisions")
+                            .aria_label(format!("{decisions} waiting for your decision"))
+                            .absolute()
+                            .top(px(AVATAR_HOP + 4.))
+                            .right(px(6.))
+                            .size(px(20.))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(color)
+                            .bg(ink)
+                            .text_color(color)
+                            .text_size(px(11.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(decisions.to_string()),
+                    )
+                })
                 .with_animation(
                     ("brainz-avatar-alert", alerts),
                     Animation::new(AVATAR_SHAKE),

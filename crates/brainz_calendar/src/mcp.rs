@@ -1263,7 +1263,7 @@ fn read_claude_servers() -> serde_json::Map<String, serde_json::Value> {
         .unwrap_or_default()
 }
 
-fn read_codex_servers() -> toml::map::Map<String, toml::Value> {
+pub(crate) fn read_codex_servers() -> toml::map::Map<String, toml::Value> {
     std::fs::read_to_string(codex_config_path())
         .ok()
         .and_then(|text| text.parse::<toml::Value>().ok())

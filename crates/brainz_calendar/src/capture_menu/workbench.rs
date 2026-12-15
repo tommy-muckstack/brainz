@@ -426,6 +426,16 @@ impl MenuView {
 
     fn compose(&mut self, id: Option<uuid::Uuid>, window: &mut Window, cx: &mut Context<Self>) {
         self.composing = true;
+        self.selected_connectors.clear();
+        if id.is_none()
+            && self.brain.is_some()
+            && self
+                .dot_inbox
+                .as_ref()
+                .is_some_and(|inbox| inbox.mode == DotMode::Codex)
+        {
+            self.connectors = codex_work::tools::available(&self.dot_root);
+        }
         self.task_note = None;
         self.steering = id;
         self.dot_expanded = true;
@@ -458,8 +468,21 @@ impl MenuView {
             .is_some_and(|inbox| inbox.mode == DotMode::Codex);
         h_flex()
             .gap_0p5()
+            .when(work.temporary_until.is_some(), |row| {
+                row.child(
+                    action(SharedString::from(format!("dismiss-{id}")), "Dismiss")
+                        .aria_label(format!("Dismiss {}", work.title))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(error) = proactive::dismiss(&this.dot_root, id) {
+                                this.error = Some(error.to_string())
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
             .when(
                 codex
+                    && work.meeting_id.is_none()
                     && matches!(
                         work.status,
                         Status::Ready | Status::Failed | Status::Stopped
@@ -531,6 +554,115 @@ impl MenuView {
             )
     }
 
+    fn background_controls(&self, cx: &Context<Self>) -> impl IntoElement {
+        let active = self.background.prep || self.background.followups;
+        let mut panel = v_flex().gap_1().child(
+            action(
+                "background-settings",
+                if self.background_edit {
+                    "▾ Background work"
+                } else if active {
+                    "▸ Background work · On"
+                } else {
+                    "▸ Background work · Off"
+                },
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.background_edit = !this.background_edit;
+                cx.notify();
+            })),
+        );
+        if self.background_edit {
+            panel=panel.child(small("For this Brain only · Uses your Codex plan while Brainz is open."))
+                .child(small("10 min before meetings, send title, time and matching Brain excerpts to Codex. Briefs expire at meeting end."))
+                .child(self.background_switch(true,cx))
+                .child(small("Draft clear commitments from new meeting notes. Ask first if uncertain. Up to two per day. Dismiss to see fewer like it."))
+                .child(self.background_switch(false,cx))
+                .child(small("Follow-ups share up to 3,500 characters with Codex and expire after 24 hours. No MCP access."));
+        }
+        panel
+    }
+
+    fn background_switch(&self, prep: bool, cx: &Context<Self>) -> Button {
+        let (name, active) = if prep {
+            ("Auto-prep", self.background.prep)
+        } else {
+            ("Meeting follow-ups", self.background.followups)
+        };
+        action(
+            name,
+            format!("{name} · {}", if active { "On" } else { "Off" }),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            match proactive::Settings::toggle(&this.dot_root, prep) {
+                Ok(settings) => {
+                    this.background = settings;
+                    this.error = None;
+                }
+                Err(error) => this.error = Some(error.to_string()),
+            }
+            cx.notify();
+        }))
+    }
+
+    fn permission_row(&self, work: &Work, busy: bool, cx: &Context<Self>) -> impl IntoElement {
+        let id = work.id;
+        let mut panel = v_flex().gap_1();
+        if let Some((token, arguments)) = &work.approval {
+            let token = *token;
+            let suggestion = work.temporary_until.is_some();
+            if !arguments.is_empty() {
+                panel = panel.child(
+                    div()
+                        .id(SharedString::from(format!("arguments-{id}")))
+                        .max_h(px(130.))
+                        .overflow_y_scroll()
+                        .child(small(arguments.clone()).color(Color::Default)),
+                );
+            }
+            panel = panel.child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        action(
+                            SharedString::from(format!("permit-{id}")),
+                            if suggestion {
+                                "Start draft"
+                            } else {
+                                "Allow once"
+                            },
+                        )
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(error) = codex_work::approve(&this.dot_root, id, token) {
+                                this.error = Some(error.to_string())
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        action(
+                            SharedString::from(format!("deny-{id}")),
+                            if suggestion { "Dismiss" } else { "Deny" },
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if suggestion {
+                                    if let Err(error) = proactive::dismiss(&this.dot_root, id) {
+                                        this.error = Some(error.to_string())
+                                    }
+                                } else {
+                                    this.queue_dot_command(Some(id), true, window, cx)
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            );
+        }
+        panel
+    }
+
     pub(super) fn render_workbench(&self, cx: &Context<Self>) -> impl IntoElement {
         let mut panel = v_flex()
             .gap_1()
@@ -589,6 +721,9 @@ impl MenuView {
                     String::new()
                 }
             )));
+        if codex && self.brain.is_some() {
+            panel = panel.child(self.background_controls(cx));
+        }
         if !self.dot_expanded {
             return panel;
         }
@@ -628,6 +763,30 @@ impl MenuView {
                                 },
                             ))),
                     );
+        }
+        if codex && self.composing && self.steering.is_none() && !self.connectors.is_empty() {
+            panel = panel
+                .child(small(
+                    "MCP · Optional for this task. Review each call in Needs you.",
+                ))
+                .child(
+                    tile_strip("task-tools").children(self.connectors.iter().map(|name| {
+                        let selected = self.selected_connectors.contains(name);
+                        let name = name.clone();
+                        action(
+                            SharedString::from(format!("connector-{name}")),
+                            format!("{} {name}", if selected { "✓" } else { "+" }),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if selected {
+                                this.selected_connectors.retain(|other| other != &name);
+                            } else {
+                                this.selected_connectors.push(name.clone());
+                            }
+                            cx.notify();
+                        }))
+                    })),
+                );
         }
         if codex
             && self.composing
@@ -691,6 +850,60 @@ impl MenuView {
             panel = panel.child(small(feedback));
         }
         let colors = cx.theme().colors();
+        for work in tasks
+            .iter()
+            .filter(|work| work.status == Status::NeedsYou)
+            .take(5)
+        {
+            let destination = if codex {
+                "Answer via Steer"
+            } else if work
+                .review_url
+                .as_deref()
+                .and_then(dot_work::external)
+                .is_some()
+            {
+                "Open review"
+            } else {
+                "Check source"
+            };
+            panel = panel.child(
+                v_flex()
+                    .border_l_2()
+                    .border_color(colors.border)
+                    .pl_2()
+                    .child(
+                        small(format!(
+                            "Needs you · {} · {}",
+                            self.project_name(work),
+                            work.title
+                        ))
+                        .truncate(),
+                    )
+                    .child(
+                        Label::new(
+                            work.decision
+                                .clone()
+                                .unwrap_or_else(|| work.milestone.clone()),
+                        )
+                        .size(LabelSize::Small),
+                    )
+                    .when_some(work.reason.clone(), |row, reason| row.child(small(reason)))
+                    .child(self.permission_row(work, busy, cx))
+                    .when(work.approval.is_none(), |row| {
+                        row.child(
+                            h_flex()
+                                .justify_between()
+                                .child(small(if self.dot_pending_stops.contains(&work.id) {
+                                    "Stop requested"
+                                } else {
+                                    destination
+                                }))
+                                .child(self.work_actions(work, busy, cx)),
+                        )
+                    }),
+            );
+        }
         let mut strip = tile_strip("workers").gap_1();
         let mut cards = 0;
         let mut showed_finished = false;
@@ -775,55 +988,47 @@ impl MenuView {
         }
         for work in tasks
             .iter()
-            .filter(|work| work.status == Status::NeedsYou)
-            .take(5)
+            .filter(|work| work.status == Status::Ready && work.temporary_until.is_some())
         {
-            let destination = if codex {
-                "Answer via Steer"
-            } else if work
-                .review_url
-                .as_deref()
-                .and_then(dot_work::external)
-                .is_some()
-            {
-                "Open review"
-            } else {
-                "Check source"
-            };
-            panel = panel.child(
-                v_flex()
-                    .border_l_2()
-                    .border_color(colors.border)
-                    .pl_2()
+            if let Some(until) = work.temporary_until {
+                panel = panel
                     .child(
                         small(format!(
-                            "Needs you · {} · {}",
-                            self.project_name(work),
-                            work.title
+                            "{} · Until {}",
+                            work.title,
+                            until.with_timezone(&Local).format("%H:%M")
                         ))
-                        .truncate(),
+                        .color(Color::Default),
                     )
-                    .child(
-                        Label::new(
-                            work.decision
-                                .clone()
-                                .unwrap_or_else(|| work.milestone.clone()),
+                    .child(self.work_actions(work, busy, cx));
+                if self.dot_detail == Some(work.id)
+                    && let Some(result) = work.result.clone()
+                {
+                    panel = panel
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("brief-{}", work.id)))
+                                .max_h(px(190.))
+                                .overflow_y_scroll()
+                                .child(small(result.clone()).color(Color::Default)),
                         )
-                        .size(LabelSize::Small),
-                    )
-                    .when_some(work.reason.clone(), |row, reason| row.child(small(reason)))
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .child(small(if self.dot_pending_stops.contains(&work.id) {
-                                "Stop requested"
-                            } else {
-                                destination
-                            }))
-                            .child(self.work_actions(work, busy, cx)),
-                    ),
-            );
+                        .child(
+                            action(
+                                SharedString::from(format!("copy-brief-{}", work.id)),
+                                "Copy",
+                            )
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(result.clone()))
+                            }),
+                        );
+                }
+            }
         }
+        let tasks: Vec<_> = tasks
+            .into_iter()
+            .filter(|work| work.temporary_until.is_none())
+            .collect();
+        let count = |status| tasks.iter().filter(|work| work.status == status).count();
         if count(Status::Ready) > 0 {
             panel = panel.child(
                 action(

@@ -5,6 +5,7 @@
 //! child of the avatar's window, so it travels with the avatar when dragged.
 
 mod workbench;
+use crate::codex_work::{self, proactive};
 
 use std::{
     collections::HashSet,
@@ -289,6 +290,10 @@ fn notice_key(event: &CalendarEvent) -> String {
 
 #[derive(Default)]
 struct MenuState {
+    work_root: Option<PathBuf>,
+    decisions: usize,
+    latest_artifact: Option<uuid::Uuid>,
+    seen_artifact: Option<uuid::Uuid>,
     events: Vec<CalendarEvent>,
     needs_permission: bool,
     /// Notices that were dismissed; each later event still gets one.
@@ -321,13 +326,68 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
         );
     }
     cx.spawn(async move |cx| {
+        let mut last_read = None::<Instant>;
+        let mut previous = None::<PathBuf>;
         loop {
-            let loaded = cx.background_spawn(async { crate::load_events() }).await;
-            match loaded {
-                Ok((state, events)) => cx.update(|cx| store_events(state, events, cx)),
-                Err(error) => log::warn!("brainz: avatar calendar refresh failed: {error:#}"),
+            let brain = cx.update(|cx| {
+                crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned())
+            });
+            let (pair, prefs) = cx
+                .background_spawn(async move {
+                    let pair = brain.and_then(|brain| {
+                        proactive::route(&brain)
+                            .log_err()
+                            .flatten()
+                            .map(|root| (brain, root))
+                    });
+                    let prefs = pair
+                        .as_ref()
+                        .and_then(|(_, root)| proactive::Settings::load(root).log_err())
+                        .unwrap_or_default();
+                    (pair, prefs)
+                })
+                .await;
+            let active = pair.as_ref().map(|(_, root)| root.clone());
+            if previous != active {
+                cx.update(|cx| {
+                    let state = cx.default_global::<MenuState>();
+                    state.work_root = active.clone();
+                    state.decisions = 0;
+                    state.latest_artifact = None;
+                    quick_capture::refresh_avatar(cx);
+                });
+                if let Some(root) = previous {
+                    proactive::clear(&root).log_err();
+                }
+                previous = active;
+                last_read = None;
             }
-            cx.background_executor().timer(CALENDAR_REFRESH).await;
+            let mut fresh = None;
+            if prefs.prep || last_read.is_none_or(|time| time.elapsed() >= CALENDAR_REFRESH) {
+                let loaded = cx.background_spawn(async { crate::load_events() }).await;
+                last_read = Some(Instant::now());
+                match loaded {
+                    Ok((state, events)) => {
+                        if state == LoadState::Ready && prefs.prep {
+                            fresh = Some(events.clone());
+                        }
+                        cx.update(|cx| store_events(state, events, cx))
+                    }
+                    Err(error) => log::warn!("brainz: avatar calendar refresh failed: {error:#}"),
+                }
+            }
+            if (prefs.prep || prefs.followups)
+                && let Some((brain, root)) = pair
+            {
+                cx.background_spawn(async move {
+                    proactive::tick(&brain, &root, fresh.as_deref(), Local::now())
+                })
+                .await
+                .log_err();
+            }
+            cx.background_executor()
+                .timer(Duration::from_secs(20))
+                .await;
         }
     })
     .detach();
@@ -356,6 +416,23 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
         loop {
             cx.background_executor().timer(NOTICE_CHECK).await;
             cx.update(sync_notice);
+        }
+    })
+    .detach();
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            cx.update(|cx| {
+                let state = cx.default_global::<MenuState>();
+                if let Some(root) = &state.work_root
+                    && let Some((count, latest)) = codex_work::attention(root)
+                    && (state.decisions != count || state.latest_artifact != latest)
+                {
+                    state.decisions = count;
+                    state.latest_artifact = latest;
+                    quick_capture::refresh_avatar(cx);
+                }
+            });
         }
     })
     .detach();
@@ -389,7 +466,15 @@ fn seen_file() -> PathBuf {
 }
 
 /// Whether the menu holds "For you" items the menu has not shown yet.
+pub fn decisions(cx: &mut App) -> usize {
+    cx.default_global::<MenuState>().decisions
+}
+
 pub fn has_unseen(cx: &mut App) -> bool {
+    let state = cx.default_global::<MenuState>();
+    if state.latest_artifact.is_some() && state.latest_artifact != state.seen_artifact {
+        return true;
+    }
     let steps = next_steps(cx);
     let MenuState { seen, .. } = cx.default_global::<MenuState>();
     let seen = seen.get_or_insert_with(|| {
@@ -408,6 +493,7 @@ fn mark_seen(cx: &mut App) {
         .collect::<HashSet<_>>();
     let state = cx.default_global::<MenuState>();
     let text = keys.iter().cloned().collect::<Vec<_>>().join("\n");
+    state.seen_artifact = state.latest_artifact;
     state.seen = Some(keys);
     std::fs::write(seen_file(), text).log_err();
     quick_capture::refresh_avatar(cx);
@@ -980,6 +1066,10 @@ pub struct MenuView {
     events: Vec<CalendarEvent>,
     captures: Vec<Capture>,
     steps: Vec<NextStep>,
+    background: proactive::Settings,
+    background_edit: bool,
+    connectors: Vec<String>,
+    selected_connectors: Vec<String>,
     dot_root: PathBuf,
     dot_inbox: Option<DotInbox>,
     dot_detail: Option<uuid::Uuid>,
@@ -1192,6 +1282,12 @@ impl MenuView {
             }
         });
         Self {
+            background: proactive::Settings::load(&dot_root)
+                .log_err()
+                .unwrap_or_default(),
+            background_edit: false,
+            connectors: Vec::new(),
+            selected_connectors: Vec::new(),
             brain,
             editor,
             ask,
@@ -1350,6 +1446,7 @@ impl MenuView {
                     self.submit_dot_command(
                         mode,
                         DotCommand::Start {
+                            connectors: Vec::new(),
                             instruction,
                             note: None,
                             project_id: None,
@@ -1477,6 +1574,7 @@ impl MenuView {
                 instruction: instruction.clone(),
             },
             (None, false) => DotCommand::Start {
+                connectors: self.selected_connectors.clone(),
                 project_id: self.projects.selected.clone(),
                 note: self.task_note.clone(),
                 instruction: instruction.clone(),
@@ -1550,7 +1648,9 @@ impl MenuView {
         let accent = cx.theme().colors().text_accent;
         v_flex()
             .gap_0p5()
-            .children(self.steps.iter().enumerate().map(|(index, step)| {
+            .children(self.steps.iter().enumerate().filter(|(_,step)|{
+                !matches!(&step.action, StepAction::Prep{event_id,..} if self.dot_inbox.as_ref().is_some_and(|inbox|inbox.items.iter().any(|work|work.meeting_id.as_ref()==Some(event_id) && (work.status.active() || work.status==dot_work::Status::Ready))))
+            }).map(|(index, step)| {
                 let group = SharedString::from(format!("brainz-menu-step-{index}"));
                 let is_todo = matches!(step.action, StepAction::CheckOff { .. });
                 let checking = self.checking == Some(index);
@@ -3215,6 +3315,7 @@ mod tests {
 
     fn event(id: &str, start: DateTime<Local>, minutes: i64, all_day: bool) -> CalendarEvent {
         CalendarEvent {
+            skip_auto_prep: false,
             id: id.into(),
             title: id.to_owned().into(),
             start,

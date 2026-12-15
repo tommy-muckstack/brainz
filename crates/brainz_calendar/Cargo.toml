@@ -60,6 +60,7 @@ workspace.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cocoa.workspace = true
+libc.workspace = true
 objc.workspace = true
 raw-window-handle.workspace = true
 wry = { version = "=0.57.0", default-features = false, features = ["os-webview"] }

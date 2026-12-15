@@ -1,0 +1,339 @@
+use super::{Job, Status, cli, with_job};
+use crate::mcp::read_codex_servers;
+use anyhow::{Context as _, Result, ensure};
+use futures::{FutureExt as _, StreamExt as _};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use smol::{
+    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+    process::{Child, Stdio},
+};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+#[derive(Default, Clone)]
+pub(super) struct Session {
+    pub servers: Vec<String>,
+    config: String,
+    pub pending: Option<Value>,
+    pub approved: Option<Value>,
+    pub history: Vec<Value>,
+}
+
+fn eligible(root: &Path, server: &toml::Value) -> bool {
+    if server.get("enabled").and_then(|value| value.as_bool()) == Some(false) {
+        return false;
+    }
+    if server
+        .get("url")
+        .and_then(|value| value.as_str())
+        .and_then(crate::dot_work::external)
+        .is_some()
+    {
+        return true;
+    }
+    let workspace = server
+        .get("args")
+        .and_then(|value| value.as_array())
+        .and_then(|args| {
+            args.windows(2)
+                .find(|pair| pair.first().and_then(|v| v.as_str()) == Some("--workspace"))
+        })
+        .and_then(|pair| pair.last())
+        .or_else(|| server.get("env")?.get("MYMAN_BRAIN_ROOT"))
+        .and_then(|value| value.as_str());
+    workspace.is_some_and(|path| {
+        super::proactive::route(Path::new(path))
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(root)
+    })
+}
+
+pub fn available(root: &Path) -> Vec<String> {
+    read_codex_servers()
+        .iter()
+        .filter(|(_, config)| eligible(root, config))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+impl Session {
+    pub fn select(servers: Vec<String>, root: &Path) -> Result<Self> {
+        if servers.is_empty() {
+            return Ok(Self::default());
+        }
+        let all = read_codex_servers();
+        let mut hash = Sha256::new();
+        for name in &servers {
+            let config = all
+                .get(name)
+                .filter(|config| eligible(root, config))
+                .context("Check this Brain’s Codex connectors.")?;
+            hash.update(name);
+            hash.update(config.to_string());
+        }
+        Ok(Self {
+            servers,
+            config: format!("{:x}", hash.finalize()),
+            ..Default::default()
+        })
+    }
+
+    pub fn approve(&mut self) -> Result<()> {
+        self.approved = Some(self.pending.take().context("Tool request expired.")?);
+        Ok(())
+    }
+}
+
+struct Server {
+    child: Child,
+    lines: smol::io::Lines<BufReader<smol::process::ChildStdout>>,
+    sequence: u32,
+}
+impl Server {
+    async fn request(
+        &mut self,
+        root: &Path,
+        job: &Job,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        ensure!(
+            with_job(root, job.work.id, |current| current.work.status
+                == Status::Working
+                && current.revision == job.revision)?,
+            "Task changed"
+        );
+        self.sequence += 1;
+        let id = self.sequence;
+        let body = json!({"id":id,"method":method,"params":params});
+        self.send(body).await?;
+        let start = Instant::now();
+        loop {
+            ensure!(start.elapsed() < Duration::from_secs(60), "MCP timeout");
+            ensure!(
+                with_job(root, job.work.id, |current| current.work.status
+                    == Status::Working
+                    && current.revision == job.revision)?,
+                "Task changed"
+            );
+            let Some(line) = self.lines.next().now_or_never() else {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            };
+            let reply: Value = serde_json::from_str(&line.context("MCP disconnected")??)?;
+            if reply.get("method").is_some() {
+                if let Some(id) = reply.get("id") {
+                    self.send(json!({"id":id,"error":{"code":-32601,"message":"Additional access not permitted"}})).await?;
+                }
+            } else if reply["id"] == id {
+                return reply.get("result").cloned().context("MCP request failed");
+            }
+        }
+    }
+
+    async fn send(&mut self, body: Value) -> Result<()> {
+        self.child
+            .stdin
+            .as_mut()
+            .context("Disconnected")?
+            .write_all(format!("{body}\n").as_bytes())
+            .await?;
+        Ok(())
+    }
+}
+
+pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
+    if job.tools.servers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let directory = tempfile::tempdir()?;
+    let mut cmd = cli();
+    cmd.current_dir(directory.path()).args([
+        "app-server",
+        "--disable",
+        "apps",
+        "--disable",
+        "plugins",
+        "--disable",
+        "hooks",
+    ]);
+    ensure!(
+        Session::select(job.tools.servers.clone(), root)?.config == job.tools.config,
+        "Connector changed"
+    );
+    let servers = read_codex_servers();
+    for name in servers.keys() {
+        if !job.tools.servers.contains(name) {
+            ensure!(
+                name.chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')),
+                "Unsupported server name"
+            );
+            cmd.arg("-c")
+                .arg(format!("mcp_servers.{name}.enabled=false"));
+        }
+    }
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let lines = BufReader::new(child.stdout.take().context("No MCP stream")?).lines();
+    let mut server = Server {
+        child,
+        lines,
+        sequence: 0,
+    };
+    server.request(root,job,"initialize",json!({"clientInfo":{"name":"brainz","title":"Brainz","version":"1"},"capabilities":{"experimentalApi":true}})).await?;
+    server.send(json!({"method":"initialized"})).await?;
+    let thread=server.request(root,job,"thread/start",json!({"ephemeral":true,"cwd":directory.path(),"sandbox":"read-only","approvalPolicy":"never"})).await?;
+    let id = thread["thread"]["id"]
+        .as_str()
+        .context("Missing MCP session")?;
+    let mut catalog = Vec::new();
+    for name in &job.tools.servers {
+        let response = server
+            .request(
+                root,
+                job,
+                "mcpServerStatus/list",
+                json!({"threadId":id,"serverName":name,"detail":"toolsAndAuthOnly"}),
+            )
+            .await?;
+        let status = response["data"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["name"] == *name))
+            .context("Connector unavailable")?;
+        ensure!(
+            status["authStatus"] != "notLoggedIn" && status["toolsError"].is_null(),
+            "Check connector sign-in"
+        );
+        let tools = status["tools"]
+            .as_object()
+            .filter(|tools| !tools.is_empty())
+            .context("No connector tools")?;
+        for (tool, schema) in tools {
+            if !servers
+                .get(name)
+                .is_some_and(|config| enabled(config, tool))
+            {
+                continue;
+            }
+            catalog.push(json!({"server":name,"tool":tool,"description":schema["description"],"input":schema["inputSchema"]}));
+        }
+    }
+    ensure!(!catalog.is_empty(), "No permitted tools");
+    if let Some(call) = job.tools.approved.take() {
+        ensure!(permitted(&catalog, &call), "Tool no longer available");
+        let result=server.request(root,job,"mcpServer/tool/call",json!({"threadId":id,"server":call["server"],"tool":call["tool"],"arguments":call["arguments"]})).await?;
+        ensure!(result["isError"] != true, "Connector returned an error");
+        let text = result["content"]
+            .as_array()
+            .context("Missing result")?
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let excerpt = if text.is_empty() {
+            result["structuredContent"].to_string()
+        } else {
+            text
+        };
+        job.tools
+            .history
+            .push(json!({"call":call,"response":excerpt.chars().take(20000).collect::<String>()}));
+        with_job(root, job.work.id, |current| {
+            current.tools.history = job.tools.history.clone()
+        })?;
+    }
+    Ok(catalog)
+}
+
+fn enabled(config: &toml::Value, tool: &str) -> bool {
+    let listed = |list: &toml::Value| {
+        list.as_array()
+            .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(tool)))
+    };
+    config.get("enabled_tools").is_none_or(listed)
+        && !config.get("disabled_tools").is_some_and(listed)
+        && config
+            .get("tools")
+            .and_then(|tools| tools.get(tool))
+            .and_then(|rule| rule.get("enabled"))
+            .and_then(|value| value.as_bool())
+            != Some(false)
+}
+
+pub(super) fn permitted(catalog: &[Value], call: &Value) -> bool {
+    call["arguments"].is_object()
+        && catalog
+            .iter()
+            .any(|entry| entry["server"] == call["server"] && entry["tool"] == call["tool"])
+}
+
+pub(super) fn review(job: &mut Job, call: Value) -> Result<()> {
+    let arguments = serde_json::to_string_pretty(&call["arguments"])?;
+    ensure!(arguments.len() <= 4000, "Argument preview too large");
+    job.work.decision = Some(format!("Allow {} · {} once?", call["server"], call["tool"]));
+    job.work.reason =
+        Some("Review the exact arguments below. This may change external data.".into());
+    job.work.approval = Some((Uuid::new_v4(), arguments));
+    job.tools.pending = Some(call);
+    job.update(Status::NeedsYou, "Waiting for MCP permission.");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_selected_tools_with_reviewable_arguments_are_permitted() -> Result<()> {
+        let config = toml::from_str::<toml::Value>(
+            "enabled_tools=['search','send']\ndisabled_tools=['send']",
+        )?;
+        assert!(enabled(&config, "search"));
+        assert!(!enabled(&config, "send"));
+        assert!(!enabled(&config, "delete"));
+        let catalog = vec![json!({"server":"notes","tool":"search"})];
+        let request = json!({"server":"notes","tool":"search","arguments":{"query":"launch"}});
+        assert!(permitted(&catalog, &request));
+        assert!(!permitted(
+            &catalog,
+            &json!({"server":"other","tool":"search","arguments":{}})
+        ));
+        assert!(!permitted(
+            &catalog,
+            &json!({"server":"notes","tool":"search","arguments":"bad"})
+        ));
+        let mut job = Job::new("Look up launch".to_owned(), None, None);
+        review(&mut job, request.clone())?;
+        assert!(
+            job.work
+                .approval
+                .as_ref()
+                .is_some_and(|(_, args)| args.contains("launch"))
+        );
+        assert!(job.tools.approved.is_none());
+        job.tools.approve()?;
+        assert_eq!(job.tools.approved, Some(request));
+        assert!(job.tools.approve().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_and_unscoped_servers_are_unavailable() -> Result<()> {
+        let root = Path::new("unassigned");
+        assert!(!eligible(root, &toml::from_str("command='cli'")?));
+        assert!(!eligible(
+            root,
+            &toml::from_str("url='https://example.org/mcp'\nenabled=false")?
+        ));
+        assert!(eligible(
+            root,
+            &toml::from_str("url='https://example.org/mcp'")?
+        ));
+        Ok(())
+    }
+}

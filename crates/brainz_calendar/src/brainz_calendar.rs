@@ -151,6 +151,8 @@ struct HelperEvent {
     start: String,
     end: String,
     all_day: bool,
+    #[serde(default)]
+    skip_auto_prep: bool,
     calendar: String,
     #[serde(default)]
     #[allow(dead_code)]
@@ -178,6 +180,7 @@ pub struct CalendarEvent {
     pub start: DateTime<Local>,
     pub end: DateTime<Local>,
     pub all_day: bool,
+    pub skip_auto_prep: bool,
     pub calendar: SharedString,
     #[allow(dead_code)]
     pub attendees: u32,
@@ -291,6 +294,7 @@ fn load_events_with_request(request_access: bool) -> Result<(LoadState, Vec<Cale
                 start,
                 end,
                 all_day: event.all_day,
+                skip_auto_prep: event.skip_auto_prep,
                 calendar: event.calendar.into(),
                 attendees: event.attendees,
                 location: event.location.map(Into::into),
