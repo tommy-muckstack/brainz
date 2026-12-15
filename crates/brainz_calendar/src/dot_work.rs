@@ -13,16 +13,17 @@ use uuid::Uuid;
 const MAX_SNAPSHOT_BYTES: usize = 128 * 1024;
 pub const MAX_INSTRUCTION_CHARS: usize = 2_000;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    Demo,
+    Codex,
     Bridge,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
+    Stopping,
     Queued,
     Working,
     NeedsYou,
@@ -34,6 +35,7 @@ pub enum Status {
 impl Status {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Stopping => "Stop requested",
             Self::Queued => "Queued",
             Self::Working => "Working",
             Self::NeedsYou => "Needs you",
@@ -44,12 +46,16 @@ impl Status {
     }
 
     pub fn active(self) -> bool {
-        matches!(self, Self::Queued | Self::Working | Self::NeedsYou)
+        matches!(
+            self,
+            Self::Queued | Self::Working | Self::NeedsYou | Self::Stopping
+        )
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Work {
+    pub result: Option<String>,
     pub id: Uuid,
     pub title: String,
     pub worker: Option<String>,
@@ -65,22 +71,27 @@ pub struct Work {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Inbox {
-    version: u32,
+    pub version: u32,
     pub mode: Mode,
     pub items: Vec<Work>,
     pub heartbeat_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub supports_prep: bool,
+    #[serde(skip)]
+    pub signed_in: bool,
 }
 
 impl Inbox {
     pub fn online(&self) -> bool {
+        if self.mode == Mode::Codex {
+            return self.signed_in;
+        }
         self.heartbeat_at
             .is_some_and(|heartbeat| (-5..=45).contains(&(Utc::now() - heartbeat).num_seconds()))
     }
 
     pub fn can_prep(&self) -> bool {
-        self.online() && (self.mode == Mode::Demo || self.supports_prep)
+        self.online() && self.supports_prep
     }
 }
 
@@ -98,6 +109,8 @@ pub fn external(value: &str) -> Option<url::Url> {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Command {
     Start {
+        #[serde(skip)]
+        note: Option<String>,
         instruction: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         project_id: Option<String>,
@@ -125,6 +138,10 @@ pub fn root() -> PathBuf {
 }
 
 pub fn load_route(root: &Path, expected: Mode) -> Result<Option<Inbox>> {
+    #[cfg(target_os = "macos")]
+    if expected == Mode::Codex {
+        return crate::codex_work::snapshot(root).map(Some);
+    }
     let snapshot = load(root)?;
     ensure!(
         snapshot.as_ref().is_none_or(|inbox| inbox.mode == expected),
@@ -171,6 +188,15 @@ fn parse(bytes: &[u8]) -> Result<Inbox> {
 }
 
 pub fn submit(root: &Path, expected_mode: Mode, command: Command) -> Result<()> {
+    if expected_mode == Mode::Codex {
+        if let Command::Start { instruction, .. } | Command::Steer { instruction, .. } = &command {
+            validate_instruction(instruction)?;
+        }
+        #[cfg(target_os = "macos")]
+        return crate::codex_work::submit(root, command);
+        #[cfg(not(target_os = "macos"))]
+        anyhow::bail!("Codex tasks require macOS.");
+    }
     let inbox = load(root)?.context("Dot inbox isn't configured")?;
     ensure!(
         inbox.mode == expected_mode,
@@ -191,10 +217,7 @@ pub fn submit(root: &Path, expected_mode: Mode, command: Command) -> Result<()> 
         }
         Command::Stop { task_id } => validate_active(&inbox, task_id)?,
     }
-    let path = root.join(match expected_mode {
-        Mode::Demo => "demo-outbox",
-        Mode::Bridge => "outbox",
-    });
+    let path = root.join("outbox");
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
@@ -281,16 +304,20 @@ mod tests {
             )
         };
         snapshot("demo", "working")?;
-        assert_eq!(load(root)?.context("missing demo")?.items.len(), 1);
+        assert!(load_route(root, Mode::Bridge).is_err());
+        assert!(submit(root, Mode::Bridge, Command::Stop { task_id }).is_err());
+        assert!(!root.join("outbox").exists());
+        snapshot("bridge", "working")?;
+        assert_eq!(load(root)?.context("missing bridge")?.items.len(), 1);
         submit(
             root,
-            Mode::Demo,
+            Mode::Bridge,
             Command::Steer {
                 task_id,
                 instruction: "Compare both".into(),
             },
         )?;
-        let entry = fs::read_dir(root.join("demo-outbox"))?
+        let entry = fs::read_dir(root.join("outbox"))?
             .next()
             .context("missing request")??;
         let request: serde_json::Value = serde_json::from_slice(&fs::read(entry.path())?)?;
@@ -299,11 +326,9 @@ mod tests {
             Some("steer")
         );
         assert_eq!(request.get("task_id"), Some(&serde_json::json!(task_id)));
-        assert!(!root.join("outbox").exists());
-        snapshot("bridge", "working")?;
-        assert!(submit(root, Mode::Demo, Command::Stop { task_id }).is_err());
+
         submit(root, Mode::Bridge, Command::Stop { task_id })?;
-        assert_eq!(fs::read_dir(root.join("outbox"))?.count(), 1);
+        assert_eq!(fs::read_dir(root.join("outbox"))?.count(), 2);
         snapshot("bridge", "ready")?;
         assert!(submit(root, Mode::Bridge, Command::Stop { task_id }).is_err());
         Ok(())
@@ -315,7 +340,7 @@ mod tests {
         let inbox = root.path().join("inbox.json");
         for heartbeat in [None, Some(Utc::now() - chrono::Duration::minutes(1))] {
             fs::write(&inbox,serde_json::json!({"version":1,"mode":"bridge","items":[],"supports_prep":true,"heartbeat_at":heartbeat}).to_string())?;
-            assert!(load_route(root.path(), Mode::Demo).is_err());
+
             assert!(!load_route(root.path(), Mode::Bridge)?.unwrap().can_prep());
             assert!(
                 submit(
@@ -323,6 +348,7 @@ mod tests {
                     Mode::Bridge,
                     Command::Start {
                         instruction: "Sample".into(),
+                        note: None,
                         project_id: None
                     }
                 )

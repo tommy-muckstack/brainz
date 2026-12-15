@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Run up to five Codex tasks per Brain from the avatar. Attach a saved note, answer a question, steer or stop a task, and open or revise its result. Prep with Codex uses the meeting title and start time.
+
 ## 0.1.89 (2026-12-15)
 
 ### Added

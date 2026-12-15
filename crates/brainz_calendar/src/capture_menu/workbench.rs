@@ -212,6 +212,7 @@ impl MenuView {
             .err()
             .map(|error| error.to_string());
         self.composing = false;
+        self.task_note = None;
         cx.notify();
     }
 
@@ -274,6 +275,7 @@ impl MenuView {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.projects.selected = None;
                     this.composing = false;
+                    this.task_note = None;
                     this.dot_detail = None;
                     cx.notify();
                 })),
@@ -292,6 +294,7 @@ impl MenuView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.projects.selected = Some(id.clone());
                         this.composing = false;
+                        this.task_note = None;
                         this.dot_detail = None;
                         cx.notify();
                     })),
@@ -351,7 +354,7 @@ impl MenuView {
                                 .and_then(dot_work::external)
                                 .or_else(|| work.url.as_deref().and_then(dot_work::chatgpt_link));
                             (link.is_some()
-                                || (work.status == Status::Ready && inbox.mode == DotMode::Demo))
+                                || (work.status == Status::Ready && inbox.mode == DotMode::Codex))
                                 .then(|| (work.title.clone(), link, Some(work.id)))
                         })
                 })
@@ -423,6 +426,7 @@ impl MenuView {
 
     fn compose(&mut self, id: Option<uuid::Uuid>, window: &mut Window, cx: &mut Context<Self>) {
         self.composing = true;
+        self.task_note = None;
         self.steering = id;
         self.dot_expanded = true;
         self.dot_editor
@@ -442,18 +446,42 @@ impl MenuView {
 
     fn work_actions(&self, work: &Work, busy: bool, cx: &Context<Self>) -> impl IntoElement {
         let id = work.id;
-        let pending = self.dot_pending_stops.contains(&id);
+        let pending = self.dot_pending_stops.contains(&id) || work.status == Status::Stopping;
         let link = work
             .review_url
             .as_deref()
             .and_then(dot_work::external)
             .or_else(|| work.url.as_deref().and_then(dot_work::chatgpt_link));
-        let sample = self
+        let codex = self
             .dot_inbox
             .as_ref()
-            .is_some_and(|inbox| inbox.mode == DotMode::Demo);
+            .is_some_and(|inbox| inbox.mode == DotMode::Codex);
         h_flex()
             .gap_0p5()
+            .when(
+                codex
+                    && matches!(
+                        work.status,
+                        Status::Ready | Status::Failed | Status::Stopped
+                    ),
+                |row| {
+                    row.child(
+                        action(
+                            SharedString::from(format!("revise-{id}")),
+                            if work.status == Status::Ready {
+                                "Revise"
+                            } else {
+                                "Retry"
+                            },
+                        )
+                        .disabled(busy)
+                        .aria_label(format!("Revise {}", work.title))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| this.compose(Some(id), window, cx),
+                        )),
+                    )
+                },
+            )
             .when(work.status.active(), |row| {
                 row.child(
                     action(SharedString::from(format!("steer-{id}")), "Steer")
@@ -473,7 +501,7 @@ impl MenuView {
                 )
             })
             .when(
-                link.is_some() || (sample && work.status == Status::Ready),
+                link.is_some() || (codex && work.status == Status::Ready),
                 |row| {
                     row.child(
                         action(
@@ -488,7 +516,7 @@ impl MenuView {
                         .tooltip(ui::Tooltip::text(
                             link.as_ref()
                                 .map(|url| url.to_string())
-                                .unwrap_or_else(|| "Open local sample".into()),
+                                .unwrap_or_else(|| "Open Codex result".into()),
                         ))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(link) = &link {
@@ -513,7 +541,7 @@ impl MenuView {
             panel = panel.child(small(error.clone()).color(Color::Error));
         }
         let Some(inbox) = &self.dot_inbox else {
-            return panel.child(small("Dot work · No bridge connected"));
+            return panel.child(small("Checking work connection…"));
         };
         let busy = self.dot_submitting || self.dot_error.is_some() || !self.dot_online;
         let tasks: Vec<_> = inbox
@@ -522,11 +550,11 @@ impl MenuView {
             .filter(|work| self.projects.includes(work.project_id.as_deref()))
             .collect();
         let count = |status| tasks.iter().filter(|work| work.status == status).count();
-        let sample = inbox.mode == DotMode::Demo;
-        let label = match (sample, self.dot_online) {
-            (true, true) => "Demo · synthetic tasks",
+        let codex = inbox.mode == DotMode::Codex;
+        let label = match (codex, self.dot_online) {
+            (true, true) => "Codex · ChatGPT",
             (false, true) => "Dot · local bridge",
-            (true, false) => "Demo offline · last update",
+            (true, false) => "Codex offline · Sign in via Chat",
             (false, false) => "Bridge offline · last update",
         };
         panel = panel
@@ -535,7 +563,7 @@ impl MenuView {
                     .justify_between()
                     .child(
                         action("crew-toggle", label)
-                            .aria_label("Toggle Dot work")
+                            .aria_label("Toggle task list")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dot_expanded = !this.dot_expanded;
                                 cx.notify();
@@ -594,11 +622,70 @@ impl MenuView {
                             .child(action("task-cancel", "Cancel").on_click(cx.listener(
                                 |this, _, _, cx| {
                                     this.composing = false;
+                                    this.task_note = None;
                                     this.steering = None;
                                     cx.notify();
                                 },
                             ))),
                     );
+        }
+        if codex
+            && self.composing
+            && self.steering.is_none()
+            && let Some(path) = self
+                .projects
+                .selected_pin()
+                .and_then(|pin| pin.target.as_ref())
+            && path.extension().is_some_and(|ext| ext == "md")
+        {
+            let label = if self.task_note.is_some() {
+                "Remove note"
+            } else {
+                "Attach saved note"
+            };
+            panel = panel.child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        action("task-attach", label)
+                            .disabled(self.dot_submitting)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.task_note.take().is_none()
+                                    && let Some(brain) = this.brain.as_deref()
+                                    && let Some(target) = this
+                                        .projects
+                                        .selected_pin()
+                                        .and_then(|pin| pin.target.as_deref())
+                                {
+                                    match crate::avatar_projects::note_text(brain, target) {
+                                        Ok(text) => {
+                                            this.task_note = Some(text);
+                                            this.error = None;
+                                        }
+                                        Err(error) => this.error = Some(error.to_string()),
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(small(path.display().to_string()).truncate()),
+                    ),
+            );
+            if let Some(text) = &self.task_note {
+                panel = panel
+                    .child(small("Included with this Codex task and its revisions"))
+                    .child(
+                        div()
+                            .id("task-preview")
+                            .max_h(px(92.))
+                            .overflow_y_scroll()
+                            .child(small(text.clone()).color(Color::Default)),
+                    );
+            }
         }
         if let Some(feedback) = self.dot_feedback {
             panel = panel.child(small(feedback));
@@ -610,7 +697,11 @@ impl MenuView {
         for work in tasks.iter().filter(|work| {
             matches!(
                 work.status,
-                Status::Working | Status::Queued | Status::Failed | Status::Stopped
+                Status::Working
+                    | Status::Stopping
+                    | Status::Queued
+                    | Status::Failed
+                    | Status::Stopped
             )
         }) {
             if !work.status.active() {
@@ -685,10 +776,10 @@ impl MenuView {
         for work in tasks
             .iter()
             .filter(|work| work.status == Status::NeedsYou)
-            .take(3)
+            .take(5)
         {
-            let destination = if sample {
-                "Demo · Steer here"
+            let destination = if codex {
+                "Answer via Steer"
             } else if work
                 .review_url
                 .as_deref()
@@ -749,10 +840,26 @@ impl MenuView {
                 })),
             );
             if self.ready_expanded {
+                if count(Status::Ready) > 3 {
+                    panel = panel.child(
+                        action(
+                            "all-ready",
+                            if self.show_all_ready {
+                                "Show latest three"
+                            } else {
+                                "Show all results"
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_all_ready = !this.show_all_ready;
+                            cx.notify();
+                        })),
+                    );
+                }
                 for work in tasks
                     .iter()
                     .filter(|work| work.status == Status::Ready)
-                    .take(3)
+                    .take(if self.show_all_ready { tasks.len() } else { 3 })
                 {
                     panel = panel.child(
                         h_flex()
@@ -766,11 +873,125 @@ impl MenuView {
                             .child(self.work_actions(work, busy, cx)),
                     );
                     if self.dot_detail == Some(work.id) {
-                        panel = panel.child(small(work.milestone.clone()).color(Color::Default));
+                        let result = work
+                            .result
+                            .clone()
+                            .unwrap_or_else(|| work.milestone.clone());
+                        panel = panel
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("result-{}", work.id)))
+                                    .max_h(px(165.))
+                                    .overflow_y_scroll()
+                                    .child(small(result.clone()).color(Color::Default)),
+                            )
+                            .child(
+                                action(
+                                    SharedString::from(format!("copy-{}", work.id)),
+                                    "Copy result",
+                                )
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(result.clone()))
+                                }),
+                            );
                     }
                 }
             }
         }
         panel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::avatar_projects::Projects;
+    use std::{cell::Cell, rc::Rc};
+
+    #[gpui::test]
+    async fn resume_reopens_the_saved_note_and_disconnected_prep_uses_the_workspace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            workspace::AppState::test(cx);
+            editor::init(cx);
+        });
+        let directory = tempfile::tempdir().expect("isolated settings");
+        let brain = directory.path().canonicalize().expect("root");
+        let notes = serde_json::json!({"Agenda.md":"Meeting","Draft.md":"Keep this draft"});
+        let fs = project::FakeFs::new(cx.executor());
+        fs.insert_tree(&brain, notes).await;
+        std::fs::write(brain.join("Agenda.md"), "Meeting").expect("test note");
+        let project = project::Project::test(fs, [brain.as_path()], cx).await;
+        let mut host_app = cx.clone();
+        let (host, host_cx) = host_app
+            .add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
+        let workspace = host.read_with(host_cx, |host, _| host.workspace().clone());
+        let prompted = Rc::new(Cell::new(false));
+        workspace.update(host_cx, |workspace, _| {
+            let prompted = prompted.clone();
+            workspace.register_action(move |_, _: &crate::prep::OpenClaudePrefilled, _, _| {
+                prompted.set(true);
+            });
+        });
+        let open = |name: &str, cx: &mut gpui::VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(brain.join(name), Default::default(), window, cx)
+            })
+        };
+        open("Agenda.md", host_cx).await.expect("agenda");
+        let (menu, menu_cx) = cx.add_window_view(|window, cx| {
+            MenuView::new(
+                Some(brain.clone()),
+                vec![],
+                vec![],
+                vec![],
+                brain.join("dot-work"),
+                false,
+                false,
+                window,
+                cx,
+            )
+        });
+        menu.update(menu_cx, |menu, cx| {
+            menu.projects = Projects::load(&brain, Some(&brain)).expect("load pins");
+            menu.projects.selected = Some("growth".into());
+            menu.save_active(false, cx);
+            assert!(menu.error.is_none(), "{:?}", menu.error);
+        });
+        open("Draft.md", host_cx).await.expect("other tab");
+        menu.update(menu_cx, |menu, cx| {
+            menu.projects = Projects::load(&brain, Some(&brain)).expect("reload pins");
+            menu.projects.selected = Some("growth".into());
+            menu.resume(cx).expect("resume");
+        });
+        menu_cx.run_until_parked();
+        workspace.read_with(host_cx, |workspace, cx| {
+            let path = workspace
+                .active_item(cx)
+                .and_then(|item| item.project_path(cx))
+                .expect("active note");
+            assert_eq!(
+                workspace.project().read(cx).absolute_path(&path, cx),
+                Some(brain.join("Agenda.md"))
+            );
+        });
+        menu.update_in(menu_cx, |menu, window, cx| {
+            menu.steps.push(NextStep {
+                key: "prep-demo".into(),
+                title: "Sample".into(),
+                why: "Meeting".into(),
+                button: "Prep",
+                action: StepAction::Prep {
+                    event_id: "codex".into(),
+                    prompt: "Sample prep".into(),
+                },
+            });
+            menu.run_step(0, window, cx);
+        });
+        menu_cx.run_until_parked();
+        assert!(prompted.get());
+        assert!(!brain.join("dot-work/outbox").exists());
     }
 }
