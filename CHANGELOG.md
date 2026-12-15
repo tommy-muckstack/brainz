@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.99 (2026-12-15)
+
 ### Improved
 
 - The avatar opens with all projects together. The Crew gear holds project controls and tasks can pick up a project from a tag or label.
