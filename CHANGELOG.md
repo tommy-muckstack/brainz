@@ -2,14 +2,11 @@
 
 ## Unreleased
 
-### Added
-
-- Turn on temporary meeting briefs and private follow-up drafts per Brain. The avatar learns from Start and Dismiss and shows pending decisions. Choose connected Codex MCP tools for a task and approve each call from the avatar.
-
 ## 0.1.90 (2026-12-15)
 
 ### Added
 
+- Turn on temporary meeting briefs and private follow-up drafts per Brain. The avatar learns from Start and Dismiss and shows pending decisions. Choose connected Codex MCP tools for a task and approve each call from the avatar.
 - Ask a question in the Mac avatar with ChatGPT sign-in or an OpenAI API key. Closing the avatar clears the local session. Quick capture remains available separately.
 - Run up to five Codex tasks per Brain from the avatar. Attach a saved note, answer a question, steer or stop a task, and open or revise its result. Prep with Codex uses the meeting title and start time.
 - Pin projects and resume a saved note or canvas from the avatar.

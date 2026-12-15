@@ -1,6 +1,3 @@
-> [!IMPORTANT]
-> Remove this line to confirm you've reviewed this PR before submitting.
-
 # Brainz
 
 Canvas assistant development: [local CLI, MCP, and reviewable proposals](docs/brainz/CANVAS_AGENTS.md).
