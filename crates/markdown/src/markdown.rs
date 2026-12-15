@@ -136,6 +136,7 @@ pub struct MarkdownStyle {
     pub height_is_multiple_of_line_height: bool,
     pub prevent_mouse_interaction: bool,
     pub table_columns_min_size: bool,
+    pub chat_tables: bool,
     pub soft_break_as_hard_break: bool,
 }
 
@@ -166,6 +167,7 @@ impl Default for MarkdownStyle {
             height_is_multiple_of_line_height: false,
             prevent_mouse_interaction: false,
             table_columns_min_size: false,
+            chat_tables: false,
             soft_break_as_hard_break: false,
         }
     }
@@ -245,6 +247,7 @@ impl MarkdownStyle {
         let style = MarkdownStyle {
             base_text_style: text_style.clone(),
             link_pills: matches!(font, MarkdownFont::Agent),
+            chat_tables: matches!(font, MarkdownFont::Agent),
             syntax: syntax.clone(),
             selection_background_color: colors.element_selection_background,
             rule_color: colors.border,
@@ -1510,6 +1513,12 @@ pub struct ParsedMarkdown {
 pub(crate) type CodeBlockHighlights = HashMap<usize, ResolvedHighlights>;
 
 impl ParsedMarkdown {
+    pub fn has_table(&self) -> bool {
+        self.events
+            .iter()
+            .any(|(_, event)| matches!(event, MarkdownEvent::Start(MarkdownTag::Table(_))))
+    }
+
     pub fn source(&self) -> &SharedString {
         &self.source
     }
@@ -3397,6 +3406,16 @@ impl Element for MarkdownElement {
                             let table_source = &parsed_markdown.source()[range.clone()];
                             let tsv = table_to_tsv(table_source);
                             let html = table_to_html(table_source);
+                            let chat = self.style.chat_tables && !self.style.table_columns_min_size;
+                            if chat {
+                                let font_size = self
+                                    .style
+                                    .base_text_style
+                                    .font_size
+                                    .to_pixels(window.rem_size());
+                                builder.table.widths =
+                                    chat_column_widths(&tsv, column_count, font_size);
+                            }
                             let group_name =
                                 SharedString::from(format!("markdown-table-{}", range.start));
                             let copy_button = StickyTopRight::new(
@@ -3430,19 +3449,23 @@ impl Element for MarkdownElement {
                                     .id(("table", range.start))
                                     .debug_selector(|| "markdown_table".into())
                                     .min_w_0()
-                                    .grid()
+                                    .when(!chat, |grid| grid.grid())
                                     .when(self.style.table_columns_min_size, |this| {
                                         this.w_full().grid_cols_min_content(column_count as u16)
                                     })
                                     // Brainz: columns share the width and wrap, never
                                     // narrower than 80px; a table with more columns
                                     // than that fits scrolls sideways instead.
-                                    .when(!self.style.table_columns_min_size, |this| {
+                                    .when(!chat && !self.style.table_columns_min_size, |this| {
                                         this.grid_cols_readable(column_count as u16)
                                     })
                                     .mb_2()
                                     .border_1()
-                                    .border_color(cx.theme().colors().border_variant)
+                                    .border_color(if chat {
+                                        cx.theme().colors().border
+                                    } else {
+                                        cx.theme().colors().border_variant
+                                    })
                                     .rounded_lg()
                                     .overflow_x_scroll()
                                     .restrict_scroll_to_axis()
@@ -3456,6 +3479,24 @@ impl Element for MarkdownElement {
                                 range,
                                 markdown_end,
                             );
+                            if chat {
+                                let width = builder
+                                    .table
+                                    .widths
+                                    .iter()
+                                    .copied()
+                                    .fold(px(0.), |total, item| total + item);
+                                builder.push_div(
+                                    div()
+                                        .grid()
+                                        .grid_cols_max_content(column_count as u16)
+                                        .w(width)
+                                        .min_w(width)
+                                        .debug_selector(|| "chat-table-content".into()),
+                                    range,
+                                    markdown_end,
+                                );
+                            }
                         }
                         MarkdownTag::TableHead => {
                             builder.table.start_head();
@@ -3471,25 +3512,36 @@ impl Element for MarkdownElement {
                             let is_header = builder.table.in_head;
                             let row_index = builder.table.row_index;
                             let col_index = builder.table.col_index;
-                            let alignment = builder.table.current_cell_alignment();
+                            let chat_width = builder.table.widths.get(col_index).copied();
+                            let alignment = if chat_width.is_some() {
+                                builder.table.alignments.get(col_index).copied()
+                            } else {
+                                builder.table.current_cell_alignment()
+                            };
                             let text_align = alignment
                                 .and_then(alignment_to_text_align)
                                 .unwrap_or(self.style.base_text_style.text_align);
 
-                            // Brainz: Paper-style rows, with horizontal dividers only,
-                            // a quiet header band, and room to breathe.
-                            let _ = col_index;
-                            let mut cell_div = div()
-                                .flex()
-                                .flex_col()
-                                .h_full()
-                                .when(row_index > 0, |this| this.border_t_1())
-                                .border_color(cx.theme().colors().border_variant)
-                                .px(self.style.table_cell_padding.x)
-                                .py(self.style.table_cell_padding.y)
-                                .when(is_header, |this| {
-                                    this.bg(cx.theme().colors().surface_background)
-                                });
+                            let colors = cx.theme().colors();
+                            let mut cell_div = div().flex().flex_col().h_full();
+                            if let Some(width) = chat_width {
+                                cell_div = cell_div
+                                    .w(width)
+                                    .min_w_0()
+                                    .px_3()
+                                    .py_2()
+                                    .when(!is_header, |cell| cell.border_t_1())
+                                    .when(col_index > 0, |cell| cell.border_l_1())
+                                    .border_color(colors.border)
+                                    .when(is_header, |cell| cell.bg(colors.element_background));
+                            } else {
+                                cell_div = cell_div
+                                    .when(row_index > 0, |cell| cell.border_t_1())
+                                    .border_color(colors.border_variant)
+                                    .px(self.style.table_cell_padding.x)
+                                    .py(self.style.table_cell_padding.y)
+                                    .when(is_header, |cell| cell.bg(colors.surface_background));
+                            }
 
                             cell_div = match alignment {
                                 Some(Alignment::Center) => cell_div.items_center(),
@@ -3508,7 +3560,7 @@ impl Element for MarkdownElement {
                                     .flex_col()
                                     .flex_1()
                                     .w_full()
-                                    .justify_center()
+                                    .when(chat_width.is_none(), |cell| cell.justify_center())
                                     .text_align(text_align),
                                 range,
                                 markdown_end,
@@ -3661,6 +3713,9 @@ impl Element for MarkdownElement {
                         }
                     }
                     MarkdownTagEnd::Table => {
+                        if self.style.chat_tables && !self.style.table_columns_min_size {
+                            builder.pop_div();
+                        }
                         builder.pop_div();
                         builder.pop_div();
                         builder.table.end();
@@ -4083,8 +4138,38 @@ impl ParentElement for AnyDiv {
     }
 }
 
+// Size compact identifiers independently of prose so a long paragraph
+// cannot inflate every column. Measurements are in units of the chat font.
+fn chat_column_widths(tsv: &str, columns: usize, font_size: Pixels) -> Vec<Pixels> {
+    let mut lengths = vec![0usize; columns];
+    for row in tsv.lines() {
+        for (length, cell) in lengths.iter_mut().zip(row.split('\t')) {
+            let units = cell
+                .chars()
+                .take(52)
+                .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+                .sum::<usize>();
+            *length = (*length).max(units);
+        }
+    }
+    lengths
+        .into_iter()
+        .map(|length| {
+            let em = match length {
+                0..=3 => 3.5,
+                4..=18 => 2. + length as f32 * 0.62,
+                19..=36 => 14.,
+                37..=50 => 17.,
+                _ => 20.,
+            };
+            font_size * em
+        })
+        .collect()
+}
+
 #[derive(Default)]
 struct TableState {
+    widths: Vec<Pixels>,
     alignments: Vec<Alignment>,
     in_head: bool,
     row_index: usize,
@@ -4100,6 +4185,7 @@ impl TableState {
     }
 
     fn end(&mut self) {
+        self.widths.clear();
         self.alignments.clear();
         self.in_head = false;
         self.row_index = 0;
@@ -7006,6 +7092,66 @@ mod tests {
         assert!(rendered.lines.iter().all(|line| {
             !line.layout.text().contains('|') && !line.layout.text().contains("---")
         }));
+    }
+
+    #[gpui::test]
+    fn test_chat_table_can_scroll_without_squeezing_long_columns(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+        let source = indoc::indoc! {r#"
+            | # | Workstream | Goal | Initiatives | Metric |
+            |---|---|---|---|---|
+            | 1 | Foundation | Build a shared service | Permission-scoped access for all the new features in the pilot | Coverage |
+            | 2 | Onboarding | Clarify the setup steps | Explain how the first run works | Completion |
+        "#};
+        let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
+        let rendered_text = Rc::new(RefCell::new(None));
+        let (_, cx) = cx.add_window_view({
+            let rendered_text = rendered_text.clone();
+            move |window, cx| MarkdownTestView {
+                markdown,
+                style: MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
+                code_span_link: None,
+                rendered_text,
+            }
+        });
+        cx.simulate_resize(size(px(440.), px(600.)));
+        cx.run_until_parked();
+        let viewport = cx.debug_bounds("markdown_table").expect("table viewport");
+        let grid = cx
+            .debug_bounds("chat-table-content")
+            .expect("table content");
+        assert!(viewport.size.width <= px(440.));
+        assert!(grid.size.width > viewport.size.width);
+        let rendered = rendered_text.borrow();
+        let lines = &rendered.as_ref().expect("rendered text").lines;
+        let bounds = |text: &str| {
+            lines
+                .iter()
+                .find(|line| line.layout.text() == text)
+                .expect("table cell")
+                .layout
+                .bounds()
+        };
+        let first = bounds("Foundation");
+        let detail = bounds("Permission-scoped access for all the new features in the pilot");
+        assert_eq!(first.top(), detail.top());
+        assert!(detail.size.width >= px(180.));
+        assert_eq!(first.left(), bounds("Onboarding").left());
+        assert!(first.left() - bounds("1").left() < px(90.));
+        drop(rendered);
+
+        cx.simulate_event(ScrollWheelEvent {
+            position: first.center(),
+            delta: ScrollDelta::Pixels(point(px(-100.), px(-2.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        cx.run_until_parked();
+        let moved = cx
+            .debug_bounds("chat-table-content")
+            .expect("scrolled grid");
+        assert!(moved.left() < grid.left());
+        assert_eq!(moved.top(), grid.top());
     }
 
     #[gpui::test]

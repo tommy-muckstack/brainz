@@ -7029,6 +7029,7 @@ impl ThreadView {
                 is_subagent_output: _,
             }) => {
                 let mut is_blank = true;
+                let mut has_table = false;
                 let is_last = entry_ix + 1 == total_entries;
 
                 let message_body = v_flex()
@@ -7037,6 +7038,11 @@ impl ThreadView {
                     .children(chunks.iter().enumerate().filter_map(
                         |(chunk_ix, chunk)| match chunk {
                             AssistantMessageChunk::Message { block, .. } => {
+                                has_table |= block.blocks().any(|part| {
+                                    part.markdown().is_some_and(|markdown| {
+                                        markdown.read(cx).parsed_markdown().has_table()
+                                    })
+                                });
                                 let this_is_blank = !block.visible_content(cx);
                                 is_blank = is_blank && this_is_blank;
                                 (!this_is_blank).then(|| {
@@ -7081,7 +7087,11 @@ impl ThreadView {
                                 .id(("brainz-agent-bubble", entry_ix))
                                 .group("brainz-agent-bubble")
                                 .relative()
-                                .w_3_4()
+                                .when_else(
+                                    has_table,
+                                    |bubble| bubble.w_full(),
+                                    |bubble| bubble.w_3_4(),
+                                )
                                 .min_w_0()
                                 .py_3()
                                 .pl_3()
