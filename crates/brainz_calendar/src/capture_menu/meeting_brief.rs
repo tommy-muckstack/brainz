@@ -223,7 +223,12 @@ impl ResultNote {
             brief.related = related;
             cx.notify();
         }
-        if brief.parts.len() == work.sections.len() {
+        if brief
+            .parts
+            .iter()
+            .map(|p| &p.key)
+            .eq(work.sections.iter().map(|p| &p.key))
+        {
             return;
         }
         let answered = brief
@@ -231,6 +236,18 @@ impl ResultNote {
             .as_ref()
             .is_some_and(|key| work.sections.iter().any(|part| part.key == *key));
         brief.parts = work.sections;
+        if brief.current().is_none()
+            && let Some(next) = brief.parts.first()
+        {
+            // The selected run was rejected. Discard only its pending autosave,
+            // leaving edits to other sections in their active editor.
+            let next = next.key.clone();
+            self.pending = None;
+            self.dirty = false;
+            self.error = false;
+            self.select_part(next, window, cx);
+            return;
+        }
         if answered {
             brief.waiting = None;
             brief.message = None;

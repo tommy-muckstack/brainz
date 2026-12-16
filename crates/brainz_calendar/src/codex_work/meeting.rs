@@ -169,7 +169,8 @@ fn combine(jobs: &mut Vec<Job>, id: Uuid) -> Result<Uuid> {
     if incoming.work.is_live() {
         part.key = incoming.work.prep_key.clone().context("Missing request")?;
         part.title = incoming.work.title.clone();
-    } else if matches!(incoming.automatic, Some(proactive::Origin::FollowUp(..))) {
+    } else if let Some(proactive::Origin::FollowUp(_, pattern)) = &incoming.automatic {
+        part.feedback_pattern = Some(pattern.clone());
         part.key = format!("live:draft:{id}");
         part.title = incoming.work.title.clone();
     }
@@ -212,6 +213,86 @@ pub(super) fn finish(queue: &mut Queue, root: &Path, id: Uuid) -> Result<()> {
     commit(root, queue, jobs, parent, false)?;
     record(queue, root, parent);
     Ok(())
+}
+
+pub(crate) fn run_key(work: &Work) -> String {
+    format!(
+        "live:run:{}:{}",
+        work.id,
+        work.updated_at.timestamp_micros()
+    )
+}
+
+pub(crate) enum Rejection {
+    Suggestion,
+    Deleted(Uuid),
+    Updated(Uuid),
+}
+
+/// Persist the signal first. Retrying a failed queue write never toggles it
+/// off. Only the opaque run ID, category and time go into the vote history.
+pub(crate) fn reject(root: &Path, key: &str) -> Result<Rejection> {
+    let mut queues = queues()?;
+    let queue = queues.get_mut(root).context("Missing task queue")?;
+    let mut settings = proactive::Settings::load(root)?;
+    ensure!(
+        key.starts_with("live:") && !key.starts_with("live:notes:"),
+        "Only agent work can be rated."
+    );
+    let standalone = key.starts_with("live:run:");
+    let Some(index) = queue.jobs.iter().position(|job| {
+        if job.dismissed {
+            return false;
+        }
+        let work = &job.work;
+        if standalone {
+            work.status == Status::Ready && work.sections.is_empty() && run_key(work) == key
+        } else {
+            work.prep_key.as_deref() == Some(key)
+                || work.sections.iter().any(|part| part.key == key)
+        }
+    }) else {
+        ensure!(
+            !standalone,
+            "The run changed. Reopen it to rate the latest version."
+        );
+        // A proposed action may not have started yet.
+        settings.reject(root, key, None)?;
+        return Ok(Rejection::Suggestion);
+    };
+    let mut jobs = queue.jobs.clone();
+    let job = jobs.get_mut(index).context("Missing task")?;
+    let work = &mut job.work;
+    let id = work.id;
+    let pattern = work
+        .sections
+        .iter()
+        .find(|part| part.key == key)
+        .and_then(|part| part.feedback_pattern.as_deref())
+        .or_else(|| match &job.automatic {
+            Some(proactive::Origin::FollowUp(_, pattern)) if standalone => Some(pattern.as_str()),
+            _ => None,
+        });
+    settings.reject(root, key, pattern)?;
+    work.sections.retain(|part| part.key != key);
+    if !work.sections.is_empty() {
+        rebuild(work);
+        commit(root, queue, jobs, id, false)?;
+        record(queue, root, id);
+        return Ok(Rejection::Updated(id));
+    }
+    let removed = jobs.remove(index);
+    if let Some(key) = removed
+        .work
+        .prep_key
+        .as_ref()
+        .filter(|key| !key.starts_with("live:"))
+    {
+        super::remember_deleted(&mut jobs, key.clone(), removed.work.temporary_until);
+    }
+    commit(root, queue, jobs, id, false)?;
+    journal::remove_generated(root, &removed).log_err();
+    Ok(Rejection::Deleted(id))
 }
 
 fn record(queue: &Queue, root: &Path, id: Uuid) {
@@ -596,6 +677,103 @@ mod tests {
             context.contains("Original")
                 && context.contains("Issue")
                 && !context.contains("Private")
+        );
+        Ok(())
+    }
+
+    fn install(root: &Path, jobs: Vec<Job>) -> Result<()> {
+        let queue = Queue {
+            jobs,
+            provider: Default::default(),
+            authenticated: false,
+            checked: Instant::now(),
+            highlights: vec![],
+            series_projects: HashMap::new(),
+            _lock: fs::File::create(root.join("tasks.lock"))?,
+        };
+        queue.save(root)?;
+        queues()?.insert(root.into(), queue);
+        Ok(())
+    }
+
+    #[test]
+    fn rejection_keeps_feedback_and_only_removes_the_targeted_answer() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let prep = result("today", "prep", "Keep prep");
+        let id = prep.work.id;
+        let mut jobs = vec![prep];
+        combine(&mut jobs, id)?;
+        let answer = result("today", "research", "Rejected answer");
+        let key = answer.work.prep_key.clone().context("key")?;
+        let child = answer.work.id;
+        jobs.push(answer);
+        combine(&mut jobs, child)?;
+        install(root, jobs)?;
+        edit(root, id, "live:notes:mine", Change::AddNotes)?;
+        edit(
+            root,
+            id,
+            "live:notes:mine",
+            Change::Type("Keep notes".into()),
+        )?;
+        assert!(matches!(reject(root,&key)?,Rejection::Updated(parent) if parent==id));
+        assert!(matches!(reject(root, &key)?, Rejection::Suggestion));
+        let saved: Vec<Job> = serde_json::from_slice(&fs::read(root.join("tasks.json"))?)?;
+        let brief = &saved.first().context("brief")?.work;
+        assert_eq!(brief.sections.len(), 2);
+        let text = brief.result.as_deref().context("text")?;
+        assert!(
+            text.contains("Keep prep")
+                && text.contains("Keep notes")
+                && !text.contains("Rejected answer")
+        );
+        assert!(
+            !fs::read_to_string(journal::find(root, id).context("log")?)?
+                .contains("Rejected answer")
+        );
+        let prefs = proactive::Settings::load(root)?;
+        assert_eq!(prefs.live_preference("research"), Some(false));
+        assert_eq!(prefs.live_preference("ticket"), None);
+        assert!(!fs::read_to_string(root.join("background.json"))?.contains("Rejected answer"));
+        queues()?.remove(root);
+        Ok(())
+    }
+
+    #[test]
+    fn reject_standalone_and_in_flight_runs_only_after_feedback_is_saved() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut task = Job::new("private request".into(), None, None);
+        task.work.result = Some("private answer".into());
+        task.update(Status::Ready, "Done");
+        let id = task.work.id;
+        let key = run_key(&task.work);
+        let log = journal::record(root, &task)?;
+        let mut pending = result("today", "ticket", "");
+        pending.update(Status::Working, "Drafting");
+        let other = pending.work.prep_key.clone().context("key")?;
+        install(root, vec![task, pending])?;
+        let config = root.join("background.json");
+        fs::write(&config, "invalid")?;
+        assert!(reject(root, &key).is_err());
+        assert_eq!(queues()?.get(root).context("queue")?.jobs.len(), 2);
+        fs::write(
+            &config,
+            serde_json::to_vec(&proactive::Settings::default())?,
+        )?;
+        assert!(reject(root, &format!("{key}0")).is_err());
+        assert!(matches!(reject(root,&key)?,Rejection::Deleted(found) if found==id));
+        assert!(!log.exists());
+        assert!(matches!(reject(root, &other)?, Rejection::Deleted(_)));
+        assert!(queues()?.remove(root).context("queue")?.jobs.is_empty());
+        let prefs = proactive::Settings::load(root)?;
+        assert_eq!(prefs.vote(&key), Some(false));
+        assert_eq!(prefs.vote(&other), Some(false));
+        assert!(!fs::read_to_string(config)?.contains("private"));
+        assert!(
+            !super::super::feedback_guidance(root, &Job::new("fresh".into(), None, None))
+                .is_empty()
         );
         Ok(())
     }

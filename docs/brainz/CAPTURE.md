@@ -94,8 +94,10 @@ decline when the evidence is insufficient. It cannot send the draft, file
 a ticket or book a meeting through this flow.
 
 **Review task** opens the Crew composer for suggestions that need review.
-Use the thumbs on an item to adjust future behavior for that category.
-Click the selected thumb to undo. **Snooze** hides cards for five minutes.
+**Thumbs down** saves a local preference, closes the card and deletes the
+associated result. Other sections of a meeting brief stay in place. Click a
+selected **thumbs up** again to undo a positive rating. **Snooze** hides cards
+for five minutes.
 Open the [meeting brief](DOT_WORK.md#live-questions) to edit or continue.
 
 ## Present a demo

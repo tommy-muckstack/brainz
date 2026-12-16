@@ -412,10 +412,27 @@ occurrence. The calendar label opens the meeting day. A recording without
 a unique calendar match has its own ad hoc brief. For a separate conversation,
 type a title in the Crew composer and choose **New topic**.
 
-The index collects pre-meeting prep, Q&A and follow-ups. Select an item to
-edit its text. **Ask** and **Draft follow-up** pass the selected text and
-recent items to the worker. Its response appears as a new item so previous
-versions and edits remain available. Mark completed items **Done**.
+Use **Pre-meeting**, **Notes** and **Follow-ups** to edit the document.
+The chat button opens a side panel with two tabs. On a narrow screen,
+choose **Back to brief** to return to the document.
+
+- **Chat** keeps the meeting’s Q&A and drafts together. **Ask** and
+  **Draft follow-up** share the selected section and recent meeting items
+  with the worker, including notes. Press Enter to ask or Shift-Enter to
+  add a line. Use **Append** to add a reply to the current section or
+  **Replace** to confirm a revision. Drafts stay private until you share
+  them. Mark a follow-up **Done** when finished.
+- **Activity** shows related worker progress and changes. Select a version
+  to preview or restore it. Each section keeps the original and up to
+  29 more past versions. Edits made in a typing session are grouped.
+
+**Thumbs down** saves a local preference before deleting a run. A standalone
+result closes. In a meeting it removes just the rated item and its versions.
+Removing the last item also removes the empty brief. There is no undo for
+deletion. Feedback stores an identifier, a category, a rating and a timestamp
+without the conversation text. Up to 200 votes inform the worker and
+suggestions for 30 days.
+
 Use the toolbar to edit links, choose table dimensions or add a canvas.
 Click a table cell to edit and press Tab to move between cells. Drag a box
 or label on the canvas, double-click to rename it, or select **Connect** and

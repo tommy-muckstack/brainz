@@ -87,6 +87,9 @@ pub struct Version {
 pub struct Section {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<Version>,
+    // Hashed follow-up pattern, retained when a worker joins an existing brief.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback_pattern: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<DateTime<Utc>>,
     #[serde(default)]

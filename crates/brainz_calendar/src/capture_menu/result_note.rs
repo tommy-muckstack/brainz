@@ -17,6 +17,7 @@ use brief_tools::Insert;
 
 pub(super) struct ResultNote {
     brief: Option<Brief>,
+    rating_key: String,
     insert: Option<Insert>,
     selection: Range<usize>,
     root: PathBuf,
@@ -44,6 +45,50 @@ pub(super) struct ResultNote {
     _quit: gpui::Subscription,
     _removed: gpui::Task<()>,
     _transparent: gpui::Subscription,
+}
+
+pub(super) fn after_rejection(root: &Path, outcome: codex_work::meeting::Rejection, cx: &mut App) {
+    use codex_work::meeting::Rejection;
+    match outcome {
+        Rejection::Suggestion => {}
+        Rejection::Deleted(id) => {
+            close_deleted(root, id, cx);
+            for handle in cx
+                .windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<MenuView>())
+            {
+                handle
+                    .update(cx, |menu, _, cx| {
+                        if menu.dot_root == root
+                            && let Some(inbox) = &mut menu.dot_inbox
+                        {
+                            inbox.items.retain(|item| item.id != id);
+                            cx.notify();
+                        }
+                    })
+                    .log_err();
+            }
+        }
+        Rejection::Updated(id) => {
+            for handle in cx
+                .windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<ResultNote>())
+            {
+                handle
+                    .update(cx, |note, window, cx| {
+                        if note.root == root && note.id == id {
+                            note.refresh_brief(window, cx);
+                        }
+                    })
+                    .log_err();
+            }
+        }
+    }
+    cx.defer(sync_notice);
+    cx.defer(quick_capture::refresh_avatar);
+    cx.refresh_windows();
 }
 
 pub(super) fn close_deleted(root: &Path, id: Uuid, cx: &mut App) {
@@ -188,6 +233,7 @@ pub(super) fn show_result(
                     note.focus(window, cx);
                     return;
                 }
+                note.rating_key = codex_work::meeting::run_key(&work);
                 // A revision may have finished while this note was open.
                 if let Some(latest) = work.result.as_deref()
                     && note.original != latest
@@ -362,6 +408,7 @@ impl ResultNote {
             .then(|| Brief::new(&root, &work, window, cx))
             .flatten();
         let grouped = brief.is_some();
+        let rating_key = codex_work::meeting::run_key(&work);
         let original = brief
             .as_ref()
             .and_then(|brief| brief.current())
@@ -410,6 +457,7 @@ impl ResultNote {
             root,
             id,
             brief,
+            rating_key,
             insert: None,
             selection: 0..0,
             title: work.title,
@@ -1452,6 +1500,8 @@ impl ResultNote {
 
 impl Render for ResultNote {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rating = (self.local && self.brief.is_none())
+            .then(|| feedback(&self.root, &self.rating_key, window, cx).into_any_element());
         let meeting_body = self
             .brief
             .as_ref()
@@ -1585,6 +1635,7 @@ impl Render for ResultNote {
                                     .child(Label::new(self.title.clone()).truncate()),
                             ),
                     )
+                    .children(rating)
                     .when(self.brief.is_some(), |row| {
                         row.child(
                             IconButton::new("toggle-brief-chat", IconName::Chat)
