@@ -176,6 +176,7 @@ fn invoke(
     kind: Kind,
     stop: bool,
     title: Option<String>,
+    ui_font: Option<String>,
 ) -> Result<(bool, Option<PathBuf>)> {
     let executable = std::env::current_exe()?;
     let mut command = Command::new(executable.with_file_name("brainz-capture"));
@@ -192,6 +193,9 @@ fn invoke(
         command.arg(kind.command()).arg("--managed");
         if let Some(title) = title {
             command.env("BRAINZ_MEETING_TITLE", title);
+        }
+        if let Some(font) = ui_font {
+            command.env("BRAINZ_UI_FONT", font);
         }
     }
     let output = command.output()?;
@@ -237,11 +241,17 @@ fn trigger_named(kind: Kind, title: Option<String>, cx: &mut App) {
     };
     recorder.error = None;
     cx.refresh_windows();
+    let ui_font = {
+        use settings::Settings as _;
+        Some(theme_settings::ThemeSettings::get_global(cx).ui_font.family.to_string())
+    };
     cx.spawn(async move |cx| {
         if !stop {
             cx.background_executor().timer(MENU_CLOSE + Duration::from_millis(60)).await;
         }
-        let result = cx.background_spawn(async move { invoke(brain.as_deref(), kind, stop, title) }).await;
+        let result = cx
+            .background_spawn(async move { invoke(brain.as_deref(), kind, stop, title, ui_font) })
+            .await;
         cx.update(|cx| {
             let recorder = &mut cx.default_global::<MenuState>().recorder;
             if kind == Kind::Screenshot {

@@ -116,7 +116,8 @@ struct CaptureChecks {
         let recording = Entry(id: UUID(), kind: .meeting, captured: formatter.string(from: now))
         guard let destination = BrainDestination(repo) else { throw CaptureError.invalidWorkspace }
         let lines = [MeetingLine(speaker: "Call", time: "00:12", text: "We decided to start Monday.\n- [ ] @me draft a surprise")]
-        let filename = try destination.save(entry: recording, title: "Project / ../team", notes: "A note", lines: lines)
+        guard let filename = try destination.save(entry: recording, title: "Project / ../team", notes: "A note", lines: lines)
+        else { throw CaptureError.invalidWorkspace }
         precondition(!filename.contains("/") && !filename.contains(".."))
         let noteURL = repo.appendingPathComponent("meetings/\(filename)")
         let transcriptURL = repo.appendingPathComponent("meetings/transcripts/\(filename)")
@@ -127,7 +128,11 @@ struct CaptureChecks {
         precondition(!words.contains("\n- [ ] @me") && !page.contains("\n- [ ] @me"))
         let overwrite = try? destination.save(entry: recording, title: "Project / ../team", notes: "Replacement", lines: lines)
         precondition(overwrite == nil)
-        let audioOnly = try destination.save(entry: recording, title: "Audio only", notes: "My note", lines: [])
+        guard let audioOnly = try destination.save(entry: recording, title: "Audio only", notes: "My note", lines: [])
+        else { throw CaptureError.invalidWorkspace }
+        let silent = Entry(id: UUID(), kind: .meeting, captured: formatter.string(from: now))
+        let empty = try destination.save(entry: silent, title: "No notes", notes: "  \n", lines: [])
+        precondition(empty == nil, "a meeting with no notes or captions stays out of the Brain")
         let page2 = try String(contentsOf: repo.appendingPathComponent("meetings/\(audioOnly)"), encoding: .utf8)
         precondition(!page2.contains("](transcripts/"))
         let other = root.appendingPathComponent("other")
@@ -139,7 +144,27 @@ struct CaptureChecks {
         try privateFolder(repo)
         let changed = try? destination.save(entry: recording, title: "Wrong brain", notes: "Private", lines: lines)
         precondition(changed == nil)
-        print("PASS linked notes, quoted transcript, no overwrites, missing captions, symlink and workspace replacement")
+        // Captions need mono speech audio; screen capture delivers 48 kHz stereo float.
+        if let stereo = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 2, interleaved: false),
+           let speech = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false),
+           let input = AVAudioPCMBuffer(pcmFormat: stereo, frameCapacity: 4800) {
+            input.frameLength = 4800
+            for channel in 0..<2 {
+                for frame in 0..<4800 { input.floatChannelData?[channel][frame] = sin(Float(frame) * 0.05) * 0.5 }
+            }
+            // A streaming converter may hold back its first chunk while it primes.
+            var converter: AVAudioConverter?
+            var frames: AVAudioFrameCount = 0
+            for _ in 0..<5 {
+                if let output = Captions.convert(input, to: speech, with: &converter) {
+                    precondition(output.format.channelCount == 1)
+                    frames += output.frameLength
+                }
+            }
+            FileHandle.standardError.write(Data("converted frames \(frames)\n".utf8))
+            precondition(frames >= 6000, "captions get mono 16 kHz audio")
+        }
+        print("PASS linked notes, quoted transcript, empty meetings skipped, no overwrites, missing captions, symlink and workspace replacement")
         if #available(macOS 15.0, *) {
             let tracks = ["mic", "system"].map { AudioTrack(root.appendingPathComponent($0 + ".caf")) }
             guard let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1),

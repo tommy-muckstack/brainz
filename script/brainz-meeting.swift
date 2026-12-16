@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import SwiftUI
 
 struct MeetingSignals {
@@ -88,7 +89,13 @@ final class MeetingWidget: NSObject, ObservableObject {
     @Published var capturing = false
     @Published var saveError = false
     @Published var shotError = false
-    @Published var compact = false
+    @Published var compact = true
+    /// Typing in the title or notes keeps the panel open without hovering.
+    var editing = false {
+        didSet { if editing { setExpanded(true) } else { hover(hovering) } }
+    }
+    private var hovering = false
+    private var collapseTask: Task<Void, Never>?
     @Published var saving = false
     let folder: URL
     let started: Date
@@ -106,19 +113,23 @@ final class MeetingWidget: NSObject, ObservableObject {
     }
 
     func show() {
-        let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 386, height: 338),
+        let panel = NSWindow(contentRect: NSRect(origin: .zero, size: Self.compactSize),
                              styleMask: [.titled, .fullSizeContentView, .resizable], backing: .buffered, defer: false)
         panel.titleVisibility = .hidden
         panel.title = "Brainz Meeting"
         panel.titlebarAppearsTransparent = true
+        // The window buttons sit on top of the timer; Stop and minimize live in the panel.
+        for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            panel.standardWindowButton(kind)?.isHidden = true
+        }
         panel.isMovableByWindowBackground = true
         panel.isReleasedWhenClosed = false
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.contentView = NSHostingView(rootView: MeetingPanel(model: self))
-        panel.minSize = NSSize(width: 362, height: 260)
+        panel.minSize = Self.compactSize
         if let area = NSScreen.main?.visibleFrame {
-            panel.setFrameTopLeftPoint(NSPoint(x: area.maxX - 410, y: area.maxY - 26))
+            panel.setFrameTopLeftPoint(NSPoint(x: area.maxX - 24 - Self.compactSize.width, y: area.maxY - 26))
         }
         let edit = NSMenu(title: "Edit")
         for (name, selector, key) in [("Cut", #selector(NSText.cut(_:)), "x"),
@@ -135,16 +146,38 @@ final class MeetingWidget: NSObject, ObservableObject {
     }
 
     private var expandedSize = NSSize(width: 386, height: 338)
-    func resize() {
-        guard let panel else { return }
+    private static let compactSize = NSSize(width: 256, height: 56)
+
+    func hover(_ inside: Bool) {
+        hovering = inside
+        collapseTask?.cancel()
+        if inside {
+            setExpanded(true)
+        } else if !editing {
+            // Like MyMan: a short grace period so brushing past doesn't snap it shut.
+            collapseTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(400))
+                guard let self, !Task.isCancelled, !self.hovering, !self.editing else { return }
+                self.setExpanded(false)
+            }
+        }
+    }
+
+    /// Grows from and shrinks back into its top-right corner, the way MyMan's pill does.
+    func setExpanded(_ expanded: Bool) {
+        guard let panel, compact == expanded else { return }
         let old = panel.frame
         if !compact { expandedSize = old.size }
-        compact.toggle()
-        panel.minSize = compact ? NSSize(width: 256, height: 56) : NSSize(width: 362, height: 260)
-        let size = compact ? NSSize(width: 256, height: 56) : expandedSize
+        compact = !expanded
+        panel.minSize = compact ? Self.compactSize : NSSize(width: 362, height: 260)
+        let size = compact ? Self.compactSize : expandedSize
         var frame = NSRect(x: old.maxX - size.width, y: old.maxY - size.height, width: size.width, height: size.height)
         frame = panel.constrainFrameRect(frame, to: panel.screen)
-        panel.setFrame(frame, display: true)
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.30
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            panel.animator().setFrame(frame, display: true)
+        }
     }
 
     func edit(_ text: String) {
@@ -208,14 +241,36 @@ final class MeetingWidget: NSObject, ObservableObject {
     }
 }
 
+/// The meeting window matches Brainz: the user's UI font when it is installed,
+/// else the bundled Google Sans, else the system font.
+enum BrainzFont {
+    static let family: String? = {
+        let fonts = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/fonts")
+        for file in (try? FileManager.default.contentsOfDirectory(at: fonts, includingPropertiesForKeys: nil)) ?? []
+        where file.pathExtension.lowercased() == "ttf" {
+            CTFontManagerRegisterFontsForURL(file as CFURL, .process, nil)
+        }
+        let wanted = [ProcessInfo.processInfo.environment["BRAINZ_UI_FONT"], "Google Sans"]
+        return wanted.compactMap { $0 }.first { NSFontManager.shared.availableMembers(ofFontFamily: $0) != nil }
+    }()
+
+    static func font(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
+        guard let family else { return .system(size: size, weight: weight) }
+        return .custom(family, size: size).weight(weight)
+    }
+}
+
 struct MeetingPanel: View {
     @ObservedObject var model: MeetingWidget
+    @FocusState private var focused: Bool
 
     private var latest: MeetingLine? { model.snapshot.partials.last ?? model.snapshot.lines.last }
 
     private func line(_ item: MeetingLine) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("\(item.speaker)  ·  \(item.time)").font(.caption).foregroundStyle(.secondary)
+            Text("\(item.speaker)  ·  \(item.time)").font(BrainzFont.font(11)).foregroundStyle(.secondary)
             Text(item.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -224,15 +279,12 @@ struct MeetingPanel: View {
         VStack(spacing: 12) {
             HStack(spacing: 10) {
                 Circle().fill(.red).frame(width: 8, height: 8)
-                Text(model.elapsed).font(.system(.body, design: .monospaced)).fontWeight(.medium)
+                Text(model.elapsed).font(BrainzFont.font(13, .medium).monospacedDigit())
                 if !model.compact {
-                    TextField("Meeting", text: $model.title).textFieldStyle(.plain)
+                    TextField("Meeting", text: $model.title).textFieldStyle(.plain).focused($focused)
                         .accessibilityLabel("Meeting title").disabled(model.saving)
                 }
                 Spacer()
-                Button { model.resize() } label: {
-                    Image(systemName: model.compact ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left")
-                }.buttonStyle(.plain).accessibilityLabel(model.compact ? "Expand recording" : "Minimize recording")
                 Button { model.requestStop() } label: {
                     Label(model.saving ? "Saving…" : "Stop", systemImage: "stop.fill")
                 }.disabled(model.saving).accessibilityLabel("Stop and save meeting")
@@ -242,7 +294,7 @@ struct MeetingPanel: View {
                     ForEach(MeetingPage.allCases, id: \.self) { page in Text(page.rawValue).tag(page) }
                 }.pickerStyle(.segmented).labelsHidden()
                 if let warning = model.snapshot.warning ?? (model.status.isEmpty ? nil : model.status) {
-                    Text(warning).font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(warning).font(BrainzFont.font(11)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 switch model.page {
                 case .notes:
@@ -253,15 +305,15 @@ struct MeetingPanel: View {
                     } else if model.status.isEmpty {
                         Text("Listening for speech…").foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    TextEditor(text: Binding(get: { model.note }, set: model.edit))
-                        .font(.body).scrollContentBackground(.hidden)
+                    TextEditor(text: Binding(get: { model.note }, set: model.edit)).focused($focused)
+                        .font(BrainzFont.font(13)).scrollContentBackground(.hidden)
                         .padding(8).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
                         .overlay(alignment: .topLeading) {
                             if model.note.isEmpty { Text("Add a note…").foregroundStyle(.tertiary).padding(13).allowsHitTesting(false) }
                         }.accessibilityLabel("Personal meeting notes").disabled(model.saving)
                     HStack {
                         if model.saveError { Button("Retry saving") { model.flush() } }
-                        else { Text("Autosaves on this Mac").font(.caption).foregroundStyle(.secondary) }
+                        else { Text("Autosaves on this Mac").font(BrainzFont.font(11)).foregroundStyle(.secondary) }
                         Spacer()
                         shotButton
                     }
@@ -280,7 +332,7 @@ struct MeetingPanel: View {
                     let items = MeetingSignals.highlights((model.snapshot.lines + model.snapshot.partials).map(\.text))
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("Decisions and next steps · From captions").font(.caption).foregroundStyle(.secondary)
+                            Text("Decisions and next steps · From captions").font(BrainzFont.font(11)).foregroundStyle(.secondary)
                             if items.isEmpty { Text("No clear decisions or requests yet.").foregroundStyle(.secondary) }
                             ForEach(items, id: \.self) { item in Text("• " + item).textSelection(.enabled) }
                         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -288,7 +340,7 @@ struct MeetingPanel: View {
                 case .shots:
                     if model.shots.isEmpty {
                         Text("Choose a screen area to save with this meeting.")
-                            .font(.callout).foregroundStyle(.secondary)
+                            .font(BrainzFont.font(12)).foregroundStyle(.secondary)
                     }
                     ScrollView {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 120))]) {
@@ -305,6 +357,9 @@ struct MeetingPanel: View {
                 }
             }
         }
+        .font(BrainzFont.font(13))
+        .onHover { model.hover($0) }
+        .onChange(of: focused) { _, editing in model.editing = editing }
         .padding(14).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor)).ignoresSafeArea()
     }
@@ -348,7 +403,10 @@ final class BrainDestination {
         guard linkat(parent, temp, parent, name, 0) == 0 else { throw CaptureError.invalidWorkspace }
     }
 
-    func save(entry: Entry, title: String, notes: String, lines: [MeetingLine]) throws -> String {
+    /// Nil when there is nothing to keep: no notes typed and no captions.
+    func save(entry: Entry, title: String, notes: String, lines: [MeetingLine]) throws -> String? {
+        let notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        if notes.isEmpty && lines.isEmpty { return nil }
         var original = stat(), current = stat()
         guard fstat(directory, &original) == 0, lstat(root.path, &current) == 0,
               original.st_dev == current.st_dev, original.st_ino == current.st_ino else {
@@ -368,7 +426,7 @@ final class BrainDestination {
         let metadata = "---\nbrainz_capture: \(entry.id.uuidString)\nrecorded: \(entry.captured)\n---\n\n"
         var note = metadata + "# \(heading)\n\n"
         if !lines.isEmpty { note += "[Open transcript](transcripts/\(name))\n\n" }
-        note += "## My notes\n\n\(notes)\n\n"
+        if !notes.isEmpty { note += "## My notes\n\n\(notes)\n\n" }
         let highlights = MeetingSignals.highlights(lines.map(\.text))
         if !highlights.isEmpty {
             note += "## Highlights from captions\n\n" + highlights.map { "> " + $0 }.joined(separator: "\n\n") + "\n"

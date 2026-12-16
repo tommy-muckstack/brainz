@@ -112,6 +112,7 @@ final class Captions {
     }
     private var generation = 0
     private let queue: DispatchQueue
+    private var converter: AVAudioConverter?
 
     init?(_ speaker: String, folder: URL, queue: DispatchQueue, log: MeetingLog) {
         self.log = log
@@ -148,7 +149,38 @@ final class Captions {
                 }
             }
         }
-        request?.append(buffer)
+        if let request, let speech = Captions.convert(buffer, to: request.nativeAudioFormat, with: &converter) {
+            request.append(speech)
+        }
+    }
+
+    /// Screen capture hands over 48 kHz stereo float audio. The recognizer
+    /// quietly hears nothing in that format, so downmix and resample to the
+    /// format it asks for.
+    static func convert(_ buffer: AVAudioPCMBuffer, to target: AVAudioFormat,
+                        with converter: inout AVAudioConverter?) -> AVAudioPCMBuffer? {
+        if buffer.format == target { return buffer }
+        if converter?.inputFormat != buffer.format || converter?.outputFormat != target {
+            converter = AVAudioConverter(from: buffer.format, to: target)
+            converter?.downmix = true
+        }
+        guard let converter else { return nil }
+        let ratio = target.sampleRate / buffer.format.sampleRate
+        let capacity = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 32
+        guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return nil }
+        var supplied = false
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, state in
+            if supplied {
+                state.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
+            state.pointee = .haveData
+            return buffer
+        }
+        guard status != .error, error == nil, output.frameLength > 0 else { return nil }
+        return output
     }
 
     private func offerQuestion(_ text: String) {
@@ -413,9 +445,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
             try await mixed
             if let widget, let destination {
                 do {
-                    let name = try destination.save(entry: entry, title: widget.title,
-                                                    notes: widget.note, lines: widget.snapshot.lines)
-                    try Data(name.utf8).write(to: folder.appendingPathComponent("BrainNote.txt"), options: .atomic)
+                    if let name = try destination.save(entry: entry, title: widget.title,
+                                                       notes: widget.note, lines: widget.snapshot.lines) {
+                        try Data(name.utf8).write(to: folder.appendingPathComponent("BrainNote.txt"), options: .atomic)
+                    }
                 } catch {
                     let warning = NSAlert()
                     warning.messageText = "Saved locally. Check your Brain folder."
