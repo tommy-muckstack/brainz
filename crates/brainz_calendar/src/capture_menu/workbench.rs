@@ -1600,18 +1600,6 @@ impl MenuView {
         if codex
             && self.composing
             && self.steering.is_none()
-            && self.task_note.is_none()
-            && self.brain.is_some()
-        {
-            panel = panel.child(small(if slack {
-                "Uses matching notes from this Brain."
-            } else {
-                "Uses Brain notes. Connector requests appear in Needs you."
-            }));
-        }
-        if codex
-            && self.composing
-            && self.steering.is_none()
             && let Some(note) = self
                 .task_note
                 .as_ref()
