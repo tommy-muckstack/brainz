@@ -303,8 +303,9 @@ Codex route only. Look under **All** for work without a project assignment.
 
 ![Background controls in the Crew settings](images/avatar-work-settings.png)
 
-**Auto-prep** needs Calendar access. Brainz checks roughly every 20 seconds.
-In the ten minutes before a timed meeting it looks for relevant Markdown
+**Auto-prep** is on until you switch it off, and needs Calendar access.
+Brainz checks roughly every 20 seconds.
+In the 30 minutes before a timed meeting it looks for relevant Markdown
 notes using words in the title. It skips all-day, free, canceled and declined
 events. Opening Brainz within the window can still start a brief. No match
 means no automatic request. Use manual Prep if you want a title-only draft.

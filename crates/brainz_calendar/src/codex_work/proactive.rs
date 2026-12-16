@@ -58,7 +58,11 @@ impl Settings {
     pub fn load(root: &Path) -> Result<Self> {
         match fs::read(root.join("background.json")) {
             Ok(data) => Ok(serde_json::from_slice(&data)?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            // Meeting prep is on until it is switched off; follow-ups stay opt-in.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                prep: true,
+                ..Self::default()
+            }),
             Err(error) => Err(error.into()),
         }
     }
@@ -587,12 +591,14 @@ pub(crate) fn series_key(event: &CalendarEvent) -> Option<String> {
         .then(|| digest(&format!("{}\0{}", event.calendar, event.id)))
 }
 
+const PREP_LEAD: chrono::Duration = chrono::Duration::minutes(30);
+
 fn due(event: &CalendarEvent, now: DateTime<Local>) -> bool {
     !event.all_day
         && !event.skip_auto_prep
         && event.end > event.start
         && now < event.start
-        && event.start <= now + chrono::Duration::minutes(10)
+        && event.start <= now + PREP_LEAD
 }
 
 pub fn route(brain: &Path) -> Result<Option<PathBuf>> {
@@ -952,13 +958,13 @@ mod tests {
     }
 
     #[test]
-    fn ten_minute_window_and_changed_occurrences() {
+    fn thirty_minute_window_and_changed_occurrences() {
         let now = Local::now();
         let mut event = CalendarEvent {
             id: "weekly".into(),
             title: "Pilot".into(),
-            start: now + chrono::Duration::minutes(10),
-            end: now + chrono::Duration::minutes(40),
+            start: now + chrono::Duration::minutes(30),
+            end: now + chrono::Duration::minutes(60),
             all_day: false,
             skip_auto_prep: false,
             calendar: "Team".into(),
@@ -973,6 +979,7 @@ mod tests {
         };
         assert!(!due(&event, now - chrono::Duration::seconds(1)));
         assert!(due(&event, now));
+        assert!(due(&event, event.start - chrono::Duration::minutes(29)));
         assert!(due(&event, event.start - chrono::Duration::seconds(1)));
         assert!(!due(&event, event.start));
         let series = series_key(&event);

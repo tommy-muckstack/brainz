@@ -962,7 +962,7 @@ impl MenuView {
                 "Auto-prep",
                 IconName::BrainzCalendar,
                 self.background.prep,
-                "10 min before meetings · Title, time and Brain excerpts. Clears at meeting end.",
+                "30 min before meetings · Title, time and Brain excerpts. Clears at meeting end.",
             )
         } else {
             (

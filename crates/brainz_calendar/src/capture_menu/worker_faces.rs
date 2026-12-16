@@ -608,9 +608,9 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("project-settings").is_some());
         for (name, prep, followups) in [
-            ("Meeting follow-ups", false, true),
-            ("Auto-prep", true, true),
-            ("Meeting follow-ups", true, false),
+            ("Meeting follow-ups", true, true),
+            ("Auto-prep", false, true),
+            ("Meeting follow-ups", false, false),
         ] {
             let toggle = cx.debug_bounds(name).expect("visible switch");
             cx.simulate_click(toggle.center(), Default::default());
