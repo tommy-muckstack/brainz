@@ -629,43 +629,54 @@ impl MenuView {
             .dot_inbox
             .as_ref()
             .is_some_and(|inbox| inbox.mode == DotMode::Codex);
+        // Failed and stopped tasks, and one stuck stopping, can be retried
+        // or deleted; a stuck one can only be deleted.
         if codex
-            && work.status == Status::Failed
+            && matches!(
+                work.status,
+                Status::Failed | Status::Stopped | Status::Stopping
+            )
             && work.temporary_until.is_none()
             && work.meeting_id.is_none()
         {
             let confirm = self.delete_task == Some(id);
+            let stuck = work.status == Status::Stopping;
+            let failed = work.status == Status::Failed;
             let connector = work.worker.as_deref().is_some_and(|worker| {
                 worker.starts_with("Codex · ") || worker.starts_with("Claude · ")
             });
             return h_flex()
                 .gap_1()
-                .child(
-                    action(
-                        SharedString::from(format!("retry-{id}")),
-                        if confirm { "Cancel" } else { "Retry" },
+                .when(!stuck || confirm, |row| {
+                    row.child(
+                        action(
+                            SharedString::from(format!("retry-{id}")),
+                            if confirm { "Cancel" } else { "Retry" },
+                        )
+                        .disabled(!confirm && busy)
+                        .aria_label(format!(
+                            "{} {}",
+                            if confirm {
+                                "Cancel deletion of"
+                            } else {
+                                "Retry"
+                            },
+                            work.title
+                        ))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if confirm {
+                                    this.delete_task = None;
+                                    cx.notify();
+                                } else if connector || !failed {
+                                    this.compose(Some(id), window, cx);
+                                } else {
+                                    this.run_action(id, RunAction::Retry, cx);
+                                }
+                            },
+                        )),
                     )
-                    .disabled(!confirm && busy)
-                    .aria_label(format!(
-                        "{} {}",
-                        if confirm {
-                            "Cancel deletion of"
-                        } else {
-                            "Retry"
-                        },
-                        work.title
-                    ))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if confirm {
-                            this.delete_task = None;
-                            cx.notify();
-                        } else if connector {
-                            this.compose(Some(id), window, cx);
-                        } else {
-                            this.run_action(id, RunAction::Retry, cx);
-                        }
-                    })),
-                )
+                })
                 .child(
                     action(
                         SharedString::from(format!("delete-{id}")),

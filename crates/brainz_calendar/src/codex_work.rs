@@ -660,9 +660,14 @@ pub fn delete_failed(root: &Path, id: Uuid) -> Result<()> {
     let index = jobs
         .iter()
         .position(|job| {
-            job.work.id == id && job.automatic.is_none() && job.work.status == Status::Failed
+            job.work.id == id
+                && job.automatic.is_none()
+                && matches!(
+                    job.work.status,
+                    Status::Failed | Status::Stopped | Status::Stopping
+                )
         })
-        .context("Only a failed manual task can be deleted.")?;
+        .context("Only a failed or stopped task can be deleted.")?;
     jobs.remove(index);
     commit(root, queue, jobs, id, false)
 }
@@ -1521,16 +1526,22 @@ mod tests {
     }
 
     #[test]
-    fn only_failed_manual_tasks_can_be_removed() -> Result<()> {
+    fn only_failed_or_stopped_manual_tasks_can_be_removed() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         let mut failed = Job::new("Remove".into(), None, None);
         failed.update(Status::Failed, "Stopped");
         let id = failed.work.id;
+        let mut stopped = Job::new("Stopped".into(), None, None);
+        stopped.update(Status::Stopped, "Task stopped.");
+        let stopped_id = stopped.work.id;
+        let mut stuck = Job::new("Stuck".into(), None, None);
+        stuck.update(Status::Stopping, "Stop requested");
+        let stuck_id = stuck.work.id;
         let other = Job::new("Keep".into(), None, None);
         let keep = other.work.id;
         let queue = Queue {
-            jobs: vec![failed, other],
+            jobs: vec![failed, stopped, stuck, other],
             provider: Default::default(),
             authenticated: false,
             checked: Instant::now(),
@@ -1541,6 +1552,8 @@ mod tests {
         queues()?.insert(root.into(), queue);
         assert!(delete_failed(root, keep).is_err());
         delete_failed(root, id)?;
+        delete_failed(root, stopped_id)?;
+        delete_failed(root, stuck_id)?;
         assert!(delete_failed(root, id).is_err());
         assert!(ready_result(root, id).is_err());
         let persisted: Vec<Job> = serde_json::from_slice(&fs::read(root.join("tasks.json"))?)?;
