@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.103 (2026-12-16)
+
 ### Added
 
 - Screenshots play a short bloop and copy to the clipboard automatically, like MyMan.
