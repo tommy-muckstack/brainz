@@ -459,15 +459,13 @@ impl Render for SlackDraft {
                     .when_else(
                         self.saved.is_some(),
                         |row| {
-                            row.child(
-                                Button::new("open-slack", "Open Slack")
-                                    .tab_index(0_isize)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(url) = &this.saved {
-                                            cx.open_url(url)
-                                        }
-                                    })),
-                            )
+                            row.child(super::slack_button("open-slack", "Open Slack").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(url) = &this.saved {
+                                        cx.open_url(url)
+                                    }
+                                }),
+                            ))
                         },
                         |row| {
                             row.child(
@@ -563,13 +561,18 @@ impl Render for AnswerNote {
                                 window.start_window_move()
                             })
                             .child(
-                                Label::new(if reviewing {
-                                    "Slack draft · Unsent"
-                                } else {
-                                    "Ask Brainz"
-                                })
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
+                                h_flex()
+                                    .gap_1()
+                                    .when(reviewing, |row| row.child(super::slack_logo()))
+                                    .child(
+                                        Label::new(if reviewing {
+                                            "Slack draft · Unsent"
+                                        } else {
+                                            "Ask Brainz"
+                                        })
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                    ),
                             )
                             .child(Label::new(self.question.clone()).truncate()),
                     )
@@ -580,11 +583,10 @@ impl Render for AnswerNote {
                             && !session.answer.is_empty(),
                         |row| {
                             row.child(
-                                Button::new(
+                                super::slack_button(
                                     "review-slack",
                                     if reviewing { "Back" } else { "Slack draft…" },
                                 )
-                                .tab_index(0_isize)
                                 .style(ButtonStyle::Filled)
                                 .aria_label(if reviewing {
                                     "Back to answer"

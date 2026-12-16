@@ -1562,9 +1562,14 @@ impl MenuView {
                         ))),
                 );
             if slack {
-                panel = panel.child(small("Slack draft only · No connectors or delivery"));
+                panel = panel.child(
+                    h_flex()
+                        .gap_1()
+                        .child(slack_logo())
+                        .child(small("Slack draft only · No connectors or delivery")),
+                );
             } else if codex && self.steering.is_none() && instruction.trim().is_empty() {
-                panel = panel.child(action("draft-slack", "Draft Slack message").on_click(
+                panel = panel.child(slack_button("draft-slack", "Draft Slack message").on_click(
                     cx.listener(|this, _, window, cx| {
                         this.dot_editor.update(cx, |editor, cx| {
                             editor.insert("Draft a Slack message to ", window, cx)
@@ -1836,26 +1841,15 @@ impl MenuView {
                     .child(self.work_actions(work, busy, cx)),
             );
         }
-        if cards > 0 {
-            panel = panel.child(strip)
-        }
         let mut ready: Vec<_> = tasks
             .iter()
             .copied()
             .filter(|work| work.status == Status::Ready)
             .collect();
         ready.sort_by_key(|work| std::cmp::Reverse(work.updated_at));
-        if !ready.is_empty() {
-            panel = panel.child(
-                action("ready-list", format!("Ready  {}", ready.len()))
-                    .start_icon(disclosure(self.ready_expanded))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.ready_expanded = !this.ready_expanded;
-                        this.assigning_project = None;
-                        cx.notify();
-                    })),
-            );
-            if self.ready_expanded {
+        // Finished work sits in the same row as the crew, marked with a check.
+        {
+            {
                 if codex
                     && let Some(work) = ready
                         .iter()
@@ -1863,7 +1857,6 @@ impl MenuView {
                 {
                     panel = panel.child(self.project_picker(work, cx));
                 }
-                let mut strip = tile_strip("ready-cards").gap(CARD_GAP);
                 for (index, work) in ready.iter().enumerate() {
                     let id = work.id;
 
@@ -1935,23 +1928,15 @@ impl MenuView {
                                                                 ),
                                                             )),
                                                     )
-                                                    .child(if unread {
-                                                        div().child(
-                                                            Icon::new(IconName::Check)
-                                                                .size(IconSize::XSmall)
-                                                                .color(Color::Success),
-                                                        )
-                                                    } else {
-                                                        div()
-                                                            .visible_on_hover(SharedString::from(
-                                                                format!("ready-card-{id}"),
-                                                            ))
-                                                            .child(
-                                                                Icon::new(IconName::ArrowUpRight)
-                                                                    .size(IconSize::XSmall)
-                                                                    .color(Color::Muted),
-                                                            )
-                                                    }),
+                                                    .child(
+                                                        Icon::new(IconName::Check)
+                                                            .size(IconSize::XSmall)
+                                                            .color(if unread {
+                                                                Color::Success
+                                                            } else {
+                                                                Color::Muted
+                                                            }),
+                                                    ),
                                             )
                                             .child(
                                                 Label::new(
@@ -2116,7 +2101,9 @@ impl MenuView {
                             }),
                     );
                 }
-                panel = panel.child(strip);
+                if cards > 0 || !ready.is_empty() {
+                    panel = panel.child(strip);
+                }
                 if let Some(work) = ready.iter().find(|work| {
                     Some(work.id) == self.followup_options
                         && work.temporary_until.is_some()

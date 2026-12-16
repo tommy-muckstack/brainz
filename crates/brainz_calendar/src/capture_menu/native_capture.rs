@@ -451,7 +451,7 @@ pub(super) fn toolbar(cx: &App) -> impl IntoElement {
                 .bg(cx.theme().colors().element_background)
                 .children(
                     [Kind::Screenshot, Kind::Video, Kind::Meeting]
-                        .map(|kind| control(kind, None, cx)),
+                        .map(|kind| with_shortcut(kind, control(kind, None, cx), cx)),
                 )
                 .child(
                     ui::ButtonLike::new("quick-tools")
@@ -469,38 +469,40 @@ pub(super) fn toolbar(cx: &App) -> impl IntoElement {
                         .on_click(|_, _, cx| open_tools(cx)),
                 ),
         )
-        .child(
-            Label::new(shortcut_line(cx))
-                .size(LabelSize::XSmall)
-                .color(Color::Muted)
-                .mt_1()
-                .ml_1(),
-        )
+        // Room for the shortcut that shows under a hovered button.
+        .child(div().h(px(16.)))
         .when_some(error, |view, error| {
             view.child(Label::new(error).size(LabelSize::Small).color(Color::Error))
         })
 }
 
-fn shortcut_line(cx: &App) -> String {
-    let unavailable = |kind| {
-        cx.try_global::<MenuState>()
-            .is_some_and(|state| state.recorder.unavailable.contains(&kind))
+/// The button, with its keyboard shortcut shown under it while hovered.
+fn with_shortcut(kind: Kind, button: Button, cx: &App) -> impl IntoElement {
+    let group = SharedString::from(format!("capture-shortcut-{}", kind as usize));
+    let unavailable = cx
+        .try_global::<MenuState>()
+        .is_some_and(|state| state.recorder.unavailable.contains(&kind));
+    let keys = match kind {
+        Kind::Screenshot => "⌃⌥S",
+        Kind::Video => "⌃⌥V",
+        Kind::Meeting => "⌃⌥M",
     };
-    [
-        (Kind::Screenshot, "⌃⌥S", "screenshot"),
-        (Kind::Video, "⌃⌥V", "video"),
-        (Kind::Meeting, "⌃⌥M", "meeting"),
-    ]
-    .into_iter()
-    .map(|(kind, keys, name)| {
-        if unavailable(kind) {
-            format!("{keys} {name} (in use by another app)")
-        } else {
-            format!("{keys} {name}")
-        }
-    })
-    .collect::<Vec<_>>()
-    .join(" · ")
+    div().relative().group(group.clone()).child(button).child(
+        h_flex()
+            .absolute()
+            .top_full()
+            .left_0()
+            .right_0()
+            .mt(px(6.))
+            .justify_center()
+            .child(
+                Label::new(if unavailable { "Shortcut in use" } else { keys })
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted)
+                    .single_line(),
+            )
+            .visible_on_hover(group),
+    )
 }
 
 fn hint(question: &str, notes: &str) -> Option<crate::call_cards::Card> {

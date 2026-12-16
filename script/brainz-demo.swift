@@ -351,7 +351,7 @@ struct DemoStage: View {
             }
             HStack(alignment:.top,spacing:12) {
                 draft(.cloud,"Pull request",t >= 24 ? Self.title + ". Pin the payment action above the keyboard on small screens." : "Preparing a fix…",ready:t >= 24)
-                draft(.fox,"Slack · Your DM",t >= 26 ? Self.message : "Writing the update…",ready:t >= 26)
+                draft(.fox,"Slack · #project-channel",t >= 26 ? Self.message : "Writing the update…",ready:t >= 26)
             }
         }
     }

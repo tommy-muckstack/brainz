@@ -809,13 +809,13 @@ mod native {
         let outside = sender.clone();
         let global = block2::RcBlock::new(move |_: *mut c_void| {
             // Multiple presses can coalesce. A closed receiver means the menu is gone.
-            outside.try_send(()).ok();
+            outside.try_send(0).ok();
         });
         let local = block2::RcBlock::new(move |event: *mut c_void| -> *mut c_void {
             // SAFETY: AppKit supplies a live NSEvent for the callback.
             let target: id = unsafe { msg_send![event as id, window] };
             if target != panel && Some(target) != avatar {
-                sender.try_send(()).ok();
+                sender.try_send(target as usize).ok();
             }
             event
         });
@@ -840,8 +840,23 @@ mod native {
                 }
             }).detach();
             cx.spawn_in(window, async move |view, cx| {
-                if receiver.recv().await.is_ok() && let Some(view) = view.upgrade() {
-                    view.update_in(cx, |menu, window, cx| menu.close(window, cx)).log_err();
+                while let Ok(target) = receiver.recv().await {
+                    // Result notes and other companions open from the menu;
+                    // working in them keeps it open.
+                    let companion = target != 0
+                        && cx.update(|_, cx| {
+                            cx.windows().into_iter().any(|handle| {
+                                super::owns(handle)
+                                    && ns_window(handle, cx).is_some_and(|window| window as usize == target)
+                            })
+                        }).unwrap_or(false);
+                    if companion {
+                        continue;
+                    }
+                    if let Some(view) = view.upgrade() {
+                        view.update_in(cx, |menu, window, cx| menu.close(window, cx)).log_err();
+                    }
+                    break;
                 }
             }).detach();
         }).log_err();
@@ -1212,7 +1227,6 @@ pub struct MenuView {
     task_note: Option<String>,
     steering: Option<uuid::Uuid>,
     open_on_load: Option<uuid::Uuid>,
-    ready_expanded: bool,
     assigning_project: Option<uuid::Uuid>,
     dot_online: bool,
     events: Vec<CalendarEvent>,
@@ -1468,7 +1482,6 @@ impl MenuView {
             task_note: None,
             steering: None,
             open_on_load: None,
-            ready_expanded: true,
             assigning_project: None,
             dot_online: false,
             events,
@@ -2967,6 +2980,30 @@ fn color_picker(
                             cx.notify();
                         })),
                 ),
+        )
+}
+
+/// The Slack logo, shown wherever the menu talks about Slack.
+pub(super) fn slack_logo() -> impl IntoElement {
+    gpui::img("icons/brainz/logos/slack.png")
+        .size(px(12.))
+        .flex_none()
+}
+
+/// A compact button that leads with the Slack logo.
+pub(super) fn slack_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+) -> ui::ButtonLike {
+    ui::ButtonLike::new(id)
+        .size(ButtonSize::Compact)
+        .tab_index(0_isize)
+        .cursor_style(gpui::CursorStyle::PointingHand)
+        .child(
+            h_flex()
+                .gap_1()
+                .child(slack_logo())
+                .child(Label::new(label).size(LabelSize::Small)),
         )
 }
 
