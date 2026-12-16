@@ -457,7 +457,6 @@ mod native {
     /// How far a fully raised eyebrow lifts, in points.
     const BROW_LIFT: f32 = 4.;
     const AVATAR_COLORS: &[(&str, u32)] = ui::BRAINZ_TAB_COLORS;
-    const AVATAR_DEFAULT_COLOR: &str = "White";
     const AVATAR_INK: u32 = 0x2b2b2b;
     /// Features drawn on a body too dark for the usual ink.
     const AVATAR_LIGHT_INK: u32 = 0xf3f0e8;
@@ -488,7 +487,51 @@ mod native {
             show_avatar(cx);
         }
     }
-    static AVATAR_COLOR: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    // Wrench has its own color so trying it never overwrites the other shapes' saved tint.
+    pub(super) struct AvatarPalette {
+        pub file: &'static str,
+        extra: Option<(&'static str, u32)>,
+        selected: AtomicUsize,
+    }
+
+    static STANDARD_PALETTE: AvatarPalette = AvatarPalette {
+        file: "avatar-color",
+        extra: None,
+        selected: AtomicUsize::new(usize::MAX),
+    };
+    static WRENCH_PALETTE: AvatarPalette = AvatarPalette {
+        file: "avatar-wrench-color",
+        extra: Some(("Orange", 0xf0572a)),
+        selected: AtomicUsize::new(usize::MAX),
+    };
+
+    impl AvatarPalette {
+        pub(super) fn swatches(&self) -> impl Iterator<Item = (&'static str, u32)> {
+            AVATAR_COLORS.iter().copied().chain(self.extra)
+        }
+
+        pub(super) fn index_for(&self, saved: &str) -> usize {
+            let default = self.extra.map_or("White", |(name, _)| name);
+            self.swatches()
+                .position(|(name, _)| name == saved.trim())
+                .or_else(|| self.swatches().position(|(name, _)| name == default))
+                .unwrap_or(0)
+        }
+
+        fn load(&self) {
+            let saved = match std::fs::read_to_string(paths::data_dir().join(self.file)) {
+                Ok(name) => name,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => {
+                    log::warn!("brainz: could not read {}: {error}", self.file);
+                    String::new()
+                }
+            };
+            self.selected
+                .store(self.index_for(&saved), Ordering::Relaxed);
+        }
+    }
 
     /// A body the avatar can wear: its name, its artwork on the 120 × 100
     /// grid, and where on that grid the light catches it.
@@ -496,28 +539,39 @@ mod native {
         pub name: &'static str,
         pub path: &'static str,
         pub shine: (f32, f32),
+        pub palette: &'static AvatarPalette,
     }
 
-    pub(super) const AVATAR_SHAPES: &[Shape] = &[
+    pub(super) static AVATAR_SHAPES: &[Shape] = &[
         Shape {
             name: "Cloud",
             path: "icons/brainz/avatar-body.svg",
             shine: (34., 26.),
+            palette: &STANDARD_PALETTE,
         },
         Shape {
             name: "Gumdrop",
             path: "icons/brainz/avatar-gumdrop.svg",
             shine: (36., 26.),
+            palette: &STANDARD_PALETTE,
         },
         Shape {
             name: "Ghost",
             path: "icons/brainz/avatar-ghost.svg",
             shine: (38., 24.),
+            palette: &STANDARD_PALETTE,
         },
         Shape {
             name: "Cat",
             path: "icons/brainz/avatar-cat.svg",
             shine: (36., 40.),
+            palette: &STANDARD_PALETTE,
+        },
+        Shape {
+            name: "Wrench",
+            path: "icons/brainz/avatar-wrench.svg",
+            shine: (36., 21.),
+            palette: &WRENCH_PALETTE,
         },
     ];
 
@@ -533,33 +587,18 @@ mod native {
             .min(AVATAR_SHAPES.len() - 1)]
     }
 
-    /// The chosen color's place in the palette; the default until one is
-    /// picked, or when a saved name is no longer offered.
-    fn avatar_color_index() -> usize {
-        let index = AVATAR_COLOR.load(Ordering::Relaxed);
-        if index < AVATAR_COLORS.len() {
-            return index;
-        }
-        AVATAR_COLORS
-            .iter()
-            .position(|(name, _)| *name == AVATAR_DEFAULT_COLOR)
-            .unwrap_or(0)
-    }
-
     pub(super) fn avatar_swatch() -> u32 {
-        AVATAR_COLORS
-            .get(avatar_color_index())
-            .map_or(AVATAR_LIGHT_INK, |(_, color)| *color)
+        let palette = avatar_shape().palette;
+        palette
+            .swatches()
+            .nth(palette.selected.load(Ordering::Relaxed))
+            .map_or(AVATAR_LIGHT_INK, |(_, color)| color)
     }
 
     pub(super) fn avatar_showing(cx: &App) -> bool {
         cx.windows()
             .into_iter()
             .any(|window| window.downcast::<AvatarView>().is_some())
-    }
-
-    fn avatar_color_file() -> std::path::PathBuf {
-        paths::data_dir().join("avatar-color")
     }
 
     fn show_avatar(cx: &mut App) {
@@ -575,16 +614,8 @@ mod native {
             return;
         };
         // Saved by name, so the choice survives the palette being reordered.
-        if let Some(saved) = std::fs::read_to_string(avatar_color_file())
-            .ok()
-            .and_then(|saved| {
-                AVATAR_COLORS
-                    .iter()
-                    .position(|(name, _)| *name == saved.trim())
-            })
-        {
-            AVATAR_COLOR.store(saved, Ordering::Relaxed);
-        }
+        STANDARD_PALETTE.load();
+        WRENCH_PALETTE.load();
         if let Some(saved) = std::fs::read_to_string(avatar_shape_file())
             .ok()
             .and_then(|saved| {
@@ -1514,17 +1545,22 @@ mod native {
             let Some(shape) = AVATAR_SHAPES.get(index) else {
                 return;
             };
+            let previous = avatar_swatch();
             AVATAR_SHAPE.store(index, Ordering::Relaxed);
+            if previous != avatar_swatch() {
+                cx.defer(crate::sticky::refresh);
+            }
             std::fs::write(avatar_shape_file(), shape.name).log_err();
             cx.notify();
         }
 
         fn pick_color(&mut self, index: usize, cx: &mut Context<Self>) {
-            let Some((name, _)) = AVATAR_COLORS.get(index) else {
+            let palette = avatar_shape().palette;
+            let Some((name, _)) = palette.swatches().nth(index) else {
                 return;
             };
-            AVATAR_COLOR.store(index, Ordering::Relaxed);
-            std::fs::write(avatar_color_file(), name).log_err();
+            palette.selected.store(index, Ordering::Relaxed);
+            std::fs::write(paths::data_dir().join(palette.file), name).log_err();
             cx.defer(crate::sticky::refresh);
             cx.notify();
         }
@@ -1532,11 +1568,12 @@ mod native {
 
     impl Render for AvatarView {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let selected = avatar_color_index();
-            let color: Hsla = rgb(AVATAR_COLORS
-                .get(selected)
-                .map_or(AVATAR_LIGHT_INK, |(_, color)| *color))
-            .into();
+            let shape = avatar_shape();
+            let palette = shape.palette;
+            let selected = palette.selected.load(Ordering::Relaxed);
+            // Keep both six and seven swatches per row inside the 86 pt picker.
+            let swatch_size = if palette.extra.is_some() { 10. } else { 11. };
+            let color: Hsla = rgb(avatar_swatch()).into();
             let dark = color.l < 0.3;
             let mut shade = color;
             // A dark body gets a lighter rim, or its edge would vanish.
@@ -1546,9 +1583,16 @@ mod native {
             let width = px(78.);
             let height = px(65.);
             let born = self.born;
-            let shape = avatar_shape();
             let body_path = shape.path;
             let shine = shape.shine;
+            // The open jaw cuts into the forehead. Keep the brows below the notch
+            // and the glint on the left jaw as the head turns.
+            let open_jaw = shape.name == "Wrench";
+            let face_travel = if open_jaw {
+                FACE_TRAVEL * 0.5
+            } else {
+                FACE_TRAVEL
+            };
             let selected_shape = AVATAR_SHAPE.load(Ordering::Relaxed);
             let reaction = self.reaction;
             let cursor = self.cursor;
@@ -1610,9 +1654,9 @@ mod native {
                             (stretch_x, pose.turn.max(0.) * stretch_y)
                         };
                         let (slide_x, slide_y) = if pose.spin {
-                            (pose.side * FACE_TRAVEL, 0.)
+                            (pose.side * face_travel, 0.)
                         } else {
-                            (0., -pose.side * FACE_TRAVEL * 0.8)
+                            (0., -pose.side * face_travel * 0.8)
                         };
                         let (side_x, side_y) = if pose.spin {
                             (-pose.side * SIDE_DEPTH, 0.)
@@ -1729,7 +1773,14 @@ mod native {
                                 middle_y + slide_y + (top + grid_y * 0.65 - middle_y) * turn_y,
                             )
                         };
-                        let (shine_x, shine_y) = face(shine.0, shine.1);
+                        let (shine_x, shine_y) = if open_jaw {
+                            (
+                                middle_x + (shine.0 - 60.) * 0.65 * scale_x,
+                                middle_y + (shine.1 - 50.) * 0.65 * scale_y,
+                            )
+                        } else {
+                            face(shine.0, shine.1)
+                        };
                         let shine_alpha = if dark { 0.16 } else { 0.5 } * face_alpha;
                         let cheek = |grid_x: f32| {
                             let (x, y) = face(grid_x, 76.);
@@ -1975,14 +2026,15 @@ mod native {
                         ))
                         .w(px(86.))
                         .items_center()
-                        .gap_1()
+                        .gap(px(2.))
                         .when(!self.palette_open, |this| this.invisible())
                         .child(h_flex().w_full().justify_between().children(
                             AVATAR_SHAPES.iter().enumerate().map(|(index, shape)| {
                                 let chosen = index == selected_shape;
                                 div()
                                     .id(("brainz-avatar-shape", index))
-                                    .size(px(20.))
+                                    .aria_label(shape.name)
+                                    .size(px(17.))
                                     .rounded_md()
                                     .flex()
                                     .items_center()
@@ -2000,16 +2052,19 @@ mod native {
                             }),
                         ))
                         .child(
-                            h_flex().w_full().flex_wrap().gap_1().children(
-                                AVATAR_COLORS
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(index, (_, swatch))| {
+                            h_flex()
+                                .w_full()
+                                .flex_wrap()
+                                .justify_center()
+                                .gap(px(2.))
+                                .children(palette.swatches().enumerate().map(
+                                    |(index, (name, swatch))| {
                                         div()
                                             .id(("brainz-avatar-color", index))
-                                            .size(px(11.))
+                                            .aria_label(name)
+                                            .size(px(swatch_size))
                                             .rounded_full()
-                                            .bg(rgb(*swatch))
+                                            .bg(rgb(swatch))
                                             .border_1()
                                             .border_color(if index == selected {
                                                 rgb(0xffffff)
@@ -2020,13 +2075,14 @@ mod native {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.pick_color(index, cx)
                                             }))
-                                    }),
-                            ),
+                                    },
+                                )),
                         )
                         .child(
                             div()
                                 .id("brainz-avatar-hide")
                                 .text_size(px(10.))
+                                .line_height(px(13.))
                                 .text_color(rgb(0x9a9a92))
                                 .cursor_pointer()
                                 .child("Hide avatar")
@@ -2142,6 +2198,41 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wrench_keeps_its_own_orange_without_changing_other_shapes() -> Result<()> {
+        let palette = |name: &str| {
+            native::AVATAR_SHAPES
+                .iter()
+                .find(|shape| shape.name == name)
+                .map(|shape| shape.palette)
+                .ok_or_else(|| anyhow::anyhow!("missing avatar shape {name}"))
+        };
+        let wrench = palette("Wrench")?;
+        for saved in ["", "Unknown", "Orange\n"] {
+            assert_eq!(
+                wrench.swatches().nth(wrench.index_for(saved)),
+                Some(("Orange", 0xf0572a))
+            );
+        }
+        for name in ["Cloud", "Gumdrop", "Ghost", "Cat"] {
+            let standard = palette(name)?;
+            assert_eq!(standard.file, "avatar-color");
+            assert_ne!(standard.file, wrench.file);
+            assert_eq!(
+                standard.swatches().nth(standard.index_for("Orange")),
+                Some(("White", 0xf3f0e8))
+            );
+            for (color, rgb) in standard.swatches() {
+                assert_eq!(
+                    wrench.swatches().nth(wrench.index_for(color)),
+                    Some((color, rgb))
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
