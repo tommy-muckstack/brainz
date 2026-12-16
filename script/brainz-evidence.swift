@@ -159,7 +159,7 @@ enum Evidence {
         try privateFolder(directory)
         defer { try? files.removeItem(at: directory) }
         let url = directory.appendingPathComponent("Region.png")
-        guard try screenshot(url, extractText:false) else { return nil }
+        guard try await screenshot(url, extractText:false) else { return nil }
         return try read(url)
     }
 

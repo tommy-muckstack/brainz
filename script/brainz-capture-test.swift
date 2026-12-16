@@ -4,8 +4,58 @@ import Foundation
 
 @main
 struct CaptureChecks {
+    // A stacked 1x/2x desktop with negative coordinates. Changing the source
+    // surface after acquisition must not affect the preview or the saved crop.
+    @MainActor static func frozenChecks() throws {
+        let top = CGRect(x: -20, y: 0, width: 160, height: 120)
+        let bottom = top.offsetBy(dx: 0, dy: -120)
+        let source = try Evidence.bitmap(320, 240)
+        let area = CGRect(x: 0, y: 0, width: 320, height: 240)
+        source.setFillColor(NSColor.red.cgColor)
+        source.fill(area)
+        let second = try Evidence.bitmap(160, 120)
+        second.setFillColor(NSColor.blue.cgColor)
+        second.fill(area)
+        guard let red = source.makeImage(), let blue = second.makeImage(),
+              let capture = CompositeCapture.compose([
+                  .init(image: red, frame: top, scaleFactor: 2),
+                  .init(image: blue, frame: bottom, scaleFactor: 1)
+              ], combinedFrame: top.union(bottom), scaleFactor: 2)
+        else { throw CaptureError.noDisplay }
+        source.setFillColor(NSColor.green.cgColor)
+        source.fill(area)
+        let across = CGRect(x: -10, y: -20, width: 40, height: 40)
+        guard let crop = capture.crop(to: across)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        else { throw CaptureError.interrupted }
+        precondition(crop.width == 80 && crop.height == 80)
+        let pixels = NSBitmapImageRep(cgImage: crop)
+        precondition((pixels.colorAt(x: 20, y: 10)?.redComponent ?? 0) > 0.95)
+        precondition((pixels.colorAt(x: 20, y: 70)?.blueComponent ?? 0) > 0.95)
+        precondition(capture.crop(to: across.offsetBy(dx: 300, dy: 0)) == nil)
+        precondition(SelectionOverlayCoordinator.region(from: .zero, to: .zero) == nil)
+        precondition(SelectionOverlayCoordinator.region(
+            from: CGPoint(x: 30, y: 20), to: CGPoint(x: -10, y: -20)
+        ) == across)
+        let picker = SelectionOverlayCoordinator(frozenCapture: capture)
+        let view = SelectionOverlayView(screenFrame: top, coordinator: picker, frozenCapture: capture)
+        precondition(view.acceptsFirstMouse(for: nil))
+        view.updateSelection(start: CGPoint(x: 0, y: 20), current: CGPoint(x: 110, y: 100))
+        guard let preview = view.bitmapImageRepForCachingDisplay(in: view.bounds)
+        else { throw CaptureError.noDisplay }
+        view.cacheDisplay(in: view.bounds, to: preview)
+        let y = preview.pixelsHigh / 2
+        guard let inside = preview.colorAt(x: preview.pixelsWide / 2, y: y)?.usingColorSpace(.deviceRGB),
+              let outside = preview.colorAt(x: 4, y: y)?.usingColorSpace(.deviceRGB)
+        else { throw CaptureError.interrupted }
+        // Device RGB primaries vary with the display profile.
+        precondition(inside.alphaComponent > 0.99 && inside.redComponent > 0.9 && inside.greenComponent < 0.25)
+        precondition(outside.alphaComponent > 0.99 && outside.redComponent < 0.75)
+    }
+
     @MainActor static func evidenceChecks(_ root: URL) async throws {
         _ = NSApplication.shared
+        try frozenChecks()
+        print("PASS frozen selection, opaque preview, cross-display crop, reverse drag and cancellation")
         try BrainzDemo.checkDemo()
         try DemoGitHub.checkDemoGitHub()
         DemoDelivery.checkSettings()

@@ -281,8 +281,15 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
                 .to_string(),
         )
     };
+    // Only wait for a visible menu to animate away. A direct screenshot
+    // shortcut should freeze the displays as soon as possible.
+    let wait_for_menu = kind != Kind::Screenshot
+        || cx
+            .windows()
+            .into_iter()
+            .any(|window| window.downcast::<MenuView>().is_some());
     cx.spawn(async move |cx| {
-        if !stop {
+        if !stop && wait_for_menu {
             cx.background_executor().timer(MENU_CLOSE + Duration::from_millis(60)).await;
         }
         let result = cx
@@ -310,6 +317,9 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
                 Err(_) if stop => {
                     recorder.saving = false;
                     recorder.error = Some("Check the recording dialog or use Stop in the menu bar.");
+                }
+                Err(_) if kind == Kind::Screenshot => {
+                    recorder.error = Some("Couldn’t freeze the screen. Check Screen Recording access for Brainz in System Settings and try again.");
                 }
                 Err(_) => recorder.error = Some("Capture failed. Check Screen Recording, Camera and Microphone access in System Settings. Recording needs macOS 15 or later."),
             }
