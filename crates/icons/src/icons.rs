@@ -202,6 +202,8 @@ pub enum IconName {
     BrainzMeeting,
     /// Brainz: avatar menu Quick Tools button.
     BrainzQuickTools,
+    /// Brainz: avatar menu Sticky Notes section.
+    BrainzStickyNotes,
     BrainzTheme,
     BrainzWhiteboard,
     Save,
@@ -361,6 +363,7 @@ impl IconName {
             Self::BrainzVideo => return "icons/brainz/video.svg".into(),
             Self::BrainzMeeting => return "icons/brainz/meeting.svg".into(),
             Self::BrainzQuickTools => return "icons/brainz/quick-tools.svg".into(),
+            Self::BrainzStickyNotes => return "icons/brainz/sticky-notes.svg".into(),
             Self::BrainzTheme => return "icons/brainz/theme.svg".into(),
             Self::BrainzWhiteboard => return "icons/brainz/whiteboard.svg".into(),
             Self::Save => return "icons/brainz/save.svg".into(),

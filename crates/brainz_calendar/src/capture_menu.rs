@@ -3192,11 +3192,12 @@ impl Render for MenuView {
             .child(
                 h_flex()
                     .justify_between()
-                    .child(section_header(
+                    .child(icon_section_header(
+                        Some(IconName::BrainzStickyNotes),
                         if show_archived {
-                            "Archived stickies"
+                            "Archived sticky notes"
                         } else {
-                            "Stickies"
+                            "Sticky Notes"
                         },
                         if show_archived {
                             Some(archived_count.to_string())
