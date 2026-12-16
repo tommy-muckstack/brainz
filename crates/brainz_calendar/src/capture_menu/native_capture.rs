@@ -303,7 +303,7 @@ pub(super) fn control(kind: Kind, title: Option<String>, cx: &App) -> Button {
     let active = state.and_then(|recorder| recorder.active.as_ref().map(|(running, _)| *running));
     let stop = active == Some(kind);
     let (label, shortcut) = match kind {
-        Kind::Screenshot => ("Screenshot", "⌃⌥S"),
+        Kind::Screenshot => ("Screenshot", "⇧⌘S"),
         Kind::Video => ("Video", "⌃⌥V"),
         Kind::Meeting if notice => ("Record", "⌃⌥M"),
         Kind::Meeting => ("Meeting", "⌃⌥M"),
@@ -485,7 +485,7 @@ fn with_shortcut(kind: Kind, button: Button, cx: &App) -> impl IntoElement {
         .try_global::<MenuState>()
         .is_some_and(|state| state.recorder.unavailable.contains(&kind));
     let keys = match kind {
-        Kind::Screenshot => "⌃⌥S",
+        Kind::Screenshot => "⇧⌘S",
         Kind::Video => "⌃⌥V",
         Kind::Meeting => "⌃⌥M",
     };

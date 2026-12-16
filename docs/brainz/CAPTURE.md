@@ -7,10 +7,13 @@ Only Brainz recordings and screenshots appear in Captures. MyMan is an optional,
 
 | Action | Global shortcut | Result |
 | --- | --- | --- |
-| Screenshot | Control Option S | Select a region or press Space to pick a window. Escape cancels. Vision extracts text locally. |
+| Screenshot | Shift Command S | Select a region or press Space to pick a window. Escape cancels. Vision extracts text locally. |
 | Screen video | Control Option V | Confirm the entire main display and all Mac audio. The microphone stays off. |
 | Meeting | Control Option M | Confirm microphone and all Mac audio. No video is saved. |
 | Save recording | Repeat the recording shortcut | Or press Stop in the avatar or the Mac menu bar. |
+
+Shift Command S is global while Brainz is running and may take precedence
+over Save As in other apps.
 
 Use headphones and get permission from the people being recorded.
 Close unrelated audio sources. Recording requires macOS 15 or later.
@@ -19,6 +22,13 @@ Microphone. On-device captions also need Speech Recognition and a supported
 locale. Brainz does not fall back to cloud dictation. Captions can be partial
 or unavailable. A transcript labels the microphone and call audio separately,
 without identifying individual participants.
+
+## Customize the avatar
+
+Right-click the avatar to open the picker. Try different shapes and colors
+without reopening it. Click outside to close it. Brainz remembers your last choices.
+
+![Avatar picker with the blue cat selected](images/avatar-palette.png)
 
 ## Recording a meeting
 
