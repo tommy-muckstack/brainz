@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.105 (2026-12-16)
+
 ### Added
 
 - Screen recording is rebuilt. Drag to pick an area or click for the whole screen, with your camera in a corner you can drag, your microphone, click ripples and drag trails drawn into the video, and an optional background color with zoom on clicks. Recordings are sharp at full Retina resolution and 60 fps, land on the clipboard ready to paste, and show a preview card you can click to play.
