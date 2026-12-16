@@ -116,7 +116,15 @@ capture.update(CFBundleIdentifier='app.brainz.desktop.capture', CFBundleName='Br
 with open(sys.argv[2], 'wb') as file:
     plistlib.dump(capture, file)
 PYTHON
-swiftc -O -parse-as-library -module-cache-path "$repository/target/tools-swift-cache" \
+# The screenshot editor uses SwiftUI macros (@State), which only a full Xcode
+# can expand; the command line tools can't.
+capture_developer_dir="${DEVELOPER_DIR:-$(xcode-select -p)}"
+if [[ -d /Applications/Xcode.app/Contents/Developer ]]; then
+    capture_developer_dir=/Applications/Xcode.app/Contents/Developer
+fi
+DEVELOPER_DIR="$capture_developer_dir" \
+SDKROOT="$(DEVELOPER_DIR="$capture_developer_dir" xcrun --sdk macosx --show-sdk-path)" \
+swiftc -O -parse-as-library -module-cache-path "$repository/target/capture-swift-cache" \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$capture_plist" \
     -o "$repository/target/brainz-capture" script/brainz-capture.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-editor.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift
 cp "$repository/target/brainz-capture" "$application/Contents/MacOS/brainz-capture"
