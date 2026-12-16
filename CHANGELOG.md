@@ -5,6 +5,7 @@
 ### Improved
 
 - See working Crew faces and unread results below the avatar. Activity groups updates by task and shows the assigned worker when known. Delete a finished local run directly from its Ready card.
+- Keep a narrow New sticky button at the left as notes scroll.
 
 ## 0.1.100 (2026-12-15)
 

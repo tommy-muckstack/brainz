@@ -2185,13 +2185,14 @@ impl MenuView {
         // inside, so it reads as "a sticky could go here".
         let new_tile = div()
             .id("brainz-sticky-new")
+            .aria_label("New sticky")
             .tab_index(0)
             .tab_stop(true)
-            .focus_visible(|style| style.border_2())
+            .focus_visible(|style| style.border_2().border_color(paper).bg(paper.opacity(0.16)))
             .flex()
             .flex_none()
             .rounded_lg()
-            .border_2()
+            .border_1()
             .border_dashed()
             .border_color(paper.opacity(0.7))
             .items_center()
@@ -2212,20 +2213,15 @@ impl MenuView {
                             ),
                     )
                 } else {
-                    this.flex_col()
-                        .justify_center()
-                        .gap_1()
-                        .w(px(84.))
+                    this.justify_center()
+                        .w(px(32.))
                         .h(STICKY_TILE.height)
                         .child(plus)
-                        .child(
-                            Label::new("New")
-                                .size(LabelSize::XSmall)
-                                .color(Color::Custom(paper)),
-                        )
                 }
             });
-        tile_strip("brainz-sticky-tiles")
+        let notes = tile_strip("brainz-sticky-tiles")
+            .flex_1()
+            .min_w_0()
             .children(stickies.into_iter().map(|sticky| {
                 let id = sticky.id;
                 let matched = self
@@ -2448,8 +2444,14 @@ impl MenuView {
                     .when(coloring == Some(id), |this| {
                         this.child(color_picker(id, own_color, paper, ink, cx))
                     })
-            }))
-            .when(!show_archived, |this| this.child(new_tile))
+            }));
+        h_flex()
+            .w_full()
+            .flex_none()
+            .items_start()
+            .gap_2()
+            .when(!show_archived, |row| row.child(new_tile))
+            .when(!empty, |row| row.child(notes))
     }
 
     fn read_screenshot(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
