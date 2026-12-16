@@ -222,6 +222,15 @@ mod native {
             user_data: *mut c_void,
             handler_ref: *mut *mut c_void,
         ) -> OsStatus;
+        fn GetEventParameter(
+            event: EventRef,
+            name: u32,
+            kind: u32,
+            actual: *mut u32,
+            size: u32,
+            used: *mut u32,
+            value: *mut c_void,
+        ) -> OsStatus;
         fn RegisterEventHotKey(
             key_code: u32,
             modifiers: u32,
@@ -239,11 +248,40 @@ mod native {
     const N_KEY: u32 = 0x2D;
     const SIGNATURE: u32 = u32::from_be_bytes(*b"BrnZ");
 
-    static PRESSED: OnceLock<smol::channel::Sender<()>> = OnceLock::new();
+    use crate::capture_menu::native_capture::{self, Kind};
+    static PRESSED: OnceLock<smol::channel::Sender<u32>> = OnceLock::new();
+    const SHORTCUTS: [(u32, Option<Kind>); 4] = [
+        (N_KEY, None),
+        (0x01, Some(Kind::Screenshot)),
+        (0x09, Some(Kind::Video)),
+        (0x2E, Some(Kind::Meeting)),
+    ];
 
-    extern "C" fn on_hot_key(_: *mut c_void, _: EventRef, _: *mut c_void) -> OsStatus {
+    extern "C" fn on_hot_key(_: *mut c_void, event: EventRef, _: *mut c_void) -> OsStatus {
+        let mut key = EventHotKeyId {
+            signature: 0,
+            id: 0,
+        };
+        // SAFETY: Carbon supplies the event for this callback. The output
+        // size and repr(C) layout match its EventHotKeyID parameter.
+        let status = unsafe {
+            GetEventParameter(
+                event,
+                u32::from_be_bytes(*b"----"),
+                u32::from_be_bytes(*b"hkid"),
+                std::ptr::null_mut(),
+                std::mem::size_of::<EventHotKeyId>() as u32,
+                std::ptr::null_mut(),
+                (&raw mut key).cast(),
+            )
+        };
+        if status != 0 || key.signature != SIGNATURE {
+            return -9874;
+        }
         if let Some(sender) = PRESSED.get() {
-            sender.try_send(()).ok();
+            if sender.try_send(key.id).is_err() {
+                return -9874;
+            }
         }
         0
     }
@@ -281,7 +319,6 @@ mod native {
         let registered = unsafe {
             let target = GetApplicationEventTarget();
             let mut handler = std::ptr::null_mut();
-            let mut hot_key = std::ptr::null_mut();
             InstallEventHandler(
                 target,
                 on_hot_key,
@@ -290,25 +327,44 @@ mod native {
                 std::ptr::null_mut(),
                 &mut handler,
             ) == 0
-                && RegisterEventHotKey(
-                    N_KEY,
+        };
+        if !registered {
+            log::warn!("brainz: global shortcuts unavailable");
+            return;
+        }
+        for (index, (key_code, kind)) in SHORTCUTS.into_iter().enumerate() {
+            let mut hot_key = std::ptr::null_mut();
+            // SAFETY: Carbon owns each registered shortcut for the lifetime of the app.
+            let status = unsafe {
+                RegisterEventHotKey(
+                    key_code,
                     CONTROL_KEY | OPTION_KEY,
                     EventHotKeyId {
                         signature: SIGNATURE,
-                        id: 1,
+                        id: index as u32,
                     },
-                    target,
+                    GetApplicationEventTarget(),
                     0,
                     &mut hot_key,
-                ) == 0
-        };
-        if !registered {
-            log::warn!("brainz: quick capture shortcut is taken by another app");
-            return;
+                )
+            };
+            if status != 0 {
+                if let Some(kind) = kind {
+                    native_capture::shortcut_unavailable(kind, cx);
+                }
+                log::warn!("brainz: shortcut {index} could not be registered");
+            }
         }
         cx.spawn(async move |cx| {
-            while receiver.recv().await.is_ok() {
-                cx.update(open);
+            while let Ok(index) = receiver.recv().await {
+                cx.update(|cx| match SHORTCUTS.get(index as usize) {
+                    Some((_, Some(kind))) => {
+                        crate::capture_menu::close_menu(cx);
+                        native_capture::trigger(*kind, cx)
+                    }
+                    Some((_, None)) => open(cx),
+                    None => {}
+                });
             }
         })
         .detach();

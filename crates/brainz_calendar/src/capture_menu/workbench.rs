@@ -847,15 +847,20 @@ impl MenuView {
                     brainz_ai::AvatarProvider::current().name()
                 )))
                 .child(
-                    action("open-myman-meeting", "MyMan notes ↗")
-                        .aria_label("Open latest MyMan meeting notes")
+                    action("open-latest-meeting", "Meeting notes ↗")
+                        .aria_label("Open latest local meeting notes")
                         .on_click(cx.listener(|this, _, _, cx| {
                             let brain = this.brain.clone();
                             cx.spawn(async move |this, cx| {
                                 let path = cx
                                     .background_spawn(async move {
+                                        if let Some(path) =
+                                            native_capture::latest_transcript(brain.as_deref())
+                                        {
+                                            return Ok(path);
+                                        }
                                         MyMan::detect_for(brain.as_deref())
-                                            .context("Set up the MyMan export folder first.")?
+                                            .context("No local meeting transcript yet.")?
                                             .latest_transcript()
                                     })
                                     .await;

@@ -1,0 +1,466 @@
+use super::*;
+use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
+use std::{fs, io::Read as _, os::unix::fs::OpenOptionsExt as _, process::Command};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Kind {
+    Screenshot,
+    Video,
+    Meeting,
+}
+
+impl Kind {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Screenshot => "screenshot",
+            Self::Video => "video",
+            Self::Meeting => "meeting",
+        }
+    }
+
+    fn file(self) -> &'static str {
+        match self {
+            Self::Screenshot => "Screenshot.png",
+            Self::Video => "Screen.mp4",
+            Self::Meeting => "Meeting.m4a",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    id: Uuid,
+    kind: Kind,
+    captured: DateTime<Local>,
+}
+
+#[derive(Default)]
+pub(super) struct Recorder {
+    active: Option<(Kind, Option<PathBuf>)>,
+    saving: bool,
+    selecting: bool,
+    error: Option<&'static str>,
+    unavailable: Vec<Kind>,
+}
+
+pub(crate) fn shortcut_unavailable(kind: Kind, cx: &mut App) {
+    cx.default_global::<MenuState>()
+        .recorder
+        .unavailable
+        .push(kind);
+}
+
+fn library(brain: Option<&Path>) -> Result<PathBuf> {
+    let scope = if let Some(brain) = brain {
+        let brain = brain.canonicalize()?;
+        format!("{:x}", Sha256::digest(brain.as_os_str().as_encoded_bytes()))
+    } else {
+        "local".to_string()
+    };
+    Ok(util::paths::home_dir()
+        .join("Library/Application Support/Brainz/Captures")
+        .join(scope))
+}
+
+fn read_private(path: &Path, limit: u64) -> Option<String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(limit).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+pub(super) fn latest_transcript(brain: Option<&Path>) -> Option<PathBuf> {
+    recent(brain, None)
+        .into_iter()
+        .find_map(|capture| capture.transcript)
+}
+
+fn tile(folder: &Path) -> Option<Capture> {
+    let entry: Entry =
+        serde_json::from_str(&read_private(&folder.join("capture.json"), 2048)?).ok()?;
+    if folder.file_name()?.to_str()? != entry.id.to_string().to_uppercase() {
+        return None;
+    }
+    let file = folder.join(entry.kind.file());
+    if !file.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut ocr_text = None;
+    let (kind, title) = match entry.kind {
+        Kind::Screenshot => {
+            ocr_text = read_private(&folder.join("Text.md"), 64000).map(|text| {
+                format!(
+                    "Screenshot text\n{}",
+                    text.chars().take(3500).collect::<String>()
+                )
+            });
+            (CaptureKind::Screenshot, "Screenshot")
+        }
+        Kind::Meeting => (CaptureKind::Recording, "Meeting audio"),
+        Kind::Video => (CaptureKind::Recording, "Screen recording"),
+    };
+    let transcript = folder.join("Text.md");
+    let transcript = (entry.kind == Kind::Meeting
+        && transcript
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_file()))
+    .then_some(transcript);
+    Some(Capture {
+        transcript,
+        file,
+        kind,
+        thumbnail: None,
+        title: title.into(),
+        ocr_text,
+        captured: entry.captured,
+    })
+}
+
+pub(super) fn recent(brain: Option<&Path>, myman: Option<&MyMan>) -> Vec<Capture> {
+    let mut captures = myman.map(recent_captures).unwrap_or_default();
+    if let Some(folders) = library(brain)
+        .ok()
+        .and_then(|folder| fs::read_dir(folder).ok())
+    {
+        for folder in folders.flatten() {
+            if folder.file_type().is_ok_and(|kind| kind.is_dir())
+                && let Some(capture) = tile(&folder.path())
+            {
+                captures.push(capture);
+            }
+        }
+    }
+    captures.sort_by_key(|capture| std::cmp::Reverse(capture.captured));
+    let mut screenshots = 0;
+    let mut recordings = 0;
+    captures.retain(|capture| {
+        let count = match capture.kind {
+            CaptureKind::Screenshot => &mut screenshots,
+            CaptureKind::Recording => &mut recordings,
+        };
+        *count += 1;
+        *count <= CAPTURE_LIMIT
+    });
+    captures
+}
+
+#[allow(clippy::disallowed_methods, reason = "runs on the background executor")]
+fn invoke(brain: Option<&Path>, kind: Kind, stop: bool) -> Result<bool> {
+    let executable = std::env::current_exe()?;
+    let mut command = Command::new(executable.with_file_name("brainz-capture"));
+    if let Some(brain) = brain {
+        command.arg("--workspace").arg(brain);
+    }
+    if stop {
+        let path = library(brain)?.join("active.json");
+        let active: Entry =
+            serde_json::from_str(&read_private(&path, 2048).context("No active recording")?)?;
+        anyhow::ensure!(active.kind == kind, "Recording changed");
+        command.arg("stop").arg(active.id.to_string());
+    } else {
+        command.arg(kind.command()).arg("--managed");
+    }
+    let output = command.output()?;
+    anyhow::ensure!(output.status.success(), "Capture helper failed");
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    Ok(response["status"] != "cancelled")
+}
+
+pub(crate) fn trigger(kind: Kind, cx: &mut App) {
+    let current = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
+    let recorder = &mut cx.default_global::<MenuState>().recorder;
+    if recorder.selecting || recorder.saving {
+        return;
+    }
+    let (brain, stop) = if kind == Kind::Screenshot {
+        recorder.selecting = true;
+        (current, false)
+    } else if let Some((running, brain)) = &recorder.active {
+        if *running != kind {
+            return;
+        }
+        recorder.saving = true;
+        (brain.clone(), true)
+    } else {
+        recorder.active = Some((kind, current.clone()));
+        (current, false)
+    };
+    recorder.error = None;
+    cx.refresh_windows();
+    cx.spawn(async move |cx| {
+        if !stop {
+            cx.background_executor().timer(MENU_CLOSE + Duration::from_millis(60)).await;
+        }
+        let result = cx.background_spawn(async move { invoke(brain.as_deref(), kind, stop) }).await;
+        cx.update(|cx| {
+            let recorder = &mut cx.default_global::<MenuState>().recorder;
+            if kind == Kind::Screenshot {
+                recorder.selecting = false;
+            } else if !stop {
+                recorder.active = None;
+                recorder.saving = false;
+            }
+            match result {
+                Ok(true) if !stop => quick_capture::react(cx, Reaction::Wink),
+                Ok(_) => {}
+                Err(_) if stop => {
+                    recorder.saving = false;
+                    recorder.error = Some("Check the recording dialog or use Stop in the menu bar.");
+                }
+                Err(_) => recorder.error = Some("Capture failed. Check Screen Recording and microphone access. Recording needs macOS 15 or later."),
+            }
+            cx.refresh_windows();
+        });
+    }).detach();
+}
+
+pub(super) fn control(kind: Kind, notice: bool, cx: &App) -> Button {
+    let state = cx.try_global::<MenuState>().map(|state| &state.recorder);
+    let active = state.and_then(|recorder| recorder.active.as_ref().map(|(running, _)| *running));
+    let stop = active == Some(kind);
+    let (label, shortcut) = match kind {
+        Kind::Screenshot => ("Screenshot", "⌃⌥S"),
+        Kind::Video => ("Video", "⌃⌥V"),
+        Kind::Meeting if notice => ("Record", "⌃⌥M"),
+        Kind::Meeting => ("Meeting", "⌃⌥M"),
+    };
+    let saving = state.is_some_and(|recorder| recorder.saving);
+    let label = if stop {
+        if saving { "Saving…" } else { "Stop" }
+    } else {
+        label
+    };
+    let hint = if state.is_some_and(|recorder| recorder.unavailable.contains(&kind)) {
+        "Shortcut in use"
+    } else {
+        shortcut
+    };
+    let (icon, description) = match kind {
+        Kind::Screenshot => (IconName::Image, "Select a screenshot"),
+        Kind::Video => (IconName::Screen, "Record the main display"),
+        Kind::Meeting => (IconName::Mic, "Record meeting audio"),
+    };
+    let description = if stop {
+        "Stop and save recording"
+    } else {
+        description
+    };
+    Button::new(("capture-action", kind as usize), label)
+        .start_icon(
+            Icon::new(if stop { IconName::Stop } else { icon })
+                .size(IconSize::XSmall)
+                .color(if stop { Color::Error } else { Color::Default }),
+        )
+        .style(if stop {
+            ButtonStyle::Filled
+        } else {
+            ButtonStyle::Subtle
+        })
+        .label_size(LabelSize::Small)
+        .size(ButtonSize::Compact)
+        .aria_label(format!("{description} · {hint}"))
+        .tab_index(0_isize)
+        .cursor_style(gpui::CursorStyle::PointingHand)
+        .tooltip(ui::Tooltip::text(format!("{description}  {hint}")))
+        .disabled(
+            saving
+                || state.is_some_and(|recorder| recorder.selecting)
+                || (kind != Kind::Screenshot && active.is_some() && !stop),
+        )
+        .on_click(move |_, _, cx| {
+            if !notice {
+                cx.defer(close_menu);
+            }
+            trigger(kind, cx);
+        })
+}
+
+pub(super) fn toolbar(cx: &App) -> impl IntoElement {
+    let error = cx
+        .try_global::<MenuState>()
+        .and_then(|state| state.recorder.error);
+    v_flex()
+        .w_full()
+        .child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .gap_1()
+                .px_1()
+                .py_1()
+                .rounded_lg()
+                .bg(cx.theme().colors().element_background)
+                .children(
+                    [Kind::Screenshot, Kind::Video, Kind::Meeting]
+                        .map(|kind| control(kind, false, cx)),
+                ),
+        )
+        .when_some(error, |view, error| {
+            view.child(Label::new(error).size(LabelSize::Small).color(Color::Error))
+        })
+}
+
+fn hint(question: &str, notes: &str) -> Option<crate::call_cards::Card> {
+    let filler = [
+        "what", "which", "when", "where", "could", "would", "please", "this", "that", "with",
+        "about", "have", "does", "there", "your", "they", "from", "were", "will", "their",
+    ];
+    let terms: HashSet<_> = question
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.chars().count() >= 4)
+        .map(str::to_lowercase)
+        .filter(|word| !filler.contains(&word.as_str()))
+        .collect();
+    let (source, body) = notes.split_once('\n')?;
+    let title = Path::new(source)
+        .file_stem()?
+        .to_str()?
+        .chars()
+        .take(80)
+        .collect();
+    let (score, line) = body
+        .split("\n\n")
+        .next()?
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let words: HashSet<_> = line
+                .split(|c: char| !c.is_alphanumeric())
+                .map(str::to_lowercase)
+                .collect();
+            (terms.intersection(&words).count(), line)
+        })
+        .max_by_key(|(score, _)| *score)?;
+    (score >= 2).then(|| crate::call_cards::Card {
+        id: Uuid::new_v4(),
+        title,
+        excerpt: line.chars().take(160).collect(),
+    })
+}
+
+fn question(brain: &Path) -> Option<(Uuid, String)> {
+    let root = library(Some(brain)).ok()?;
+    let entry: Entry =
+        serde_json::from_str(&read_private(&root.join("active.json"), 2048)?).ok()?;
+    if entry.kind != Kind::Meeting {
+        return None;
+    }
+    let path = root
+        .join(entry.id.to_string().to_uppercase())
+        .join("Question.txt");
+    Some((entry.id, read_private(&path, 2048)?))
+}
+
+pub(super) fn listen(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let mut previous = None;
+        loop {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let Some(brain) = cx.update(|cx| {
+                let recorder = &cx.try_global::<MenuState>()?.recorder;
+                let (Kind::Meeting, Some(brain)) = recorder.active.as_ref()? else {
+                    return None;
+                };
+                let current = crate::github_sync::state(cx)?.read(cx).repo()?.clone();
+                (brain == &current).then(|| brain.clone())
+            }) else {
+                previous = None;
+                continue;
+            };
+            let (next, result) = cx
+                .background_spawn({
+                    let brain = brain.clone();
+                    async move {
+                        let next = question(&brain);
+                        let card = next.as_ref().filter(|_| previous != next).and_then(
+                            |(session, text)| {
+                                let notes = proactive::matching_notes(&brain, text).log_err()??;
+                                Some((
+                                    *session,
+                                    crate::call_cards::key(&brain)?,
+                                    hint(text, &notes)?,
+                                ))
+                            },
+                        );
+                        (next, card)
+                    }
+                })
+                .await;
+            previous = next;
+            if let Some((session, key, card)) = result {
+                cx.update(|cx| {
+                    if crate::github_sync::state(cx)
+                        .and_then(|state| state.read(cx).repo().cloned())
+                        .as_ref()
+                        != Some(&brain)
+                    {
+                        return;
+                    }
+                    let state = cx.default_global::<MenuState>();
+                    if state.recorder.active.as_ref() == Some(&(Kind::Meeting, Some(brain))) {
+                        state.calls.push_local(session, key, card, Instant::now());
+                        sync_notice(cx);
+                    }
+                });
+            }
+        }
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_hints_require_two_specific_matches() {
+        let notes = "Projects/Launch.md\n# Notes\nPilot ships Friday after review.";
+        assert!(hint("What about the pilot", notes).is_none());
+        assert!(
+            hint("What about Friday pilot timing", notes)
+                .is_some_and(|card| card.title == "Launch" && card.excerpt.contains("ships"))
+        );
+    }
+
+    #[test]
+    fn local_tiles_require_completed_media_and_matching_ids() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let id = Uuid::new_v4().to_string().to_uppercase();
+        let folder = root.path().canonicalize()?.join(&id);
+        fs::create_dir(&folder)?;
+        let metadata = folder.join("capture.json");
+        fs::write(
+            &metadata,
+            serde_json::to_vec(
+                &serde_json::json!({"id":id, "kind":"meeting", "captured":"2026-12-16T12:00:00Z"}),
+            )?,
+        )?;
+        assert!(tile(&folder).is_none());
+        fs::write(folder.join("Meeting.m4a"), b"fixture")?;
+        assert_eq!(
+            tile(&folder).context("meeting")?.kind,
+            CaptureKind::Recording
+        );
+        fs::write(
+            metadata,
+            serde_json::to_vec(
+                &serde_json::json!({"id":Uuid::new_v4(), "kind":"screenshot", "captured":"2026-12-16T12:00:00Z"}),
+            )?,
+        )?;
+        fs::write(folder.join("Screenshot.png"), b"fixture")?;
+        assert!(tile(&folder).is_none());
+        assert_ne!(library(Some(&folder))?, library(Some(root.path()))?);
+        Ok(())
+    }
+}

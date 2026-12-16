@@ -44,6 +44,26 @@ pub fn key(brain: &Path) -> Option<String> {
 }
 
 impl Stack {
+    pub(crate) fn push_local(&mut self, session: Uuid, brain: String, card: Card, now: Instant) {
+        if self.packet.session != session || self.packet.brain != brain {
+            *self = Self::default();
+            self.packet.session = session;
+            self.packet.brain = brain;
+        }
+        if self
+            .packet
+            .cards
+            .iter()
+            .any(|previous| previous.excerpt == card.excerpt)
+        {
+            return;
+        }
+        self.packet.cards.insert(0, card);
+        self.packet.cards.truncate(3);
+        self.selected = None;
+        self.last = Some(now);
+    }
+
     pub fn receive(&mut self, data: &[u8], brain: &str, now: Instant) {
         let Ok(packet) = serde_json::from_slice::<Packet>(data) else {
             return;

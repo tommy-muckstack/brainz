@@ -5,6 +5,7 @@
 //! child of the avatar's window, so it travels with the avatar when dragged.
 
 mod brain_lookup;
+pub(crate) mod native_capture;
 mod result_note;
 mod workbench;
 mod worker_faces;
@@ -83,6 +84,7 @@ enum CaptureKind {
 #[derive(Debug, Clone, PartialEq)]
 struct Capture {
     ocr_text: Option<String>,
+    transcript: Option<PathBuf>,
     kind: CaptureKind,
     file: PathBuf,
     thumbnail: Option<PathBuf>,
@@ -172,6 +174,7 @@ fn parse_capture(kind: CaptureKind, note: &str) -> Option<Capture> {
         },
     };
     Some(Capture {
+        transcript: None,
         ocr_text: if kind == CaptureKind::Screenshot {
             screenshot_text(note)
         } else {
@@ -316,6 +319,7 @@ fn notice_key(event: &CalendarEvent) -> String {
 #[derive(Default)]
 struct MenuState {
     calls: crate::call_cards::Stack,
+    recorder: native_capture::Recorder,
     worker_faces: worker_faces::Faces,
     work_root: Option<PathBuf>,
     decisions: usize,
@@ -342,6 +346,7 @@ impl Global for MenuState {}
 /// Keeps the calendar and the to-do board fresh, and keeps a notice beside
 /// `avatar` (the avatar's window, when it is on screen) for what is next.
 pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
+    native_capture::listen(cx);
     let state = cx.default_global::<MenuState>();
     state.avatar = Some(avatar);
     if let Ok(text) = std::fs::read_to_string(dismissed_steps_file()) {
@@ -467,7 +472,8 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
         }
     })
     .detach();
-    if let Ok(receiver) = crate::call_cards::Receiver::bind(&std::env::temp_dir()) {
+    {
+        let receiver = crate::call_cards::Receiver::bind(&std::env::temp_dir()).ok();
         cx.spawn(async move |cx| {
             let mut previous = None;
             let mut key = None;
@@ -483,7 +489,11 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
                     let state = cx.default_global::<MenuState>();
                     let now = Instant::now();
                     let before = state.calls.current(now - Duration::from_secs(1));
-                    receiver.poll(&mut state.calls, key.as_deref(), now);
+                    if let Some(receiver) = &receiver {
+                        receiver.poll(&mut state.calls, key.as_deref(), now);
+                    } else {
+                        state.calls.expire(key.as_deref(), now);
+                    }
                     if before != state.calls.current(now) {
                         sync_notice(cx)
                     }
@@ -669,7 +679,12 @@ fn notice_size(kind: &NoticeKind, _actions: &NoticeActions, cx: &App) -> Size<Pi
     }
     let height = NOTICE_HEIGHT;
     Size {
-        width: (NOTICE_WIDTH * scale).round(),
+        width: ((if matches!(kind, NoticeKind::Meeting(_)) {
+            px(288.)
+        } else {
+            NOTICE_WIDTH
+        }) * scale)
+            .round(),
         height: (height * scale).round(),
     }
 }
@@ -1178,12 +1193,11 @@ pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) 
     }
     let brain = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
     let myman = MyMan::detect_for(brain.as_deref());
+    let capture_brain = brain.clone();
     cx.spawn(async move |cx| {
         let captures = cx
             .background_spawn(async move {
-                myman
-                    .map(|myman| recent_captures(&myman))
-                    .unwrap_or_default()
+                native_capture::recent(capture_brain.as_deref(), myman.as_ref())
             })
             .await;
         cx.update(|cx| {
@@ -2589,6 +2603,32 @@ impl MenuView {
                     .on_click(cx.listener(move |this, _, _, cx| this.copy(index, cx)))
                     .tooltip(ui::Tooltip::text("Click to copy"))
                     .child(thumb)
+                    .when_some(capture.transcript.clone(), |tile, note| {
+                        tile.child(
+                            Button::new(("meeting-text", index), "Transcript")
+                                .tab_index(0_isize)
+                                .size(ButtonSize::Compact)
+                                .label_size(LabelSize::XSmall)
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.open_with_system(&note);
+                                }),
+                        )
+                    })
+                    .when(capture.kind == CaptureKind::Recording, |tile| {
+                        let path = capture.file.clone();
+                        tile.child(
+                            Button::new(("play-media", index), "Play")
+                                .tab_index(0_isize)
+                                .size(ButtonSize::Compact)
+                                .label_size(LabelSize::XSmall)
+                                .aria_label(format!("Play {}", capture.title))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.open_with_system(&path);
+                                }),
+                        )
+                    })
                     .when(
                         screenshot_can_trash
                             && capture.ocr_text.is_some()
@@ -2994,6 +3034,7 @@ impl Render for MenuView {
             .w_full()
             .gap_1()
             .child(workbench)
+            .child(native_capture::toolbar(cx))
             .when_some(self.error.clone(), |this, error| {
                 this.child(Label::new(error).size(LabelSize::Small).color(Color::Error))
             })
@@ -3621,13 +3662,18 @@ impl Render for NoticeView {
                     );
                 } else {
                     buttons.push(
-                        Button::new("brainz-notice-open", "Open in Calendar")
+                        Button::new("brainz-notice-open", "Calendar")
                             .style(ButtonStyle::Subtle)
                             .size(ButtonSize::Compact)
                             .label_size(LabelSize::Small)
                             .on_click(cx.listener(|this, _, _, cx| this.open_calendar(cx))),
                     );
                 }
+                buttons.push(native_capture::control(
+                    native_capture::Kind::Meeting,
+                    true,
+                    cx,
+                ));
                 if self.actions.prep {
                     buttons.push(
                         Button::new("brainz-notice-prep", "Prep")
@@ -4004,6 +4050,7 @@ mod tests {
         let clip = PathBuf::from("/sample/clip.mov");
         let captures = vec![
             Capture {
+                transcript: None,
                 ocr_text: None,
                 kind: CaptureKind::Screenshot,
                 file: shot.clone(),
@@ -4012,6 +4059,7 @@ mod tests {
                 captured: at(9, 0),
             },
             Capture {
+                transcript: None,
                 ocr_text: None,
                 kind: CaptureKind::Recording,
                 file: clip.clone(),

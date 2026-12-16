@@ -1,4 +1,9 @@
+> [!IMPORTANT]
+> Remove this line to confirm you've reviewed this PR before submitting.
+
 # Brainz
+
+[Mac capture and agent tools](docs/brainz/CAPTURE.md) · Use the avatar for screenshots, screen video and meeting audio. Includes local OCR, optional on-device captions, CLI and MCP instructions.
 
 Canvas assistant development: [local CLI, MCP, and reviewable proposals](docs/brainz/CANVAS_AGENTS.md).
 Canvas persistence development: [incremental saves and external images](docs/brainz/CANVAS_STORAGE.md).
