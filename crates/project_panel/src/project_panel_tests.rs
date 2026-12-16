@@ -12415,6 +12415,48 @@ async fn test_restore_file_prompt_escapes_markdown_in_file_name(cx: &mut gpui::T
 }
 
 #[gpui::test]
+async fn test_ignored_entries_show_crossed_out_icons(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/root",
+        json!({
+            ".git": {},
+            ".gitignore": "build\nsecret.env\n",
+            "build": { "out.txt": "" },
+            "notes": { "plan.md": "" },
+            "plan.md": "",
+            "secret.env": "",
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), ["/root".as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, ProjectPanel::new);
+    cx.run_until_parked();
+
+    set_folder_indicator(FolderIndicator::Icon, cx);
+    cx.run_until_parked();
+    let icon_of = |name: &str, indicators: &[(String, Option<String>, Option<String>)]| {
+        indicators
+            .iter()
+            .find(|(entry, _, _)| entry == name)
+            .and_then(|(_, _, icon)| icon.clone())
+    };
+    let indicators = visible_entry_indicators(&panel, 0..50, cx);
+    assert_eq!(icon_of("build", &indicators).as_deref(), Some("folder-x.svg"));
+    assert_eq!(icon_of("secret.env", &indicators).as_deref(), Some("file-x.svg"));
+    assert_eq!(icon_of("notes", &indicators).as_deref(), Some("folder.svg"));
+    assert_ne!(icon_of("plan.md", &indicators).as_deref(), Some("file-x.svg"));
+}
+
+#[gpui::test]
 async fn test_folder_indicator_selection(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 

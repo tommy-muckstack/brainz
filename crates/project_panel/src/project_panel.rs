@@ -7065,6 +7065,18 @@ impl ProjectPanel {
             }
         };
 
+        // Brainz: anything git ignores never reaches GitHub, so it is marked
+        // with a crossed-out folder or file instead of only a dimmer name.
+        let icon = if entry.is_ignored && !entry.is_always_included && icon.is_some() {
+            Some(SharedString::from(if entry.is_dir() {
+                "icons/brainz/folder-x.svg"
+            } else {
+                "icons/brainz/file-x.svg"
+            }))
+        } else {
+            icon
+        };
+
         let path_style = self.project.read(cx).path_style(cx);
         let (depth, difference) =
             ProjectPanel::calculate_depth_and_difference(entry, entries_paths);

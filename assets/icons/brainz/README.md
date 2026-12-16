@@ -39,3 +39,5 @@ The supplied rounded square, filled, is `swatch.svg`, mapped to `Swatch`: the
 tab colour swatch in the bottom panel's tab strip and its right-click menu.
 The supplied wrench is `wrench.svg`, mapped to `ToolHammer`: the "Ran N commands"
 activity row and the generic tool-call glyph.
+`folder-x.svg` and `file-x.svg` mark git-ignored entries in the file tree,
+which never sync to GitHub.
