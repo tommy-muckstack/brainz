@@ -501,6 +501,11 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
 struct BrainzCapture {
     @MainActor static func main() {
         umask(0o077)
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments.count == 2, arguments[0] == "edit" {
+            openEditor(URL(fileURLWithPath: arguments[1]))
+            return
+        }
         let recording = CommandLine.arguments.dropFirst().filter { $0 != "--managed" }.last
         let hasMenu = recording == "demo" || recording == "evidence" || recording == "video" || recording == "meeting"
         if hasMenu {
@@ -516,6 +521,24 @@ struct BrainzCapture {
             Task { @MainActor in await execute() }
             dispatchMain()
         }
+    }
+
+    /// The screenshot editor, in its own window until it closes.
+    @MainActor static func openEditor(_ file: URL) {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        guard let image = NSImage(contentsOf: file) else {
+            FileHandle.standardError.write(Data("unreadableImage\n".utf8))
+            exit(1)
+        }
+        let editor = EditorWindowController()
+        editor.onClosed = { exit(0) }
+        editor.open(image: image, fileURL: file)
+        // Done or Cancel hide the window; its close button closes it.
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { note in
+            if (note.object as? NSWindow)?.representedURL == file { exit(0) }
+        }
+        withExtendedLifetime(editor) { app.run() }
     }
 
     @MainActor static func execute() async {

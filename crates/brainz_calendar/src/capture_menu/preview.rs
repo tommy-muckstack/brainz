@@ -1,5 +1,5 @@
 //! The post-screenshot preview: a small card in the bottom-left corner. Click
-//! it to edit in Preview. Hovering holds it open; left alone it goes away.
+//! it to edit it. Hovering holds it open; left alone it goes away.
 use super::*;
 
 const PREVIEW_SIZE: Size<Pixels> = Size {
@@ -11,17 +11,31 @@ const PREVIEW_MARGIN: Pixels = px(20.);
 const SHOW_FOR: Duration = Duration::from_secs(8);
 const LINGER: Duration = Duration::from_secs(4);
 
-/// Opens a screenshot in Preview, which has Markup for editing.
+/// Opens a screenshot in Brainz's own editor: arrows, boxes, text,
+/// counters, pen, hide, crop, copy text and backdrops. Falls back to Preview
+/// if the editor can't start.
 pub(crate) fn edit_screenshot(path: &Path, cx: &mut App) {
     let path = path.to_path_buf();
     cx.background_spawn(async move {
+        let helper = std::env::current_exe().map(|exe| exe.with_file_name("brainz-capture"));
         #[allow(clippy::disallowed_methods, reason = "runs on the background executor")]
-        let opened = std::process::Command::new("/usr/bin/open")
-            .args(["-a", "Preview"])
-            .arg(&path)
-            .status();
-        if !opened.is_ok_and(|status| status.success()) {
-            log::error!("Couldn't open {} in Preview", path.display());
+        let started = helper.and_then(|helper| {
+            std::process::Command::new(helper)
+                .arg("edit")
+                .arg(&path)
+                .stdin(std::process::Stdio::null())
+                .spawn()
+        });
+        if let Err(error) = started {
+            log::error!("Couldn't start the screenshot editor: {error}");
+            #[allow(clippy::disallowed_methods, reason = "runs on the background executor")]
+            let opened = std::process::Command::new("/usr/bin/open")
+                .args(["-a", "Preview"])
+                .arg(&path)
+                .status();
+            if !opened.is_ok_and(|status| status.success()) {
+                log::error!("Couldn't open {} in Preview", path.display());
+            }
         }
     })
     .detach();

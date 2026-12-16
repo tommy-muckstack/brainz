@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Improved
+
+- The canvas in meeting briefs works like a small whiteboard: pick Box, Text or Line, click or drag to drop shapes, type right away, drag boxes around, resize from the corner, draw lines from a box's side dots, color anything from the swatches, and delete with Backspace.
+- A canvas can be removed from a brief with Remove.
+- Editing a screenshot opens Brainz's own editor, with arrows, boxes, text, numbered steps, pen, highlight, hide, crop, copy text, background removal, translation and backdrops, in place of Preview.
+
 ## 0.1.110 (2026-12-16)
 
 ### Improved
