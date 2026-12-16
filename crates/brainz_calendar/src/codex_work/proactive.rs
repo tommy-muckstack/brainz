@@ -695,7 +695,7 @@ pub fn tick(
         Vec::new()
     };
     if let Some(queue) = queues()?.get_mut(root) {
-        queue.highlights = continuity::highlights(&recaps);
+        queue.highlights = continuity::highlights(&brain, &recaps);
     }
     let projects = Projects::load(&paths::data_dir().join("avatar-projects"), Some(&brain))?;
     for event in upcoming {

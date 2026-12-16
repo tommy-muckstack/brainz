@@ -278,8 +278,7 @@ struct Pose {
 }
 
 impl Character {
-    fn pose(self, motion: Motion) -> Pose {
-        let time = motion.phase;
+    fn pose(self, time: f32, direction: f32, blink: bool) -> Pose {
         if time <= 0. || time >= 1. {
             return Pose::default();
         }
@@ -288,8 +287,8 @@ impl Character {
             weight * weight * (3. - 2. * weight)
         };
         let mut pose = Pose::default();
-        let glance = motion.direction * pulse(0.5, 0.48);
-        if motion.blink {
+        let glance = direction * pulse(0.5, 0.48);
+        if blink {
             pose.left_lid = pulse(0.45, 0.13);
             pose.right_lid = pose.left_lid;
             pose.glance = glance * 4.;
@@ -308,7 +307,7 @@ impl Character {
             }
             Self::Ghost => {
                 pose.lift = 6. * pulse(0.45, 0.45);
-                pose.glance = motion.direction * 9. * (pulse(0.28, 0.28) - pulse(0.72, 0.28));
+                pose.glance = direction * 9. * (pulse(0.28, 0.28) - pulse(0.72, 0.28));
                 pose.left_lid = -0.3 * pulse(0.5, 0.45);
                 pose.right_lid = pose.left_lid;
             }
@@ -339,11 +338,22 @@ impl Face {
         format!("{:?}", self.character)
     }
 
+    pub(super) fn greeting(self, phase: f32) -> Portrait {
+        let mut pose = self.character.pose(phase, 1., false);
+        // A small hop and a softer landing, inside the fixed button bounds.
+        let wave = std::f32::consts::PI * phase;
+        pose.lift = 0.35 * pose.lift + 6. * wave.sin().powi(2) * (1.5 * wave).sin();
+        Portrait { face: self, pose }
+    }
+
     pub(super) fn portrait(self, motion: Option<Motion>) -> Portrait {
         Portrait {
             face: self,
             pose: motion
-                .map(|motion| self.character.pose(motion))
+                .map(|motion| {
+                    self.character
+                        .pose(motion.phase, motion.direction, motion.blink)
+                })
                 .unwrap_or_default(),
         }
     }
@@ -461,6 +471,12 @@ mod tests {
                 .pose
             };
             let rest = face.portrait(None).pose;
+            assert_eq!(face.greeting(0.).pose, rest);
+            assert!(face.greeting(1.).pose.lift.abs() < 0.001);
+            assert!(face.greeting(0.4).pose.lift > 0.);
+            for frame in 0..=60 {
+                assert!(face.greeting(frame as f32 / 60.).pose.lift.abs() < 9.);
+            }
             for blink in [true, false] {
                 assert_eq!(at(0., blink), rest);
                 assert_eq!(at(1., blink), rest);
@@ -614,7 +630,6 @@ mod tests {
                     .text(cx)
                     .contains("Slack message to Sam")
             );
-            assert!(menu.selected_connectors.is_empty());
             assert!(!menu.dot_submitting);
             assert!(!root.join("tasks.json").exists());
         });
@@ -681,6 +696,19 @@ mod tests {
         cx.run_until_parked();
         let first = cx.debug_bounds("crew-portrait-0").expect("first worker");
         let last = cx.debug_bounds("crew-portrait-4").expect("last worker");
+        cx.update(|window, cx| {
+            window.simulate_mouse_move(first.center(), cx);
+            assert_eq!(menu.read(cx).hovered_crew, None);
+            cx.set_reduce_motion(false);
+            window.simulate_mouse_move(last.center(), cx);
+            assert_eq!(menu.read(cx).hovered_crew, Some(4));
+            window.simulate_mouse_move(first.center(), cx);
+            assert_eq!(menu.read(cx).hovered_crew, Some(0));
+            window.simulate_mouse_move(gpui::point(px(1.), px(1.)), cx);
+            assert_eq!(menu.read(cx).hovered_crew, None);
+            cx.set_reduce_motion(true);
+        });
+        assert_eq!(cx.debug_bounds("crew-portrait-4"), Some(last));
         assert_eq!(first.top(), last.top());
         assert!(last.right() <= MENU_WIDTH);
         assert!(cx.debug_bounds("crew-portrait-5").is_none());

@@ -32,8 +32,8 @@ accounts or the separately paired bridge.
 Claude uses the Brainz Claude CLI or a compatible installed CLI in a temporary
 directory with built-in tools, native MCP and session persistence disabled.
 The existing Codex app server still brokers explicitly configured MCP calls.
-Follow-up connector grants are separate per Brain and provider. A grant to
-one provider does not authorize the other.
+Crew inherits eligible Codex connections. Permission overrides, including
+Auto-read, stay separate per Brain and provider.
 
 Optional API keys for other Brainz features
 remain in **Settings → AI → API Keys (Optional)**. The avatar does not
@@ -157,8 +157,12 @@ from Quick Ask. Use a current Codex CLI that supports JSON output, structured
 responses, ephemeral sessions and isolated permissions. The Mac build was
 tested with Codex CLI 0.177.4.
 
-1. Choose
-   a colorful face and type your instructions. Try “Draft a short release announcement. Ask me which date
+Hover over a Crew face for a brief greeting. Each worker has a different
+expression. Reduce Motion keeps the row still.
+
+![Cat greets the pointer above a sample reminder](images/crew-hover.gif)
+
+1. Choose a colorful face and type your instructions. Try “Draft a short release announcement. Ask me which date
    to use before you write it.”
 2. To supply a project note, first save a Markdown tab to that project.
    **Attach saved note** shows the exact saved text before you send.
@@ -227,8 +231,8 @@ Read the status text for progress. **Reduce Motion** keeps the crew still.
 Each attempt runs in a fresh temporary directory. Brainz disables apps,
 plugins, hooks, shell tools, computer control, web search and delegation.
 By default, workers draft, compare, plan and answer from supplied text.
-You can explicitly select MCP connectors for a manual task. A Codex task
-is separate from your personal Dot.
+Manual tasks with no attachment and meeting follow-ups can propose calls
+to the Brain’s eligible MCP connectors.
 
 **Retry** on a failed manual text task reuses its instructions and searches
 the paired Brain again. **Delete** asks for confirmation and removes that
@@ -242,7 +246,7 @@ Markdown notes, prioritizing filenames and then recent edits. At most
 three excerpts with relative paths (5,000 bytes combined) go to the model.
 Hidden folders, nested repositories, symlinks and excluded prefixes in
 `brainz.toml` are skipped. Explicit attachments replace this lookup.
-Manual MCP tasks and external bridges receive no automatic excerpts.
+External bridges and subsequent manual tool calls receive no automatic excerpts.
 Retrieved text stays out of the task file, though saved results can quote it.
 
 Brainz keeps the last 32 task records per workspace in
@@ -337,8 +341,9 @@ drafts. Local expiry makes no guarantee about provider retention.
 
 ## Review an MCP call {#mcp}
 
-Choose an available worker and select a Codex connector for that task. Brainz
-lists enabled HTTPS servers and local servers explicitly scoped to this
+Choose an available worker and describe the task. Crew checks Brainz’s
+Codex connections automatically. It includes enabled HTTPS servers and
+local servers explicitly scoped to this
 Brain by a workspace argument or MyMan root. Claude-only connections need
 to be configured in Codex separately. The worker uses the existing
 [Codex app server](https://developers.openai.com/codex/app-server/) for
@@ -346,7 +351,7 @@ tool discovery and invocation. It does not copy credentials.
 
 A number on the avatar shows pending local decisions. Click the avatar
 and review **Needs you**. Check the server, tool and arguments before
-choosing **Allow once** or **Deny**. Each call, including a read, requires
+choosing **Allow once** or **Deny**. Each manual call, including a read, requires
 a fresh approval. Allowing resumes the same task with the tool response.
 Deny stops it. The connector still enforces its own account permissions.
 If access fails, check the sign-in in Connectors. If a call was interrupted,
@@ -354,16 +359,22 @@ check the service before trying again. Stopping cannot undo an external action.
 
 Raw tool responses and pending grants stay in memory. The task's saved
 result may include information from the connector. After restarting Brainz,
-start a new task to select connectors again. Quick Ask and meeting briefs have no MCP access.
+start a new task to reconnect. Quick Ask, meeting briefs, attached notes,
+screenshot tasks and Slack drafts skip general MCP discovery.
 
 ### Authorize follow-up research
 
-In **Background work**, enable meeting follow-ups. Each eligible Codex
-connector starts **Off** for this Brain. Click its name to cycle through
-**Review** (every call pauses), **Auto-read** (up to three short recognized
-read-only calls without a prompt), then **Off**. An enabled server can
-receive query arguments derived from meeting notes. Review the server
-and its existing account scope before enabling it.
+Open **Crew settings → Connector access** only to change permissions.
+Eligible servers start in **Review**. Every call pauses in **Needs you**.
+**Off** excludes the server from new Crew jobs in this Brain. **Auto-read**
+allows up to three short, recognized read-only calls on a meeting follow-up.
+The server can receive search terms derived from meeting notes. Manual
+jobs still ask before every call. Changes always need separate approval.
+
+Existing Review and Auto-read grants keep their configuration checks.
+Earlier versions represented Off by removing a grant. Those entries now
+start in Review like other connections without a saved preference. New
+Off overrides persist. A disconnected server with no tools is skipped.
 
 Auto-read requires an allowlisted tool name, a read-only annotation and
 no destructive hint. Examples include Jira issue lookup, Granola meetings,
@@ -398,9 +409,11 @@ to a provider, create tasks or add spoken questions to Activity.
 With **Meeting follow-ups** enabled, the avatar checks up to 60 recent
 meeting notes from the past 45 days. Use a matching meeting title as the
 first heading, a Decisions section and action bullets such as
-`- [ ] @me draft a brief due: 2026-12-18`. The avatar shows up to three
-local highlights, including deadlines within two days and overdue items
-from the last two weeks. Check off completed work in the source note.
+`- [ ] @me draft a brief due: 2026-12-18`. Crew shows at most two personal
+reminders for recognized actions due within two days or overdue by up to
+two weeks. **Open note** opens the original file in this Brain. Dismiss
+hides the reminder locally, without completing the task or editing the
+source. Decisions stay in meeting prep.
 For repeating titles the newest note wins. With Auto-prep enabled too,
 the next brief includes the previous decisions and a reminder to check
 open assignments. The combined source text is capped at 7,200 characters.
