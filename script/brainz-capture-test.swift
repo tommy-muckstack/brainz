@@ -213,6 +213,13 @@ struct CaptureChecks {
         precondition(signals.next(request, speaker: "Call", now: now.addingTimeInterval(95)) == nil)
         precondition(signals.next("I’ll compare the two options today.", speaker: "Me", now: now.addingTimeInterval(120)) != nil)
         precondition(signals.next("What was the pilot date?", speaker: "Me", now: now.addingTimeInterval(145)) == "What was the pilot date")
+        let grouped = TranscriptRow.rows(MeetingSnapshot(
+            lines: [MeetingLine(speaker: "Call", time: "00:01", text: "Can we ship Friday?"),
+                    MeetingLine(speaker: "Call", time: "00:04", text: "QA signed off."),
+                    MeetingLine(speaker: "Me", time: "00:07", text: "Yes, let's do it.")],
+            partials: [MeetingLine(speaker: "Me", time: "00:09", text: "I'll tell the team")]))
+        precondition(grouped.count == 2 && grouped[0].text == "Can we ship Friday? QA signed off."
+                     && grouped[1].pending == "I'll tell the team" && TranscriptRow.label("Me") == "You")
         let meeting = root.appendingPathComponent("meeting")
         try privateFolder(meeting)
         let widget = MeetingWidget(folder: meeting, started: now, status: "", stop: {})

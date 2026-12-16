@@ -429,14 +429,14 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
                 if queue.sync(execute: { failure != nil || videoDone }) { break }
                 if let widget {
                     let elapsed = log.time(log.started.addingTimeInterval(Date().timeIntervalSince(widget.started)))
-                    if widget.elapsed != elapsed || elapsed == "00:00" {
-                        widget.elapsed = elapsed
-                        widget.snapshot = queue.sync {
-                            MeetingSnapshot(lines: log.lines,
-                                            partials: [microphone.captions?.partial, system.captions?.partial].compactMap { $0 },
-                                            warning: log.warning)
-                        }
+                    if widget.elapsed != elapsed { widget.elapsed = elapsed }
+                    // Every tick, so words stream in rather than arriving once a second.
+                    let snapshot = queue.sync {
+                        MeetingSnapshot(lines: log.lines,
+                                        partials: [microphone.captions?.partial, system.captions?.partial].compactMap { $0 },
+                                        warning: log.warning)
                     }
+                    if widget.snapshot != snapshot { widget.snapshot = snapshot }
                 }
                 try await Task.sleep(for: .milliseconds(250))
             }

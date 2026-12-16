@@ -53,7 +53,7 @@ struct MeetingSignals {
 }
 
 enum MeetingPage: String, CaseIterable {
-    case notes = "Notes", transcript = "Transcript", highlights = "Highlights", shots = "Shots"
+    case transcript = "Live", notes = "Notes", highlights = "Highlights", shots = "Shots"
 }
 
 struct MeetingLine: Equatable {
@@ -62,7 +62,7 @@ struct MeetingLine: Equatable {
     let text: String
 }
 
-struct MeetingSnapshot {
+struct MeetingSnapshot: Equatable {
     var lines: [MeetingLine] = []
     var partials: [MeetingLine] = []
     var warning: String?
@@ -83,7 +83,7 @@ final class MeetingLog {
 
 @MainActor
 final class MeetingWidget: NSObject, ObservableObject {
-    @Published var page = MeetingPage.notes
+    @Published var page = MeetingPage.transcript
     @Published var title = "Meeting"
     @Published var note = ""
     @Published var elapsed = "00:00"
@@ -149,7 +149,7 @@ final class MeetingWidget: NSObject, ObservableObject {
     }
 
     private var expandedSize = NSSize(width: 386, height: 338)
-    private static let compactSize = NSSize(width: 256, height: 56)
+    private static let compactSize = NSSize(width: 320, height: 82)
 
     func hover(_ inside: Bool) {
         hovering = inside
@@ -278,6 +278,26 @@ struct MeetingPanel: View {
         }
     }
 
+    /// The newest words under the timer, so the call is readable without opening the window.
+    private var ticker: some View {
+        HStack(spacing: 6) {
+            if let latest {
+                Text(TranscriptRow.label(latest.speaker)).font(BrainzFont.font(11.5, .semibold))
+                Text(latest.text).lineLimit(1).truncationMode(.head)
+                    .foregroundStyle(model.snapshot.partials.isEmpty ? .secondary : .primary)
+            } else {
+                Text(model.status.isEmpty ? "Listening…" : model.status).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+        .font(BrainzFont.font(12)).frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var liveStatus: String? {
+        if !model.status.isEmpty { return model.status }
+        if model.snapshot.lines.isEmpty && model.snapshot.partials.isEmpty { return "Listening" }
+        return nil
+    }
+
     var body: some View {
         VStack(spacing: 12) {
             HStack(spacing: 10) {
@@ -292,11 +312,12 @@ struct MeetingPanel: View {
                     Label(model.saving ? "Saving…" : "Stop", systemImage: "stop.fill")
                 }.disabled(model.saving).accessibilityLabel("Stop and save meeting")
             }
+            if model.compact { ticker }
             if !model.compact {
                 Picker("Recording details", selection: $model.page) {
                     ForEach(MeetingPage.allCases, id: \.self) { page in Text(page.rawValue).tag(page) }
                 }.pickerStyle(.segmented).labelsHidden()
-                if let warning = model.snapshot.warning ?? (model.status.isEmpty ? nil : model.status) {
+                if let warning = model.snapshot.warning, model.page != .transcript {
                     Text(warning).font(BrainzFont.font(11)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 switch model.page {
@@ -321,16 +342,24 @@ struct MeetingPanel: View {
                         shotButton
                     }
                 case .transcript:
-                    ScrollViewReader { reader in
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 12) {
-                                ForEach(model.snapshot.lines.indices, id: \.self) { index in line(model.snapshot.lines[index]) }
-                                ForEach(model.snapshot.partials, id: \.speaker) { item in line(item) }
-                                if latest == nil && model.status.isEmpty { Text("Listening for speech…").foregroundStyle(.secondary) }
-                                Color.clear.frame(height: 1).id("end")
-                            }
-                        }.onAppear { reader.scrollTo("end") }
+                    HStack(spacing: 6) {
+                        Text("Live transcript").font(BrainzFont.font(12, .semibold))
+                        Spacer()
+                        if let note = model.snapshot.warning ?? liveStatus {
+                            Text(note).font(BrainzFont.font(11)).foregroundStyle(.secondary).lineLimit(1)
+                        }
                     }
+                    Group {
+                        let rows = TranscriptRow.rows(model.snapshot)
+                        if rows.isEmpty {
+                            Text("Speech appears here as people talk.")
+                                .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            LiveTranscriptText(rows: rows)
+                        }
+                    }
+                    .background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.primary.opacity(0.08)))
                 case .highlights:
                     let items = MeetingSignals.highlights((model.snapshot.lines + model.snapshot.partials).map(\.text))
                     ScrollView {
@@ -599,5 +628,119 @@ final class StreamingCaptions: LiveCaptions {
         input.finish()
         if let line = partial { appendCaption(line, log: log, folder: folder) }
         latest = ""
+    }
+}
+
+
+/// One speaker's turn: consecutive lines from the same side read as one
+/// paragraph, and words still being spoken trail it in a lighter color.
+struct TranscriptRow: Equatable {
+    let speaker: String
+    let time: String
+    var text: String
+    var pending = ""
+
+    static func label(_ speaker: String) -> String { speaker == "Me" ? "You" : speaker == "Call" ? "Call" : speaker }
+
+    static func rows(_ snapshot: MeetingSnapshot) -> [TranscriptRow] {
+        var rows = [TranscriptRow]()
+        for line in snapshot.lines {
+            if let last = rows.last, last.speaker == line.speaker {
+                rows[rows.count - 1].text += " " + line.text
+            } else {
+                rows.append(TranscriptRow(speaker: line.speaker, time: line.time, text: line.text))
+            }
+        }
+        for partial in snapshot.partials.sorted(by: { $0.time < $1.time }) {
+            if let last = rows.last, last.speaker == partial.speaker {
+                rows[rows.count - 1].pending = partial.text
+            } else {
+                rows.append(TranscriptRow(speaker: partial.speaker, time: partial.time, text: "", pending: partial.text))
+            }
+        }
+        return rows
+    }
+}
+
+/// Native text keeps selection and reading position steady while words
+/// arrive. It follows the newest words until the reader scrolls up, and
+/// picks up again once they scroll back to the end.
+struct LiveTranscriptText: NSViewRepresentable {
+    let rows: [TranscriptRow]
+
+    final class Coordinator {
+        var rows: [TranscriptRow] = []
+        var follows = true
+        private var observer: NSObjectProtocol?
+
+        func watch(_ scroll: NSScrollView) {
+            observer = NotificationCenter.default.addObserver(forName: NSScrollView.didLiveScrollNotification,
+                                                              object: scroll, queue: .main) { [weak self, weak scroll] _ in
+                guard let self, let scroll, let text = scroll.documentView else { return }
+                self.follows = scroll.contentView.bounds.maxY >= text.bounds.height - 24
+            }
+        }
+
+        deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        let text = NSTextView(frame: .zero)
+        text.isEditable = false
+        text.isSelectable = true
+        text.drawsBackground = false
+        text.isVerticallyResizable = true
+        text.isHorizontallyResizable = false
+        text.autoresizingMask = [.width]
+        text.textContainerInset = NSSize(width: 10, height: 12)
+        text.textContainer?.widthTracksTextView = true
+        text.setAccessibilityLabel("Live meeting transcript")
+        scroll.documentView = text
+        context.coordinator.watch(scroll)
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let text = scroll.documentView as? NSTextView, context.coordinator.rows != rows else { return }
+        context.coordinator.rows = rows
+        let font = { (size: CGFloat, weight: NSFont.Weight) -> NSFont in
+            BrainzFont.family.flatMap { family in
+                NSFontManager.shared.font(withFamily: family, traits: weight == .regular ? [] : .boldFontMask,
+                                          weight: weight == .regular ? 5 : 8, size: size)
+            } ?? .systemFont(ofSize: size, weight: weight)
+        }
+        let content = NSMutableAttributedString()
+        for (index, row) in rows.enumerated() {
+            if index > 0 { content.append(NSAttributedString(string: "\n\n")) }
+            content.append(NSAttributedString(string: TranscriptRow.label(row.speaker), attributes: [
+                .font: font(12.5, .semibold), .foregroundColor: NSColor.labelColor]))
+            content.append(NSAttributedString(string: "  " + row.time + "\n", attributes: [
+                .font: font(11, .regular), .foregroundColor: NSColor.secondaryLabelColor]))
+            content.append(NSAttributedString(string: row.text, attributes: [
+                .font: font(13, .regular), .foregroundColor: NSColor.labelColor]))
+            if !row.pending.isEmpty {
+                content.append(NSAttributedString(string: (row.text.isEmpty ? "" : " ") + row.pending, attributes: [
+                    .font: font(13, .regular), .foregroundColor: NSColor.secondaryLabelColor]))
+            }
+        }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 3
+        content.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: content.length))
+        let position = scroll.contentView.bounds.origin
+        let selection = text.selectedRange()
+        text.textStorage?.setAttributedString(content)
+        text.setSelectedRange(NSRange(location: min(selection.location, content.length),
+                                      length: min(selection.length, max(0, content.length - selection.location))))
+        if let container = text.textContainer { text.layoutManager?.ensureLayout(for: container) }
+        let target = context.coordinator.follows
+            ? NSPoint(x: 0, y: max(0, text.bounds.height - scroll.contentSize.height)) : position
+        scroll.contentView.scroll(to: target)
+        scroll.reflectScrolledClipView(scroll.contentView)
     }
 }
