@@ -212,6 +212,11 @@ fn invoke(
     Ok((saved, file))
 }
 
+pub(super) fn recording(cx: &App) -> bool {
+    cx.try_global::<MenuState>()
+        .is_some_and(|state| state.recorder.active.is_some())
+}
+
 pub(super) fn record_meeting(title: String, cx: &mut App) {
     trigger_named(Kind::Meeting, Some(title), cx)
 }
@@ -243,7 +248,12 @@ fn trigger_named(kind: Kind, title: Option<String>, cx: &mut App) {
     cx.refresh_windows();
     let ui_font = {
         use settings::Settings as _;
-        Some(theme_settings::ThemeSettings::get_global(cx).ui_font.family.to_string())
+        Some(
+            theme_settings::ThemeSettings::get_global(cx)
+                .ui_font
+                .family
+                .to_string(),
+        )
     };
     cx.spawn(async move |cx| {
         if !stop {

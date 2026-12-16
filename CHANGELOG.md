@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added
+
+- Screenshots play a short bloop and copy to the clipboard automatically, like MyMan.
+- Calendar cards with a call link offer one Join & record button.
+- Calendar, Sticky Notes and Captures in the avatar menu fold away when you click their header, and stay that way.
+
+### Improved
+
+- The meeting recorder starts compact and grows out of its corner when you point at it. It stays open while you type and uses the Brainz font. The window buttons no longer cover the timer.
+- A meeting with no notes and no captions is no longer added to your Brain.
+- Section headers read Calendar and Sticky Notes, with icons. The New sticky button grows when you point at it. Dismiss buttons no longer light up on hover.
+
+### Fixed
+
+- Live meeting captions stayed on "Listening for speech…". Audio is now converted to the format macOS speech recognition expects.
+
 ## 0.1.102 (2026-12-16)
 
 ### Added
