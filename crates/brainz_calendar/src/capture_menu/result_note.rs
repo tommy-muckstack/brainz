@@ -96,58 +96,7 @@ impl MenuView {
             .worker_faces
             .result_face(id);
         let display = window.display(cx).map(|display| display.id());
-        let bounds = Bounds::centered(display, gpui::size(px(480.), px(540.)), cx);
-        let opened = (|| -> Result<()> {
-            for handle in cx
-                .windows()
-                .into_iter()
-                .filter_map(|handle| handle.downcast::<ResultNote>())
-            {
-                let note = handle.read(cx)?;
-                if note.root == root && note.id == id {
-                    handle.update(cx, |note, window, cx| {
-                        // A revision may have finished while this note was open.
-                        if let Some(latest) = work.result.as_deref()
-                            && note.original != latest
-                            && note.save(cx)
-                        {
-                            let had_edits = note.editor.read(cx).text(cx) != note.original;
-                            note.original = latest.to_owned();
-                            note.source = note_editor(latest, true, window, cx);
-                            if !had_edits {
-                                note.editor.update(cx, |editor, cx| {
-                                    editor.set_text(latest.to_owned(), window, cx)
-                                });
-                            }
-                            note.viewing_original = had_edits;
-                            note.copied = false;
-                            decorate(&note.source.clone(), window, cx);
-                            note.refresh_tables(true, window, cx);
-                            cx.notify();
-                        }
-                        note.focus(window, cx)
-                    })?;
-                    return Ok(());
-                }
-            }
-            cx.open_window(
-                WindowOptions {
-                    is_movable: true,
-                    ..popup(bounds, true, display)
-                },
-                move |window, cx| {
-                    let view =
-                        cx.new(|cx| ResultNote::new(root, work, project, face, local, window, cx));
-                    view.update(cx, |note, cx| {
-                        note.decorate(window, cx);
-                        decorate(&note.source.clone(), window, cx);
-                    });
-                    focus_input_panel(view.read(cx).editor.focus_handle(cx), window, cx);
-                    view
-                },
-            )?;
-            Ok(())
-        })();
+        let opened = show_result(root, work, project, face, local, display, cx);
         if let Err(error) = opened {
             self.error = Some(format!("Could not open result. {error}"));
             cx.notify();
@@ -159,6 +108,69 @@ impl MenuView {
             }
         }
     }
+}
+
+/// Opens a finished result in its note window, or brings it forward if it is
+/// already open, catching it up with any revision that finished since.
+pub(super) fn show_result(
+    root: PathBuf,
+    work: Work,
+    project: String,
+    face: worker_faces::Face,
+    local: bool,
+    display: Option<DisplayId>,
+    cx: &mut App,
+) -> Result<()> {
+    let id = work.id;
+    let bounds = Bounds::centered(display, gpui::size(px(480.), px(540.)), cx);
+    for handle in cx
+        .windows()
+        .into_iter()
+        .filter_map(|handle| handle.downcast::<ResultNote>())
+    {
+        let note = handle.read(cx)?;
+        if note.root == root && note.id == id {
+            handle.update(cx, |note, window, cx| {
+                // A revision may have finished while this note was open.
+                if let Some(latest) = work.result.as_deref()
+                    && note.original != latest
+                    && note.save(cx)
+                {
+                    let had_edits = note.editor.read(cx).text(cx) != note.original;
+                    note.original = latest.to_owned();
+                    note.source = note_editor(latest, true, window, cx);
+                    if !had_edits {
+                        note.editor.update(cx, |editor, cx| {
+                            editor.set_text(latest.to_owned(), window, cx)
+                        });
+                    }
+                    note.viewing_original = had_edits;
+                    note.copied = false;
+                    decorate(&note.source.clone(), window, cx);
+                    note.refresh_tables(true, window, cx);
+                    cx.notify();
+                }
+                note.focus(window, cx)
+            })?;
+            return Ok(());
+        }
+    }
+    cx.open_window(
+        WindowOptions {
+            is_movable: true,
+            ..popup(bounds, true, display)
+        },
+        move |window, cx| {
+            let view = cx.new(|cx| ResultNote::new(root, work, project, face, local, window, cx));
+            view.update(cx, |note, cx| {
+                note.decorate(window, cx);
+                decorate(&note.source.clone(), window, cx);
+            });
+            focus_input_panel(view.read(cx).editor.focus_handle(cx), window, cx);
+            view
+        },
+    )?;
+    Ok(())
 }
 
 pub(super) fn note_editor(
