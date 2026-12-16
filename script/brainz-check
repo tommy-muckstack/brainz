@@ -21,7 +21,7 @@ export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 
 packages=()
 for crate in $crates; do packages+=(-p "$crate"); done
-echo "==> Changed crates: $crates"
+echo "==> Changed crates: $(echo $crates)"
 
 started=$SECONDS
 CLIPPY_PROFILE=dev CLIPPY_DEFAULT_FEATURES=1 script/clippy --locked "${packages[@]}"
