@@ -3584,6 +3584,7 @@ impl Render for NoticeView {
                         )
                         .child(
                             IconButton::new("dismiss-call", IconName::Close)
+                                .style(ButtonStyle::Transparent)
                                 .aria_label("Dismiss this match")
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.dismiss(window, cx)),
@@ -3661,32 +3662,53 @@ impl Render for NoticeView {
         match &self.kind {
             NoticeKind::Call(..) => unreachable!(),
             NoticeKind::Meeting(event) => {
-                if self.actions.join.is_some() {
+                let recording = cx
+                    .try_global::<MenuState>()
+                    .is_some_and(|state| state.recorder.active.is_some());
+                if self.actions.join.is_some() && !recording {
+                    let title = event.title.to_string();
                     buttons.push(
-                        Button::new("brainz-notice-join", "Join")
+                        Button::new("brainz-notice-join", "Join & record")
                             .style(ButtonStyle::Filled)
                             .size(ButtonSize::Compact)
                             .label_size(LabelSize::Small)
-                            .start_icon(Icon::new(IconName::Screen).size(IconSize::XSmall))
-                            .aria_label("Join the call")
+                            .start_icon(Icon::new(IconName::BrainzMeeting).size(IconSize::XSmall))
+                            .aria_label("Join the call and record the meeting")
                             .tab_index(0_isize)
                             .cursor_style(gpui::CursorStyle::PointingHand)
-                            .on_click(cx.listener(|this, _, _, cx| this.join_call(cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.join_call(cx);
+                                native_capture::record_meeting(title.clone(), cx);
+                            })),
                     );
                 } else {
-                    buttons.push(
-                        Button::new("brainz-notice-open", "Calendar")
-                            .style(ButtonStyle::Subtle)
-                            .size(ButtonSize::Compact)
-                            .label_size(LabelSize::Small)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_calendar(cx))),
-                    );
+                    if self.actions.join.is_some() {
+                        buttons.push(
+                            Button::new("brainz-notice-join", "Join")
+                                .style(ButtonStyle::Subtle)
+                                .size(ButtonSize::Compact)
+                                .label_size(LabelSize::Small)
+                                .aria_label("Join the call")
+                                .tab_index(0_isize)
+                                .cursor_style(gpui::CursorStyle::PointingHand)
+                                .on_click(cx.listener(|this, _, _, cx| this.join_call(cx))),
+                        );
+                    } else {
+                        buttons.push(
+                            Button::new("brainz-notice-open", "Calendar")
+                                .style(ButtonStyle::Subtle)
+                                .size(ButtonSize::Compact)
+                                .label_size(LabelSize::Small)
+                                .on_click(cx.listener(|this, _, _, cx| this.open_calendar(cx))),
+                        );
+                    }
+                    // With no call link, or while recording, Record or Stop stays separate.
+                    buttons.push(native_capture::control(
+                        native_capture::Kind::Meeting,
+                        Some(event.title.to_string()),
+                        cx,
+                    ));
                 }
-                buttons.push(native_capture::control(
-                    native_capture::Kind::Meeting,
-                    Some(event.title.to_string()),
-                    cx,
-                ));
                 if self.actions.prep {
                     buttons.push(
                         Button::new("brainz-notice-prep", "Prep")
@@ -3749,6 +3771,8 @@ impl Render for NoticeView {
                             .size(ButtonSize::Default)
                             .icon_size(IconSize::Small)
                             .icon_color(Color::Muted)
+                            .style(ButtonStyle::Transparent)
+                            .aria_label("Dismiss")
                             .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))),
                     ),
             )

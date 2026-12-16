@@ -208,6 +208,10 @@ fn invoke(
     Ok((saved, file))
 }
 
+pub(super) fn record_meeting(title: String, cx: &mut App) {
+    trigger_named(Kind::Meeting, Some(title), cx)
+}
+
 pub(crate) fn trigger(kind: Kind, cx: &mut App) {
     trigger_named(kind, None, cx)
 }
