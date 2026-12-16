@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.1.112 (2026-12-16)
+
+### Improved
+
+- Improved meeting briefs with chat, version history and feedback that removes rejected runs, added frozen screenshot selection and fixed bold text, caret placement and scrolling titles in Stickies.
+
 ## 0.1.111 (2026-12-16)
 
 ### Improved
