@@ -161,6 +161,7 @@ impl Queue {
         };
         for job in &mut jobs {
             durability::restore(job, Utc::now());
+            meeting::upgrade(job);
         }
         Ok(Self {
             jobs,
@@ -741,11 +742,22 @@ pub fn submit(root: &Path, command: Command, brain: Option<PathBuf>) -> Result<(
                             .is_some_and(|other| other.key == meeting.key)
                 })
             });
-            if !adding_section && jobs.iter().filter(|job| job.automatic.is_none()).count() >= 32 {
+            // The rolling task limit must never silently delete a working document.
+            if !adding_section
+                && jobs
+                    .iter()
+                    .filter(|job| job.automatic.is_none() && job.work.sections.is_empty())
+                    .count()
+                    >= 32
+            {
                 let oldest = jobs
                     .iter()
                     .enumerate()
-                    .filter(|(_, job)| job.automatic.is_none() && !job.work.status.active())
+                    .filter(|(_, job)| {
+                        job.automatic.is_none()
+                            && job.work.sections.is_empty()
+                            && !job.work.status.active()
+                    })
                     .min_by_key(|(_, job)| job.work.updated_at)
                     .map(|(index, _)| index)
                     .context("Finish an active task first.")?;

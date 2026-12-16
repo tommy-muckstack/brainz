@@ -93,6 +93,42 @@ fn read_private(path: &Path, limit: u64) -> Option<String> {
     Some(text)
 }
 
+pub(super) fn meeting_transcript(brain: &Path, id: Uuid) -> Option<PathBuf> {
+    tile(
+        &library(Some(brain))
+            .ok()?
+            .join(id.to_string().to_uppercase()),
+    )?
+    .transcript
+}
+
+fn link_recording(brain: &Path, meeting: Option<dot_work::MeetingRef>, file: &Path) -> Result<()> {
+    let Some(root) = proactive::route(brain)? else {
+        return Ok(());
+    };
+    let folder = file.parent().context("Missing recording folder")?;
+    let entry: Entry = serde_json::from_str(
+        &read_private(&folder.join("capture.json"), 2048).context("Missing recording metadata")?,
+    )?;
+    anyhow::ensure!(
+        entry.kind == Kind::Meeting
+            && folder.file_name().and_then(|name| name.to_str())
+                == Some(entry.id.to_string().to_uppercase().as_str()),
+        "Recording changed"
+    );
+    let mut meeting = meeting.unwrap_or_else(|| dot_work::MeetingRef {
+        key: entry.id.to_string(),
+        title: "Ad hoc meeting".into(),
+        calendar: String::new(),
+        start: entry.captured,
+        capture: None,
+    });
+    meeting.capture = Some(entry.id);
+    let notes = read_private(&folder.join("Notes.md"), 256_000).unwrap_or_default();
+    codex_work::snapshot(&root)?;
+    codex_work::meeting::attach_recording(&root, meeting, notes)
+}
+
 pub(super) fn latest_transcript(brain: Option<&Path>) -> Option<PathBuf> {
     recent(brain)
         .into_iter()
@@ -266,7 +302,7 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
         recorder.saving = true;
         (brain.clone(), true)
     } else {
-        recorder.meeting = meeting;
+        recorder.meeting = meeting.clone();
         recorder.active = Some((kind, current.clone()));
         (current, false)
     };
@@ -286,7 +322,13 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
             cx.background_executor().timer(MENU_CLOSE + Duration::from_millis(60)).await;
         }
         let result = cx
-            .background_spawn(async move { invoke(brain.as_deref(), kind, stop, title, ui_font) })
+            .background_spawn(async move {
+                let result=invoke(brain.as_deref(), kind, stop, title, ui_font)?;
+                if kind==Kind::Meeting && !stop && let (true,Some(file))=&result && let Some(brain)=brain.as_deref(){
+                    link_recording(brain,meeting,file).log_err();
+                }
+                Ok::<_,anyhow::Error>(result)
+            })
             .await;
         cx.update(|cx| {
             let recorder = &mut cx.default_global::<MenuState>().recorder;

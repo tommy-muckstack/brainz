@@ -76,7 +76,21 @@ impl From<&crate::CalendarEvent> for MeetingRef {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Version {
+    pub body: String,
+    pub done: bool,
+    pub author: String,
+    pub at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Section {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<Version>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub author: String,
     pub key: String,
     pub title: String,
     pub body: String,

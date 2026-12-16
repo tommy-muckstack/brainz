@@ -162,7 +162,17 @@ pub(super) fn show_result(
     let size = if work.sections.is_empty() {
         gpui::size(px(480.), px(540.))
     } else {
-        gpui::size(px(720.), px(550.))
+        let available = display
+            .and_then(|id| cx.find_display(id))
+            .or_else(|| cx.primary_display())
+            .map(|display| display.bounds().size);
+        let ideal = gpui::size(px(1000.), px(680.));
+        available.map_or(ideal, |size| {
+            gpui::size(
+                ideal.width.min(size.width - px(32.)),
+                ideal.height.min(size.height - px(64.)),
+            )
+        })
     };
     let bounds = Bounds::centered(display, size, cx);
     for handle in cx
@@ -348,7 +358,9 @@ impl ResultNote {
         cx: &mut Context<Self>,
     ) -> Self {
         let id = work.id;
-        let brief = Brief::new(&work, window, cx);
+        let brief = local
+            .then(|| Brief::new(&root, &work, window, cx))
+            .flatten();
         let grouped = brief.is_some();
         let original = brief
             .as_ref()
@@ -1242,7 +1254,10 @@ impl ResultNote {
     fn refresh_tables(&mut self, source_too: bool, window: &mut Window, cx: &mut Context<Self>) {
         let width = f32::from(window.bounds().size.width)
             - 40.
-            - if self.brief.is_some() { 184. } else { 0. };
+            - self
+                .brief
+                .as_ref()
+                .map_or(0., |brief| brief.sidebar_width(window));
         for source in [false, true] {
             if source && !source_too {
                 continue;
@@ -1488,7 +1503,7 @@ impl Render for ResultNote {
                     .as_ref()
                     .is_some_and(|brief| brief.input.focus_handle(cx).is_focused(window))
                 {
-                    if key.key == "enter" {
+                    if key.key == "enter" && !key.modifiers.shift {
                         cx.stop_propagation();
                         this.ask_brief(false, window, cx);
                     }
@@ -1570,6 +1585,17 @@ impl Render for ResultNote {
                                     .child(Label::new(self.title.clone()).truncate()),
                             ),
                     )
+                    .when(self.brief.is_some(), |row| {
+                        row.child(
+                            IconButton::new("toggle-brief-chat", IconName::Chat)
+                                .toggle_state(self.brief.as_ref().is_some_and(|brief| brief.open))
+                                .aria_label("Toggle chat and activity")
+                                .tooltip(ui::Tooltip::text("Toggle chat and activity"))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.toggle_chat(window, cx)),
+                                ),
+                        )
+                    })
                     .when_some(codex_work::log_path(&self.root, self.id), |row, path| {
                         row.child(
                             IconButton::new("open-result-file", IconName::FileMarkdown)
