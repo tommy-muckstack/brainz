@@ -318,9 +318,8 @@ struct MenuState {
     calls: crate::call_cards::Stack,
     worker_faces: worker_faces::Faces,
     work_root: Option<PathBuf>,
-    decisions: usize,
-    latest_artifact: Option<uuid::Uuid>,
-    seen_artifact: Option<uuid::Uuid>,
+    attention: codex_work::Attention,
+    viewed: HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>,
     events: Vec<CalendarEvent>,
     needs_permission: bool,
     /// Notices that were dismissed; each later event still gets one.
@@ -383,8 +382,8 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
                 cx.update(|cx| {
                     let state = cx.default_global::<MenuState>();
                     state.work_root = active.clone();
-                    state.decisions = 0;
-                    state.latest_artifact = None;
+                    state.attention = codex_work::Attention::default();
+                    state.viewed.clear();
                     quick_capture::refresh_avatar(cx);
                 });
                 if let Some(root) = previous {
@@ -456,11 +455,11 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
             cx.update(|cx| {
                 let state = cx.default_global::<MenuState>();
                 if let Some(root) = &state.work_root
-                    && let Some((count, latest)) = codex_work::attention(root)
-                    && (state.decisions != count || state.latest_artifact != latest)
+                    && let Some(summary) = codex_work::attention(root)
+                    && summary != state.attention
                 {
-                    state.decisions = count;
-                    state.latest_artifact = latest;
+                    state.viewed.retain(|key| summary.ready.contains(key));
+                    state.attention = summary;
                     quick_capture::refresh_avatar(cx);
                 }
             });
@@ -523,14 +522,73 @@ fn seen_file() -> PathBuf {
 
 /// Whether the menu holds "For you" items the menu has not shown yet.
 pub fn decisions(cx: &mut App) -> usize {
-    cx.default_global::<MenuState>().decisions
+    cx.default_global::<MenuState>().attention.decisions
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct Presence {
+    pub working: [bool; 5],
+    pub ready: usize,
+    latest: Option<uuid::Uuid>,
+}
+
+pub(super) fn presence(cx: &App) -> Presence {
+    let Some(state) = cx.try_global::<MenuState>() else {
+        return Presence::default();
+    };
+    let mut unread = state
+        .attention
+        .ready
+        .iter()
+        .filter(|key| !state.viewed.contains(key));
+    let latest = unread.next().map(|(id, _)| *id);
+    Presence {
+        working: state.attention.working,
+        ready: usize::from(latest.is_some()) + unread.count(),
+        latest,
+    }
+}
+
+pub(super) fn portrait(slot: usize, phase: f32) -> Option<gpui::Div> {
+    worker_faces::FACES
+        .get(slot)
+        .map(|face| face.miniature(phase))
+}
+
+pub(super) fn show_crew(
+    anchor: Bounds<Pixels>,
+    display: Option<DisplayId>,
+    ready: bool,
+    cx: &mut App,
+) {
+    let result = if ready { presence(cx).latest } else { None };
+    if let Some(menu) = cx
+        .windows()
+        .into_iter()
+        .find_map(|window| window.downcast::<MenuView>())
+    {
+        menu.update(cx, |menu, window, cx| {
+            if menu.closing {
+                return;
+            }
+            if let Some(id) = result {
+                menu.open_result(id, window, cx);
+            } else if !menu.composing {
+                menu.dot_expanded = true;
+                menu.background_edit = false;
+                menu.projects.selected = None;
+                menu.panel_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                window.activate_window();
+                cx.notify();
+            }
+        })
+        .log_err();
+    } else {
+        open_menu(anchor, display, result, cx);
+    }
 }
 
 pub fn has_unseen(cx: &mut App) -> bool {
-    let state = cx.default_global::<MenuState>();
-    if state.latest_artifact.is_some() && state.latest_artifact != state.seen_artifact {
-        return true;
-    }
     let steps = next_steps(cx);
     let MenuState { seen, .. } = cx.default_global::<MenuState>();
     let seen = seen.get_or_insert_with(|| {
@@ -549,7 +607,6 @@ fn mark_seen(cx: &mut App) {
         .collect::<HashSet<_>>();
     let state = cx.default_global::<MenuState>();
     let text = keys.iter().cloned().collect::<Vec<_>>().join("\n");
-    state.seen_artifact = state.latest_artifact;
     state.seen = Some(keys);
     std::fs::write(seen_file(), text).log_err();
     quick_capture::refresh_avatar(cx);
@@ -1176,6 +1233,15 @@ pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) 
             .log_err();
         return;
     }
+    open_menu(anchor, display, None, cx);
+}
+
+fn open_menu(
+    anchor: Bounds<Pixels>,
+    display: Option<DisplayId>,
+    result: Option<uuid::Uuid>,
+    cx: &mut App,
+) {
     let brain = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
     let myman = MyMan::detect_for(brain.as_deref());
     cx.spawn(async move |cx| {
@@ -1215,6 +1281,7 @@ pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) 
                             cx,
                         )
                     });
+                    view.update(cx, |menu, _| menu.open_on_load = result);
                     focus_input_panel(view.read(cx).focus_handle(cx), window, cx);
                     view
                 })
@@ -1254,6 +1321,7 @@ pub struct MenuView {
     _task_input: gpui::Subscription,
     task_note: Option<String>,
     steering: Option<uuid::Uuid>,
+    open_on_load: Option<uuid::Uuid>,
     ready_expanded: bool,
     assigning_project: Option<uuid::Uuid>,
     dot_online: bool,
@@ -1509,6 +1577,7 @@ impl MenuView {
             _task_input: task_input,
             task_note: None,
             steering: None,
+            open_on_load: None,
             ready_expanded: true,
             assigning_project: None,
             dot_online: false,
@@ -2277,8 +2346,10 @@ impl MenuView {
                     .child(
                         h_flex()
                             .absolute()
-                            .top_1()
+                            .bottom_1()
+                            .left_1()
                             .right_1()
+                            .justify_between()
                             .rounded_md()
                             .bg(paper)
                             .visible_on_hover(group)
@@ -2972,6 +3043,20 @@ fn tile_strip(id: &'static str) -> Stateful<Div> {
 impl Render for MenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Local::now();
+        if self.dot_inbox.is_some()
+            && let Some(id) = self.open_on_load.take()
+        {
+            let menu = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                if let Some(menu) = menu.upgrade() {
+                    menu.update(cx, |menu, cx| {
+                        if !menu.closing {
+                            menu.open_result(id, window, cx);
+                        }
+                    });
+                }
+            });
+        }
         let steps = (!self.steps.is_empty() && !self.prep_in_crew())
             .then(|| self.render_steps(cx).into_any_element());
         let sticky_count = crate::sticky::by_recent(false, cx).len();
@@ -3152,9 +3237,16 @@ impl Render for MenuView {
                                                         ))
                                                         .tab_index(0_isize)
                                                         .size(ButtonSize::Compact)
-                                                        .tooltip(ui::Tooltip::text(
-                                                            link.as_str().to_owned(),
-                                                        ))
+                                                        .label_size(LabelSize::XSmall)
+                                                        .color(Color::Accent)
+                                                        .end_icon(
+                                                            Icon::new(IconName::ArrowUpRight)
+                                                                .size(IconSize::XSmall)
+                                                                .color(Color::Accent),
+                                                        )
+                                                        .cursor_style(
+                                                            gpui::CursorStyle::PointingHand,
+                                                        )
                                                         .on_click(move |_, _, cx| {
                                                             cx.stop_propagation();
                                                             cx.open_url(link.as_str());

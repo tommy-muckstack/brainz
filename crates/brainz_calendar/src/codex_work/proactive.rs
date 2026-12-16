@@ -1148,12 +1148,12 @@ mod tests {
         Settings::set_enabled(root, false, true)?;
         enqueue(root, job.clone(), false)?;
         enqueue(root, job, false)?;
-        assert_eq!(attention(root), Some((1, None)));
+        assert_eq!(attention(root).map(|state| state.decisions), Some(1));
         assert_eq!(fs::read_to_string(root.join("tasks.json"))?, "[]");
         assert!(super::super::approve(root, id, Uuid::new_v4()).is_err());
         dismiss(root, id)?;
         assert!(snapshot(root)?.items.is_empty());
-        assert_eq!(attention(root), Some((0, None)));
+        assert_eq!(attention(root).map(|state| state.decisions), Some(0));
         queues()?.remove(root);
         Ok(())
     }

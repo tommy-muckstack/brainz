@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Improved
+
+- See working Crew faces and unread results below the avatar. Activity groups updates by task and shows the assigned worker when known.
+
 ## 0.1.100 (2026-12-15)
 
 ### Added

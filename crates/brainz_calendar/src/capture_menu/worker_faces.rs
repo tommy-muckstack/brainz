@@ -335,6 +335,13 @@ pub(super) struct Portrait {
 }
 
 impl Face {
+    pub(super) fn miniature(self, phase: f32) -> Div {
+        let mut portrait = self.portrait(None);
+        portrait.pose.lift = 10. * phase;
+        portrait.pose.look_up = 4. * phase;
+        portrait.render(15.)
+    }
+
     pub(super) fn name(self) -> String {
         format!("{:?}", self.character)
     }

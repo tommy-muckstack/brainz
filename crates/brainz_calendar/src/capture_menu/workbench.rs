@@ -683,6 +683,8 @@ impl MenuView {
                                 "Retry"
                             },
                         )
+                        .start_icon(Icon::new(IconName::Pencil).size(IconSize::XSmall))
+                        .label_size(LabelSize::XSmall)
                         .disabled(busy)
                         .aria_label(format!("Revise {}", work.title))
                         .on_click(cx.listener(
@@ -694,6 +696,8 @@ impl MenuView {
             .when(work.status.active(), |row| {
                 row.child(
                     action(SharedString::from(format!("steer-{id}")), "Steer")
+                        .start_icon(Icon::new(IconName::Pencil).size(IconSize::XSmall))
+                        .label_size(LabelSize::XSmall)
                         .aria_label(format!("Steer {}", work.title))
                         .disabled(busy || pending)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -702,6 +706,8 @@ impl MenuView {
                 )
                 .child(
                     action(SharedString::from(format!("stop-{id}")), "Stop")
+                        .start_icon(Icon::new(IconName::Stop).size(IconSize::XSmall))
+                        .label_size(LabelSize::XSmall)
                         .aria_label(format!("Stop {}", work.title))
                         .disabled(busy || pending)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1371,19 +1377,22 @@ impl MenuView {
                     ),
             );
         }
-        let label = if !self.dot_expanded {
-            "▸ Crew".to_owned()
-        } else if self.dot_online && count(Status::Working) > 0 {
-            format!("▾ Crew ({})", count(Status::Working))
-        } else {
-            "▾ Crew".to_owned()
+        let disclosure = |expanded| {
+            Icon::new(if expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .size(IconSize::XSmall)
+            .color(Color::Muted)
         };
         panel = panel
             .child(
                 h_flex()
                     .justify_between()
                     .child(
-                        action("crew-toggle", label)
+                        action("crew-toggle", "Crew")
+                            .start_icon(disclosure(self.dot_expanded))
                             .aria_label("Toggle task list")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dot_expanded = !this.dot_expanded;
@@ -1786,26 +1795,21 @@ impl MenuView {
         if cards > 0 {
             panel = panel.child(strip)
         }
-        let ready: Vec<_> = tasks
+        let mut ready: Vec<_> = tasks
             .iter()
             .copied()
             .filter(|work| work.status == Status::Ready)
             .collect();
+        ready.sort_by_key(|work| std::cmp::Reverse(work.updated_at));
         if !ready.is_empty() {
             panel = panel.child(
-                action(
-                    "ready-list",
-                    format!(
-                        "{} Ready ({})",
-                        if self.ready_expanded { "▾" } else { "▸" },
-                        ready.len()
-                    ),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.ready_expanded = !this.ready_expanded;
-                    this.assigning_project = None;
-                    cx.notify();
-                })),
+                action("ready-list", format!("Ready  {}", ready.len()))
+                    .start_icon(disclosure(self.ready_expanded))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ready_expanded = !this.ready_expanded;
+                        this.assigning_project = None;
+                        cx.notify();
+                    })),
             );
             if self.ready_expanded {
                 if codex
@@ -1840,13 +1844,21 @@ impl MenuView {
                         .as_deref()
                         .or(work.result.as_deref())
                         .unwrap_or(&work.milestone);
+                    let unread = cx.try_global::<MenuState>().is_some_and(|state| {
+                        let version = (id, work.updated_at);
+                        state.attention.ready.contains(&version) && !state.viewed.contains(&version)
+                    });
                     strip = strip.child(
                         v_flex()
                             .w(CARD_WIDTH)
                             .flex_none()
                             .rounded_lg()
                             .border_1()
-                            .border_color(colors.border_variant)
+                            .border_color(if unread {
+                                cx.theme().status().success.opacity(0.55)
+                            } else {
+                                colors.border_variant
+                            })
                             .bg(colors.element_background)
                             .debug_selector(move || format!("ready-card-{index}"))
                             .child(
@@ -1875,9 +1887,17 @@ impl MenuView {
                                                             .child(small(label)),
                                                     )
                                                     .child(
-                                                        Icon::new(IconName::ArrowUpRight)
-                                                            .size(IconSize::XSmall)
-                                                            .color(Color::Muted),
+                                                        Icon::new(if unread {
+                                                            IconName::Check
+                                                        } else {
+                                                            IconName::ArrowUpRight
+                                                        })
+                                                        .size(IconSize::XSmall)
+                                                        .color(if unread {
+                                                            Color::Success
+                                                        } else {
+                                                            Color::Muted
+                                                        }),
                                                     ),
                                             )
                                             .child(

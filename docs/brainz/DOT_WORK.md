@@ -100,6 +100,11 @@ local results only.
 
 Click the history icon in **Crew** to review the latest 500 events for
 this Brain. **Refresh** reads new events. **Clear…** asks for confirmation.
+Each task has one row with its latest status. Select it to read the timeline,
+including the provider and task ID. The face matches the worker recorded for
+the task. Older events can also use a matching task ID in this Brain’s queue.
+When no worker is known, Activity shows a neutral icon. Questions stay
+separate, even if you ask the same thing twice.
 Submitted questions and follow-ups remain here when an answer note closes.
 The log includes task titles and state changes, approvals and MCP tool names.
 Automatic work uses category labels in place of meeting details. The log
@@ -196,6 +201,15 @@ you have the task composer open. In that case the current project and
 draft stay in place. Review each request before using **Allow once**,
 **Deny**, **Start draft** or **Dismiss**. For an external review, use
 **Open** to visit the linked service.
+
+With the menu closed, the avatar shows the faces of local workers running
+now. Click the faces to open **Crew**. Queued and stopping jobs stay in the
+menu. The numbered badge counts decisions waiting for you.
+
+Click the **Ready** count to open the newest unread result from the last
+24 hours. Successfully opening the result clears its indicator. Just
+opening the menu keeps it unread. Read state resets when you switch Brains
+or restart the app. Dismissed and expired jobs are excluded.
 
 The **Crew** row has five workers. Choose a colorful face to start a
 task. A gray face is unavailable for new work. Click a busy worker in
