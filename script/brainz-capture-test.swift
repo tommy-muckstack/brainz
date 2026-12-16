@@ -57,12 +57,104 @@ struct CaptureChecks {
         print("PASS demo timing, task signals, isolated GitHub draft, DM constraints, diff, redaction, bounds, original preservation, workspace isolation, review digest, Jira multipart")
     }
 
+    /// Spoken audio in the format screen capture saves comes back as
+    /// timed lines with the right speaker.
+    static func transcriptChecks(_ root: URL) async throws {
+        guard CallTranscript.available else { return }
+        let spoken = root.appendingPathComponent("Spoken.aiff")
+        let saved = root.appendingPathComponent("System.caf")
+        for (tool, arguments) in [("/usr/bin/say", ["-o", spoken.path, "How many checkouts did we lose last week?"]),
+                                  ("/usr/bin/afconvert", ["-f", "caff", "-d", "LEF32@48000", "-c", "2", spoken.path, saved.path])] {
+            let process = try Process.run(URL(fileURLWithPath: tool), arguments: arguments)
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { return }
+        }
+        let log = MeetingLog()
+        let lines = await CallTranscript.lines([(speaker: "Call", url: saved, start: ProcessInfo.processInfo.systemUptime)], log: log)
+        precondition(lines.contains { $0.speaker == "Call" && $0.text.lowercased().contains("checkouts") }, "\(lines)")
+        let text = root.appendingPathComponent("Text.md")
+        try CallTranscript.write(lines, to: text)
+        let written = try String(contentsOf: text, encoding: .utf8)
+        precondition(written.contains("**Call · 00:00**"))
+    }
+
+    /// A red test movie plus separate narration ends as one H.264 and one
+    /// AAC track; with a background it keeps its size and gains the frame.
+    @available(macOS 15.0, *)
+    static func videoChecks(_ root: URL) async throws {
+        let size = CGSize(width: 640, height: 360)
+        precondition(Recorder.pixelSize(points: CGSize(width: 1512, height: 982), scale: 2) == CGSize(width: 3024, height: 1964))
+        precondition(Recorder.pixelSize(points: CGSize(width: 2560, height: 1440), scale: 2) == CGSize(width: 3840, height: 2160))
+        precondition(Recorder.pixelSize(points: CGSize(width: 801, height: 451), scale: 2) == CGSize(width: 1602, height: 902))
+        let windows = VideoZoom.windows([VideoClick(time: 1, x: 0.2, y: 0.2), VideoClick(time: 1.5, x: 0.4, y: 0.2),
+                                         VideoClick(time: 6, x: 0.9, y: 0.9)])
+        precondition(windows.count == 2 && abs(windows[0].x - 0.3) < 0.001)
+        precondition(VideoZoom.zoom(at: 0, windows).0 == 1 && VideoZoom.zoom(at: 2, windows).0 > 1.6)
+
+        let movie = root.appendingPathComponent("Capture.mov")
+        let writer = try AVAssetWriter(url: movie, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: size.width, AVVideoHeightKey: size.height])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: size.width, kCVPixelBufferHeightKey as String: size.height])
+        writer.add(input)
+        precondition(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        for frame in 0..<60 {
+            while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(5)) }
+            guard let pool = adaptor.pixelBufferPool else { throw CaptureError.recordingFailed }
+            var buffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
+            guard let buffer else { throw CaptureError.recordingFailed }
+            CVPixelBufferLockBaseAddress(buffer, [])
+            if let base = CVPixelBufferGetBaseAddress(buffer) {
+                let bytes = base.assumingMemoryBound(to: UInt8.self)
+                for index in stride(from: 0, to: CVPixelBufferGetBytesPerRow(buffer) * Int(size.height), by: 4) {
+                    bytes[index] = 0; bytes[index + 1] = 0; bytes[index + 2] = 230; bytes[index + 3] = 255
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 30))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        let spoken = root.appendingPathComponent("Narration.aiff"), narration = root.appendingPathComponent("Microphone.caf")
+        for (tool, arguments) in [("/usr/bin/say", ["-o", spoken.path, "Checkout"]),
+                                  ("/usr/bin/afconvert", ["-f", "caff", "-d", "LEF32@48000", "-c", "1", spoken.path, narration.path])] {
+            let process = try Process.run(URL(fileURLWithPath: tool), arguments: arguments)
+            process.waitUntilExit()
+        }
+        for style in [VideoStyle(backdrop: .none, custom: .white, zoom: false),
+                      VideoStyle(backdrop: .ocean, custom: .white, zoom: true)] {
+            let output = root.appendingPathComponent("Screen-\(style.backdrop.rawValue).mp4")
+            try await VideoFinish.finish(capture: movie, narration: (url: narration, offset: 0.2), style: style,
+                                         clicks: [VideoClick(time: 0.5, x: 0.5, y: 0.5)], to: output)
+            let asset = AVURLAsset(url: output)
+            let videoTracks = try await asset.loadTracks(withMediaType: .video)
+            let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+            precondition(videoTracks.count == 1 && audioTracks.count == 1, "\(style.backdrop): tracks")
+            let natural = try await videoTracks[0].load(.naturalSize)
+            precondition(natural == size)
+            let generator = AVAssetImageGenerator(asset: asset)
+            let (image, _) = try await generator.image(at: CMTime(seconds: 0.1, preferredTimescale: 600))
+            guard let pixels = NSBitmapImageRep(cgImage: image).colorAt(x: 2, y: 2) else { throw CaptureError.recordingFailed }
+            let red = pixels.redComponent > 0.6 && pixels.blueComponent < 0.3
+            precondition(style.backdrop == .none ? red : !red, "\(style.backdrop): corner \(pixels)")
+            VideoFinish.poster(for: output, to: root.appendingPathComponent("Poster.png"))
+            precondition(regular(root.appendingPathComponent("Poster.png")))
+        }
+        print("PASS video finish: single H.264 + AAC, narration mixed, background frame, click zoom, poster, pixel sizing")
+    }
+
     @MainActor static func main() async throws {
         let root = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
         try privateFolder(root)
         defer { try? files.removeItem(at: root) }
 
         try await evidenceChecks(root)
+        try await transcriptChecks(root)
+        if #available(macOS 15.0, *) { try await videoChecks(root) }
         let entry = Entry(id: UUID(), kind: .screenshot, captured: formatter.string(from: Date()))
         let folder = root.appendingPathComponent(entry.id.uuidString)
         try privateFolder(folder)

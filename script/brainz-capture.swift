@@ -322,38 +322,47 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         app.activate(ignoringOtherApps: true)
-        let confirm = NSAlert()
-        confirm.messageText = meeting ? "Record meeting audio?" : "Record your main display?"
-        confirm.informativeText = meeting
-            ? "Brainz saves your microphone and all Mac audio locally. Make sure everyone agrees. Stop from the menu bar or avatar."
-            : "Brainz saves the entire main display and all Mac audio locally. The microphone stays off. Stop from the menu bar or avatar."
-        confirm.addButton(withTitle: "Start recording")
-        confirm.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-        let saveToBrain = NSButton(checkboxWithTitle: "Save notes and transcript in Brain", target: nil, action: nil)
-        if meeting, let brain {
+        if !meeting { return try await recordVideo(entry, root: root, managed: managed) }
+        // Asked once. Later recordings reuse the answers so the button just records.
+        let defaults = UserDefaults.standard
+        if !defaults.bool(forKey: "BrainzMeeting.agreed") {
+            let confirm = NSAlert()
+            confirm.messageText = "Record meetings with Brainz?"
+            confirm.informativeText = "Brainz saves your microphone and all Mac audio on this Mac. Make sure everyone agrees. Stop from the meeting window, the menu bar or the avatar.\n\nBrainz won’t ask again."
+            confirm.addButton(withTitle: "Start recording")
+            confirm.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+            let saveToBrain = NSButton(checkboxWithTitle: "Save notes and transcript in Brain", target: nil, action: nil)
             saveToBrain.state = .on
-            saveToBrain.sizeToFit()
-            confirm.accessoryView = saveToBrain
-            confirm.informativeText += "\n\nMarkdown in \(brain.lastPathComponent) may sync with your repo. Audio and screenshots stay on this Mac."
-        }
-        if meeting {
+            if let brain {
+                saveToBrain.sizeToFit()
+                confirm.accessoryView = saveToBrain
+                confirm.informativeText += "\n\nMarkdown in \(brain.lastPathComponent) may sync with your repo. Audio and screenshots stay on this Mac."
+            }
             confirm.showsSuppressionButton = true
-            confirm.suppressionButton?.title = "Transcribe on this Mac when available"
+            confirm.suppressionButton?.title = "Transcribe on this Mac"
             confirm.suppressionButton?.state = .on
+            guard confirm.runModal() == .alertFirstButtonReturn else { return false }
+            defaults.set(true, forKey: "BrainzMeeting.agreed")
+            defaults.set(saveToBrain.state == .on, forKey: "BrainzMeeting.saveToBrain")
+            defaults.set(confirm.suppressionButton?.state == .on, forKey: "BrainzMeeting.transcribe")
         }
-        guard confirm.runModal() == .alertFirstButtonReturn else { return false }
-        let export = meeting && saveToBrain.state == .on ? brain : nil
+        let wantsTranscript = defaults.object(forKey: "BrainzMeeting.transcribe") as? Bool ?? true
+        let savesToBrain = defaults.object(forKey: "BrainzMeeting.saveToBrain") as? Bool ?? true
+        let export = savesToBrain ? brain : nil
         let destination = export.flatMap(BrainDestination.init)
         if export != nil && destination == nil { throw CaptureError.invalidWorkspace }
         let log = MeetingLog()
         var captionStatus = "Transcription off · Audio only"
+        var transcribe = false
         if meeting {
             guard await AVCaptureDevice.requestAccess(for: .audio) else { throw CaptureError.permissionDenied }
-            if confirm.suppressionButton?.state == .on {
+            if wantsTranscript {
+                transcribe = CallTranscript.available
                 let allowed = await withCheckedContinuation { continuation in
                     SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0 == .authorized) }
                 }
-                captionStatus = "Local transcription unavailable · Audio only"
+                captionStatus = transcribe ? "Transcript arrives when the call ends"
+                                           : "Local transcription unavailable · Audio only"
                 if allowed {
                     microphone.captions = Captions("Me", folder: folder, queue: queue, log: log)
                     system.captions = Captions("Call", folder: folder, queue: queue, log: log)
@@ -368,36 +377,19 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let config = SCStreamConfiguration()
         config.capturesAudio = true
-        config.captureMicrophone = meeting
+        config.captureMicrophone = true
         config.sampleRate = 48000
         config.channelCount = 2
         config.excludesCurrentProcessAudio = true
-        config.showsCursor = !meeting
-        if meeting {
-            // No screen output is registered for a meeting.
-            config.width = 16
-            config.height = 16
-            config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
-        } else {
-            let scale = min(1.0, 3840 / Double(display.width), 2160 / Double(display.height))
-            config.width = Int(Double(display.width) * scale) / 2 * 2
-            config.height = Int(Double(display.height) * scale) / 2 * 2
-            config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
-        }
+        config.showsCursor = false
+        // No screen output is registered for a meeting.
+        config.width = 16
+        config.height = 16
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         let output = folder.appendingPathComponent(entry.kind.file)
-        if meeting {
-            try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
-            try stream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue)
-        } else {
-            let settings = SCRecordingOutputConfiguration()
-            settings.outputURL = output
-            settings.outputFileType = .mp4
-            settings.videoCodecType = .h264
-            let recording = SCRecordingOutput(configuration: settings, delegate: self)
-            video = recording
-            try stream.addRecordingOutput(recording)
-        }
+        try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
+        try stream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue)
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         status.button?.title = "● Brainz · Stop"
         status.button?.target = self
@@ -444,6 +436,20 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         try await stream.stopCapture()
         if meeting {
             queue.sync { microphone.close(); system.close() }
+            if transcribe {
+                let sources = [("Me", microphone), ("Call", system)].compactMap { speaker, track in
+                    track.start.map { (speaker: speaker, url: track.url, start: $0) }
+                }
+                let lines = await CallTranscript.lines(sources, log: log)
+                if !lines.isEmpty {
+                    queue.sync { log.lines = lines }
+                    do {
+                        try CallTranscript.write(lines, to: folder.appendingPathComponent("Text.md"))
+                    } catch {
+                        FileHandle.standardError.write(Data("Could not save the transcript.\n".utf8))
+                    }
+                }
+            }
             widget?.snapshot = MeetingSnapshot(lines: log.lines)
             async let mixed: Void = mix([microphone, system], into: output)
             try await widget?.finish()

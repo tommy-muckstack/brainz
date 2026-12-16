@@ -275,10 +275,10 @@ fn trigger_named(kind: Kind, title: Option<String>, cx: &mut App) {
             match result {
                 Ok((true, file)) if !stop => {
                     quick_capture::react(cx, Reaction::Wink);
-                    if kind == Kind::Screenshot
-                        && let Some(file) = file
-                    {
-                        preview::captured(file, cx);
+                    match (kind, file) {
+                        (Kind::Screenshot, Some(file)) => preview::captured(file, cx),
+                        (Kind::Video, Some(file)) => preview::video_saved(file, cx),
+                        _ => {}
                     }
                 }
                 Ok(_) => {}
@@ -286,7 +286,7 @@ fn trigger_named(kind: Kind, title: Option<String>, cx: &mut App) {
                     recorder.saving = false;
                     recorder.error = Some("Check the recording dialog or use Stop in the menu bar.");
                 }
-                Err(_) => recorder.error = Some("Capture failed. Check Screen Recording and microphone access. Recording needs macOS 15 or later."),
+                Err(_) => recorder.error = Some("Capture failed. Check Screen Recording, Camera and Microphone access in System Settings. Recording needs macOS 15 or later."),
             }
             if kind == Kind::Meeting && !stop {
                 cx.default_global::<MenuState>().calls.clear_local();
@@ -321,7 +321,7 @@ pub(super) fn control(kind: Kind, title: Option<String>, cx: &App) -> Button {
     };
     let (icon, description) = match kind {
         Kind::Screenshot => (IconName::BrainzScreenshot, "Select a screenshot"),
-        Kind::Video => (IconName::BrainzVideo, "Record the main display"),
+        Kind::Video => (IconName::BrainzVideo, "Record your screen"),
         Kind::Meeting => (IconName::BrainzMeeting, "Record meeting audio"),
     };
     let description = if stop {

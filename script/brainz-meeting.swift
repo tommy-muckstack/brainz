@@ -1,5 +1,7 @@
 import AppKit
+import AVFoundation
 import CoreText
+import Speech
 import SwiftUI
 
 struct MeetingSignals {
@@ -445,5 +447,67 @@ final class BrainDestination {
             try publish(note, in: meetings, name: name)
         }
         return name
+    }
+}
+
+/// The whole call transcribed once it ends, on this Mac. Live captions
+/// depend on Speech Recognition access and an older recognizer that can
+/// quietly hear nothing; this pass reads the saved audio itself.
+enum CallTranscript {
+    static var available: Bool {
+        if #available(macOS 26.0, *) { return true }
+        return false
+    }
+
+    static func lines(_ tracks: [(speaker: String, url: URL, start: Double)], log: MeetingLog) async -> [MeetingLine] {
+        guard #available(macOS 26.0, *) else { return [] }
+        var lines = [(Double, MeetingLine)]()
+        let now = ProcessInfo.processInfo.systemUptime
+        for track in tracks where regular(track.url) {
+            let began = Date(timeIntervalSinceNow: track.start - now)
+            do {
+                for (offset, text) in try await transcribe(track.url) {
+                    let at = began.addingTimeInterval(offset)
+                    lines.append((at.timeIntervalSince(log.started),
+                                  MeetingLine(speaker: track.speaker, time: log.time(at), text: text)))
+                }
+            } catch {
+                FileHandle.standardError.write(Data("Transcription failed for \(track.speaker).\n".utf8))
+            }
+        }
+        return lines.sorted { $0.0 < $1.0 }.map(\.1)
+    }
+
+    @available(macOS 26.0, *)
+    static func transcribe(_ url: URL) async throws -> [(Double, String)] {
+        var locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current)
+        if locale == nil { locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US")) }
+        guard let locale else { return [] }
+        let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [],
+                                            attributeOptions: [.audioTimeRange])
+        if let install = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+            try await install.downloadAndInstall()
+        }
+        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        let file = try AVAudioFile(forReading: url)
+        let collected = Task {
+            var results = [(Double, String)]()
+            for try await result in transcriber.results {
+                let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { results.append((result.range.start.seconds, text)) }
+            }
+            return results
+        }
+        if let end = try await analyzer.analyzeSequence(from: file) {
+            try await analyzer.finalizeAndFinish(through: end)
+        } else {
+            await analyzer.cancelAndFinishNow()
+        }
+        return try await collected.value
+    }
+
+    static func write(_ lines: [MeetingLine], to url: URL) throws {
+        let body = lines.map { "**\($0.speaker) · \($0.time)**  \($0.text)\n\n" }.joined()
+        try Data(("# Meeting transcript\n\n" + body).utf8).write(to: url, options: .atomic)
     }
 }

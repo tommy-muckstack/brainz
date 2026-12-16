@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- Screen recording is rebuilt. Drag to pick an area or click for the whole screen, with your camera in a corner you can drag, your microphone, click ripples and drag trails drawn into the video, and an optional background color with zoom on clicks. Recordings are sharp at full Retina resolution and 60 fps, land on the clipboard ready to paste, and show a preview card you can click to play.
+- Meetings get a full transcript when the call ends, made on this Mac.
+- The meeting pop-up offers Join and record, plus Open brief when one is ready. Calendar tiles in the menu show Join, Record and Create or Open brief on hover. Click a tile to open that day in Google Calendar.
+
+### Improved
+
+- Brainz asks about recording meetings once, then remembers your choices.
+
 ## 0.1.104 (2026-12-16)
 
 ### Added

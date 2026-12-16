@@ -52,7 +52,20 @@ async fn play_shutter() {
         .log_err();
 }
 
+/// A saved screen recording: the helper has put the file on the clipboard
+/// and left a poster frame beside it.
+pub(super) fn video_saved(movie: PathBuf, cx: &mut App) {
+    let poster = movie.with_file_name("Poster.png");
+    if poster.is_file() {
+        open_preview(poster, Some(movie), cx);
+    }
+}
+
 pub(super) fn show(file: PathBuf, cx: &mut App) {
+    open_preview(file, None, cx);
+}
+
+fn open_preview(file: PathBuf, movie: Option<PathBuf>, cx: &mut App) {
     for window in cx.windows() {
         if let Some(preview) = window.downcast::<ScreenshotPreview>() {
             preview
@@ -87,8 +100,9 @@ pub(super) fn show(file: PathBuf, cx: &mut App) {
             cx.new(|cx| {
                 let mut preview = ScreenshotPreview {
                     file,
+                    copied: movie.is_some(),
+                    movie,
                     hovered: false,
-                    copied: false,
                     generation: 0,
                 };
                 preview.dismiss_after(SHOW_FOR, window, cx);
@@ -101,6 +115,7 @@ pub(super) fn show(file: PathBuf, cx: &mut App) {
 
 pub(super) struct ScreenshotPreview {
     file: PathBuf,
+    movie: Option<PathBuf>,
     hovered: bool,
     copied: bool,
     generation: usize,
@@ -123,6 +138,23 @@ impl ScreenshotPreview {
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
+        if let Some(movie) = self.movie.clone() {
+            cx.spawn(async move |this, cx| {
+                let copied = smol::process::Command::new("/usr/bin/osascript")
+                    .arg("-e")
+                    .arg("on run argv\nset the clipboard to (POSIX file (item 1 of argv))\nend run")
+                    .arg(&movie)
+                    .status()
+                    .await;
+                this.update(cx, |this, cx| {
+                    this.copied = copied.is_ok_and(|status| status.success());
+                    cx.notify();
+                })
+                .log_err();
+            })
+            .detach();
+            return;
+        }
         let file = self.file.clone();
         cx.spawn(async move |this, cx| {
             #[allow(clippy::disallowed_methods, reason = "runs on the background executor")]
@@ -149,6 +181,8 @@ impl Render for ScreenshotPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors();
         let file = self.file.clone();
+        let movie = self.movie.clone();
+        let reveal = movie.clone().unwrap_or_else(|| self.file.clone());
         v_flex()
             .id("brainz-screenshot-preview")
             .size_full()
@@ -176,9 +210,37 @@ impl Render for ScreenshotPreview {
                     .overflow_hidden()
                     .bg(colors.element_background)
                     .cursor_pointer()
+                    .relative()
                     .child(img(file.clone()).size_full().object_fit(ObjectFit::Contain))
+                    .when(movie.is_some(), |image| {
+                        image.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .size_8()
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(gpui::black().opacity(0.55))
+                                        .child(
+                                            Icon::new(IconName::PlayFilled)
+                                                .size(IconSize::Small)
+                                                .color(Color::Custom(gpui::white())),
+                                        ),
+                                ),
+                        )
+                    })
                     .on_click(cx.listener(move |_, _, window, cx| {
-                        edit_screenshot(&file, cx);
+                        match &movie {
+                            Some(movie) => cx.open_with_system(movie),
+                            None => edit_screenshot(&file, cx),
+                        }
                         window.remove_window();
                     })),
             )
@@ -188,10 +250,10 @@ impl Render for ScreenshotPreview {
                     .gap_0p5()
                     .pl_1()
                     .child(
-                        Label::new(if self.copied {
-                            "Copied"
-                        } else {
-                            "Click to edit"
+                        Label::new(match (self.copied, self.movie.is_some()) {
+                            (true, _) => "Copied",
+                            (false, true) => "Click to play",
+                            (false, false) => "Click to edit",
                         })
                         .size(LabelSize::XSmall)
                         .color(if self.copied {
@@ -204,17 +266,18 @@ impl Render for ScreenshotPreview {
                     .child(
                         IconButton::new("brainz-preview-copy", IconName::Copy)
                             .icon_size(IconSize::XSmall)
-                            .aria_label("Copy screenshot")
+                            .aria_label(if self.movie.is_some() {
+                                "Copy video"
+                            } else {
+                                "Copy screenshot"
+                            })
                             .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
                     )
                     .child(
                         IconButton::new("brainz-preview-reveal", IconName::FolderOpen)
                             .icon_size(IconSize::XSmall)
                             .aria_label("Show in Finder")
-                            .on_click({
-                                let file = self.file.clone();
-                                move |_, _, cx| crate::reveal_in_finder(&file, cx)
-                            }),
+                            .on_click(move |_, _, cx| crate::reveal_in_finder(&reveal, cx)),
                     )
                     .child(
                         IconButton::new("brainz-preview-close", IconName::Close)
