@@ -68,11 +68,11 @@ fi
 if [[ -d assets/fonts/gellix ]] && [[ -n "$(find assets/fonts/gellix -type f -print -quit)" ]]; then
     echo "Local Gellix assets are present and would be embedded."
     if [[ "${BRAINZ_ALLOW_GELLIX:-0}" != 1 ]]; then
-        echo "Use a clean checkout for redistributable DM Sans builds, or set BRAINZ_ALLOW_GELLIX=1 after confirming redistribution rights." >&2
+        echo "Use a clean checkout for redistributable Google Sans builds, or set BRAINZ_ALLOW_GELLIX=1 after confirming redistribution rights." >&2
         exit 1
     fi
 else
-    echo "Bundled font: DM Sans; installed Gellix remains available at runtime."
+    echo "Bundled font: Google Sans; installed Gellix remains available at runtime."
 fi
 
 SLUG="brainz"

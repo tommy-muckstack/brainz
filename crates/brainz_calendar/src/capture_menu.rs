@@ -47,7 +47,7 @@ const MENU_OPEN: Duration = Duration::from_millis(460);
 const MENU_CLOSE: Duration = Duration::from_millis(280);
 /// How far the panel drifts toward the avatar as it rolls in and out.
 const MENU_SLIDE: f32 = 12.;
-const TILE_WIDTH: Pixels = px(136.);
+const TILE_WIDTH: Pixels = px(160.);
 /// A tile's padding on each side; the title scrolls within what is left.
 const TILE_PADDING: Pixels = px(8.);
 /// How fast a title too long for its tile scrolls past, in pixels a second.
@@ -2303,7 +2303,7 @@ impl MenuView {
                             .overflow_hidden()
                             .child(
                                 div()
-                                    .text_size(TextSize::XSmall.rems(cx))
+                                    .text_size(TextSize::Small.rems(cx))
                                     .line_height(rems(1.3))
                                     .text_color(soft)
                                     .child(preview),
@@ -2335,7 +2335,7 @@ impl MenuView {
                             .when_some(footer, |this, footer| {
                                 this.child(
                                     div()
-                                        .text_size(TextSize::XSmall.rems(cx))
+                                        .text_size(TextSize::Small.rems(cx))
                                         .text_color(soft)
                                         .child(footer),
                                 )
@@ -2872,9 +2872,7 @@ fn tile_title(
     let font = theme_settings::ThemeSettings::get_global(cx)
         .ui_font
         .clone();
-    // The same size as the tile's other lines, so it follows the UI font
-    // size instead of outgrowing the tile.
-    let font_size = TextSize::XSmall.rems(cx).to_pixels(window.rem_size());
+    let font_size = gpui::rems(13. / 16.).to_pixels(window.rem_size());
     // Room for emoji, which stand taller than letters.
     let line_height = (font_size * 1.45).round();
     let width = window
@@ -2957,7 +2955,7 @@ fn color_picker(
         .on_click(|_, _, cx| cx.stop_propagation())
         .child(
             div()
-                .text_size(px(10.))
+                .text_size(px(12.))
                 .text_color(ink.opacity(0.62))
                 .child("Color"),
         )
@@ -3011,23 +3009,19 @@ fn color_picker(
 
 fn section_header(title: &'static str, count: Option<String>) -> impl IntoElement {
     h_flex()
-        .h(px(28.))
+        .h(px(32.))
         .px_1()
         .pt_2()
         .gap_1p5()
         .items_center()
         .child(
             Label::new(title)
-                .size(LabelSize::Small)
+                .size(LabelSize::Default)
                 .weight(gpui::FontWeight::SEMIBOLD)
-                .color(Color::Muted),
+                .color(Color::Default),
         )
         .when_some(count, |this, count| {
-            this.child(
-                Label::new(count)
-                    .size(LabelSize::XSmall)
-                    .color(Color::Disabled),
-            )
+            this.child(Label::new(count).size(LabelSize::Small).color(Color::Muted))
         })
 }
 
@@ -3084,7 +3078,11 @@ impl Render for MenuView {
             .gap_1()
             .child(workbench)
             .when_some(self.error.clone(), |this, error| {
-                this.child(Label::new(error).size(LabelSize::Small).color(Color::Error))
+                this.child(
+                    Label::new(error)
+                        .size(LabelSize::Default)
+                        .color(Color::Error),
+                )
             })
             .when_some(steps, |this, steps| this.child(steps))
             .when(self.brain.is_some() || !self.events.is_empty(), |this| {
@@ -3107,7 +3105,7 @@ impl Render for MenuView {
                                 )
                                 .child(
                                     Label::new("Allow calendar access to see what's next")
-                                        .size(LabelSize::Small),
+                                        .size(LabelSize::Default),
                                 ),
                         )
                     })
@@ -3115,7 +3113,7 @@ impl Render for MenuView {
                         this.child(
                             div().h(px(44.)).px_1().flex().items_center().child(
                                 Label::new("Nothing in the next week")
-                                    .size(LabelSize::Small)
+                                    .size(LabelSize::Default)
                                     .color(Color::Muted),
                             ),
                         )
@@ -3164,6 +3162,7 @@ impl Render for MenuView {
                                             .relative()
                                             .flex_none()
                                             .w(TILE_WIDTH)
+                                            .h(gpui::rems(106. / 16.))
                                             .p(TILE_PADDING)
                                             .gap_px()
                                             .rounded_lg()
@@ -3212,7 +3211,7 @@ impl Render for MenuView {
                                             )
                                             .child(
                                                 Label::new(day.clone())
-                                                    .size(LabelSize::XSmall)
+                                                    .size(LabelSize::Small)
                                                     .color(if day == "Today" {
                                                         Color::Accent
                                                     } else {
@@ -3222,8 +3221,8 @@ impl Render for MenuView {
                                             )
                                             .child(
                                                 Label::new(when)
-                                                    .size(LabelSize::XSmall)
-                                                    .color(Color::Muted)
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Custom(colors.text.opacity(0.84)))
                                                     .truncate(),
                                             )
                                             .child(tile_title(
@@ -3241,7 +3240,7 @@ impl Render for MenuView {
                                                         ))
                                                         .tab_index(0_isize)
                                                         .size(ButtonSize::Compact)
-                                                        .label_size(LabelSize::XSmall)
+                                                        .label_size(LabelSize::Small)
                                                         .color(Color::Accent)
                                                         .end_icon(
                                                             Icon::new(IconName::ArrowUpRight)
@@ -3288,7 +3287,7 @@ impl Render for MenuView {
                                         format!("Archived {archived_count}")
                                     },
                                 )
-                                .label_size(LabelSize::XSmall)
+                                .label_size(LabelSize::Small)
                                 .color(Color::Muted)
                                 .style(ButtonStyle::Transparent)
                                 .start_icon(
@@ -3320,6 +3319,7 @@ impl Render for MenuView {
                 .child(tiles)
             });
         let panel = v_flex()
+            .font_ui(cx)
             .rounded_xl()
             .border_1()
             .border_color(colors.border)

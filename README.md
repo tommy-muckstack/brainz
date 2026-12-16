@@ -8,7 +8,7 @@ Canvas persistence development: [incremental saves and external images](docs/bra
 Explore the [avatar workbench, Quick Ask and background Codex tasks](docs/brainz/DOT_WORK.md).
 
 A personal desktop workspace for a Markdown notes repo (your "brain"). Files on the left,
-Markdown reading in the center, and a terminal below, with Gellix typography and
+Markdown reading in the center, and a terminal below, with Google Sans typography and
 a charcoal-and-amber theme.
 
 **Install:** download the signed, notarized build from
@@ -25,7 +25,7 @@ Restart uses the normal unsaved-work prompts; cancelling keeps the update availa
 `~/Applications/Brainz.app`. Source builds never auto-update.
 The first build requires Rust 1.98.1, Xcode, CMake, and Node.js 20+. The build initializes the
 BlockSuite submodule and bundles the canvas with `script/brainz-whiteboard-build`. The bundled UI font is
-DM Sans (SIL Open Font License, in `assets/fonts/dm-sans/`). Gellix is a
+[Google Sans](https://github.com/google/fonts/tree/main/ofl/googlesans) (SIL Open Font License, in `assets/fonts/google-sans/`). Gellix is a
 commercial font, so its files are excluded from Git; drop them into
 `assets/fonts/gellix/` and set `"ui_font_family": "Gellix"` in
 `~/.config/brainz/settings.json` to use it.
@@ -41,7 +41,7 @@ switch, use its close button to drop it, and click its icon (or right-click the 
 (a filled rounded square replaces the tab icon and the provider icon in thread lists; twelve
 colors from Amber to Black, and message bubbles pick dark or light text to match).
 Tabs and colors are remembered between launches. Conversations and the message
-box use Gellix with natural spacing. Shell content uses Lilex for a fixed
+box use Google Sans with natural spacing. Shell content uses Lilex for a fixed
 character grid. The message box starts one line tall, including in a new chat,
 and grows as you type.
 Paste or attach multiple screenshots to collect them in one horizontally scrollable
@@ -379,7 +379,7 @@ untracked `script/brainz-local.env`. Flags: `--skip-notarize`, `--no-upload`,
 into the code. The build script takes `BRAINZ_SIGNING_IDENTITY` (falls back
 to ad-hoc signing with a warning) and `BRAINZ_WORKSPACE` (the brain to open;
 default `~/brain`), both of which can live in an untracked
-`script/brainz-local.env`. Gellix font files are not in Git, so copy
+`script/brainz-local.env`. If using Gellix, copy
 `assets/fonts/gellix/` over. Sign in to Claude and Codex once there; their
 config lives under `~/.config/brainz/`. The brain's layout comes from an
 optional `brainz.toml` at the brain's root, every key optional: `todo` (the

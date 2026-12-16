@@ -2446,16 +2446,14 @@ mod windows {
             let ink: Hsla = rgb(if dark { LIGHT_INK } else { INK }).into();
 
             let ui_settings = theme_settings::ThemeSettings::get_global(cx);
-            // Bundled with Brainz, so notes look the same on every Mac, whatever
-            // UI font the user picked.
-            let font_family: SharedString = "DM Sans".into();
+            let font_family = ui_settings.ui_font.family.clone();
             let font_size = ui_settings.ui_font_size(cx);
             self.editor.update(cx, |editor, cx| {
                 if editor.cursor_color() != Some(ink) {
                     editor.set_cursor_color(Some(ink), cx);
                 }
                 editor.set_text_style_refinement(TextStyleRefinement {
-                    font_family: Some(font_family),
+                    font_family: Some(font_family.clone()),
                     font_size: Some(font_size.into()),
                     color: Some(ink),
                     ..Default::default()
@@ -2615,7 +2613,7 @@ mod windows {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .font_family("DM Sans")
+                                .font_family(font_family.clone())
                                 .text_size(font_size)
                                 .text_color(ink.opacity(0.5))
                                 .line_through()
@@ -2795,7 +2793,7 @@ mod windows {
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .font_family("DM Sans")
+                                .font_family(font_family.clone())
                                 .text_size(font_size)
                                 .text_color(ink)
                                 .child(drag.words.clone()),
