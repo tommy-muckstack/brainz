@@ -1193,6 +1193,12 @@ pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) 
     }
     let brain = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
     let myman = MyMan::detect_for(brain.as_deref());
+    let draft = cx
+        .default_global::<MenuState>()
+        .recorder
+        .draft
+        .take()
+        .filter(|(root, _)| Some(root) == brain.as_ref());
     let capture_brain = brain.clone();
     cx.spawn(async move |cx| {
         let captures = cx
@@ -1230,6 +1236,15 @@ pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) 
                         )
                     });
                     focus_input_panel(view.read(cx).focus_handle(cx), window, cx);
+                    if let Some((_, draft)) = draft {
+                        view.update(cx, |menu, cx| {
+                            if menu.same_brain(cx) {
+                                menu.compose(None, window, cx);
+                                menu.dot_editor
+                                    .update(cx, |editor, cx| editor.set_text(draft, window, cx));
+                            }
+                        });
+                    }
                     view
                 })
                 .log_err();
@@ -2605,14 +2620,25 @@ impl MenuView {
                     .child(thumb)
                     .when_some(capture.transcript.clone(), |tile, note| {
                         tile.child(
-                            Button::new(("meeting-text", index), "Transcript")
+                            Button::new(("meeting-text", index), "Notes")
                                 .tab_index(0_isize)
                                 .size(ButtonSize::Compact)
                                 .label_size(LabelSize::XSmall)
-                                .on_click(move |_, _, cx| {
+                                .aria_label("Open meeting note and transcript")
+                                .on_click(cx.listener(move |menu, _, _, cx| {
                                     cx.stop_propagation();
-                                    cx.open_with_system(&note);
-                                }),
+                                    if !menu.same_brain(cx) {
+                                        menu.error =
+                                            Some("Brain changed. Reopen the avatar.".into());
+                                        cx.notify();
+                                    } else if note.file_name().is_some_and(|name| name == "Text.md")
+                                    {
+                                        cx.open_with_system(&note);
+                                    } else if let Err(error) = menu.open_meeting_note(&note, cx) {
+                                        menu.error = Some(error.to_string());
+                                        cx.notify();
+                                    }
+                                })),
                         )
                     })
                     .when(capture.kind == CaptureKind::Recording, |tile| {
@@ -3577,9 +3603,16 @@ impl Render for NoticeView {
                         )
                         .child(
                             div().flex_1().child(
-                                Label::new(format!("For your question  ·  {index} of {count}"))
-                                    .size(LabelSize::Small)
-                                    .color(Color::Accent),
+                                Label::new(format!(
+                                    "{}  ·  {index} of {count}",
+                                    if card.draft.is_some() {
+                                        "From this call"
+                                    } else {
+                                        "For your question"
+                                    }
+                                ))
+                                .size(LabelSize::Small)
+                                .color(Color::Accent),
                             ),
                         )
                         .child(
@@ -3612,6 +3645,19 @@ impl Render for NoticeView {
                                     window.remove_window();
                                 }),
                         )
+                        .when(card.draft.is_some(), |row| {
+                            let id = card.id;
+                            row.child(
+                                Button::new("review-call-task", "Review task")
+                                    .tab_index(0_isize)
+                                    .size(ButtonSize::Compact)
+                                    .label_size(LabelSize::Small)
+                                    .aria_label("Review suggested task before starting")
+                                    .on_click(move |_, _, cx| {
+                                        cx.defer(move |cx| native_capture::review(id, cx))
+                                    }),
+                            )
+                        })
                         .when(*count > 1, |row| {
                             row.child(
                                 Button::new("next-call", "Next →")
@@ -3647,7 +3693,7 @@ impl Render for NoticeView {
         let mut buttons = Vec::new();
         match &self.kind {
             NoticeKind::Call(..) => unreachable!(),
-            NoticeKind::Meeting(_) => {
+            NoticeKind::Meeting(event) => {
                 if self.actions.join.is_some() {
                     buttons.push(
                         Button::new("brainz-notice-join", "Join")
@@ -3671,7 +3717,7 @@ impl Render for NoticeView {
                 }
                 buttons.push(native_capture::control(
                     native_capture::Kind::Meeting,
-                    true,
+                    Some(event.title.to_string()),
                     cx,
                 ));
                 if self.actions.prep {

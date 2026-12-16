@@ -1,0 +1,391 @@
+import AppKit
+import SwiftUI
+
+struct MeetingSignals {
+    private var previous = Set<String>()
+    private var lastTask = Date.distantPast
+    private var lastHint = Date.distantPast
+
+    static func isTask(_ line: String, speaker: String) -> Bool {
+        let text = line.lowercased().replacingOccurrences(of: "’", with: "'")
+        let prefixes = speaker == "Me" ? ["i'll ", "i will ", "let me "] :
+            ["can you ", "could you ", "would you ", "can you please ", "please "]
+        let verbs = ["prepare ", "draft ", "summarize ", "write ", "put together ", "compare ", "review ", "share ", "send ", "follow up on ", "look into "]
+        guard (18...240).contains(text.count), text.split(separator: " ").count >= 5 else { return false }
+        return prefixes.contains { prefix in
+            text.hasPrefix(prefix) && verbs.contains { text.dropFirst(prefix.count).hasPrefix($0) }
+        }
+    }
+
+    static func highlights(_ lines: [String]) -> [String] {
+        var seen = Set<String>()
+        return lines.flatMap { line in
+            line.split(whereSeparator: { ".!?\n".contains($0) }).map { $0.trimmingCharacters(in: .whitespaces) }
+        }.filter { line in
+            let text = line.lowercased()
+            return (14...300).contains(text.count) && seen.insert(text).inserted &&
+                (isTask(line, speaker: "Me") || isTask(line, speaker: "Call") ||
+                 ["we agreed", "we decided", "the decision", "next step", "deadline", "due by", "let’s go with", "let's go with"].contains(where: text.contains))
+        }
+    }
+
+    mutating func next(_ text: String, speaker: String, now: Date) -> String? {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let end = text.last, ".?!".contains(end),
+              let last = text.split(whereSeparator: { ".?!\n".contains($0) }).last else { return nil }
+        let line = last.trimmingCharacters(in: .whitespaces)
+        guard line.count >= 18, line.count <= 240, previous.insert(line.lowercased()).inserted else { return nil }
+        if Self.isTask(line, speaker: speaker) {
+            guard now.timeIntervalSince(lastTask) > 90 else { return nil }
+            lastTask = now
+            lastHint = now
+            return "Task: " + line
+        }
+        guard speaker == "Me", end == "?", !line.hasPrefix("Task: "),
+              now.timeIntervalSince(lastHint) > 18 else { return nil }
+        lastHint = now
+        return line
+    }
+}
+
+enum MeetingPage: String, CaseIterable {
+    case notes = "Notes", transcript = "Transcript", highlights = "Highlights", shots = "Shots"
+}
+
+struct MeetingLine: Equatable {
+    let speaker: String
+    let time: String
+    let text: String
+}
+
+struct MeetingSnapshot {
+    var lines: [MeetingLine] = []
+    var partials: [MeetingLine] = []
+    var warning: String?
+}
+
+// The recorder's serial audio queue owns the log and both speech channels.
+final class MeetingLog {
+    let started = Date()
+    var lines = [MeetingLine]()
+    var warning: String?
+    var signals = MeetingSignals()
+
+    func time(_ date: Date) -> String {
+        let seconds = max(0, Int(date.timeIntervalSince(started)))
+        return String(format: "%02d:%02d", seconds / 60, seconds % 60)
+    }
+}
+
+@MainActor
+final class MeetingWidget: NSObject, ObservableObject {
+    @Published var page = MeetingPage.notes
+    @Published var title = "Meeting"
+    @Published var note = ""
+    @Published var elapsed = "00:00"
+    @Published var snapshot = MeetingSnapshot()
+    @Published var shots = [URL]()
+    @Published var capturing = false
+    @Published var saveError = false
+    @Published var shotError = false
+    @Published var compact = false
+    @Published var saving = false
+    let folder: URL
+    let started: Date
+    let status: String
+    let requestStop: () -> Void
+    private var panel: NSWindow?
+    private var pending: Task<Void, Never>?
+    var captureTask: Task<Void, Never>?
+
+    init(folder: URL, started: Date, status: String, stop: @escaping () -> Void) {
+        self.folder = folder
+        self.started = started
+        self.status = status
+        self.requestStop = stop
+    }
+
+    func show() {
+        let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 386, height: 338),
+                             styleMask: [.titled, .fullSizeContentView, .resizable], backing: .buffered, defer: false)
+        panel.titleVisibility = .hidden
+        panel.title = "Brainz Meeting"
+        panel.titlebarAppearsTransparent = true
+        panel.isMovableByWindowBackground = true
+        panel.isReleasedWhenClosed = false
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.contentView = NSHostingView(rootView: MeetingPanel(model: self))
+        panel.minSize = NSSize(width: 362, height: 260)
+        if let area = NSScreen.main?.visibleFrame {
+            panel.setFrameTopLeftPoint(NSPoint(x: area.maxX - 410, y: area.maxY - 26))
+        }
+        let edit = NSMenu(title: "Edit")
+        for (name, selector, key) in [("Cut", #selector(NSText.cut(_:)), "x"),
+                                      ("Copy", #selector(NSText.copy(_:)), "c"),
+                                      ("Paste", #selector(NSText.paste(_:)), "v"),
+                                      ("Select All", #selector(NSText.selectAll(_:)), "a")] {
+            edit.addItem(withTitle: name, action: selector, keyEquivalent: key)
+        }
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = edit
+        NSApp.mainMenu = menu
+        self.panel = panel
+        panel.orderFrontRegardless()
+    }
+
+    private var expandedSize = NSSize(width: 386, height: 338)
+    func resize() {
+        guard let panel else { return }
+        let old = panel.frame
+        if !compact { expandedSize = old.size }
+        compact.toggle()
+        panel.minSize = compact ? NSSize(width: 256, height: 56) : NSSize(width: 362, height: 260)
+        let size = compact ? NSSize(width: 256, height: 56) : expandedSize
+        var frame = NSRect(x: old.maxX - size.width, y: old.maxY - size.height, width: size.width, height: size.height)
+        frame = panel.constrainFrameRect(frame, to: panel.screen)
+        panel.setFrame(frame, display: true)
+    }
+
+    func edit(_ text: String) {
+        note = text
+        pending?.cancel()
+        pending = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            if !Task.isCancelled { self?.flush() }
+        }
+    }
+
+    func flush() {
+        let url = folder.appendingPathComponent("Notes.md")
+        guard !note.isEmpty || regular(url) else { return }
+        do {
+            try Data(note.utf8).write(to: url, options: .atomic)
+            saveError = false
+        } catch { saveError = true }
+    }
+
+    func capture() {
+        guard !capturing && !saving else { return }
+        capturing = true
+        shotError = false
+        panel?.orderOut(nil)
+        let url = folder.appendingPathComponent("Shot-\(shots.count + 1).png")
+        captureTask = Task { @MainActor in
+            let result = await Task.detached { () -> Bool? in
+                do { return try screenshot(url, extractText: false) }
+                catch { return nil }
+            }.value
+            if result == true { shots.append(url) }
+            shotError = result == nil
+            capturing = false
+            if !saving { panel?.orderFrontRegardless() }
+        }
+    }
+
+    func finish() async throws {
+        saving = true
+        pending?.cancel()
+        flush()
+        await captureTask?.value
+        let url = folder.appendingPathComponent("Text.md")
+        var document = regular(url) ? try String(contentsOf: url, encoding: .utf8) : ""
+        var sections = [String]()
+        if !note.isEmpty { sections.append("## My notes\n\n" + note) }
+        let highlights = MeetingSignals.highlights(snapshot.lines.map(\.text))
+        if !highlights.isEmpty { sections.append("## Highlights\n\n" + highlights.map { "- " + $0 }.joined(separator: "\n")) }
+        if !shots.isEmpty { sections.append("## Screenshots\n\n" + shots.map { "![Meeting screenshot](\($0.lastPathComponent))" }.joined(separator: "\n")) }
+        if !sections.isEmpty {
+            document = "# Meeting\n\n" + sections.joined(separator: "\n\n") + "\n\n" + document
+            try Data(document.utf8).write(to: url, options: .atomic)
+        }
+    }
+
+    func close() {
+        panel?.orderOut(nil)
+        panel?.contentView = nil
+        panel = nil
+    }
+}
+
+struct MeetingPanel: View {
+    @ObservedObject var model: MeetingWidget
+
+    private var latest: MeetingLine? { model.snapshot.partials.last ?? model.snapshot.lines.last }
+
+    private func line(_ item: MeetingLine) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("\(item.speaker)  ·  \(item.time)").font(.caption).foregroundStyle(.secondary)
+            Text(item.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 10) {
+                Circle().fill(.red).frame(width: 8, height: 8)
+                Text(model.elapsed).font(.system(.body, design: .monospaced)).fontWeight(.medium)
+                if !model.compact {
+                    TextField("Meeting", text: $model.title).textFieldStyle(.plain)
+                        .accessibilityLabel("Meeting title").disabled(model.saving)
+                }
+                Spacer()
+                Button { model.resize() } label: {
+                    Image(systemName: model.compact ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left")
+                }.buttonStyle(.plain).accessibilityLabel(model.compact ? "Expand recording" : "Minimize recording")
+                Button { model.requestStop() } label: {
+                    Label(model.saving ? "Saving…" : "Stop", systemImage: "stop.fill")
+                }.disabled(model.saving).accessibilityLabel("Stop and save meeting")
+            }
+            if !model.compact {
+                Picker("Recording details", selection: $model.page) {
+                    ForEach(MeetingPage.allCases, id: \.self) { page in Text(page.rawValue).tag(page) }
+                }.pickerStyle(.segmented).labelsHidden()
+                if let warning = model.snapshot.warning ?? (model.status.isEmpty ? nil : model.status) {
+                    Text(warning).font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                switch model.page {
+                case .notes:
+                    if let latest {
+                        Text(latest.speaker + "  ·  " + String(latest.text.suffix(160)))
+                            .lineLimit(2).truncationMode(.head).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else if model.status.isEmpty {
+                        Text("Listening for speech…").foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    TextEditor(text: Binding(get: { model.note }, set: model.edit))
+                        .font(.body).scrollContentBackground(.hidden)
+                        .padding(8).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(alignment: .topLeading) {
+                            if model.note.isEmpty { Text("Add a note…").foregroundStyle(.tertiary).padding(13).allowsHitTesting(false) }
+                        }.accessibilityLabel("Personal meeting notes").disabled(model.saving)
+                    HStack {
+                        if model.saveError { Button("Retry saving") { model.flush() } }
+                        else { Text("Autosaves on this Mac").font(.caption).foregroundStyle(.secondary) }
+                        Spacer()
+                        shotButton
+                    }
+                case .transcript:
+                    ScrollViewReader { reader in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 12) {
+                                ForEach(model.snapshot.lines.indices, id: \.self) { index in line(model.snapshot.lines[index]) }
+                                ForEach(model.snapshot.partials, id: \.speaker) { item in line(item) }
+                                if latest == nil && model.status.isEmpty { Text("Listening for speech…").foregroundStyle(.secondary) }
+                                Color.clear.frame(height: 1).id("end")
+                            }
+                        }.onAppear { reader.scrollTo("end") }
+                    }
+                case .highlights:
+                    let items = MeetingSignals.highlights((model.snapshot.lines + model.snapshot.partials).map(\.text))
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Decisions and next steps · From captions").font(.caption).foregroundStyle(.secondary)
+                            if items.isEmpty { Text("No clear decisions or requests yet.").foregroundStyle(.secondary) }
+                            ForEach(items, id: \.self) { item in Text("• " + item).textSelection(.enabled) }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                case .shots:
+                    if model.shots.isEmpty {
+                        Text("Choose a screen area to save with this meeting.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    ScrollView {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 120))]) {
+                            ForEach(model.shots, id: \.self) { url in
+                                if let image = NSImage(contentsOf: url) {
+                                    Button { NSWorkspace.shared.open(url) } label: {
+                                        Image(nsImage: image).resizable().scaledToFit().frame(height: 84)
+                                    }.buttonStyle(.plain).accessibilityLabel("Open \(url.lastPathComponent)")
+                                }
+                            }
+                        }
+                    }
+                    shotButton
+                }
+            }
+        }
+        .padding(14).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(Color(nsColor: .windowBackgroundColor)).ignoresSafeArea()
+    }
+
+    var shotButton: some View {
+        Button { model.capture() } label: {
+            Label(model.shotError ? "Retry screenshot" : "Screenshot", systemImage: "camera")
+        }.disabled(model.capturing || model.saving)
+    }
+}
+
+// Pin the chosen workspace at confirmation. A later workspace switch or
+// replacement of the directory must never redirect a recording.
+final class BrainDestination {
+    let root: URL
+    let directory: Int32
+
+    init?(_ root: URL) {
+        self.root = root
+        directory = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if directory < 0 { return nil }
+    }
+    deinit { if directory >= 0 { close(directory) } }
+
+    private func subfolder(_ name: String, parent: Int32) throws -> Int32 {
+        guard mkdirat(parent, name, 0o700) == 0 || errno == EEXIST else { throw CaptureError.invalidWorkspace }
+        let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw CaptureError.invalidWorkspace }
+        return fd
+    }
+
+    private func publish(_ text: String, in parent: Int32, name: String) throws {
+        let temp = ".brainz-\(UUID().uuidString).tmp"
+        let fd = openat(parent, temp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw CaptureError.invalidWorkspace }
+        defer { unlinkat(parent, temp, 0) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try file.write(contentsOf: Data(text.utf8))
+        try file.synchronize()
+        try file.close()
+        guard linkat(parent, temp, parent, name, 0) == 0 else { throw CaptureError.invalidWorkspace }
+    }
+
+    func save(entry: Entry, title: String, notes: String, lines: [MeetingLine]) throws -> String {
+        var original = stat(), current = stat()
+        guard fstat(directory, &original) == 0, lstat(root.path, &current) == 0,
+              original.st_dev == current.st_dev, original.st_ino == current.st_ino else {
+            throw CaptureError.invalidWorkspace
+        }
+        let meetings = try subfolder("meetings", parent: directory)
+        defer { close(meetings) }
+        let safeTitle = title.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(120)
+        let heading = safeTitle.isEmpty ? "Meeting" : String(safeTitle)
+        let slug = heading.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .joined(separator: "-").unicodeScalars.prefix(34)
+        let day = DateFormatter()
+        day.locale = Locale(identifier: "en_US_POSIX")
+        day.dateFormat = "yyyy-MM-dd-HHmm"
+        let stamp = day.string(from: formatter.date(from: entry.captured) ?? Date())
+        let name = "\(stamp)-\(slug.isEmpty ? "meeting" : String(slug))-\(entry.id.uuidString.prefix(8)).md"
+        let metadata = "---\nbrainz_capture: \(entry.id.uuidString)\nrecorded: \(entry.captured)\n---\n\n"
+        var note = metadata + "# \(heading)\n\n"
+        if !lines.isEmpty { note += "[Open transcript](transcripts/\(name))\n\n" }
+        note += "## My notes\n\n\(notes)\n\n"
+        let highlights = MeetingSignals.highlights(lines.map(\.text))
+        if !highlights.isEmpty {
+            note += "## Highlights from captions\n\n" + highlights.map { "> " + $0 }.joined(separator: "\n\n") + "\n"
+        }
+        if lines.isEmpty {
+            try publish(note, in: meetings, name: name)
+        } else {
+            let transcripts = try subfolder("transcripts", parent: meetings)
+            defer { close(transcripts) }
+            var transcript = metadata + "# \(heading) · Transcript\n\n[Meeting notes](../\(name))\n\n"
+            for line in lines {
+                let quote = line.text.split(whereSeparator: \.isNewline).joined(separator: " ")
+                transcript += "> **\(line.time) · \(line.speaker)**  \(quote)\n\n"
+            }
+            try publish(transcript, in: transcripts, name: name)
+            try publish(note, in: meetings, name: name)
+        }
+        return name
+    }
+}

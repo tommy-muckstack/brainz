@@ -3,7 +3,7 @@
 
 # Brainz
 
-[Mac capture and agent tools](docs/brainz/CAPTURE.md) · Use the avatar for screenshots, screen video and meeting audio. Use the four-square grid for timers, time zones, unit conversions and color palettes. Includes local OCR, optional on-device captions, CLI and MCP instructions.
+[Mac capture and agent tools](docs/brainz/CAPTURE.md) · Use the avatar for screenshots, screen video and meeting audio. Use the four-square grid for timers, time zones, unit conversions and color palettes. The meeting widget pairs your notes with a timestamped transcript and suggests tasks for review. The guide covers Markdown sync, local OCR, optional on-device captions, CLI and MCP instructions.
 
 Canvas assistant development: [local CLI, MCP, and reviewable proposals](docs/brainz/CANVAS_AGENTS.md).
 Canvas persistence development: [incremental saves and external images](docs/brainz/CANVAS_STORAGE.md).

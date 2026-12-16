@@ -78,13 +78,14 @@ func entries(_ root: URL) throws -> [Entry] {
     }.sorted { $0.captured > $1.captured }
 }
 
-func screenshot(_ url: URL) throws -> Bool {
+func screenshot(_ url: URL, extractText: Bool = true) throws -> Bool {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
     process.arguments = ["-i", "-x", "-t", "png", url.path]
     try process.run()
     process.waitUntilExit()
     guard regular(url) else { return false }
+    if !extractText { return true }
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     do { try VNImageRequestHandler(url: url).perform([request]) } catch { return true }
@@ -105,11 +106,15 @@ final class Captions {
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var started = Date.distantPast
     private var latest = ""
-    private var lastQuestion = ""
+    private let log: MeetingLog
+    var partial: MeetingLine? {
+        latest.isEmpty ? nil : MeetingLine(speaker: speaker, time: log.time(started), text: latest)
+    }
     private var generation = 0
     private let queue: DispatchQueue
 
-    init?(_ speaker: String, folder: URL, queue: DispatchQueue) {
+    init?(_ speaker: String, folder: URL, queue: DispatchQueue, log: MeetingLog) {
+        self.log = log
         guard let recognizer = SFSpeechRecognizer(), recognizer.supportsOnDeviceRecognition else { return nil }
         self.recognizer = recognizer
         self.speaker = speaker
@@ -129,13 +134,16 @@ final class Captions {
             let token = generation
             task = recognizer.recognitionTask(with: request) { [weak self] result, error in
                 let text = result?.bestTranscription.formattedString
-                let ended = result?.isFinal == true || error != nil
+                let failed = error != nil
+                let ended = result?.isFinal == true || failed
                 self?.queue.async { [weak self] in
                     guard let self, self.generation == token else { return }
                     if let text {
+                        self.log.warning = nil
                         self.latest = text
                         self.offerQuestion(text)
                     }
+                    if failed { self.log.warning = "Captions interrupted · Retrying on this Mac" }
                     if ended { self.finish() }
                 }
             }
@@ -144,10 +152,7 @@ final class Captions {
     }
 
     private func offerQuestion(_ text: String) {
-        guard speaker == "Me", text.hasSuffix("?"),
-              let question = text.split(whereSeparator: { ".!?".contains($0) }).last,
-              question.count >= 18, question.count <= 260, String(question) != lastQuestion else { return }
-        lastQuestion = String(question)
+        guard let question = log.signals.next(text, speaker: speaker, now: Date()) else { return }
         do {
             try Data(question.utf8).write(to: folder.appendingPathComponent("Question.txt"), options: .atomic)
         } catch {
@@ -161,11 +166,12 @@ final class Captions {
         task?.cancel()
         request = nil
         task = nil
-        started = .distantPast
-        guard !latest.isEmpty else { return }
+        defer { started = .distantPast }
+        guard let partial else { return }
+        log.lines.append(partial)
         defer { latest = "" }
         let url = folder.appendingPathComponent("Text.md")
-        let line = "**\(speaker)**  \(latest)\n\n"
+        let line = "**\(speaker) · \(partial.time)**  \(latest)\n\n"
         do {
             if !files.fileExists(atPath: url.path) {
                 try Data("# Meeting transcript\n\n".utf8).write(to: url, options: .withoutOverwriting)
@@ -175,6 +181,7 @@ final class Captions {
             try handle.write(contentsOf: Data(line.utf8))
             try handle.close()
         } catch {
+            log.warning = "Could not save captions."
             FileHandle.standardError.write(Data("Could not save captions.\n".utf8))
         }
     }
@@ -273,7 +280,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
 
     @MainActor @objc func stopRecording() { stop = true }
 
-    @MainActor func record(_ entry: Entry, root: URL, managed: Bool) async throws -> Bool {
+    @MainActor func record(_ entry: Entry, root: URL, managed: Bool, brain: URL?) async throws -> Bool {
         let meeting = entry.kind == .meeting
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
@@ -285,21 +292,35 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
             : "Brainz saves the entire main display and all Mac audio locally. The microphone stays off. Stop from the menu bar or avatar."
         confirm.addButton(withTitle: "Start recording")
         confirm.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        let saveToBrain = NSButton(checkboxWithTitle: "Save notes and transcript in Brain", target: nil, action: nil)
+        if meeting, let brain {
+            saveToBrain.state = .on
+            saveToBrain.sizeToFit()
+            confirm.accessoryView = saveToBrain
+            confirm.informativeText += "\n\nMarkdown in \(brain.lastPathComponent) may sync with your repo. Audio and screenshots stay on this Mac."
+        }
         if meeting {
             confirm.showsSuppressionButton = true
             confirm.suppressionButton?.title = "Transcribe on this Mac when available"
             confirm.suppressionButton?.state = .on
         }
         guard confirm.runModal() == .alertFirstButtonReturn else { return false }
+        let export = meeting && saveToBrain.state == .on ? brain : nil
+        let destination = export.flatMap(BrainDestination.init)
+        if export != nil && destination == nil { throw CaptureError.invalidWorkspace }
+        let log = MeetingLog()
+        var captionStatus = "Transcription off · Audio only"
         if meeting {
             guard await AVCaptureDevice.requestAccess(for: .audio) else { throw CaptureError.permissionDenied }
             if confirm.suppressionButton?.state == .on {
                 let allowed = await withCheckedContinuation { continuation in
                     SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0 == .authorized) }
                 }
+                captionStatus = "Local transcription unavailable · Audio only"
                 if allowed {
-                    microphone.captions = Captions("Me", folder: folder, queue: queue)
-                    system.captions = Captions("Call", folder: folder, queue: queue)
+                    microphone.captions = Captions("Me", folder: folder, queue: queue, log: log)
+                    system.captions = Captions("Call", folder: folder, queue: queue, log: log)
+                    if microphone.captions != nil && system.captions != nil { captionStatus = "" }
                 }
             }
         }
@@ -348,7 +369,14 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         let live = root.appendingPathComponent("active.json")
         let signal = folder.appendingPathComponent("stop")
         try await stream.startCapture()
+        let widget = meeting ? MeetingWidget(folder: folder, started: Date(), status: captionStatus,
+                                             stop: { [weak self] in self?.stopRecording() }) : nil
+        if let title = ProcessInfo.processInfo.environment["BRAINZ_MEETING_TITLE"] {
+            widget?.title = String(title.prefix(120))
+        }
+        widget?.show()
         defer {
+            widget?.close()
             try? files.removeItem(at: live)
             try? files.removeItem(at: folder.appendingPathComponent("Question.txt"))
         }
@@ -356,6 +384,17 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
             try JSONEncoder().encode(entry).write(to: live, options: .atomic)
             while !stop && !files.fileExists(atPath: signal.path) && !(managed && getppid() == 1) {
                 if queue.sync(execute: { failure != nil || videoDone }) { break }
+                if let widget {
+                    let elapsed = log.time(log.started.addingTimeInterval(Date().timeIntervalSince(widget.started)))
+                    if widget.elapsed != elapsed || elapsed == "00:00" {
+                        widget.elapsed = elapsed
+                        widget.snapshot = queue.sync {
+                            MeetingSnapshot(lines: log.lines,
+                                            partials: [microphone.captions?.partial, system.captions?.partial].compactMap { $0 },
+                                            warning: log.warning)
+                        }
+                    }
+                }
                 try await Task.sleep(for: .milliseconds(250))
             }
         } catch {
@@ -364,10 +403,28 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         }
         status.button?.title = "Brainz · Saving…"
 
+        widget?.saving = true
         try await stream.stopCapture()
         if meeting {
             queue.sync { microphone.close(); system.close() }
-            try await mix([microphone, system], into: output)
+            widget?.snapshot = MeetingSnapshot(lines: log.lines)
+            async let mixed: Void = mix([microphone, system], into: output)
+            try await widget?.finish()
+            try await mixed
+            if let widget, let destination {
+                do {
+                    let name = try destination.save(entry: entry, title: widget.title,
+                                                    notes: widget.note, lines: widget.snapshot.lines)
+                    try Data(name.utf8).write(to: folder.appendingPathComponent("BrainNote.txt"), options: .atomic)
+                } catch {
+                    let warning = NSAlert()
+                    warning.messageText = "Saved locally. Check your Brain folder."
+                    warning.informativeText = "Couldn’t finish linking this meeting in your Brain. Your recording and notes are still on this Mac."
+                    warning.addButton(withTitle: "OK")
+                    warning.addButton(withTitle: "Show files")
+                    if warning.runModal() == .alertSecondButtonReturn { NSWorkspace.shared.open(folder) }
+                }
+            }
         } else {
             for _ in 0..<150 {
                 if queue.sync(execute: { videoDone || failure != nil }) { break }
@@ -415,12 +472,14 @@ struct BrainzCapture {
         var args = Array(CommandLine.arguments.dropFirst())
         let managed = args.last == "--managed"
         if managed { args.removeLast() }
+        var brain: URL?
         let scope: String
         if args.first == "--workspace", args.count >= 3 {
             let workspace = URL(fileURLWithPath: args[1]).standardizedFileURL.resolvingSymlinksInPath()
             guard try workspace.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
                 throw CaptureError.invalidWorkspace
             }
+            if managed { brain = workspace }
             scope = SHA256.hash(data: Data(workspace.path.utf8)).map { String(format: "%02x", $0) }.joined()
             args.removeFirst(2)
         } else {
@@ -456,7 +515,7 @@ struct BrainzCapture {
             if kind == .screenshot {
                 saved = try screenshot(folder.appendingPathComponent(kind.file))
             } else if #available(macOS 15.0, *) {
-                saved = try await Recorder(folder: folder).record(entry, root: root, managed: managed)
+                saved = try await Recorder(folder: folder).record(entry, root: root, managed: managed, brain: brain)
             } else { throw CaptureError.unsupportedMac }
             if saved {
                 try JSONEncoder().encode(entry).write(to: folder.appendingPathComponent("capture.json"), options: .atomic)

@@ -34,6 +34,12 @@ fn workspace_for(
 }
 
 impl MenuView {
+    pub(super) fn open_meeting_note(&self, note: &Path, cx: &mut Context<Self>) -> Result<()> {
+        let root = self.brain.as_deref().context("Open this Brain first.")?;
+        let relative = note.strip_prefix(root.canonicalize()?)?;
+        self.open_brain_file(relative, cx)
+    }
+
     fn ask_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let state = self.ask.read(cx);
         let mut panel = v_flex()
@@ -130,12 +136,16 @@ impl MenuView {
     }
 
     fn resume(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        let root = self.brain.as_deref().context("Open this Brain first.")?;
         let target = self
             .projects
             .selected_pin()
             .and_then(|pin| pin.target.as_deref())
             .context("Save a note or canvas first.")?;
+        self.open_brain_file(target, cx)
+    }
+
+    fn open_brain_file(&self, target: &std::path::Path, cx: &mut Context<Self>) -> Result<()> {
+        let root = self.brain.as_deref().context("Open this Brain first.")?;
         let path = checked_target(root, target)?;
         let (window, workspace) =
             workspace_for(root, cx).context("Open this Brain in Brainz first.")?;

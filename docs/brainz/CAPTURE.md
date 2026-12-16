@@ -20,17 +20,58 @@ locale. Brainz does not fall back to cloud dictation. Captions can be partial
 or unavailable. A transcript labels the microphone and call audio separately,
 without identifying individual participants.
 
-When recording a meeting from Brainz with transcription on, a recognized
-microphone question can surface a short matching excerpt above the avatar.
-Matching runs locally for the same Brain and requires two specific words
-in one line. Snooze or dismiss it like other meeting hints.
+## Recording a meeting
 
-Open Captures to copy media or reveal it in Finder. Meeting recordings
-can also have a Transcript action. The original recording and local text
-live in `~/Library/Application Support/Brainz/Captures/<workspace hash>/<ID>/`.
-Unpaired captures use the local folder. Nothing here is committed or uploaded
-by capture. Keep a copy of older MyMan files before removing that app or
-its data. This build does not import historical recordings into Brainz.
+Choose **Record** on a calendar notice or **Meeting** in the avatar. You can
+also press Control Option M. Confirm what to record and where to save.
+A calendar notice supplies the event title only. Edit it in the widget.
+Click the arrows to collapse or expand the widget. Stop stays visible.
+
+- **Notes** shows recent speech above a Markdown editor. Personal notes
+  autosave on this Mac as you type. You can select a screenshot without
+  leaving the notes view.
+- **Transcript** shows time-stamped microphone and system captions when
+  supported. Recognition can miss words. Check the recording when uncertain.
+- **Highlights** extracts candidate decisions and requests from English
+  captions locally. Review the source before relying on them.
+- **Shots** shows the images you deliberately captured with the widget.
+  Local meeting Markdown links to them.
+
+### Where the note goes
+
+When recording from Brainz with a paired Brain, **Save notes and transcript
+in Brain** is checked in the confirmation. When you stop, Brainz creates a
+dated Markdown note under `meetings/`. If captions exist, it adds a linked
+file under `meetings/transcripts/`. Both carry the capture ID and link to
+each other. The main note starts with your own writing. Generated highlights
+and transcript speech are quoted to keep them separate from to-do bullets.
+Your own task bullets are eligible for your normal meeting follow-up settings.
+The files can sync to GitHub and be found by Brain search and agents.
+Uncheck this option for a local-only recording. Direct CLI and MCP recordings
+use the local library. An unavailable destination leaves the local copy intact.
+
+Open **Captures → Notes** for a recorded meeting. Brainz opens the linked
+note in the paired workspace when available and falls back to the local
+meeting text if the file is missing. **Play** opens the recording.
+Audio, images and a local text copy stay in
+`~/Library/Application Support/Brainz/Captures/<workspace hash>/<ID>/`.
+Unpaired captures use the local folder. Media is never added to the repo by
+capture. Existing MyMan recordings are not migrated.
+
+### In-call suggestions
+
+During a Brainz meeting with local transcription and a paired Brain, a
+recognized question on the microphone can surface a local excerpt matching
+two specific words. A clear spoken commitment like “I’ll draft a rollout
+plan for Monday” or a request like “Could you prepare a launch brief for
+the pilot?” can show **Review task** above the avatar. This uses English
+phrase rules, with repeat suppression and a 90-second gap between task
+suggestions. **Snooze** hides cards for five minutes. Dismiss or use Next
+to move on.
+
+**Review task** opens the Crew composer with the proposed instruction.
+Review it before submitting. The nudge does not start a job, send a message
+or attach a recording. MyMan socket packets cannot prefill the composer.
 
 ## Agent instructions
 
@@ -82,7 +123,7 @@ Build with `script/brainz-local`. Test the helper without touching a live
 microphone or screen with the following commands on a Mac.
 
 ```sh
-swiftc -parse-as-library -D CAPTURE_TEST script/brainz-capture.swift script/brainz-capture-test.swift -o target/capture-checks
+swiftc -parse-as-library -D CAPTURE_TEST script/brainz-capture.swift script/brainz-meeting.swift script/brainz-capture-test.swift -o target/capture-checks
 target/capture-checks
 ```
 
