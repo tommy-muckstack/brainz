@@ -424,9 +424,19 @@ fn decorate(editor: &Entity<Editor>, window: &mut Window, cx: &mut App) {
     let muted = cx.theme().colors().text_muted;
     let accent = cx.theme().colors().text_accent;
     let border = cx.theme().colors().border;
+    let ink = cx.theme().colors().text;
+    let mut wanted = Vec::new();
     editor.update(cx, |editor, cx| {
         let text = editor.text(cx);
         let buffer = editor.buffer().read(cx).snapshot(cx);
+        let caret = (!editor.read_only(cx)).then(|| {
+            let snapshot = editor.display_snapshot(cx);
+            editor
+                .selections
+                .newest::<MultiBufferOffset>(&snapshot)
+                .head()
+                .0
+        });
         editor.remove_folds_with_type(
             &[MultiBufferOffset(0)..MultiBufferOffset(text.len())],
             std::any::TypeId::of::<BriefFold>(),
@@ -549,6 +559,23 @@ fn decorate(editor: &Entity<Editor>, window: &mut Window, cx: &mut App) {
             }
             line_start += line.len() + 1;
         }
+        // Links become chips, except the one being typed or edited.
+        for link in crate::sticky_links::find(&text) {
+            if caret.is_some_and(|at| link.range.start < at && at <= link.range.end) {
+                continue;
+            }
+            if crate::sticky_links::needs_title(&link.url) {
+                wanted.push(link.url.clone());
+            }
+            let crate::sticky_links::Link { range, url, name } = link;
+            creases.push(marker_crease(
+                &buffer,
+                range,
+                Arc::new(move |fold, _, _| {
+                    crate::sticky_links::chip(fold, &url, name.as_deref(), ink)
+                }),
+            ));
+        }
         editor.fold_creases(creases, false, window, cx);
         for (key, ranges, style) in [
             (
@@ -596,6 +623,18 @@ fn decorate(editor: &Entity<Editor>, window: &mut Window, cx: &mut App) {
             editor.highlight_text(key, ranges, style, cx);
         }
     });
+    for link in wanted {
+        let weak = editor.downgrade();
+        cx.spawn(async move |cx| {
+            let fetched = cx
+                .background_spawn(async move { crate::sticky_links::fetch_title(&link) })
+                .await;
+            if fetched.is_some() {
+                weak.update(cx, |_, cx| cx.notify()).log_err();
+            }
+        })
+        .detach();
+    }
 }
 
 /// Roughly how many editor lines a table needs at `width`, so the block
@@ -1139,6 +1178,12 @@ impl ResultNote {
                     .bg(cx.theme().colors().border_variant),
             )
             .child(
+                IconButton::new("format-link", IconName::Link)
+                    .icon_size(IconSize::Small)
+                    .aria_label("Link ⌘K")
+                    .on_click(cx.listener(|this, _, window, cx| this.insert_link(window, cx))),
+            )
+            .child(
                 IconButton::new("format-table", IconName::Table)
                     .icon_size(IconSize::Small)
                     .aria_label("Insert table ⌘⇧T")
@@ -1155,6 +1200,50 @@ impl ResultNote {
                     })),
             )
             .into_any_element()
+    }
+
+    /// Wraps the selection as `[words](url)`, using a link on the clipboard
+    /// when there is one; otherwise leaves the caret where the link goes.
+    fn insert_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.viewing_original {
+            return;
+        }
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .map(|text| text.trim().to_owned())
+            .filter(|text| {
+                (text.starts_with("https://") || text.starts_with("http://"))
+                    && !text.contains(char::is_whitespace)
+            });
+        self.editor.update(cx, |editor, cx| {
+            let text = editor.text(cx);
+            let snapshot = editor.display_snapshot(cx);
+            let selection = editor
+                .selections
+                .newest::<MultiBufferOffset>(&snapshot)
+                .range();
+            let (start, end) = (selection.start.0.min(text.len()), selection.end.0.min(text.len()));
+            let words = if start == end { "link" } else { &text[start..end] };
+            let url = copied.clone().unwrap_or_default();
+            let inserted = format!("[{words}]({url})");
+            // Without a copied link, the caret waits inside the parentheses.
+            let caret = if url.is_empty() {
+                start + inserted.len() - 1
+            } else {
+                start + inserted.len()
+            };
+            editor.transact(window, cx, |editor, window, cx| {
+                editor.edit(
+                    [(MultiBufferOffset(start)..MultiBufferOffset(end), inserted)],
+                    cx,
+                );
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([MultiBufferOffset(caret)..MultiBufferOffset(caret)])
+                });
+            });
+        });
+        window.focus(&self.editor.focus_handle(cx), cx);
     }
 
     /// Puts `block` on its own lines at the caret, then leaves the caret
@@ -1310,6 +1399,11 @@ impl Render for ResultNote {
                     "7" | "&" if modifiers.shift => Some(brief_format::List::Numbered),
                     _ => None,
                 };
+                if key.key == "k" && !modifiers.shift {
+                    cx.stop_propagation();
+                    this.insert_link(window, cx);
+                    return;
+                }
                 let block = match key.key.as_str() {
                     "d" if modifiers.shift => Some(brief_format::FLOW_TEMPLATE),
                     "t" if modifiers.shift => Some(brief_format::TABLE_TEMPLATE),
@@ -1527,6 +1621,24 @@ mod tests {
         cx.run_until_parked();
         note.read_with(cx, |note, cx| {
             assert_eq!(note.editor.read(cx).text(cx), "- Ship it **Friday**");
+        });
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            "https://github.com/acme/site/pull/7".into(),
+        ));
+        note.update_in(cx, |note, window, cx| {
+            note.editor.update(cx, |editor, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([MultiBufferOffset(2)..MultiBufferOffset(6)])
+                });
+            });
+        });
+        cx.simulate_keystrokes("cmd-k");
+        cx.run_until_parked();
+        note.read_with(cx, |note, cx| {
+            assert_eq!(
+                note.editor.read(cx).text(cx),
+                "- [Ship](https://github.com/acme/site/pull/7) it **Friday**"
+            );
         });
     }
 }

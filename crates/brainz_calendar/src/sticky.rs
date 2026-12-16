@@ -1648,49 +1648,10 @@ mod windows {
 
     /// A link drawn as a chip: the site's logo and the name of what it
     /// points to. Clicking it opens the link.
-    fn chip_placeholder(link: String, id: u64) -> FoldPlaceholder {
+    fn chip_placeholder(link: String, name: Option<String>, id: u64) -> FoldPlaceholder {
         FoldPlaceholder {
             render: Arc::new(move |fold_id, _, cx| {
-                let (site, label) = sticky_links::label(&link);
-                let ink = ink(id, cx);
-                let glyph = match site.logo() {
-                    Some(path) => gpui::img(path).size(px(12.)).flex_none().into_any_element(),
-                    None => Icon::new(site.icon())
-                        .size(IconSize::XSmall)
-                        .color(Color::Custom(ink.opacity(0.75)))
-                        .into_any_element(),
-                };
-                let link = link.clone();
-                h_flex()
-                    .id(fold_id)
-                    .max_w(px(220.))
-                    .h(px(20.))
-                    .px_1p5()
-                    .gap_1()
-                    .items_center()
-                    .rounded_full()
-                    .bg(ink.opacity(0.1))
-                    .border_1()
-                    .border_color(ink.opacity(0.14))
-                    .cursor_pointer()
-                    .hover(|this| this.bg(ink.opacity(0.18)))
-                    .tooltip(ui::Tooltip::text(link.clone()))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        cx.open_url(&link);
-                    })
-                    .child(glyph)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(rems(0.8))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(ink)
-                            .child(label),
-                    )
-                    .into_any_element()
+                sticky_links::chip(fold_id, &link, name.as_deref(), ink(id, cx))
             }),
             constrain_width: false,
             merge_adjacent: false,
@@ -2017,7 +1978,7 @@ mod windows {
                     .map(|range| range.start.to_offset(&buffer).0..range.end.to_offset(&buffer).0)
                     .collect();
                 let mut creases = Vec::new();
-                for (range, link) in sticky_links::find_links(&text) {
+                for sticky_links::Link { range, url: link, name } in sticky_links::find(&text) {
                     if folded.contains(&range) {
                         continue;
                     }
@@ -2033,7 +1994,7 @@ mod windows {
                     }
                     creases.push(Crease::inline(
                         anchors,
-                        chip_placeholder(link, self.id),
+                        chip_placeholder(link, name, self.id),
                         |_, _, _, _, _| gpui::Empty,
                         |_, _, _, _| gpui::Empty,
                     ));

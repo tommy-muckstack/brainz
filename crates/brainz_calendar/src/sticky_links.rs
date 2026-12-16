@@ -24,6 +24,11 @@ pub(crate) enum Site {
     Linear,
     Figma,
     Notion,
+    Mixpanel,
+    Amplitude,
+    PostHog,
+    Jira,
+    Loom,
     Web,
 }
 
@@ -48,7 +53,61 @@ impl Site {
     }
 }
 
-/// Where each link sits in the text, with the link itself.
+/// A link in the text. A Markdown link, `[name](url)`, spans the whole
+/// bracketed form and carries its name for the chip.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Link {
+    pub range: Range<usize>,
+    pub url: String,
+    pub name: Option<String>,
+}
+
+/// Every Markdown link and bare link in the text, in order.
+pub(crate) fn find(text: &str) -> Vec<Link> {
+    let mut links = Vec::new();
+    let mut search = 0;
+    while let Some(open) = text[search..].find('[').map(|at| search + at) {
+        search = open + 1;
+        let Some(close) = text[open..].find("](").map(|at| open + at) else {
+            break;
+        };
+        let name = &text[open + 1..close];
+        if name.is_empty() || name.contains('\n') || name.contains('[') {
+            continue;
+        }
+        let Some(end) = text[close + 2..].find(')').map(|at| close + 2 + at) else {
+            continue;
+        };
+        let url = text[close + 2..end].trim();
+        if !url.contains(char::is_whitespace)
+            && (url.starts_with("https://") || url.starts_with("http://"))
+            && Url::parse(url).is_ok_and(|parsed| parsed.host_str().is_some())
+        {
+            links.push(Link {
+                range: open..end + 1,
+                url: url.to_owned(),
+                name: Some(name.trim().to_owned()),
+            });
+            search = end + 1;
+        }
+    }
+    for (range, url) in find_links(text) {
+        if !links
+            .iter()
+            .any(|link| link.range.start <= range.start && range.end <= link.range.end)
+        {
+            links.push(Link {
+                range,
+                url,
+                name: None,
+            });
+        }
+    }
+    links.sort_by_key(|link| link.range.start);
+    links
+}
+
+/// Where each bare link sits in the text, with the link itself.
 pub(crate) fn find_links(text: &str) -> Vec<(Range<usize>, String)> {
     let mut links = Vec::new();
     let mut search = 0;
@@ -59,7 +118,7 @@ pub(crate) fn find_links(text: &str) -> Vec<(Range<usize>, String)> {
     {
         let rest = &text[found..];
         let mut end = rest
-            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`'))
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`' | '(' | '['))
             .unwrap_or(rest.len());
         // Sentence punctuation after a link isn't part of it.
         while end > 0
@@ -165,6 +224,52 @@ pub(crate) fn describe(link: &str) -> (Site, String) {
             .unwrap_or_else(|| "Notion page".into());
         return (Site::Notion, label);
     }
+    if host.ends_with("mixpanel.com") {
+        let label = if link.contains("boards") {
+            "Mixpanel board"
+        } else if segments.contains(&"insights") || link.contains("report") {
+            "Mixpanel report"
+        } else {
+            "Mixpanel"
+        };
+        return (Site::Mixpanel, label.into());
+    }
+    if host.ends_with("amplitude.com") {
+        let label = if segments.contains(&"chart") {
+            "Amplitude chart"
+        } else if segments.contains(&"dashboard") {
+            "Amplitude dashboard"
+        } else if segments.contains(&"notebook") {
+            "Amplitude notebook"
+        } else {
+            "Amplitude"
+        };
+        return (Site::Amplitude, label.into());
+    }
+    if host.ends_with("posthog.com") {
+        let label = if segments.contains(&"insights") {
+            "PostHog insight"
+        } else if segments.contains(&"dashboard") {
+            "PostHog dashboard"
+        } else if segments.iter().any(|segment| segment.starts_with("replay")) {
+            "PostHog replay"
+        } else {
+            "PostHog"
+        };
+        return (Site::PostHog, label.into());
+    }
+    if host.ends_with("atlassian.net") {
+        // acme.atlassian.net/browse/ENG-12
+        let key = segments
+            .iter()
+            .position(|segment| *segment == "browse")
+            .and_then(|at| segments.get(at + 1))
+            .map(|key| key.to_string());
+        return (Site::Jira, key.unwrap_or_else(|| "Jira".into()));
+    }
+    if host.ends_with("loom.com") {
+        return (Site::Loom, "Loom video".into());
+    }
     (Site::Web, host)
 }
 
@@ -206,7 +311,7 @@ fn github_label(segments: &[&str]) -> Option<String> {
     };
     let base = format!("{owner}/{repo}");
     Some(match &segments[2..] {
-        ["pull" | "issues" | "discussions", number, ..] => format!("{repo} #{number}"),
+        ["pull" | "issues" | "discussions", number, ..] => format!("#{number}"),
         ["commit", sha, ..] => format!("{repo}@{}", sha.chars().take(7).collect::<String>()),
         ["blob" | "tree", _branch, rest @ ..] if !rest.is_empty() => {
             format!("{repo} · {}", rest.last().unwrap_or(&""))
@@ -228,9 +333,22 @@ fn titles_file() -> PathBuf {
     paths::data_dir().join("link-titles.json")
 }
 
-/// The label a chip shows: a fetched title when there is one.
-pub(crate) fn label(link: &str) -> (Site, String) {
+/// Whether the URL alone names the link best: a pull request or issue
+/// reads as its number.
+fn numbered(site: Site, label: &str) -> bool {
+    site == Site::GitHub && label.starts_with('#')
+}
+
+/// The label a chip shows: the name written for it, a fetched title, or
+/// what the URL gives.
+pub(crate) fn label(link: &str, name: Option<&str>) -> (Site, String) {
     let (site, fallback) = describe(link);
+    if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+        return (site, name.trim().to_owned());
+    }
+    if numbered(site, &fallback) {
+        return (site, fallback);
+    }
     let fetched = TITLES
         .lock()
         .ok()
@@ -240,7 +358,58 @@ pub(crate) fn label(link: &str) -> (Site, String) {
 
 /// Whether a title has been looked for yet.
 pub(crate) fn needs_title(link: &str) -> bool {
-    TITLES.lock().is_ok_and(|titles| !titles.contains_key(link))
+    let (site, label) = describe(link);
+    !numbered(site, &label) && TITLES.lock().is_ok_and(|titles| !titles.contains_key(link))
+}
+
+/// A link drawn as a chip: the site's logo and the name of what it points
+/// to, in `ink`. Clicking it opens the link.
+pub(crate) fn chip(
+    id: impl Into<gpui::ElementId>,
+    link: &str,
+    name: Option<&str>,
+    ink: gpui::Hsla,
+) -> gpui::AnyElement {
+    use gpui::{InteractiveElement as _, IntoElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _, px, rems};
+    use ui::{Color, Icon, IconSize, h_flex};
+    let (site, label) = label(link, name);
+    let glyph = match site.logo() {
+        Some(path) => gpui::img(path).size(px(12.)).flex_none().into_any_element(),
+        None => Icon::new(site.icon())
+            .size(IconSize::XSmall)
+            .color(Color::Custom(ink.opacity(0.75)))
+            .into_any_element(),
+    };
+    let link = link.to_owned();
+    h_flex()
+        .id(id)
+        .max_w(px(220.))
+        .h(px(20.))
+        .px_1p5()
+        .gap_1()
+        .items_center()
+        .rounded_full()
+        .bg(ink.opacity(0.1))
+        .border_1()
+        .border_color(ink.opacity(0.14))
+        .cursor_pointer()
+        .hover(|this| this.bg(ink.opacity(0.18)))
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            cx.open_url(&link);
+        })
+        .child(glyph)
+        .child(
+            gpui::div()
+                .min_w_0()
+                .truncate()
+                .text_size(rems(0.8))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(ink)
+                .child(label),
+        )
+        .into_any_element()
 }
 
 /// Looks up a better title. Blocking on purpose: only ever called from the
@@ -362,6 +531,7 @@ fn clean_title(site: Site, title: &str) -> String {
         Site::Figma => &[" – Figma", " - Figma"],
         Site::Linear => &[" - Linear", " | Linear"],
         Site::Notion => &[" | Notion"],
+        Site::Loom => &[" | Loom"],
         _ => &[],
     };
     let mut title = title.trim();
@@ -420,7 +590,7 @@ mod tests {
     fn labels_come_from_the_url() {
         assert_eq!(
             describe("https://github.com/acme/site/pull/42"),
-            (Site::GitHub, "site #42".into())
+            (Site::GitHub, "#42".into())
         );
         assert_eq!(
             describe("https://acme.slack.com/archives/C01/p1700000000"),
@@ -445,6 +615,30 @@ mod tests {
         assert_eq!(
             describe("https://example.com/a"),
             (Site::Web, "example.com".into())
+        );
+    }
+
+    #[test]
+    fn named_links_and_more_sites() {
+        let text = "Read [Q3 plan](https://docs.google.com/document/d/abc/edit) and https://github.com/a/b/pull/9.";
+        let links = find(text);
+        assert_eq!(links.len(), 2);
+        assert_eq!(&text[links[0].range.clone()], "[Q3 plan](https://docs.google.com/document/d/abc/edit)");
+        assert_eq!(label(&links[0].url, links[0].name.as_deref()).1, "Q3 plan");
+        assert_eq!(label(&links[1].url, None).1, "#9");
+        assert!(!needs_title(&links[1].url));
+        assert!(find("[not a link](notes.md) [x](https://)").is_empty());
+        assert_eq!(
+            describe("https://mixpanel.com/project/1/view/2/app/boards#id=3"),
+            (Site::Mixpanel, "Mixpanel board".into())
+        );
+        assert_eq!(
+            describe("https://acme.atlassian.net/browse/ENG-12"),
+            (Site::Jira, "ENG-12".into())
+        );
+        assert_eq!(
+            describe("https://us.posthog.com/project/1/insights/abc").0,
+            Site::PostHog
         );
     }
 
