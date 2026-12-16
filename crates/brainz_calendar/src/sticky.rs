@@ -1216,6 +1216,65 @@ mod windows {
         }
 
         #[gpui::test]
+        fn scrolling_pins_the_title_and_click_returns_to_the_editable_line(
+            cx: &mut TestAppContext,
+        ) {
+            use gpui::{point, px};
+            init(cx);
+            let note = format!("Week ending Friday\n\n{}", "☐ Review\n".repeat(25));
+            let (view, cx) = open(&note, cx);
+            cx.simulate_resize(gpui::size(px(340.), px(240.)));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("sticky-pinned-title").is_none());
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: point(px(100.), px(155.)),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-100.))),
+                modifiers: Default::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            cx.run_until_parked();
+            let bounds = cx
+                .debug_bounds("sticky-pinned-title")
+                .expect("visible title");
+            cx.simulate_click(bounds.center(), Default::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("sticky-pinned-title").is_none());
+            assert_eq!(text_and_cursor(&view, cx).0, note);
+        }
+
+        #[gpui::test]
+        fn bold_heading_above_a_checkbox_keeps_the_caret_off_the_next_row(cx: &mut TestAppContext) {
+            init(cx);
+            let (view, cx) = open("Send to Alex:\n☐ Video", cx);
+            view.update_in(cx, |view, window, cx| {
+                window.focus(&view.editor.focus_handle(cx), cx);
+                view.editor.update(cx, |editor, cx| {
+                    editor.change_selections(Default::default(), window, cx, |s| {
+                        s.select_ranges([
+                            editor::MultiBufferOffset(0)..editor::MultiBufferOffset(14)
+                        ])
+                    });
+                });
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |view, cx| {
+                assert_eq!(
+                    view.editor.read(cx).cursor_color().map(|color| color.a),
+                    Some(0.)
+                )
+            });
+            cx.simulate_keystrokes("cmd-b");
+            cx.run_until_parked();
+            assert_eq!(
+                text_and_cursor(&view, cx),
+                ("**Send to Alex:**\n☐ Video".into(), 15)
+            );
+            cx.simulate_keystrokes("cmd-b");
+            cx.run_until_parked();
+            assert_eq!(text_and_cursor(&view, cx).0, "Send to Alex:\n☐ Video");
+        }
+
+        #[gpui::test]
         fn command_u_underlines_the_selection_and_undoes(cx: &mut TestAppContext) {
             init(cx);
             let (view, cx) = open("call mom", cx);
@@ -1601,7 +1660,7 @@ mod windows {
                 HighlightKey::BrainzStickyBold,
                 super::Mark::Bold,
                 HighlightStyle {
-                    font_weight: Some(gpui::FontWeight::SEMIBOLD),
+                    font_weight: Some(gpui::FontWeight::BOLD),
                     ..Default::default()
                 },
             ),
@@ -1667,6 +1726,7 @@ mod windows {
     pub struct StickyView {
         id: u64,
         editor: Entity<Editor>,
+        scroll: gpui::ScrollHandle,
         grip_pressed_at: Option<Point<Pixels>>,
         /// The text as of the last edit, to tell an Enter from other typing.
         last_text: String,
@@ -1723,6 +1783,12 @@ mod windows {
                 &editor,
                 window,
                 move |this, editor, event: &EditorEvent, window, cx| {
+                    if matches!(
+                        event,
+                        EditorEvent::SelectionsChanged { .. } | EditorEvent::BufferEdited
+                    ) {
+                        cx.notify();
+                    }
                     if matches!(event, EditorEvent::BufferEdited) {
                         let text = editor.read(cx).text(cx);
                         let previous = std::mem::replace(&mut this.last_text, text.clone());
@@ -1785,6 +1851,7 @@ mod windows {
             Self {
                 id,
                 editor,
+                scroll: gpui::ScrollHandle::new(),
                 grip_pressed_at: None,
                 last_text: open_text,
                 completed,
@@ -2412,11 +2479,23 @@ mod windows {
             let ink: Hsla = rgb(if dark { LIGHT_INK } else { INK }).into();
 
             let ui_settings = theme_settings::ThemeSettings::get_global(cx);
-            let font_family = ui_settings.ui_font.family.clone();
+            // Use distinct CoreText faces for regular and bold. The bundled
+            // variable UI font can resolve both weights to the same face.
+            let font_family = SharedString::from("Helvetica Neue");
             let font_size = ui_settings.ui_font_size(cx);
             self.editor.update(cx, |editor, cx| {
-                if editor.cursor_color() != Some(ink) {
-                    editor.set_cursor_color(Some(ink), cx);
+                // A whole-line selection includes its newline. Keep that range
+                // for copy/delete, but show the caret only at insertion points.
+                let selection = editor
+                    .selections
+                    .newest::<MultiBufferOffset>(&editor.display_snapshot(cx));
+                let caret = if selection.is_empty() {
+                    ink
+                } else {
+                    ink.opacity(0.)
+                };
+                if editor.cursor_color() != Some(caret) {
+                    editor.set_cursor_color(Some(caret), cx);
                 }
                 // The theme's selection tint vanishes on a colored note; the
                 // note's own ink shows on every swatch.
@@ -2436,6 +2515,7 @@ mod windows {
                 .id(("brainz-sticky-grip", self.id))
                 .w_full()
                 .h(px(GRIP_HEIGHT))
+                .flex_none()
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::grip_press))
                 .on_mouse_move(cx.listener(Self::grip_drag))
@@ -2835,6 +2915,7 @@ mod windows {
                 .child(
                     div()
                         .id(("brainz-sticky-body", self.id))
+                        .track_scroll(&self.scroll)
                         .flex_1()
                         .min_h_0()
                         // Room on the left for each row's drag grip, and a
@@ -2875,6 +2956,49 @@ mod windows {
                                 ),
                         ),
                 )
+                // The original first line stays editable and keeps all its
+                // offsets for checkbox dragging, folding, undo and selection.
+                .when(self.scroll.offset().y < px(-5.), |note| {
+                    let title = self.last_text.lines().next().unwrap_or("").trim();
+                    if title.is_empty() || title.starts_with(['☐', '☑', '•']) {
+                        return note;
+                    }
+                    note.child(
+                        div()
+                            .id(("sticky-pinned-title", self.id))
+                            .debug_selector(|| "sticky-pinned-title".into())
+                            .absolute()
+                            .top(px(1.))
+                            .left(px(1.))
+                            .right(px(1.))
+                            .pl(px(20.))
+                            .pr(px(TOP_CORNER + 28.))
+                            .py_2()
+                            .rounded_t_md()
+                            .border_b_1()
+                            .border_color(edge)
+                            .bg(color)
+                            .text_color(ink)
+                            .text_size(font_size)
+                            .font_family(font_family.clone())
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .truncate()
+                            .occlude()
+                            .cursor_pointer()
+                            .tooltip(ui::Tooltip::text("Back to top"))
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::grip_press))
+                            .on_mouse_move(cx.listener(Self::grip_drag))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _| this.grip_pressed_at = None),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.scroll.set_offset(Point::default());
+                                cx.notify();
+                            }))
+                            .child(super::strip_marks(title)),
+                    )
+                })
                 .child(
                     // Only there while the pointer is over the note, and
                     // drawn in its ink, never as a dark button.
