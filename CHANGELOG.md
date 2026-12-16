@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.102 (2026-12-16)
+
 ### Added
 
 - After a screenshot, a preview appears in the bottom-left corner. Click it to edit in Preview, or copy it, show it in Finder or dismiss it. It stays while your pointer is on it.
