@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Improved
+
+- Keep the avatar picker open while trying shapes and colors. Shift Command S now starts screenshot capture.
+
 ## 0.1.108 (2026-12-16)
 
 ### Added

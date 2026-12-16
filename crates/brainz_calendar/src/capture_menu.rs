@@ -752,7 +752,7 @@ fn in_workspace(cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) {
 }
 
 #[cfg(target_os = "macos")]
-mod native {
+pub(crate) mod native {
     use cocoa::{
         base::{NO, YES, id, nil},
         foundation::{NSPoint, NSRect, NSSize},
@@ -791,8 +791,10 @@ mod native {
 
     // Focus can move during activation or keyboard app switching. Only a real
     // outside mouse press should dismiss the flyout. Never consume the press.
-    pub(super) fn dismiss_on_outside_press(
-        menu: gpui::WindowHandle<super::MenuView>,
+    pub(crate) fn dismiss_on_outside_press<V: gpui::Render>(
+        menu: gpui::WindowHandle<V>,
+        keep_companions: bool,
+        dismiss: fn(&mut V, &mut gpui::Window, &mut gpui::Context<V>),
         cx: &mut App,
     ) {
         use std::ffi::c_void;
@@ -843,7 +845,7 @@ mod native {
                 while let Ok(target) = receiver.recv().await {
                     // Result notes and other companions open from the menu;
                     // working in them keeps it open.
-                    let companion = target != 0
+                    let companion = keep_companions && target != 0
                         && cx.update(|_, cx| {
                             cx.windows().into_iter().any(|handle| {
                                 super::owns(handle)
@@ -853,10 +855,7 @@ mod native {
                     if companion {
                         continue;
                     }
-                    if let Some(view) = view.upgrade() {
-                        view.update_in(cx, |menu, window, cx| menu.close(window, cx)).log_err();
-                    }
-                    break;
+                    if view.update_in(cx,dismiss).is_err() || keep_companions {break;}
                 }
             }).detach();
         }).log_err();
@@ -1191,7 +1190,7 @@ fn open_menu(
                 .log_err();
             #[cfg(target_os = "macos")]
             if let Some(menu) = opened {
-                native::dismiss_on_outside_press(menu, cx);
+                native::dismiss_on_outside_press(menu, true, MenuView::close, cx);
             }
             sync_notice(cx);
             mark_seen(cx);
