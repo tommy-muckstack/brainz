@@ -48,6 +48,8 @@ const MENU_CLOSE: Duration = Duration::from_millis(280);
 /// How far the panel drifts toward the avatar as it rolls in and out.
 const MENU_SLIDE: f32 = 12.;
 const TILE_WIDTH: Pixels = px(160.);
+/// The narrow New sticky button beside existing notes.
+const NEW_STICKY_WIDTH: Pixels = px(32.);
 /// A tile's padding on each side; the title scrolls within what is left.
 const TILE_PADDING: Pixels = px(8.);
 /// How fast a title too long for its tile scrolls past, in pixels a second.
@@ -1246,6 +1248,7 @@ pub struct MenuView {
     above: bool,
     needs_permission: bool,
     copied: Option<usize>,
+    new_sticky_hovered: bool,
     confirm_trash: Option<PathBuf>,
     trashing: bool,
     /// Whether the sticky strip lists the archived notes instead.
@@ -1495,6 +1498,7 @@ impl MenuView {
             above,
             needs_permission,
             copied: None,
+            new_sticky_hovered: false,
             confirm_trash: None,
             trashing: false,
             show_archived: false,
@@ -2094,11 +2098,42 @@ impl MenuView {
                     )
                 } else {
                     this.justify_center()
-                        .w(px(32.))
+                        .w(NEW_STICKY_WIDTH)
                         .h(STICKY_TILE.height)
                         .child(plus)
                 }
-            });
+            })
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.new_sticky_hovered != *hovered {
+                    this.new_sticky_hovered = *hovered;
+                    cx.notify();
+                }
+            }));
+        let hovered = self.new_sticky_hovered;
+        let new_tile = if empty {
+            new_tile.into_any_element()
+        } else if cx.reduce_motion() {
+            new_tile
+                .w(if hovered {
+                    NEW_STICKY_WIDTH * 2.
+                } else {
+                    NEW_STICKY_WIDTH
+                })
+                .into_any_element()
+        } else {
+            // Grows to double width under the pointer and shrinks back when it
+            // leaves; a new id per direction restarts the animation.
+            new_tile
+                .with_animation(
+                    ("brainz-sticky-new-width", hovered as u64),
+                    Animation::new(Duration::from_millis(180)).with_easing(gpui::ease_out_quint()),
+                    move |tile, delta| {
+                        let grown = if hovered { delta } else { 1. - delta };
+                        tile.w(NEW_STICKY_WIDTH * (1. + grown))
+                    },
+                )
+                .into_any_element()
+        };
         let notes = tile_strip("brainz-sticky-tiles")
             .flex_1()
             .min_w_0()
@@ -2964,6 +2999,77 @@ fn icon_section_header(
         })
 }
 
+/// Avatar menu sections the user folded away, kept across launches.
+#[derive(Default)]
+struct CollapsedSections(Option<HashSet<String>>);
+
+impl Global for CollapsedSections {}
+
+fn collapsed_sections_file() -> PathBuf {
+    paths::data_dir().join("avatar-collapsed-sections")
+}
+
+fn section_collapsed(key: &str, cx: &mut App) -> bool {
+    cx.default_global::<CollapsedSections>()
+        .0
+        .get_or_insert_with(|| {
+            std::fs::read_to_string(collapsed_sections_file())
+                .map(|text| text.lines().map(str::to_owned).collect())
+                .unwrap_or_default()
+        })
+        .contains(key)
+}
+
+fn toggle_section(key: &str, cx: &mut App) {
+    let collapsed = section_collapsed(key, cx);
+    let sections = cx
+        .default_global::<CollapsedSections>()
+        .0
+        .get_or_insert_with(HashSet::default);
+    if collapsed {
+        sections.remove(key);
+    } else {
+        sections.insert(key.to_owned());
+    }
+    let mut names = sections.iter().cloned().collect::<Vec<_>>();
+    names.sort();
+    std::fs::write(collapsed_sections_file(), names.join("\n")).log_err();
+}
+
+/// A section header that folds its section away when clicked.
+fn collapsible_header(
+    key: &'static str,
+    open: bool,
+    header: impl IntoElement,
+    cx: &mut Context<MenuView>,
+) -> Stateful<Div> {
+    h_flex()
+        .id(SharedString::from(format!("brainz-section-{key}")))
+        .gap_1()
+        .cursor_pointer()
+        .aria_label(if open {
+            "Collapse section"
+        } else {
+            "Expand section"
+        })
+        .child(header)
+        .child(
+            div().pt_2().child(
+                Icon::new(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(IconSize::XSmall)
+                .color(Color::Muted),
+            ),
+        )
+        .on_click(cx.listener(move |_, _, _, cx| {
+            toggle_section(key, cx);
+            cx.notify();
+        }))
+}
+
 /// A row of tiles that scrolls sideways, bleeding to the panel's edges.
 fn tile_strip(id: &'static str) -> Stateful<Div> {
     h_flex()
@@ -3008,6 +3114,9 @@ impl Render for MenuView {
         let capture_tiles =
             (!self.captures.is_empty()).then(|| self.render_captures(now, cx).into_any_element());
         let workbench = self.render_workbench(cx).into_any_element();
+        let calendar_open = !section_collapsed("calendar", cx);
+        let stickies_open = !section_collapsed("stickies", cx);
+        let captures_open = !section_collapsed("captures", cx);
         let colors = cx.theme().colors();
         let coming = agenda(&self.events, now);
         let above = self.above;
@@ -3025,12 +3134,13 @@ impl Render for MenuView {
             })
             .when_some(steps, |this, steps| this.child(steps))
             .when(self.brain.is_some() || !self.events.is_empty(), |this| {
-                this.child(icon_section_header(
-                    Some(IconName::BrainzCalendar),
-                    "Calendar",
-                    None,
+                this.child(collapsible_header(
+                    "calendar",
+                    calendar_open,
+                    icon_section_header(Some(IconName::BrainzCalendar), "Calendar", None),
+                    cx,
                 ))
-                .when(self.needs_permission, |this| {
+                .when(calendar_open && self.needs_permission, |this| {
                     this.child(
                         h_flex()
                             .id("brainz-menu-allow-calendar")
@@ -3051,159 +3161,176 @@ impl Render for MenuView {
                             ),
                     )
                 })
-                .when(!self.needs_permission && coming.is_empty(), |this| {
-                    this.child(
-                        div().h(px(44.)).px_1().flex().items_center().child(
-                            Label::new("Nothing in the next week")
-                                .size(LabelSize::Default)
-                                .color(Color::Muted),
-                        ),
-                    )
-                })
-                .when(!self.needs_permission && !coming.is_empty(), |this| {
-                    let today = Local::now().date_naive();
-                    let happening_color = cx.theme().status().warning;
-                    let mut day = String::new();
-                    this.child(
-                        tile_strip("brainz-menu-event-tiles")
-                            .items_stretch()
-                            .children(coming.into_iter().enumerate().map(
-                                |(index, (heading, event))| {
-                                    if let Some(heading) = heading {
-                                        day = heading;
-                                    }
-                                    let starts_today =
-                                        !event.all_day && event.start.date_naive() <= today;
-                                    // A meeting under way is outlined in yellow.
-                                    let happening =
-                                        !event.all_day && event.start <= now && now < event.end;
-                                    let when = if starts_today {
-                                        starts_label(&event, now)
-                                    } else {
-                                        time_label(&event)
-                                    };
-                                    let document = avatar_help::document_link(&event);
-                                    let event_title = event.title.clone();
-                                    let matched = self.projects.matches(&event.title)
-                                        || event
-                                            .notes
-                                            .as_deref()
-                                            .is_some_and(|notes| self.projects.matches(notes));
-                                    let group =
-                                        SharedString::from(format!("brainz-menu-event-{index}"));
-                                    v_flex()
-                                        .id(("brainz-menu-event", index))
-                                        .debug_selector(move || format!("calendar-tile-{index}"))
-                                        .tab_index(0)
-                                        .tab_stop(true)
-                                        .focus_visible(|style| style.border_2())
-                                        .group(group.clone())
-                                        .relative()
-                                        .flex_none()
-                                        .w(TILE_WIDTH)
-                                        .h(gpui::rems(106. / 16.))
-                                        .p(TILE_PADDING)
-                                        .gap_px()
-                                        .rounded_lg()
-                                        .border_1()
-                                        .border_color(if happening {
-                                            happening_color
+                .when(
+                    calendar_open && !self.needs_permission && coming.is_empty(),
+                    |this| {
+                        this.child(
+                            div().h(px(44.)).px_1().flex().items_center().child(
+                                Label::new("Nothing in the next week")
+                                    .size(LabelSize::Default)
+                                    .color(Color::Muted),
+                            ),
+                        )
+                    },
+                )
+                .when(
+                    calendar_open && !self.needs_permission && !coming.is_empty(),
+                    |this| {
+                        let today = Local::now().date_naive();
+                        let happening_color = cx.theme().status().warning;
+                        let mut day = String::new();
+                        this.child(
+                            tile_strip("brainz-menu-event-tiles")
+                                .items_stretch()
+                                .children(coming.into_iter().enumerate().map(
+                                    |(index, (heading, event))| {
+                                        if let Some(heading) = heading {
+                                            day = heading;
+                                        }
+                                        let starts_today =
+                                            !event.all_day && event.start.date_naive() <= today;
+                                        // A meeting under way is outlined in yellow.
+                                        let happening =
+                                            !event.all_day && event.start <= now && now < event.end;
+                                        let when = if starts_today {
+                                            starts_label(&event, now)
                                         } else {
-                                            colors.border_variant
-                                        })
-                                        .when_some(
-                                            self.projects.selected_pin().filter(|_| matched),
-                                            |tile, pin| {
-                                                tile.border_2().border_color(gpui::rgb(pin.rgb()))
-                                            },
-                                        )
-                                        .bg(colors.element_background)
-                                        .cursor_pointer()
-                                        // Hover lifts the tile: lighter
-                                        // fill, a firmer edge, and an
-                                        // arrow saying it opens the
-                                        // calendar. Pressing dims it.
-                                        .active(|this| this.bg(colors.element_active))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_calendar(window, cx)
-                                        }))
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .top(TILE_PADDING)
-                                                .right(TILE_PADDING)
-                                                .visible_on_hover(group)
-                                                .child(
-                                                    Icon::new(IconName::ArrowUpRight)
-                                                        .size(IconSize::XSmall)
-                                                        .color(Color::Muted),
-                                                ),
-                                        )
-                                        .child(
-                                            Label::new(day.clone())
-                                                .size(LabelSize::Small)
-                                                .color(if day == "Today" {
-                                                    Color::Accent
-                                                } else {
-                                                    Color::Muted
-                                                })
-                                                .truncate(),
-                                        )
-                                        .child(
-                                            Label::new(when)
-                                                .size(LabelSize::Small)
-                                                .color(Color::Custom(colors.text.opacity(0.84)))
-                                                .truncate(),
-                                        )
-                                        .child(tile_title(
-                                            index,
-                                            event.title,
-                                            colors.text,
-                                            window,
-                                            cx,
-                                        ))
-                                        .when_some(document, |this, (label, link)| {
-                                            this.child(
-                                                Button::new(("brainz-event-doc", index), label)
-                                                    .aria_label(format!(
-                                                        "{label} for {event_title}"
-                                                    ))
-                                                    .tab_index(0_isize)
-                                                    .size(ButtonSize::Compact)
-                                                    .label_size(LabelSize::Small)
-                                                    .color(Color::Accent)
-                                                    .end_icon(
+                                            time_label(&event)
+                                        };
+                                        let document = avatar_help::document_link(&event);
+                                        let event_title = event.title.clone();
+                                        let matched = self.projects.matches(&event.title)
+                                            || event
+                                                .notes
+                                                .as_deref()
+                                                .is_some_and(|notes| self.projects.matches(notes));
+                                        let group = SharedString::from(format!(
+                                            "brainz-menu-event-{index}"
+                                        ));
+                                        v_flex()
+                                            .id(("brainz-menu-event", index))
+                                            .debug_selector(move || {
+                                                format!("calendar-tile-{index}")
+                                            })
+                                            .tab_index(0)
+                                            .tab_stop(true)
+                                            .focus_visible(|style| style.border_2())
+                                            .group(group.clone())
+                                            .relative()
+                                            .flex_none()
+                                            .w(TILE_WIDTH)
+                                            .h(gpui::rems(106. / 16.))
+                                            .p(TILE_PADDING)
+                                            .gap_px()
+                                            .rounded_lg()
+                                            .border_1()
+                                            .border_color(if happening {
+                                                happening_color
+                                            } else {
+                                                colors.border_variant
+                                            })
+                                            .when_some(
+                                                self.projects.selected_pin().filter(|_| matched),
+                                                |tile, pin| {
+                                                    tile.border_2()
+                                                        .border_color(gpui::rgb(pin.rgb()))
+                                                },
+                                            )
+                                            .bg(colors.element_background)
+                                            .cursor_pointer()
+                                            // Hover lifts the tile: lighter
+                                            // fill, a firmer edge, and an
+                                            // arrow saying it opens the
+                                            // calendar. Pressing dims it.
+                                            .active(|this| this.bg(colors.element_active))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_calendar(window, cx)
+                                            }))
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top(TILE_PADDING)
+                                                    .right(TILE_PADDING)
+                                                    .visible_on_hover(group)
+                                                    .child(
                                                         Icon::new(IconName::ArrowUpRight)
                                                             .size(IconSize::XSmall)
-                                                            .color(Color::Accent),
-                                                    )
-                                                    .cursor_style(gpui::CursorStyle::PointingHand)
-                                                    .on_click(move |_, _, cx| {
-                                                        cx.stop_propagation();
-                                                        cx.open_url(link.as_str());
-                                                    }),
+                                                            .color(Color::Muted),
+                                                    ),
                                             )
-                                        })
-                                },
-                            )),
-                    )
-                })
+                                            .child(
+                                                Label::new(day.clone())
+                                                    .size(LabelSize::Small)
+                                                    .color(if day == "Today" {
+                                                        Color::Accent
+                                                    } else {
+                                                        Color::Muted
+                                                    })
+                                                    .truncate(),
+                                            )
+                                            .child(
+                                                Label::new(when)
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Custom(colors.text.opacity(0.84)))
+                                                    .truncate(),
+                                            )
+                                            .child(tile_title(
+                                                index,
+                                                event.title,
+                                                colors.text,
+                                                window,
+                                                cx,
+                                            ))
+                                            .when_some(document, |this, (label, link)| {
+                                                this.child(
+                                                    Button::new(("brainz-event-doc", index), label)
+                                                        .aria_label(format!(
+                                                            "{label} for {event_title}"
+                                                        ))
+                                                        .tab_index(0_isize)
+                                                        .size(ButtonSize::Compact)
+                                                        .label_size(LabelSize::Small)
+                                                        .color(Color::Accent)
+                                                        .end_icon(
+                                                            Icon::new(IconName::ArrowUpRight)
+                                                                .size(IconSize::XSmall)
+                                                                .color(Color::Accent),
+                                                        )
+                                                        .cursor_style(
+                                                            gpui::CursorStyle::PointingHand,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.stop_propagation();
+                                                            cx.open_url(link.as_str());
+                                                        }),
+                                                )
+                                            })
+                                    },
+                                )),
+                        )
+                    },
+                )
             })
             .child(
                 h_flex()
                     .justify_between()
-                    .child(icon_section_header(
-                        Some(IconName::BrainzStickyNotes),
-                        if show_archived {
-                            "Archived sticky notes"
-                        } else {
-                            "Sticky Notes"
-                        },
-                        if show_archived {
-                            Some(archived_count.to_string())
-                        } else {
-                            (sticky_count > 0).then(|| sticky_count.to_string())
-                        },
+                    .child(collapsible_header(
+                        "stickies",
+                        stickies_open,
+                        icon_section_header(
+                            Some(IconName::BrainzStickyNotes),
+                            if show_archived {
+                                "Archived sticky notes"
+                            } else {
+                                "Sticky Notes"
+                            },
+                            if show_archived {
+                                Some(archived_count.to_string())
+                            } else {
+                                (sticky_count > 0).then(|| sticky_count.to_string())
+                            },
+                        ),
+                        cx,
                     ))
                     .when(archived_count > 0, |this| {
                         this.child(
@@ -3239,13 +3366,15 @@ impl Render for MenuView {
                         )
                     }),
             )
-            .child(sticky_tiles)
+            .when(stickies_open, |this| this.child(sticky_tiles))
             .when_some(capture_tiles, |this, tiles| {
-                this.child(section_header(
-                    "Captures",
-                    Some(self.captures.len().to_string()),
+                this.child(collapsible_header(
+                    "captures",
+                    captures_open,
+                    section_header("Captures", Some(self.captures.len().to_string())),
+                    cx,
                 ))
-                .child(tiles)
+                .when(captures_open, |this| this.child(tiles))
             });
         let panel = v_flex()
             .font_ui(cx)
