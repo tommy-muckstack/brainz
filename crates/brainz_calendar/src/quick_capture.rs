@@ -243,6 +243,8 @@ mod native {
 
     const KEYBOARD_EVENTS: u32 = u32::from_be_bytes(*b"keyb");
     const HOT_KEY_PRESSED: u32 = 5;
+    const COMMAND_KEY: u32 = 1 << 8;
+    const SHIFT_KEY: u32 = 1 << 9;
     const OPTION_KEY: u32 = 1 << 11;
     const CONTROL_KEY: u32 = 1 << 12;
     const N_KEY: u32 = 0x2D;
@@ -338,7 +340,11 @@ mod native {
             let status = unsafe {
                 RegisterEventHotKey(
                     key_code,
-                    CONTROL_KEY | OPTION_KEY,
+                    if kind == Some(Kind::Screenshot) {
+                        COMMAND_KEY | SHIFT_KEY
+                    } else {
+                        CONTROL_KEY | OPTION_KEY
+                    },
                     EventHotKeyId {
                         signature: SIGNATURE,
                         id: index as u32,
@@ -600,40 +606,49 @@ mod native {
             ),
             size: AVATAR_WINDOW,
         };
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: None,
-                focus: false,
-                show: true,
-                kind: WindowKind::PopUp,
-                is_movable: true,
-                display_id: Some(display.id()),
-                window_background: WindowBackgroundAppearance::Transparent,
-                ..Default::default()
-            },
-            |window, cx| {
-                cx.new(|cx| AvatarView {
-                    born: Instant::now(),
-                    alerts: 0,
-                    pressed_at: None,
-                    dragged: false,
-                    palette_open: false,
-                    click_through: None,
-                    _transparency: crate::capture_menu::keep_transparent(window, cx),
-                    // The notice is a child window and moves with the avatar;
-                    // this re-places it once the avatar settles, e.g. flipping
-                    // it below the avatar near the top of the screen.
-                    _moved: cx.observe_window_bounds(window, |_, _, cx| {
-                        cx.defer(crate::capture_menu::sync_notice)
-                    }),
-                    reaction: None,
-                    cursor: None,
-                    _cursor: follow_cursor(window.window_handle(), cx),
-                })
-            },
-        )
-        .log_err();
+        let opened = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    focus: false,
+                    show: true,
+                    kind: WindowKind::PopUp,
+                    is_movable: true,
+                    display_id: Some(display.id()),
+                    window_background: WindowBackgroundAppearance::Transparent,
+                    ..Default::default()
+                },
+                |window, cx| {
+                    cx.new(|cx| AvatarView {
+                        born: Instant::now(),
+                        alerts: 0,
+                        pressed_at: None,
+                        dragged: false,
+                        palette_open: false,
+                        click_through: None,
+                        _transparency: crate::capture_menu::keep_transparent(window, cx),
+                        // The notice is a child window and moves with the avatar;
+                        // this re-places it once the avatar settles, e.g. flipping
+                        // it below the avatar near the top of the screen.
+                        _moved: cx.observe_window_bounds(window, |_, _, cx| {
+                            cx.defer(crate::capture_menu::sync_notice)
+                        }),
+                        reaction: None,
+                        cursor: None,
+                        _cursor: follow_cursor(window.window_handle(), cx),
+                    })
+                },
+            )
+            .log_err();
+        if let Some(avatar) = opened {
+            crate::capture_menu::native::dismiss_on_outside_press(
+                avatar,
+                false,
+                AvatarView::close_palette,
+                cx,
+            );
+        }
         cx.defer(crate::capture_menu::sync_notice);
         cx.defer(crate::sticky::sync);
     }
@@ -1488,13 +1503,19 @@ mod native {
             }
         }
 
+        fn close_palette(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+            if self.palette_open {
+                self.palette_open = false;
+                cx.notify();
+            }
+        }
+
         fn pick_shape(&mut self, index: usize, cx: &mut Context<Self>) {
             let Some(shape) = AVATAR_SHAPES.get(index) else {
                 return;
             };
             AVATAR_SHAPE.store(index, Ordering::Relaxed);
             std::fs::write(avatar_shape_file(), shape.name).log_err();
-            self.palette_open = false;
             cx.notify();
         }
 
@@ -1504,7 +1525,6 @@ mod native {
             };
             AVATAR_COLOR.store(index, Ordering::Relaxed);
             std::fs::write(avatar_color_file(), name).log_err();
-            self.palette_open = false;
             cx.defer(crate::sticky::refresh);
             cx.notify();
         }
@@ -1945,6 +1965,14 @@ mod native {
                 })
                 .child(
                     v_flex()
+                        .id("avatar-palette")
+                        .on_mouse_down_out(cx.listener(
+                            |this, event: &gpui::MouseDownEvent, window, cx| {
+                                if event.button == MouseButton::Left {
+                                    this.close_palette(window, cx);
+                                }
+                            },
+                        ))
                         .w(px(86.))
                         .items_center()
                         .gap_1()
