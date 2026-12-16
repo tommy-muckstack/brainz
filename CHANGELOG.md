@@ -6,6 +6,7 @@
 
 - Keep the avatar picker open while trying shapes and colors. Shift Command S now starts screenshot capture.
 - Save new agent logs in local app data outside the paired Brain.
+- Edit table cells and links directly in briefs, draw diagrams on an embedded canvas, and see formatting and checkboxes more clearly in dark mode.
 
 ## 0.1.108 (2026-12-16)
 

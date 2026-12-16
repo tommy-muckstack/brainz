@@ -6,7 +6,15 @@ use editor::{MultiBufferOffset, ToOffset as _};
 use std::{ops::Range, sync::Arc};
 use uuid::Uuid;
 
+#[path = "brief_canvas.rs"]
+mod brief_canvas;
+#[path = "brief_tools.rs"]
+mod brief_tools;
+use brief_tools::Insert;
+
 pub(super) struct ResultNote {
+    insert: Option<Insert>,
+    selection: Range<usize>,
     root: PathBuf,
     id: Uuid,
     title: String,
@@ -196,12 +204,9 @@ pub(super) fn note_editor(
         editor.set_show_wrap_guides(false, cx);
         editor.set_soft_wrap();
         editor.set_text_style_refinement(gpui::TextStyleRefinement {
-            font_family: Some(
-                <theme_settings::ThemeSettings as settings::Settings>::get_global(cx)
-                    .ui_font
-                    .family
-                    .clone(),
-            ),
+            // CoreText needs distinct faces here. A single variable face can
+            // resolve both the regular and bold runs to the same font ID.
+            font_family: Some("Helvetica Neue".into()),
             font_size: Some(px(16.).into()),
             ..Default::default()
         });
@@ -210,25 +215,13 @@ pub(super) fn note_editor(
 }
 
 impl ResultNote {
-    fn new(
-        root: PathBuf,
-        work: Work,
-        project: String,
-        face: worker_faces::Face,
-        local: bool,
+    fn subscribe_editor(
+        editor: &Entity<Editor>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Self {
-        let id = work.id;
-        let original = work.result.unwrap_or(work.milestone);
-        let opening = work
-            .edited_result
-            .clone()
-            .unwrap_or_else(|| original.clone());
-        let editor = note_editor(&opening, false, window, cx);
-        let source = note_editor(&original, true, window, cx);
+    ) -> (gpui::Subscription, gpui::Subscription) {
         let edits = cx.subscribe_in(
-            &editor,
+            editor,
             window,
             |this, editor, event: &editor::EditorEvent, window, cx| {
                 if matches!(event, editor::EditorEvent::BufferEdited) {
@@ -280,14 +273,44 @@ impl ResultNote {
             },
         );
         let selections = cx.subscribe_in(
-            &editor,
+            editor,
             window,
             |this, _, event: &editor::EditorEvent, window, cx| {
                 if matches!(event, editor::EditorEvent::SelectionsChanged { .. }) {
                     this.refresh_tables(false, window, cx);
+                    this.selection = this.editor.update(cx, |editor, cx| {
+                        let snapshot = editor.display_snapshot(cx);
+                        let selection = editor
+                            .selections
+                            .newest::<MultiBufferOffset>(&snapshot)
+                            .range();
+                        selection.start.0..selection.end.0
+                    });
+                    cx.notify();
                 }
             },
         );
+        (edits, selections)
+    }
+
+    fn new(
+        root: PathBuf,
+        work: Work,
+        project: String,
+        face: worker_faces::Face,
+        local: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let id = work.id;
+        let original = work.result.unwrap_or(work.milestone);
+        let opening = work
+            .edited_result
+            .clone()
+            .unwrap_or_else(|| original.clone());
+        let editor = note_editor(&opening, false, window, cx);
+        let source = note_editor(&original, true, window, cx);
+        let (edits, selections) = Self::subscribe_editor(&editor, window, cx);
         #[cfg(target_os = "macos")]
         make_resizable(window);
         let weak = cx.weak_entity();
@@ -315,6 +338,8 @@ impl ResultNote {
         Self {
             root,
             id,
+            insert: None,
+            selection: 0..0,
             title: work.title,
             face,
             project,
@@ -358,13 +383,9 @@ impl ResultNote {
 
     fn save(&mut self, cx: &App) -> bool {
         if self.dirty {
-            self.error = codex_work::save_result_edit(
-                &self.root,
-                self.id,
-                &self.original,
-                &self.editor.read(cx).text(cx),
-            )
-            .is_err();
+            let text = self.editor.read(cx).text(cx);
+            self.error =
+                codex_work::save_result_edit(&self.root, self.id, &self.original, &text).is_err();
             self.dirty = self.error;
         }
         !self.error
@@ -424,7 +445,8 @@ fn decorate(editor: &Entity<Editor>, window: &mut Window, cx: &mut App) {
     let weak = editor.downgrade();
     let muted = cx.theme().colors().text_muted;
     let accent = cx.theme().colors().text_accent;
-    let border = cx.theme().colors().border;
+    let border = cx.theme().colors().text.opacity(0.76);
+    let check_ink = cx.theme().colors().editor_background;
     let ink = cx.theme().colors().text;
     let mut wanted = Vec::new();
     editor.update(cx, |editor, cx| {
@@ -500,15 +522,17 @@ fn decorate(editor: &Entity<Editor>, window: &mut Window, cx: &mut App) {
                                 let weak = weak.clone();
                                 div()
                                     .id(fold)
-                                    .w(px(22.))
+                                    .w(px(24.))
+                                    .h(px(22.))
+                                    .flex()
+                                    .items_center()
                                     .child(
                                         div()
-                                            .size(px(14.))
-                                            .mt(px(1.))
+                                            .size(px(17.))
                                             .rounded(px(4.))
-                                            .border_1()
+                                            .border_2()
                                             .border_color(if done { accent } else { border })
-                                            .when(done, |check| check.bg(accent))
+                                            .bg(if done { accent } else { ink.opacity(0.08) })
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -516,7 +540,7 @@ fn decorate(editor: &Entity<Editor>, window: &mut Window, cx: &mut App) {
                                                 check.child(
                                                     Icon::new(IconName::Check)
                                                         .size(IconSize::XSmall)
-                                                        .color(Color::Custom(gpui::white())),
+                                                        .color(Color::Custom(check_ink)),
                                                 )
                                             }),
                                     )
@@ -583,7 +607,7 @@ fn decorate(editor: &Entity<Editor>, window: &mut Window, cx: &mut App) {
                 editor::HighlightKey::BrainzStickyBold,
                 bold,
                 gpui::HighlightStyle {
-                    font_weight: Some(gpui::FontWeight::SEMIBOLD),
+                    font_weight: Some(gpui::FontWeight::BOLD),
                     ..Default::default()
                 },
             ),
@@ -677,6 +701,88 @@ fn table_shares(table: &brief_format::Table) -> Vec<f32> {
     widths.into_iter().map(|width| width / total).collect()
 }
 
+#[derive(Clone)]
+struct CellEdit {
+    row: usize,
+    column: usize,
+    field: Entity<Editor>,
+    range: Range<usize>,
+    original: String,
+}
+
+fn begin_cell(
+    editor: &gpui::WeakEntity<Editor>,
+    start: usize,
+    row: usize,
+    column: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<CellEdit> {
+    let text = editor.upgrade()?.read(cx).text(cx);
+    let range = brief_format::cell_range(text.get(start..)?, row, column)?;
+    let range = start + range.start..start + range.end;
+    let original = text.get(range.clone())?.to_owned();
+    let field = cx.new(|cx| {
+        let mut input = Editor::single_line(window, cx);
+        input.set_text(original.replace("\\|", "|"), window, cx);
+        input.change_selections(Default::default(), window, cx, |selections| {
+            selections.select_ranges([
+                MultiBufferOffset(0)..MultiBufferOffset(original.replace("\\|", "|").len())
+            ])
+        });
+        input
+    });
+    window.focus(&field.focus_handle(cx), cx);
+    Some(CellEdit {
+        row,
+        column,
+        field,
+        range,
+        original,
+    })
+}
+
+fn finish_cell(
+    state: &Entity<Option<CellEdit>>,
+    editor: &gpui::WeakEntity<Editor>,
+    start: usize,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(edit) = state.update(cx, |active, _| active.take()) else {
+        return;
+    };
+    let value = edit
+        .field
+        .read(cx)
+        .text(cx)
+        .replace(['\r', '\n'], " ")
+        .replace('|', "\\|");
+    if value != edit.original {
+        editor
+            .update(cx, |editor, cx| {
+                if editor.text(cx).get(edit.range.clone()) != Some(edit.original.as_str()) {
+                    return;
+                }
+                editor.transact(window, cx, |editor, window, cx| {
+                    editor.edit(
+                        [(
+                            MultiBufferOffset(edit.range.start)..MultiBufferOffset(edit.range.end),
+                            value,
+                        )],
+                        cx,
+                    );
+                    let caret = MultiBufferOffset(start);
+                    editor.change_selections(Default::default(), window, cx, |selections| {
+                        selections.select_ranges([caret..caret])
+                    });
+                });
+            })
+            .log_err();
+    }
+    window.refresh();
+}
+
 fn render_table(
     table: &brief_format::Table,
     jump: Option<(gpui::WeakEntity<Editor>, usize)>,
@@ -690,35 +796,112 @@ fn render_table(
         colors.text_muted,
     );
     let shares = table_shares(table);
-    let row =
-        |cells: &Vec<String>, header: bool| {
-            h_flex()
-                .w_full()
-                .items_start()
-                .when(header, |row| row.bg(header_bg))
-                .border_b_1()
-                .border_color(border)
-                .children(cells.iter().zip(&shares).zip(&table.align).map(
-                    |((cell, share), align)| {
-                        div()
-                            .flex_basis(gpui::relative(*share))
-                            .flex_grow(1.)
-                            .min_w_0()
-                            .px_2()
-                            .py_1p5()
-                            .text_size(px(13.))
-                            .line_height(px(18.))
-                            .text_color(if header { muted } else { text })
-                            .when(header, |cell| cell.font_weight(gpui::FontWeight::SEMIBOLD))
-                            .map(|cell| match align {
-                                brief_format::Align::Left => cell,
-                                brief_format::Align::Center => cell.text_center(),
-                                brief_format::Align::Right => cell.text_right(),
+    let session = jump.map(|(editor, start)| {
+        let state = cx.window.use_keyed_state(
+            SharedString::from(format!("table-{}-{start}", editor.entity_id())),
+            cx.app,
+            |_, _| None::<CellEdit>,
+        );
+        let current = state.read(cx.app).clone();
+        (state, current, editor, start)
+    });
+    let (columns, rows) = (table.header.len(), table.rows.len() + 1);
+    let row = |cells: &Vec<String>, row: usize| {
+        let header = row == 0;
+        h_flex()
+            .w_full()
+            .items_start()
+            .when(header, |row| row.bg(header_bg))
+            .border_b_1()
+            .border_color(border)
+            .children(cells.iter().zip(&shares).zip(&table.align).enumerate().map(
+                |(column, ((cell, share), align))| {
+                    let base = div()
+                        .min_h(px(30.))
+                        .border_r_1()
+                        .border_color(border)
+                        .flex_basis(gpui::relative(*share))
+                        .flex_grow(1.)
+                        .min_w_0()
+                        .px_2()
+                        .py_1p5()
+                        .text_size(px(13.))
+                        .line_height(px(18.))
+                        .text_color(if header { muted } else { text })
+                        .when(header, |cell| cell.font_weight(gpui::FontWeight::SEMIBOLD))
+                        .map(|cell| match align {
+                            brief_format::Align::Left => cell,
+                            brief_format::Align::Center => cell.text_center(),
+                            brief_format::Align::Right => cell.text_right(),
+                        });
+                    let Some((state, active, editor, start)) = session.clone() else {
+                        return base.child(cell.clone()).into_any_element();
+                    };
+                    let item = base
+                        .id(("grid-cell", row * columns + column))
+                        .cursor_text()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+                    if let Some(edit) =
+                        active.filter(|edit| edit.row == row && edit.column == column)
+                    {
+                        let (save, weak) = (state.clone(), editor.clone());
+                        item.bg(header_bg)
+                            .child(edit.field)
+                            .on_mouse_down_out(move |_, window, cx| {
+                                finish_cell(&save, &weak, start, window, cx)
                             })
+                            .capture_key_down(move |event, window, cx| {
+                                let key = event.keystroke.key.as_str();
+                                if !matches!(key, "escape" | "enter" | "tab") {
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                if key != "escape" {
+                                    finish_cell(&state, &editor, start, window, cx);
+                                }
+                                let next = if key == "tab" {
+                                    let index = row * columns + column;
+                                    let index = if event.keystroke.modifiers.shift {
+                                        index.checked_sub(1)
+                                    } else {
+                                        Some(index + 1)
+                                    };
+                                    index.filter(|index| *index < rows * columns).and_then(|i| {
+                                        begin_cell(
+                                            &editor,
+                                            start,
+                                            i / columns,
+                                            i % columns,
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                } else {
+                                    None
+                                };
+                                if next.is_none()
+                                    && let Some(parent) = editor.upgrade()
+                                {
+                                    window.focus(&parent.focus_handle(cx), cx);
+                                }
+                                state.update(cx, |active, _| *active = next);
+                                window.refresh();
+                            })
+                            .into_any_element()
+                    } else {
+                        item.hover(|item| item.bg(muted.opacity(0.13)))
                             .child(cell.clone())
-                    },
-                ))
-        };
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                let next = begin_cell(&editor, start, row, column, window, cx);
+                                state.update(cx, |active, _| *active = next);
+                                window.refresh();
+                            })
+                            .into_any_element()
+                    }
+                },
+            ))
+    };
     div()
         .id(cx.block_id)
         .w(cx.max_width - cx.margins.gutter.full_width() - px(8.))
@@ -733,21 +916,15 @@ fn render_table(
                 .rounded_lg()
                 .border_1()
                 .border_color(border)
-                .child(row(&table.header, true))
-                .children(table.rows.iter().map(|cells| row(cells, false))),
+                .child(row(&table.header, 0))
+                .children(
+                    table
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .map(|(index, cells)| row(cells, index + 1)),
+                ),
         )
-        .when_some(jump, |table, (editor, at)| {
-            table.cursor_text().on_click(move |_, window, cx| {
-                editor
-                    .update(cx, |editor, cx| {
-                        editor.change_selections(Default::default(), window, cx, |selections| {
-                            selections.select_ranges([MultiBufferOffset(at)..MultiBufferOffset(at)])
-                        });
-                        window.focus(&editor.focus_handle(cx), cx);
-                    })
-                    .log_err();
-            })
-        })
         .into_any_element()
 }
 
@@ -934,7 +1111,6 @@ fn render_flow(
         .into_any_element()
 }
 
-/// Makes the borderless note resizable from its edges like a window.
 #[cfg(target_os = "macos")]
 fn make_resizable(window: &Window) {
     use cocoa::base::{id, nil};
@@ -1000,8 +1176,6 @@ impl ResultNote {
         self.refresh_tables(true, window, cx);
     }
 
-    /// Draws each table as a grid, except the one the caret is in, which
-    /// shows its Markdown to edit. Clicking a grid puts the caret in it.
     fn refresh_tables(&mut self, source_too: bool, window: &mut Window, cx: &mut Context<Self>) {
         let width = f32::from(window.bounds().size.width) - 40.;
         for source in [false, true] {
@@ -1028,9 +1202,6 @@ impl ResultNote {
                 let buffer = editor.buffer().read(cx).snapshot(cx);
                 let mut blocks: Vec<_> = brief_format::tables(&text)
                     .into_iter()
-                    .filter(|table| {
-                        !caret.is_some_and(|at| table.lines.start <= at && at <= table.lines.end)
-                    })
                     .map(|table| {
                         let last_line = text[..table.lines.end]
                             .rfind('\n')
@@ -1053,7 +1224,10 @@ impl ResultNote {
                     brief_format::flows(&text)
                         .into_iter()
                         .filter(|flow| {
-                            !caret.is_some_and(|at| flow.lines.start <= at && at <= flow.lines.end)
+                            (source || !brief_canvas::editable_flow(flow, &text))
+                                && !caret.is_some_and(|at| {
+                                    flow.lines.start <= at && at <= flow.lines.end
+                                })
                         })
                         .map(|flow| {
                             let last_line = text[..flow.lines.end]
@@ -1076,6 +1250,11 @@ impl ResultNote {
                             }
                         }),
                 );
+                if !source {
+                    blocks.extend(brief_canvas::blocks(&text, &weak, |offset| {
+                        buffer.anchor_after(MultiBufferOffset(offset))
+                    }));
+                }
                 editor.insert_blocks(blocks, None, cx)
             });
             if source {
@@ -1084,174 +1263,6 @@ impl ResultNote {
                 self.editor_tables = inserted;
             }
         }
-    }
-
-    /// Bold, italic, underline, lists, a table and a diagram, one click each.
-    fn format_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mark = |id: &'static str,
-                    label: &'static str,
-                    name: &'static str,
-                    mark: brief_format::Mark| {
-            ui::ButtonLike::new(id)
-                .size(ButtonSize::Compact)
-                .aria_label(name)
-                .child(
-                    div()
-                        .w(px(18.))
-                        .text_center()
-                        .text_size(px(13.))
-                        .map(|text| match mark {
-                            brief_format::Mark::Bold => text.font_weight(gpui::FontWeight::BOLD),
-                            brief_format::Mark::Italic => text.italic(),
-                            brief_format::Mark::Underline => text.underline(),
-                        })
-                        .child(label),
-                )
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.toggle_mark(mark, window, cx)),
-                )
-        };
-        let list =
-            |id: &'static str, icon: IconName, name: &'static str, kind: brief_format::List| {
-                IconButton::new(id, icon)
-                    .icon_size(IconSize::Small)
-                    .aria_label(name)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_list(kind, cx);
-                        window.focus(&this.editor.focus_handle(cx), cx);
-                    }))
-            };
-        h_flex()
-            .flex_none()
-            .px_3()
-            .py_1()
-            .gap_0p5()
-            .border_t_1()
-            .border_color(cx.theme().colors().border_variant)
-            .child(mark(
-                "format-bold",
-                "B",
-                "Bold ⌘B",
-                brief_format::Mark::Bold,
-            ))
-            .child(mark(
-                "format-italic",
-                "I",
-                "Italic ⌘I",
-                brief_format::Mark::Italic,
-            ))
-            .child(mark(
-                "format-underline",
-                "U",
-                "Underline ⌘U",
-                brief_format::Mark::Underline,
-            ))
-            .child(
-                div()
-                    .w_px()
-                    .h_4()
-                    .mx_1()
-                    .bg(cx.theme().colors().border_variant),
-            )
-            .child(list(
-                "format-bullets",
-                IconName::ListTree,
-                "Bullets ⌘⇧8",
-                brief_format::List::Bullet,
-            ))
-            .child(list(
-                "format-checklist",
-                IconName::ListTodo,
-                "Checklist ⌘⇧L",
-                brief_format::List::Task,
-            ))
-            .child(list(
-                "format-numbers",
-                IconName::Hash,
-                "Numbered list ⌘⇧7",
-                brief_format::List::Numbered,
-            ))
-            .child(
-                div()
-                    .w_px()
-                    .h_4()
-                    .mx_1()
-                    .bg(cx.theme().colors().border_variant),
-            )
-            .child(
-                IconButton::new("format-link", IconName::Link)
-                    .icon_size(IconSize::Small)
-                    .aria_label("Link ⌘K")
-                    .on_click(cx.listener(|this, _, window, cx| this.insert_link(window, cx))),
-            )
-            .child(
-                IconButton::new("format-table", IconName::Table)
-                    .icon_size(IconSize::Small)
-                    .aria_label("Insert table ⌘⇧T")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.insert_block(brief_format::TABLE_TEMPLATE, window, cx)
-                    })),
-            )
-            .child(
-                IconButton::new("format-diagram", IconName::GitBranch)
-                    .icon_size(IconSize::Small)
-                    .aria_label("Insert flow diagram ⌘⇧D")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.insert_block(brief_format::FLOW_TEMPLATE, window, cx)
-                    })),
-            )
-            .into_any_element()
-    }
-
-    /// Wraps the selection as `[words](url)`, using a link on the clipboard
-    /// when there is one; otherwise leaves the caret where the link goes.
-    fn insert_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.viewing_original {
-            return;
-        }
-        let copied = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .map(|text| text.trim().to_owned())
-            .filter(|text| {
-                (text.starts_with("https://") || text.starts_with("http://"))
-                    && !text.contains(char::is_whitespace)
-            });
-        self.editor.update(cx, |editor, cx| {
-            let text = editor.text(cx);
-            let snapshot = editor.display_snapshot(cx);
-            let selection = editor
-                .selections
-                .newest::<MultiBufferOffset>(&snapshot)
-                .range();
-            let (start, end) = (
-                selection.start.0.min(text.len()),
-                selection.end.0.min(text.len()),
-            );
-            let words = if start == end {
-                "link"
-            } else {
-                &text[start..end]
-            };
-            let url = copied.clone().unwrap_or_default();
-            let inserted = format!("[{words}]({url})");
-            // Without a copied link, the caret waits inside the parentheses.
-            let caret = if url.is_empty() {
-                start + inserted.len() - 1
-            } else {
-                start + inserted.len()
-            };
-            editor.transact(window, cx, |editor, window, cx| {
-                editor.edit(
-                    [(MultiBufferOffset(start)..MultiBufferOffset(end), inserted)],
-                    cx,
-                );
-                editor.change_selections(Default::default(), window, cx, |selections| {
-                    selections.select_ranges([MultiBufferOffset(caret)..MultiBufferOffset(caret)])
-                });
-            });
-        });
-        window.focus(&self.editor.focus_handle(cx), cx);
     }
 
     /// Puts `block` on its own lines at the caret, then leaves the caret
@@ -1331,6 +1342,9 @@ impl ResultNote {
                 });
             });
         });
+        self.decorate(window, cx);
+        window.focus(&self.editor.focus_handle(cx), cx);
+        cx.notify();
     }
 
     /// ⌘⇧8, ⌘⇧L or ⌘⇧7 on the selected lines.
@@ -1383,6 +1397,17 @@ impl Render for ResultNote {
             .capture_any_mouse_down(activate_on_press)
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
+                if this.insert.is_some() {
+                    if key.key == "escape" || key.key == "enter" {
+                        cx.stop_propagation();
+                        if key.key == "escape" {
+                            this.cancel_insert(window, cx);
+                        } else {
+                            this.apply_insert(window, cx);
+                        }
+                    }
+                    return;
+                }
                 if key.key == "escape" || (key.modifiers.platform && key.key == "w") {
                     cx.stop_propagation();
                     this.close(window, cx);
@@ -1414,8 +1439,12 @@ impl Render for ResultNote {
                     return;
                 }
                 let block = match key.key.as_str() {
-                    "d" if modifiers.shift => Some(brief_format::FLOW_TEMPLATE),
-                    "t" if modifiers.shift => Some(brief_format::TABLE_TEMPLATE),
+                    "t" if modifiers.shift => {
+                        cx.stop_propagation();
+                        this.open_table(cx);
+                        return;
+                    }
+                    "d" if modifiers.shift => Some(brief_canvas::EMPTY),
                     _ => None,
                 };
                 if let Some(block) = block {
@@ -1631,6 +1660,29 @@ mod tests {
         note.read_with(cx, |note, cx| {
             assert_eq!(note.editor.read(cx).text(cx), "Ship it **Friday**");
         });
+        note.update_in(cx, |note, _, cx| {
+            let snapshot = note
+                .editor
+                .update(cx, |editor, cx| editor.display_snapshot(cx));
+            use editor::display_map::DisplayRow;
+            let mut rendered = String::new();
+            for chunk in snapshot.chunks(
+                DisplayRow(0)..DisplayRow(1),
+                language::LanguageAwareStyling {
+                    tree_sitter: true,
+                    diagnostics: true,
+                },
+                Default::default(),
+            ) {
+                if chunk
+                    .highlight_style
+                    .is_some_and(|style| style.font_weight == Some(gpui::FontWeight::BOLD))
+                {
+                    rendered.push_str(chunk.text);
+                }
+            }
+            assert_eq!(rendered, "Friday");
+        });
         cx.simulate_keystrokes("cmd-shift-8");
         cx.run_until_parked();
         note.read_with(cx, |note, cx| {
@@ -1647,6 +1699,8 @@ mod tests {
             });
         });
         cx.simulate_keystrokes("cmd-k");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         note.read_with(cx, |note, cx| {
             assert_eq!(

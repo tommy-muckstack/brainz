@@ -399,6 +399,43 @@ pub(super) struct Table {
     pub rows: Vec<Vec<String>>,
 }
 
+/// Locate a single Markdown cell without rewriting adjacent formatting or alignment.
+pub(super) fn cell_range(text: &str, row: usize, column: usize) -> Option<Range<usize>> {
+    let mut offset = 0;
+    let mut lines = text.split('\n');
+    for _ in 0..if row == 0 { 0 } else { row + 1 } {
+        offset += lines.next()?.len() + 1;
+    }
+    let line = lines.next()?;
+    let trimmed = line.trim_start();
+    let body = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    offset += line.len() - body.len();
+    let mut current = 0;
+    let mut start = 0;
+    let mut escaped = false;
+    for (at, ch) in body.char_indices().chain([(body.len(), '|')]) {
+        if ch == '|' && !escaped {
+            if current == column {
+                let raw = &body[start..at];
+                let content = raw.trim();
+                let leading = if content.is_empty() {
+                    raw.char_indices()
+                        .nth(raw.chars().count() / 2)
+                        .map_or(0, |(at, _)| at)
+                } else {
+                    raw.len() - raw.trim_start().len()
+                };
+                let from = offset + start + leading;
+                return Some(from..from + content.len());
+            }
+            start = at + 1;
+            current += 1;
+        }
+        escaped = ch == '\\' && !escaped;
+    }
+    None
+}
+
 fn cells(line: &str) -> Vec<String> {
     let trimmed = line.trim();
     let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed);
@@ -542,10 +579,7 @@ pub(super) struct Flow {
 
 pub(super) const FLOW_FENCES: [&str; 3] = ["```flow", "```diagram", "```mermaid"];
 
-/// The block inserted by the table shortcut.
-pub(super) const TABLE_TEMPLATE: &str = "| Item | Owner | Due |\n| --- | --- | --- |\n|  |  |  |";
-
-/// The block inserted by the diagram shortcut.
+#[cfg(test)]
 pub(super) const FLOW_TEMPLATE: &str = "```flow\nIdea -> Draft -> Review\nReview -> Ship\n```";
 
 fn flow_node(segment: &str) -> Option<(String, String)> {
@@ -755,6 +789,19 @@ mod tests {
         let edit = toggle_checkbox(&ticked, 6).expect("a checkbox");
         assert_eq!(apply(&ticked, &[edit]), text);
         assert!(toggle_checkbox(text, 0).is_none());
+    }
+
+    #[test]
+    fn editing_a_cell_preserves_the_rest_of_the_markdown() {
+        let text = "| Name | Result |\n| --- | :---: |\n| **Café** \\| Site |  |";
+        let mut changed = text.to_string();
+        if let Some(range) = cell_range(text, 1, 1) {
+            changed.replace_range(range, "Done");
+        }
+        assert_eq!(
+            changed,
+            "| Name | Result |\n| --- | :---: |\n| **Café** \\| Site | Done |"
+        );
     }
 
     #[test]
