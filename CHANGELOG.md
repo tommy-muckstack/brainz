@@ -5,6 +5,7 @@
 ### Added
 
 - Capture screenshots, video and meeting audio from Brainz on Mac. Use global shortcuts, local text extraction and optional agent tools.
+- Open Quick Tools from the avatar for timers, time zones, unit conversions and color palettes.
 
 ## 0.1.100 (2026-12-15)
 

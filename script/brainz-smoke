@@ -5,7 +5,7 @@ requirement='=anchor apple generic and identifier "app.brainz.desktop" and certi
 /usr/bin/codesign --verify --deep --strict -R "$requirement" "$app"
 /usr/sbin/spctl --assess --type execute "$app"
 xcrun stapler validate "$app"
-for helper in brainz brainz-capture brainz-calendar brainz-ocr brainz-pdf cli; do
+for helper in brainz brainz-capture brainz-tools brainz-calendar brainz-ocr brainz-pdf cli; do
     test -x "$app/Contents/MacOS/$helper"
 done
 if [[ -n "${2:-}" ]]; then

@@ -285,6 +285,34 @@ pub(super) fn control(kind: Kind, notice: bool, cx: &App) -> Button {
         })
 }
 
+fn open_tools(cx: &mut App) {
+    cx.default_global::<MenuState>().recorder.error = None;
+    cx.spawn(async move |cx| {
+        let started = cx
+            .background_spawn(async {
+                let helper = std::env::current_exe()?.with_file_name("brainz-tools");
+                smol::process::Command::new(helper).spawn()
+            })
+            .await;
+        match started {
+            Ok(mut child) => {
+                cx.update(close_menu);
+                let result = child.status().await;
+                if result.is_ok_and(|status| status.success()) {
+                    return;
+                }
+            }
+            Err(error) => log::error!("Cannot launch Quick Tools: {error}"),
+        }
+        cx.update(|cx| {
+            cx.default_global::<MenuState>().recorder.error =
+                Some("Couldn’t open Quick Tools. Check your Brainz installation.");
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
 pub(super) fn toolbar(cx: &App) -> impl IntoElement {
     let error = cx
         .try_global::<MenuState>()
@@ -303,6 +331,25 @@ pub(super) fn toolbar(cx: &App) -> impl IntoElement {
                 .children(
                     [Kind::Screenshot, Kind::Video, Kind::Meeting]
                         .map(|kind| control(kind, false, cx)),
+                )
+                .child(
+                    ui::ButtonLike::new("quick-tools")
+                        .cursor_style(gpui::CursorStyle::PointingHand)
+                        .size(ButtonSize::Compact)
+                        .child(v_flex().gap(px(2.)).px_1().children((0..2).map(|_| {
+                            h_flex().gap(px(2.)).children((0..2).map(|_| {
+                                div()
+                                    .size(px(6.))
+                                    .rounded(px(1.5))
+                                    .border_1()
+                                    .border_color(cx.theme().colors().text)
+                            }))
+                        })))
+                        .tab_index(0_isize)
+                        .aria_label(
+                            "Quick Tools · Timer, time zones, unit converter and color palette",
+                        )
+                        .on_click(|_, _, cx| open_tools(cx)),
                 ),
         )
         .when_some(error, |view, error| {

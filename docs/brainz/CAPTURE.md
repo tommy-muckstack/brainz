@@ -89,3 +89,29 @@ target/capture-checks
 Before replacing a daily recorder, test an actual call with consent.
 Check both sides of the audio, caption availability, recording indicators,
 Stop, canceled selection, shortcut conflicts and playback on that Mac.
+
+## Quick Tools
+
+Open the four-square grid at the right of the avatar capture row. Quick
+Tools runs locally. It does not start a recording or send questions to a provider.
+
+- **Timer** accepts minutes or mm:ss, up to 24 hours. Start multiple timers.
+  Pause, mute, restart or dismiss them separately. Closing the panel leaves
+  timers in the menu bar until dismissed. Timers do not survive a restart.
+- **Time zones** converts the selected date and time. Search by city, swap
+  zones or copy both times with offsets. Use Now to refresh the source time.
+- **Convert** supports length, weight, temperature, volume, area, speed and time.
+- **Palette** accepts a hex color or an eyedropper selection. Choose one
+  swatch to copy it, or copy all five colors.
+
+Agents can open the panel with the bundled helper. Starting a timer is a
+user action. The following read-only commands return JSON without opening a panel.
+
+```sh
+tools=/Applications/Brainz.app/Contents/MacOS/brainz-tools
+"$tools" convert 5 mi km
+"$tools" zone 2026-12-16T16:00:00Z America/New_York
+"$tools" palette '#E6BE58'
+```
+
+Run the local checks with `swiftc -parse-as-library -D TOOLS_TEST script/brainz-tools.swift script/brainz-tools-test.swift -o target/tools-test && target/tools-test`.

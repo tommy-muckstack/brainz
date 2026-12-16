@@ -121,6 +121,10 @@ swiftc -O -parse-as-library -module-cache-path "$repository/target/brainz-swift-
     -o "$repository/target/brainz-capture" script/brainz-capture.swift
 cp "$repository/target/brainz-capture" "$application/Contents/MacOS/brainz-capture"
 
+swiftc -O -parse-as-library -module-cache-path "$repository/target/tools-swift-cache" \
+    -o "$repository/target/brainz-tools" script/brainz-tools.swift
+cp "$repository/target/brainz-tools" "$application/Contents/MacOS/brainz-tools"
+
 # OCR helper (Vision). Reads a pasted screenshot for the composer's
 # Log correspondence and Draft reply chips.
 if [[ ! -x "$repository/target/brainz-ocr" || "script/brainz-ocr.swift" -nt "$repository/target/brainz-ocr" ]]; then
