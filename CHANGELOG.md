@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.1.109 (2026-12-16)
+
+### Added
+
+- Added Wrench as a fifth floating avatar shape with its own saved color.
+
 ### Improved
 
 - Keep the avatar picker open while trying shapes and colors. Shift Command S now starts screenshot capture.
