@@ -1,7 +1,7 @@
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::HashSet,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -12,6 +12,14 @@ pub struct Card {
     pub title: String,
     pub excerpt: String,
     pub draft: Option<String>,
+    pub live: Option<Live>,
+}
+
+/// The crew working on something said in the call.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Live {
+    Working,
+    Answer { root: PathBuf, work: Uuid },
 }
 
 #[derive(Default)]
@@ -137,6 +145,7 @@ mod tests {
                     title: text.into(),
                     excerpt: text.into(),
                     draft: None,
+                    live: None,
                 },
                 now,
             )

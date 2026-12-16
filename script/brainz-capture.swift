@@ -102,8 +102,42 @@ func screenshot(_ url: URL, extractText: Bool = true) throws -> Bool {
     return true
 }
 
-// Recognition is optional. Never fall back to network dictation.
-final class Captions {
+protocol LiveCaptions: AnyObject {
+    var partial: MeetingLine? { get }
+    func append(_ buffer: AVAudioPCMBuffer)
+    func finish()
+}
+
+/// Writes a spoken question for the app's live hints.
+func offerQuestion(_ text: String, speaker: String, log: MeetingLog, folder: URL) {
+    guard let question = log.signals.next(text, speaker: speaker, now: Date()) else { return }
+    do {
+        try Data(question.utf8).write(to: folder.appendingPathComponent("Question.txt"), options: .atomic)
+    } catch {
+        FileHandle.standardError.write(Data("Live hints unavailable.\n".utf8))
+    }
+}
+
+/// Adds a finished caption line to the log and the transcript file.
+func appendCaption(_ line: MeetingLine, log: MeetingLog, folder: URL) {
+    log.lines.append(line)
+    let url = folder.appendingPathComponent("Text.md")
+    do {
+        if !files.fileExists(atPath: url.path) {
+            try Data("# Meeting transcript\n\n".utf8).write(to: url, options: .withoutOverwriting)
+        }
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("**\(line.speaker) · \(line.time)**  \(line.text)\n\n".utf8))
+        try handle.close()
+    } catch {
+        log.warning = "Could not save captions."
+        FileHandle.standardError.write(Data("Could not save captions.\n".utf8))
+    }
+}
+
+// The older recognizer, for Macs before macOS 26. Never falls back to network dictation.
+final class Captions: LiveCaptions {
     private let speaker: String
     private let folder: URL
     private let recognizer: SFSpeechRecognizer
@@ -147,7 +181,7 @@ final class Captions {
                     if let text {
                         self.log.warning = nil
                         self.latest = text
-                        self.offerQuestion(text)
+                        offerQuestion(text, speaker: self.speaker, log: self.log, folder: self.folder)
                     }
                     if failed { self.log.warning = "Captions interrupted · Retrying on this Mac" }
                     if ended { self.finish() }
@@ -188,15 +222,6 @@ final class Captions {
         return output
     }
 
-    private func offerQuestion(_ text: String) {
-        guard let question = log.signals.next(text, speaker: speaker, now: Date()) else { return }
-        do {
-            try Data(question.utf8).write(to: folder.appendingPathComponent("Question.txt"), options: .atomic)
-        } catch {
-            FileHandle.standardError.write(Data("Live hints unavailable.\n".utf8))
-        }
-    }
-
     func finish() {
         generation += 1
         request?.endAudio()
@@ -205,22 +230,8 @@ final class Captions {
         task = nil
         defer { started = .distantPast }
         guard let partial else { return }
-        log.lines.append(partial)
         defer { latest = "" }
-        let url = folder.appendingPathComponent("Text.md")
-        let line = "**\(speaker) · \(partial.time)**  \(latest)\n\n"
-        do {
-            if !files.fileExists(atPath: url.path) {
-                try Data("# Meeting transcript\n\n".utf8).write(to: url, options: .withoutOverwriting)
-            }
-            let handle = try FileHandle(forWritingTo: url)
-            try handle.seekToEnd()
-            try handle.write(contentsOf: Data(line.utf8))
-            try handle.close()
-        } catch {
-            log.warning = "Could not save captions."
-            FileHandle.standardError.write(Data("Could not save captions.\n".utf8))
-        }
+        appendCaption(partial, log: log, folder: folder)
     }
 }
 
@@ -229,7 +240,7 @@ final class AudioTrack {
     let url: URL
     var writer: AVAudioFile?
     var start: Double?
-    var captions: Captions?
+    var captions: (any LiveCaptions)?
 
     init(_ url: URL) { self.url = url }
 
@@ -356,13 +367,16 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         var transcribe = false
         if meeting {
             guard await AVCaptureDevice.requestAccess(for: .audio) else { throw CaptureError.permissionDenied }
-            if wantsTranscript {
-                transcribe = CallTranscript.available
+            if wantsTranscript, #available(macOS 26.0, *) {
+                transcribe = true
+                microphone.captions = StreamingCaptions("Me", folder: folder, queue: queue, log: log)
+                system.captions = StreamingCaptions("Call", folder: folder, queue: queue, log: log)
+                captionStatus = ""
+            } else if wantsTranscript {
                 let allowed = await withCheckedContinuation { continuation in
                     SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0 == .authorized) }
                 }
-                captionStatus = transcribe ? "Transcript arrives when the call ends"
-                                           : "Local transcription unavailable · Audio only"
+                captionStatus = "Local transcription unavailable · Audio only"
                 if allowed {
                     microphone.captions = Captions("Me", folder: folder, queue: queue, log: log)
                     system.captions = Captions("Call", folder: folder, queue: queue, log: log)

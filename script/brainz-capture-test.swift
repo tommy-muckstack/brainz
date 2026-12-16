@@ -69,6 +69,32 @@ struct CaptureChecks {
             process.waitUntilExit()
             guard process.terminationStatus == 0 else { return }
         }
+        if #available(macOS 26.0, *) {
+            let live = MeetingLog(), queue = DispatchQueue(label: "test.captions")
+            let captions = queue.sync { StreamingCaptions("Call", folder: root, queue: queue, log: live) }
+            let file = try AVAudioFile(forReading: saved, commonFormat: .pcmFormatFloat32, interleaved: false)
+            for _ in 0..<50 where queue.sync(execute: { captions.partial == nil }) {
+                try await Task.sleep(for: .milliseconds(100))
+                if queue.sync(execute: { live.warning != nil }) { break }
+            }
+            let silence = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4800)!
+            silence.frameLength = 4800
+            var feeding = true
+            while feeding {
+                guard let chunk = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4800) else { break }
+                feeding = file.framePosition < file.length
+                if feeding { try file.read(into: chunk, frameCount: 4800) }
+                queue.sync { captions.append(feeding ? chunk : silence) }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            // Two seconds of quiet lets the last sentence settle.
+            for _ in 0..<20 { queue.sync { captions.append(silence) }; try await Task.sleep(for: .milliseconds(100)) }
+            for _ in 0..<40 where queue.sync(execute: { live.lines.isEmpty }) { try await Task.sleep(for: .milliseconds(100)) }
+            queue.sync { captions.finish() }
+            let heard = queue.sync { live.lines.map(\.text).joined(separator: " ").lowercased() }
+            precondition(heard.contains("checkouts"), "live captions heard: \(heard) warning: \(String(describing: live.warning))")
+            precondition(regular(root.appendingPathComponent("Question.txt")), "a spoken question becomes a live hint")
+        }
         let log = MeetingLog()
         let lines = await CallTranscript.lines([(speaker: "Call", url: saved, start: ProcessInfo.processInfo.systemUptime)], log: log)
         precondition(lines.contains { $0.speaker == "Call" && $0.text.lowercased().contains("checkouts") }, "\(lines)")
@@ -181,7 +207,7 @@ struct CaptureChecks {
         var signals = MeetingSignals()
         let now = Date()
         let request = "Could you prepare a rollout plan for Monday?"
-        precondition(signals.next("Should the release move?", speaker: "Call", now: now) == nil)
+        precondition(signals.next("Should the release move to Friday?", speaker: "Call", now: now) == "Should the release move to Friday")
         precondition(signals.next(request, speaker: "Call", now: now)?.hasPrefix("Task: ") == true)
         precondition(signals.next("I will draft a pilot checklist.", speaker: "Me", now: now.addingTimeInterval(12)) == nil)
         precondition(signals.next(request, speaker: "Call", now: now.addingTimeInterval(95)) == nil)

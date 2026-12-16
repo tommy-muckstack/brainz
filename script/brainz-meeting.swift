@@ -44,7 +44,8 @@ struct MeetingSignals {
             lastHint = now
             return "Task: " + line
         }
-        guard speaker == "Me", end == "?", !line.hasPrefix("Task: "),
+        // Either side's question can be answered live, from notes or by the crew.
+        guard end == "?", !line.hasPrefix("Task: "),
               now.timeIntervalSince(lastHint) > 18 else { return nil }
         lastHint = now
         return line
@@ -509,5 +510,94 @@ enum CallTranscript {
     static func write(_ lines: [MeetingLine], to url: URL) throws {
         let body = lines.map { "**\($0.speaker) · \($0.time)**  \($0.text)\n\n" }.joined()
         try Data(("# Meeting transcript\n\n" + body).utf8).write(to: url, options: .atomic)
+    }
+}
+
+/// Live captions from the on-device transcriber: words appear while they
+/// are spoken and settle into lines after each pause. No Speech Recognition
+/// permission and no network.
+@available(macOS 26.0, *)
+final class StreamingCaptions: LiveCaptions {
+    private let speaker: String
+    private let folder: URL
+    private let queue: DispatchQueue
+    private let log: MeetingLog
+    private let input: AsyncStream<AnalyzerInput>.Continuation
+    private var format: AVAudioFormat?
+    private var converter: AVAudioConverter?
+    private var began: Date?
+    private var latest = ""
+    private var latestStart = 0.0
+    private var analysis: Task<Void, Never>?
+
+    var partial: MeetingLine? {
+        guard !latest.isEmpty, let began else { return nil }
+        return MeetingLine(speaker: speaker, time: log.time(began.addingTimeInterval(latestStart)), text: latest)
+    }
+
+    /// Called on `queue`, like every other method here.
+    init(_ speaker: String, folder: URL, queue: DispatchQueue, log: MeetingLog) {
+        self.speaker = speaker
+        self.folder = folder
+        self.queue = queue
+        self.log = log
+        let (stream, input) = AsyncStream<AnalyzerInput>.makeStream()
+        self.input = input
+        analysis = Task { [weak self] in
+            await self?.run(stream)
+        }
+    }
+
+    private func run(_ stream: AsyncStream<AnalyzerInput>) async {
+        do {
+            var locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current)
+            if locale == nil { locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US")) }
+            guard let locale else { throw CaptureError.noAudio }
+            let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults],
+                                                attributeOptions: [.audioTimeRange])
+            if let install = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                try await install.downloadAndInstall()
+            }
+            guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
+                throw CaptureError.badAudio
+            }
+            queue.async { [weak self] in self?.format = format }
+            let analyzer = SpeechAnalyzer(modules: [transcriber])
+            let results = Task {
+                for try await result in transcriber.results {
+                    let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let start = result.range.start.seconds
+                    let final = result.isFinal
+                    self.queue.async { self.receive(text, start: start.isFinite ? start : 0, final: final) }
+                }
+            }
+            try await analyzer.start(inputSequence: stream)
+            try await results.value
+        } catch {
+            queue.async { [weak self] in self?.log.warning = "Live captions unavailable · Transcript arrives after the call" }
+        }
+    }
+
+    private func receive(_ text: String, start: Double, final: Bool) {
+        guard !text.isEmpty else { return }
+        latest = text
+        latestStart = start
+        guard final, let line = partial else { return }
+        latest = ""
+        appendCaption(line, log: log, folder: folder)
+        offerQuestion(text, speaker: speaker, log: log, folder: folder)
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer) {
+        // Audio before the model is ready is dropped; the after-call pass still hears it.
+        guard let format, let speech = Captions.convert(buffer, to: format, with: &converter) else { return }
+        if began == nil { began = Date() }
+        input.yield(AnalyzerInput(buffer: speech))
+    }
+
+    func finish() {
+        input.finish()
+        if let line = partial { appendCaption(line, log: log, folder: folder) }
+        latest = ""
     }
 }

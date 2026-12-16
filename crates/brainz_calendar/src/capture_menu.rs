@@ -3922,18 +3922,23 @@ impl Render for NoticeView {
                     h_flex()
                         .gap_1()
                         .child(
-                            Icon::new(IconName::Sparkle)
-                                .size(IconSize::Small)
-                                .color(Color::Accent),
+                            Icon::new(match card.live {
+                                Some(crate::call_cards::Live::Answer { .. }) => IconName::Check,
+                                _ => IconName::Sparkle,
+                            })
+                            .size(IconSize::Small)
+                            .color(Color::Accent),
                         )
                         .child(
                             div().flex_1().child(
                                 Label::new(format!(
                                     "{}  ·  {index} of {count}",
-                                    if card.draft.is_some() {
-                                        "From this call"
-                                    } else {
-                                        "For your question"
+                                    match (&card.live, card.draft.is_some()) {
+                                        (Some(crate::call_cards::Live::Working), _) => "Crew is on it",
+                                        (Some(crate::call_cards::Live::Answer { .. }), _) =>
+                                            "From the crew",
+                                        (None, true) => "From this call",
+                                        (None, false) => "From your notes",
                                     }
                                 ))
                                 .size(LabelSize::Small)
@@ -3970,6 +3975,34 @@ impl Render for NoticeView {
                                         .snooze(Instant::now());
                                     window.remove_window();
                                 }),
+                        )
+                        .when_some(
+                            match &card.live {
+                                Some(crate::call_cards::Live::Answer { root, work }) => {
+                                    Some((root.clone(), *work))
+                                }
+                                _ => None,
+                            },
+                            |row, (root, work)| {
+                                let id = card.id;
+                                row.child(
+                                    Button::new("open-call-answer", "Open")
+                                        .tab_index(0_isize)
+                                        .style(ButtonStyle::Filled)
+                                        .size(ButtonSize::Compact)
+                                        .label_size(LabelSize::Small)
+                                        .cursor_style(gpui::CursorStyle::PointingHand)
+                                        .aria_label("Open what the crew made")
+                                        .on_click(move |_, _, cx| {
+                                            cx.default_global::<MenuState>().calls.dismiss(id);
+                                            let root = root.clone();
+                                            cx.defer(move |cx| {
+                                                native_capture::open_live(root, work, cx);
+                                                sync_notice(cx);
+                                            });
+                                        }),
+                                )
+                            },
                         )
                         .when(card.draft.is_some(), |row| {
                             let id = card.id;

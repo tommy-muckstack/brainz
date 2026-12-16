@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- The crew works during calls. When someone asks for something, a private draft starts right away. When anyone asks a question, the crew looks for the answer in your notes and connected data. A card shows when the crew is on it and when the answer is ready to open.
+
+### Improved
+
+- Live captions use the newer on-device transcriber, so they work without a Speech Recognition prompt. Questions from either side of the call can bring up notes.
+
 ## 0.1.105 (2026-12-16)
 
 ### Added
