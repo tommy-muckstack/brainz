@@ -70,18 +70,25 @@ capture. Existing MyMan recordings are not migrated.
 
 ### In-call suggestions
 
-During a Brainz meeting with local transcription and a paired Brain, a
-recognized question on the microphone can surface a local excerpt matching
-two specific words. A clear spoken commitment like “I’ll draft a rollout
-plan for Monday” or a request like “Could you prepare a launch brief for
-the pilot?” can show **Review task** above the avatar. This uses English
-phrase rules, with repeat suppression and a 90-second gap between task
-suggestions. **Snooze** hides cards for five minutes. Dismiss or use Next
-to move on.
+During a Brainz meeting with local captions, English phrase rules check
+for concrete requests and suppress repeats. Questions need a relevant
+excerpt from recent captions or a paired Brain note, a named and enabled
+research source, or Calendar availability for today or tomorrow. Calendar
+gaps use local time from 9 AM to 5 PM and a 15-minute minimum. General
+conversation and incomplete questions normally stay quiet.
 
-**Review task** opens the Crew composer with the proposed instruction.
-Review it before submitting. The nudge does not start a job, send a message
-or attach a recording. Brainz listens only to its own recorder for these cards.
+With a paired Brain and signed-in worker, a direct request such as “Could
+you draft a rollout plan for the checkout pilot?” can start a private draft.
+The worker receives the request, any supporting excerpt and bounded context
+from that meeting. For connected research, only read-only tools on matching
+sources are eligible. Existing permission checks apply. The worker can
+decline when the evidence is insufficient. It cannot send the draft, file
+a ticket or book a meeting through this flow.
+
+**Review task** opens the Crew composer for suggestions that need review.
+Use the thumbs on an item to adjust future behavior for that category.
+Click the selected thumb to undo. **Snooze** hides cards for five minutes.
+Open the [meeting brief](DOT_WORK.md#live-questions) to edit or continue.
 
 ## Present a demo
 
@@ -232,7 +239,7 @@ Build with `script/brainz-local`. Test the helper without touching a live
 microphone or screen with the following commands on a Mac.
 
 ```sh
-swiftc -parse-as-library -D CAPTURE_TEST script/brainz-capture.swift script/brainz-meeting.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift script/brainz-capture-test.swift -o target/capture-checks
+swiftc -parse-as-library -D CAPTURE_TEST script/brainz-capture.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift script/brainz-capture-test.swift -o target/capture-checks
 target/capture-checks
 ```
 

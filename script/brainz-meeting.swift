@@ -9,15 +9,22 @@ struct MeetingSignals {
     private var lastTask = Date.distantPast
     private var lastHint = Date.distantPast
 
-    static func isTask(_ line: String, speaker: String) -> Bool {
+    private static func request(_ line: String, speaker: String) -> String? {
         let text = line.lowercased().replacingOccurrences(of: "’", with: "'")
         let prefixes = speaker == "Me" ? ["i'll ", "i will ", "let me "] :
-            ["can you ", "could you ", "would you ", "can you please ", "please "]
-        let verbs = ["prepare ", "draft ", "summarize ", "write ", "put together ", "compare ", "review ", "share ", "send ", "follow up on ", "look into "]
-        guard (18...240).contains(text.count), text.split(separator: " ").count >= 5 else { return false }
-        return prefixes.contains { prefix in
-            text.hasPrefix(prefix) && verbs.contains { text.dropFirst(prefix.count).hasPrefix($0) }
-        }
+            ["can you please ", "could you please ", "would you please ", "can you ", "could you ", "would you ", "please "]
+        guard let prefix = prefixes.first(where: text.hasPrefix) else { return nil }
+        return String(text.dropFirst(prefix.count))
+    }
+
+    private static let deliverables = ["prepare ", "draft ", "summarize ", "write ", "put together ", "compare ",
+                                       "review ", "share ", "send ", "follow up on ", "create ", "file ", "make a "]
+    private static let research = ["look into ", "look up ", "check ", "find ", "pull ", "verify ", "get the "]
+
+    static func isTask(_ line: String, speaker: String) -> Bool {
+        guard (18...240).contains(line.count), line.split(separator: " ").count >= 5,
+              let request = request(line, speaker: speaker) else { return false }
+        return (deliverables + research).contains(where: request.hasPrefix)
     }
 
     static func highlights(_ lines: [String]) -> [String] {
@@ -37,18 +44,33 @@ struct MeetingSignals {
         guard let end = text.last, ".?!".contains(end),
               let last = text.split(whereSeparator: { ".?!\n".contains($0) }).last else { return nil }
         let line = last.trimmingCharacters(in: .whitespaces)
-        guard line.count >= 18, line.count <= 240, previous.insert(line.lowercased()).inserted else { return nil }
-        if Self.isTask(line, speaker: speaker) {
+        let lower = line.lowercased().replacingOccurrences(of: "’", with: "'")
+        guard (18...240).contains(line.count), !previous.contains(lower) else { return nil }
+        let kind: String
+        if Self.isTask(line, speaker: speaker), let request = Self.request(line, speaker: speaker) {
+            kind = Self.research.contains(where: request.hasPrefix) ? "Lookup" : "Task"
+        } else if let prefix = ["we need to ", "we should ", "let's ", "can we "].first(where: lower.hasPrefix),
+                  Self.deliverables.contains(where: lower.dropFirst(prefix.count).hasPrefix) {
+            kind = "Suggest"
+        } else if end == "?", ["today", "tomorrow"].contains(where: lower.contains),
+                  ["are you free", "are you available", "do you have time", "when am i free", "when are you free"].contains(where: lower.contains) {
+            kind = "Calendar"
+        } else if end == "?", ["how many ", "how much ", "what was ", "what were ", "what is the ", "what's the ",
+                                "what did we ", "when did ", "when is ", "who owns ", "who is responsible for ",
+                                "where is the ", "how did ", "why did "].contains(where: lower.hasPrefix) {
+            kind = "Lookup"
+        } else {
+            return nil
+        }
+        if kind == "Task" || kind == "Suggest" {
             guard now.timeIntervalSince(lastTask) > 90 else { return nil }
             lastTask = now
-            lastHint = now
-            return "Task: " + line
+        } else {
+            guard now.timeIntervalSince(lastHint) > 18 else { return nil }
         }
-        // Either side's question can be answered live, from notes or by the crew.
-        guard end == "?", !line.hasPrefix("Task: "),
-              now.timeIntervalSince(lastHint) > 18 else { return nil }
         lastHint = now
-        return line
+        previous.insert(lower)
+        return kind + ": " + line
     }
 }
 

@@ -57,6 +57,15 @@ fn kind(job: &Job) -> &'static str {
     match &job.automatic {
         Some(Origin::Meeting(_)) => "Meeting brief",
         Some(Origin::FollowUp(..)) => "Follow-up draft",
+        None if job
+            .work
+            .meeting
+            .as_ref()
+            .is_some_and(|meeting| meeting.key.starts_with("topic:")) =>
+        {
+            "Topic"
+        }
+        None if !job.work.sections.is_empty() => "Meeting brief",
         None if job.connector_task => "Task with connected tools",
         None => "Task",
     }
@@ -65,6 +74,14 @@ fn kind(job: &Job) -> &'static str {
 pub(super) fn render(job: &Job) -> String {
     let work = &job.work;
     let mut text = format!("# {}\n\n", work.title.trim());
+    if let Some(meeting) = &work.meeting
+        && !meeting.calendar.is_empty()
+    {
+        text.push_str(&format!(
+            "- Calendar: {} · {}\n",
+            meeting.calendar, meeting.start
+        ));
+    }
     text.push_str(&format!(
         "- When: {}\n- Agent: {}\n- Kind: {}\n",
         work.updated_at

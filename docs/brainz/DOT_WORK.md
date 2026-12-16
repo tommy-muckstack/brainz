@@ -181,20 +181,17 @@ expression. Reduce Motion keeps the row still.
    steering interrupts its current attempt and reruns it under the same
    task ID with the new direction. **Stop** requests an interrupt and
    waits for the process to exit. A queued or waiting task stops locally.
-5. Scroll **Ready** sideways and click a card to open its result in a
-   floating note. Type directly to edit. **Original** shows the worker’s
-   unmodified text. **My edits** returns to your draft. **Copy** takes the
-   visible version. **Revise** sends a new instruction to the worker, which
-   uses its own prior output. Local edits never enter that request.
-6. To remove a finished local run, close its result note, choose the trash
-   icon on the **Ready** card, then **Delete run**. **Cancel** leaves it
-   untouched. This removes the result and your edits. The source meeting,
-   Brain notes, other runs and local Activity history stay intact. Deleting
-   a follow-up does not train the suggestion preferences.
+5. Choose **Open** on a Ready card to edit the result. Opening clears the
+   avatar badge for that version. New agent work can bring it back.
+   **Original** and **My edits** switch versions in ordinary task notes.
+   **Copy** takes the visible version. Use the pencil beside **Open** on
+   ordinary tasks to request a revision.
+6. To remove a finished local run, choose the trash icon and **Delete run**.
+   Confirming closes its open result window and removes the run and its
+   edits. The source meeting, Brain notes and local history stay intact.
 
-Manual edits stay with the local task. Automatic briefs and follow-ups
-keep edits in memory until dismissal, expiry or quit. Copy them before
-then to keep them. A bridge result can open its external destination.
+Manual edits stay with the local task. Opening a grouped meeting brief
+saves it locally. A bridge result can open its external destination.
 Edits to bridge text last only while its window is open.
 
 ![Editable worker note with its author and a sample agenda](images/avatar-result-note.png)
@@ -296,7 +293,7 @@ Codex clients or the separate bridge.
 
 ## Meeting briefs and follow-ups {#background}
 
-On macOS open the paired Brain, click the avatar and choose the gear by **Crew**. Turn on either option. Both start off for each Brain. Keep Brainz
+On macOS open the paired Brain, click the avatar and choose the gear by **Crew**. Auto-prep starts on. Meeting follow-ups are opt-in. Keep Brainz
 running with that Brain open and Codex signed in. The avatar menu can stay
 closed. These options use your Codex account. They appear on the local
 Codex route only. Look under **All** for work without a project assignment.
@@ -316,7 +313,7 @@ and content matches. Calendar supplies the title and start time. Up to
 four matching Brain excerpts of 1,800 characters each and their relative
 paths go to Codex. Invite notes, attendee lists, recordings and live MCP
 sources are excluded. Open the brief to see decisions, gaps and next steps.
-It expires at the meeting's end. Dismiss hides it for that occurrence while
+An untouched automatic preview expires at the meeting's end. Dismiss hides it for that occurrence while
 Brainz stays open. A changed or canceled meeting clears the old brief on
 the next successful refresh.
 
@@ -353,8 +350,10 @@ automatic draft. Repeated wording in a different note can surface again.
 **Reset learning** clears rules and scores for this Brain, keeping the
 daily cap, hours and duplicate protection.
 
-Automatic work is held in memory only. Follow-ups expire after 24 hours.
-Quitting Brainz clears both kinds of work. Reopening during the prep window skips an already started brief. A hash of the occurrence stays in the usage file until expiry and cleanup. Copy deliberately to keep the text. The local
+Unopened background previews are temporary. Follow-ups expire after 24 hours.
+Quitting Brainz clears temporary work. Reopening during the prep window skips
+an already started brief. A hash of the occurrence stays in the usage file
+until expiry and cleanup. The local
 `background.json` beside the task queue stores the switches, timestamps,
 and hashes for deduplication and feedback. It contains no excerpts or
 drafts. Local expiry makes no guarantee about provider retention.
@@ -406,11 +405,29 @@ Claude-only servers still need Codex setup.
 
 ![Reviewing a Canvas MCP request in the avatar](images/avatar-approval.png)
 
-## Live question cards above the avatar
+## Working with a meeting brief {#live-questions}
 
-Start a Brainz meeting recording in the avatar or a calendar alert.
-[Capture, in-call suggestions and the demo](CAPTURE.md) covers local
-captions, suggested tasks, snooze, linked notes and visual evidence.
+Start recording from a calendar event to associate the brief with that
+occurrence. The calendar label opens the meeting day. A recording without
+a unique calendar match has its own ad hoc brief. For a separate conversation,
+type a title in the Crew composer and choose **New topic**.
+
+The index collects pre-meeting prep, Q&A and follow-ups. Select an item to
+edit its text. **Ask** and **Draft follow-up** pass the selected text and
+recent items to the worker. Its response appears as a new item so previous
+versions and edits remain available. Mark completed items **Done**.
+Use the toolbar to edit links, choose table dimensions or add a canvas.
+Click a table cell to edit and press Tab to move between cells. Drag a box
+or label on the canvas, double-click to rename it, or select **Connect** and
+click another object to add or remove an arrow.
+
+[In-call suggestions](CAPTURE.md#in-call-suggestions) use up to three recent
+ratings per live request category within 30 days. A negative balance routes
+similar work to review. A positive balance can allow an indirect request
+to start a private draft. Ratings stay in the local settings for this Brain.
+They grant no new tool permissions. New Markdown agent logs live in the
+local task directory under **Agent log**, outside the paired Brain. Existing
+files in a Brain are left alone.
 
 ## Meeting continuity
 

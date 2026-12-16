@@ -113,6 +113,7 @@ impl MenuView {
             .map(|error| error.to_string());
         self.composing = false;
         self.task_note = None;
+        self.task_meeting = None;
         cx.notify();
     }
 
@@ -180,6 +181,7 @@ impl MenuView {
                     this.projects.selected = None;
                     this.composing = false;
                     this.task_note = None;
+                    this.task_meeting = None;
                     this.assigning_project = None;
                     this.followup_options = None;
                     cx.notify();
@@ -200,6 +202,7 @@ impl MenuView {
                         this.projects.selected = Some(id.clone());
                         this.composing = false;
                         this.task_note = None;
+                        this.task_meeting = None;
                         this.assigning_project = None;
                         this.followup_options = None;
                         cx.notify();
@@ -413,6 +416,7 @@ impl MenuView {
         self.composing = true;
         self.requested_slot = None;
         self.task_note = None;
+        self.task_meeting = None;
         self.steering = id;
         self.dot_expanded = true;
         self.dot_editor
@@ -428,7 +432,23 @@ impl MenuView {
             .find(|pin| Some(&pin.id) == work.project_id.as_ref())
             .map(|pin| pin.name.clone())
             .unwrap_or_else(|| {
-                if work.prep_key.is_some()
+                if let Some(meeting) = &work.meeting
+                    && !work.sections.is_empty()
+                {
+                    if meeting.key.starts_with("topic:") {
+                        "Topic".into()
+                    } else if work
+                        .sections
+                        .iter()
+                        .all(|section| section.kind() == "Pre-meeting brief")
+                    {
+                        "Pre-meeting brief".into()
+                    } else {
+                        "Meeting brief".into()
+                    }
+                } else if work.is_live() {
+                    "From the call".into()
+                } else if work.prep_key.is_some()
                     || work.meeting_id.is_some()
                     || work.title.starts_with("Brief · ")
                 {
@@ -553,11 +573,6 @@ impl MenuView {
         let root = self.dot_root.clone();
         let delete = !matches!(action, RunAction::Retry);
         self.delete_ready = None;
-        if matches!(action, RunAction::DeleteReady(_)) && self.result_is_open(id, cx) {
-            self.error = Some("Close the result note before deleting this run.".into());
-            cx.notify();
-            return;
-        }
         if !self.same_brain(cx) {
             self.error = Some("Brain changed. Reopen the avatar.".into());
             cx.notify();
@@ -569,16 +584,22 @@ impl MenuView {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move {
-                    match action {
-                        RunAction::DeleteReady(version) => {
-                            codex_work::delete_ready(&root, id, version)
+                .background_spawn({
+                    let root = root.clone();
+                    async move {
+                        match action {
+                            RunAction::DeleteReady(version) => {
+                                codex_work::delete_ready(&root, id, version)
+                            }
+                            RunAction::DeleteFailed => codex_work::delete_failed(&root, id),
+                            RunAction::Retry => codex_work::retry_failed(&root, id, brain),
                         }
-                        RunAction::DeleteFailed => codex_work::delete_failed(&root, id),
-                        RunAction::Retry => codex_work::retry_failed(&root, id, brain),
                     }
                 })
                 .await;
+            if delete && result.is_ok() {
+                cx.update(|cx| result_note::close_deleted(&root, id, cx));
+            }
             if let Some(this) = this.upgrade() {
                 this.update(cx, |menu, cx| {
                     menu.dot_submitting = false;
@@ -690,24 +711,59 @@ impl MenuView {
             )
             .when(
                 codex
-                    && work.meeting_id.is_none()
+                    && (work.meeting_id.is_none() || work.status == Status::Ready)
                     && matches!(
                         work.status,
                         Status::Ready | Status::Failed | Status::Stopped
                     ),
                 |row| {
+                    let ready = work.status == Status::Ready;
                     row.child(
                         action(
-                            SharedString::from(format!("revise-{id}")),
-                            if work.status == Status::Ready {
-                                "Revise"
-                            } else {
-                                "Retry"
-                            },
+                            SharedString::from(format!("open-result-{id}")),
+                            if ready { "Open" } else { "Retry" },
                         )
-                        .start_icon(Icon::new(IconName::Pencil).size(IconSize::XSmall))
+                        .start_icon(
+                            Icon::new(if ready {
+                                IconName::FileMarkdown
+                            } else {
+                                IconName::Pencil
+                            })
+                            .size(IconSize::XSmall),
+                        )
+                        .disabled(!ready && busy)
+                        .aria_label(format!(
+                            "{} {}",
+                            if ready { "Open" } else { "Retry" },
+                            work.title
+                        ))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if ready {
+                                    this.open_result(id, window, cx)
+                                } else {
+                                    this.compose(Some(id), window, cx)
+                                }
+                            },
+                        )),
+                    )
+                },
+            )
+            .when(
+                codex
+                    && work.status == Status::Ready
+                    && work.sections.is_empty()
+                    && work.meeting_id.is_none(),
+                |row| {
+                    row.child(
+                        IconButton::new(
+                            SharedString::from(format!("revise-{id}")),
+                            IconName::Pencil,
+                        )
+                        .icon_size(IconSize::XSmall)
                         .disabled(busy)
-                        .aria_label(format!("Revise {}", work.title))
+                        .aria_label("Revise task")
+                        .tooltip(ui::Tooltip::text("Ask the agent to revise this task"))
                         .on_click(cx.listener(
                             move |this, _, window, cx| this.compose(Some(id), window, cx),
                         )),
@@ -1561,11 +1617,54 @@ impl MenuView {
                             |this, _, _, cx| {
                                 this.composing = false;
                                 this.task_note = None;
+                                this.task_meeting = None;
                                 this.steering = None;
                                 cx.notify();
                             },
                         ))),
                 );
+            if codex && self.steering.is_none() && self.task_note.is_none() && self.brain.is_some()
+            {
+                panel = panel.child(
+                    action("new-topic", "New topic")
+                        .aria_label("Use the task text as a new topic title")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let Some(brain) = &this.brain else { return };
+                            if !this.same_brain(cx) {
+                                this.error = Some("Brain changed. Reopen the avatar.".into());
+                                cx.notify();
+                                return;
+                            }
+                            let title = this.dot_editor.read(cx).text(cx);
+                            let opened =
+                                codex_work::meeting::new_topic(&this.dot_root, brain, title.trim())
+                                    .and_then(|work| {
+                                        let face = cx
+                                            .default_global::<MenuState>()
+                                            .worker_faces
+                                            .result_face(work.id);
+                                        result_note::show_result(
+                                            this.dot_root.clone(),
+                                            work,
+                                            "Topic".into(),
+                                            face,
+                                            true,
+                                            window.display(cx).map(|display| display.id()),
+                                            cx,
+                                        )
+                                    });
+                            match opened {
+                                Ok(()) => {
+                                    this.composing = false;
+                                    this.dot_editor
+                                        .update(cx, |editor, cx| editor.set_text("", window, cx));
+                                }
+                                Err(error) => this.error = Some(error.to_string()),
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
             if slack {
                 panel = panel.child(
                     h_flex()
@@ -1630,6 +1729,7 @@ impl MenuView {
                     action("remove-screenshot", "Remove screenshot text").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.task_note = None;
+                            this.task_meeting = None;
                             cx.notify();
                         },
                     )),
@@ -1882,8 +1982,10 @@ impl MenuView {
                             }
                         });
                     let preview = work
-                        .edited_result
-                        .as_deref()
+                        .sections
+                        .last()
+                        .map(|part| part.body.as_str())
+                        .or(work.edited_result.as_deref())
                         .or(work.result.as_deref())
                         .unwrap_or(&work.milestone);
                     let unread = cx.try_global::<MenuState>().is_some_and(|state| {
@@ -2000,7 +2102,11 @@ impl MenuView {
                                                     SharedString::from(format!(
                                                         "confirm-delete-{id}"
                                                     )),
-                                                    "Delete run",
+                                                    if self.result_is_open(id, cx) {
+                                                        "Close & delete run"
+                                                    } else {
+                                                        "Delete run"
+                                                    },
                                                 )
                                                 .aria_label(format!(
                                                     "Confirm deletion of {}",

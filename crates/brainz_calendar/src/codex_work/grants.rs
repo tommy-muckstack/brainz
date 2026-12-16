@@ -127,6 +127,36 @@ impl Grants {
     }
 }
 
+pub(super) fn lookup_session(root: &Path, phrase: &str) -> Result<Session> {
+    let phrase = phrase.to_lowercase();
+    let servers = Grants::load(root)?.session(root)?.servers;
+    let requested = servers
+        .into_iter()
+        .filter(|server| {
+            let name = server.to_lowercase();
+            [
+                "jira",
+                "atlassian",
+                "notion",
+                "mixpanel",
+                "granola",
+                "github",
+                "pendo",
+            ]
+            .into_iter()
+            .any(|source| {
+                phrase.contains(source)
+                    && (name.contains(source) || source == "jira" && name.contains("atlassian"))
+            })
+        })
+        .collect();
+    Session::select(requested, root)
+}
+
+pub(crate) fn lookup_available(root: &Path, phrase: &str) -> Result<bool> {
+    Ok(!lookup_session(root, phrase)?.servers.is_empty())
+}
+
 pub(super) fn attach(job: &mut Job, root: &Path) -> Result<()> {
     let session = Grants::load_for(root, job.provider)?.session(root)?;
     if !session.servers.is_empty() {

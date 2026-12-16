@@ -391,6 +391,12 @@ async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
             append_available_tools(&mut catalog, name, config, &response);
         }
     }
+    if job.work.is_live() {
+        catalog.retain(|entry| {
+            entry["annotations"]["readOnlyHint"] == true
+                && entry["annotations"]["destructiveHint"] != true
+        });
+    }
     if let Some(call) = job.tools.approved.take() {
         ensure!(permitted(&catalog, &call), "Tool no longer available");
         {

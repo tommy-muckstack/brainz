@@ -6,6 +6,9 @@ use editor::{MultiBufferOffset, ToOffset as _};
 use std::{ops::Range, sync::Arc};
 use uuid::Uuid;
 
+#[path = "meeting_brief.rs"]
+mod meeting_brief;
+use meeting_brief::Brief;
 #[path = "brief_canvas.rs"]
 mod brief_canvas;
 #[path = "brief_tools.rs"]
@@ -13,6 +16,7 @@ mod brief_tools;
 use brief_tools::Insert;
 
 pub(super) struct ResultNote {
+    brief: Option<Brief>,
     insert: Option<Insert>,
     selection: Range<usize>,
     root: PathBuf,
@@ -40,6 +44,29 @@ pub(super) struct ResultNote {
     _quit: gpui::Subscription,
     _removed: gpui::Task<()>,
     _transparent: gpui::Subscription,
+}
+
+pub(super) fn close_deleted(root: &Path, id: Uuid, cx: &mut App) {
+    for handle in cx
+        .windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<ResultNote>())
+    {
+        if handle
+            .read(cx)
+            .is_ok_and(|note| note.local && note.root == root && note.id == id)
+        {
+            handle
+                .update(cx, |note, window, _| {
+                    note.pending = None;
+                    note.dirty = false;
+                    window.remove_window();
+                })
+                .log_err();
+        }
+    }
+    cx.default_global::<MenuState>().calls.remove_work(root, id);
+    cx.defer(sync_notice);
 }
 
 impl MenuView {
@@ -130,7 +157,14 @@ pub(super) fn show_result(
     cx: &mut App,
 ) -> Result<()> {
     let id = work.id;
-    let bounds = Bounds::centered(display, gpui::size(px(480.), px(540.)), cx);
+    let version = work.updated_at;
+    let saved_root = root.clone();
+    let size = if work.sections.is_empty() {
+        gpui::size(px(480.), px(540.))
+    } else {
+        gpui::size(px(720.), px(550.))
+    };
+    let bounds = Bounds::centered(display, size, cx);
     for handle in cx
         .windows()
         .into_iter()
@@ -139,6 +173,11 @@ pub(super) fn show_result(
         let note = handle.read(cx)?;
         if note.root == root && note.id == id {
             handle.update(cx, |note, window, cx| {
+                if note.brief.is_some() {
+                    note.refresh_brief(window, cx);
+                    note.focus(window, cx);
+                    return;
+                }
                 // A revision may have finished while this note was open.
                 if let Some(latest) = work.result.as_deref()
                     && note.original != latest
@@ -161,6 +200,9 @@ pub(super) fn show_result(
                 }
                 note.focus(window, cx)
             })?;
+            if local {
+                codex_work::meeting::mark_read(&root, id, version).log_err();
+            }
             return Ok(());
         }
     }
@@ -179,6 +221,9 @@ pub(super) fn show_result(
             view
         },
     )?;
+    if local {
+        codex_work::meeting::mark_read(&saved_root, id, version).log_err();
+    }
     Ok(())
 }
 
@@ -303,7 +348,14 @@ impl ResultNote {
         cx: &mut Context<Self>,
     ) -> Self {
         let id = work.id;
-        let original = work.result.unwrap_or(work.milestone);
+        let brief = Brief::new(&work, window, cx);
+        let grouped = brief.is_some();
+        let original = brief
+            .as_ref()
+            .and_then(|brief| brief.current())
+            .map(|part| part.body.clone())
+            .or(work.result)
+            .unwrap_or(work.milestone);
         let opening = work
             .edited_result
             .clone()
@@ -325,9 +377,16 @@ impl ResultNote {
         // Closes only when the brief itself is gone, never on a timer.
         let removed = {
             let root = root.clone();
-            cx.spawn_in(window, async move |_, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_secs(1)).await;
+                    if grouped
+                        && this
+                            .update_in(cx, |note, window, cx| note.refresh_brief(window, cx))
+                            .is_err()
+                    {
+                        break;
+                    }
                     if !codex_work::result_available(&root, id) {
                         cx.update(|window, _| window.remove_window()).log_err();
                         break;
@@ -338,6 +397,7 @@ impl ResultNote {
         Self {
             root,
             id,
+            brief,
             insert: None,
             selection: 0..0,
             title: work.title,
@@ -384,8 +444,11 @@ impl ResultNote {
     fn save(&mut self, cx: &App) -> bool {
         if self.dirty {
             let text = self.editor.read(cx).text(cx);
-            self.error =
-                codex_work::save_result_edit(&self.root, self.id, &self.original, &text).is_err();
+            self.error = if let Some(brief) = &mut self.brief {
+                brief.save(&self.root, self.id, text).log_err().is_none()
+            } else {
+                codex_work::save_result_edit(&self.root, self.id, &self.original, &text).is_err()
+            };
             self.dirty = self.error;
         }
         !self.error
@@ -1177,7 +1240,9 @@ impl ResultNote {
     }
 
     fn refresh_tables(&mut self, source_too: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let width = f32::from(window.bounds().size.width) - 40.;
+        let width = f32::from(window.bounds().size.width)
+            - 40.
+            - if self.brief.is_some() { 184. } else { 0. };
         for source in [false, true] {
             if source && !source_too {
                 continue;
@@ -1371,8 +1436,13 @@ impl ResultNote {
 }
 
 impl Render for ResultNote {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let format_bar = (!self.viewing_original).then(|| self.format_bar(cx));
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let meeting_body = self
+            .brief
+            .as_ref()
+            .map(|brief| self.meeting_body(brief, window, cx));
+        let format_bar =
+            (!self.viewing_original && self.brief.is_none()).then(|| self.format_bar(cx));
         let colors = cx.theme().colors();
         let status = if self.error {
             "Save failed · Copy your edits".to_owned()
@@ -1411,6 +1481,17 @@ impl Render for ResultNote {
                 if key.key == "escape" || (key.modifiers.platform && key.key == "w") {
                     cx.stop_propagation();
                     this.close(window, cx);
+                    return;
+                }
+                if this
+                    .brief
+                    .as_ref()
+                    .is_some_and(|brief| brief.input.focus_handle(cx).is_focused(window))
+                {
+                    if key.key == "enter" {
+                        cx.stop_propagation();
+                        this.ask_brief(false, window, cx);
+                    }
                     return;
                 }
                 let modifiers = key.modifiers;
@@ -1551,8 +1632,12 @@ impl Render for ResultNote {
                             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                     ),
             )
-            .child(div().flex_1().min_h_0().p_4().child(self.visible().clone()))
-            .children(format_bar)
+            .map(|note| match meeting_body {
+                Some(body) => note.child(body),
+                None => note
+                    .child(div().flex_1().min_h_0().p_4().child(self.visible().clone()))
+                    .children(format_bar),
+            })
             // Only a failed save needs a footer: the edits can't be kept.
             .when(self.error, |note| {
                 note.child(
