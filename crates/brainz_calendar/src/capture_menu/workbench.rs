@@ -4,6 +4,12 @@ use crate::{
     dot_work::{Status, Work},
 };
 
+enum RunAction {
+    Retry,
+    DeleteFailed,
+    DeleteReady(DateTime<chrono::Utc>),
+}
+
 fn action(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
     Button::new(id, label)
         .tab_index(0_isize)
@@ -12,7 +18,7 @@ fn action(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> But
 }
 
 fn small(text: impl Into<SharedString>) -> Label {
-    Label::new(text).size(LabelSize::XSmall).color(Color::Muted)
+    Label::new(text).size(LabelSize::Small).color(Color::Muted)
 }
 
 fn workspace_for(
@@ -535,12 +541,19 @@ impl MenuView {
             )
     }
 
-    fn failed_action(&mut self, id: uuid::Uuid, delete: bool, cx: &mut Context<Self>) {
+    fn run_action(&mut self, id: uuid::Uuid, action: RunAction, cx: &mut Context<Self>) {
         if self.dot_submitting {
             return;
         }
         let root = self.dot_root.clone();
-        if !delete && self.brain.is_some() && !self.same_brain(cx) {
+        let delete = !matches!(action, RunAction::Retry);
+        self.delete_ready = None;
+        if matches!(action, RunAction::DeleteReady(_)) && self.result_is_open(id, cx) {
+            self.error = Some("Close the result note before deleting this run.".into());
+            cx.notify();
+            return;
+        }
+        if !self.same_brain(cx) {
             self.error = Some("Brain changed. Reopen the avatar.".into());
             cx.notify();
             return;
@@ -552,10 +565,12 @@ impl MenuView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    if delete {
-                        codex_work::delete_failed(&root, id)
-                    } else {
-                        codex_work::retry_failed(&root, id, brain)
+                    match action {
+                        RunAction::DeleteReady(version) => {
+                            codex_work::delete_ready(&root, id, version)
+                        }
+                        RunAction::DeleteFailed => codex_work::delete_failed(&root, id),
+                        RunAction::Retry => codex_work::retry_failed(&root, id, brain),
                     }
                 })
                 .await;
@@ -617,7 +632,7 @@ impl MenuView {
                         } else if connector {
                             this.compose(Some(id), window, cx);
                         } else {
-                            this.failed_action(id, false, cx);
+                            this.run_action(id, RunAction::Retry, cx);
                         }
                     })),
                 )
@@ -638,7 +653,7 @@ impl MenuView {
                     .disabled(self.dot_submitting)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if confirm {
-                            this.failed_action(id, true, cx);
+                            this.run_action(id, RunAction::DeleteFailed, cx);
                         } else {
                             this.delete_task = Some(id);
                             cx.notify();
@@ -648,18 +663,21 @@ impl MenuView {
         }
         h_flex()
             .gap_0p5()
-            .when(work.temporary_until.is_some(), |row| {
-                row.child(
-                    action(SharedString::from(format!("dismiss-{id}")), "Dismiss")
-                        .aria_label(format!("Dismiss {}", work.title))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Err(error) = proactive::dismiss(&this.dot_root, id) {
-                                this.error = Some(error.to_string())
-                            }
-                            cx.notify();
-                        })),
-                )
-            })
+            .when(
+                work.temporary_until.is_some() && work.status != Status::Ready,
+                |row| {
+                    row.child(
+                        action(SharedString::from(format!("dismiss-{id}")), "Dismiss")
+                            .aria_label(format!("Dismiss {}", work.title))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Err(error) = proactive::dismiss(&this.dot_root, id) {
+                                    this.error = Some(error.to_string())
+                                }
+                                cx.notify();
+                            })),
+                    )
+                },
+            )
             .when(
                 codex
                     && work.meeting_id.is_none()
@@ -677,6 +695,7 @@ impl MenuView {
                                 "Retry"
                             },
                         )
+                        .start_icon(Icon::new(IconName::Pencil).size(IconSize::XSmall))
                         .disabled(busy)
                         .aria_label(format!("Revise {}", work.title))
                         .on_click(cx.listener(
@@ -688,6 +707,7 @@ impl MenuView {
             .when(work.status.active(), |row| {
                 row.child(
                     action(SharedString::from(format!("steer-{id}")), "Steer")
+                        .start_icon(Icon::new(IconName::Pencil).size(IconSize::XSmall))
                         .aria_label(format!("Steer {}", work.title))
                         .disabled(busy || pending)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -696,6 +716,7 @@ impl MenuView {
                 )
                 .child(
                     action(SharedString::from(format!("stop-{id}")), "Stop")
+                        .start_icon(Icon::new(IconName::Stop).size(IconSize::XSmall))
                         .aria_label(format!("Stop {}", work.title))
                         .disabled(busy || pending)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1406,19 +1427,22 @@ impl MenuView {
                     ),
             );
         }
-        let label = if !self.dot_expanded {
-            "▸ Crew".to_owned()
-        } else if self.dot_online && count(Status::Working) > 0 {
-            format!("▾ Crew ({})", count(Status::Working))
-        } else {
-            "▾ Crew".to_owned()
+        let disclosure = |expanded| {
+            Icon::new(if expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .size(IconSize::XSmall)
+            .color(Color::Muted)
         };
         panel = panel
             .child(
                 h_flex()
                     .justify_between()
                     .child(
-                        action("crew-toggle", label)
+                        action("crew-toggle", "Crew")
+                            .start_icon(disclosure(self.dot_expanded))
                             .aria_label("Toggle task list")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dot_expanded = !this.dot_expanded;
@@ -1804,18 +1828,20 @@ impl MenuView {
                                                 work.worker.clone().unwrap_or_else(|| "Task".into())
                                             },
                                         )
+                                        .color(Color::Custom(colors.text.opacity(0.84)))
                                         .truncate(),
                                     ),
                             ),
                     )
                     .child(
                         Label::new(work.title.clone())
-                            .size(LabelSize::Small)
+                            .size(LabelSize::Default)
+                            .weight(gpui::FontWeight::SEMIBOLD)
                             .truncate(),
                     )
                     .child(
                         div()
-                            .h(px(34.))
+                            .h(gpui::rems(39. / 16.))
                             .overflow_hidden()
                             .child(small(milestone).color(Color::Default).line_clamp(2)),
                     )
@@ -1834,26 +1860,21 @@ impl MenuView {
         if cards > 0 {
             panel = panel.child(strip)
         }
-        let ready: Vec<_> = tasks
+        let mut ready: Vec<_> = tasks
             .iter()
             .copied()
             .filter(|work| work.status == Status::Ready)
             .collect();
+        ready.sort_by_key(|work| std::cmp::Reverse(work.updated_at));
         if !ready.is_empty() {
             panel = panel.child(
-                action(
-                    "ready-list",
-                    format!(
-                        "{} Ready ({})",
-                        if self.ready_expanded { "▾" } else { "▸" },
-                        ready.len()
-                    ),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.ready_expanded = !this.ready_expanded;
-                    this.assigning_project = None;
-                    cx.notify();
-                })),
+                action("ready-list", format!("Ready  {}", ready.len()))
+                    .start_icon(disclosure(self.ready_expanded))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ready_expanded = !this.ready_expanded;
+                        this.assigning_project = None;
+                        cx.notify();
+                    })),
             );
             if self.ready_expanded {
                 if codex
@@ -1888,13 +1909,21 @@ impl MenuView {
                         .as_deref()
                         .or(work.result.as_deref())
                         .unwrap_or(&work.milestone);
+                    let unread = cx.try_global::<MenuState>().is_some_and(|state| {
+                        let version = (id, work.updated_at);
+                        state.attention.ready.contains(&version) && !state.viewed.contains(&version)
+                    });
                     strip = strip.child(
                         v_flex()
                             .w(CARD_WIDTH)
                             .flex_none()
                             .rounded_lg()
                             .border_1()
-                            .border_color(colors.border_variant)
+                            .border_color(if unread {
+                                cx.theme().status().success.opacity(0.55)
+                            } else {
+                                colors.border_variant
+                            })
                             .bg(colors.element_background)
                             .debug_selector(move || format!("ready-card-{index}"))
                             .child(
@@ -1903,7 +1932,7 @@ impl MenuView {
                                     .cursor_style(gpui::CursorStyle::PointingHand)
                                     .size(ButtonSize::None)
                                     .width(CARD_WIDTH - px(2.))
-                                    .height(px(106.).into())
+                                    .height(gpui::rems(121. / 16.).into())
                                     .tab_index(0_isize)
                                     .child(
                                         v_flex()
@@ -1920,12 +1949,24 @@ impl MenuView {
                                                             .flex_1()
                                                             .min_w_0()
                                                             .child(self.project_label(work))
-                                                            .child(small(label)),
+                                                            .child(small(label).color(
+                                                                Color::Custom(
+                                                                    colors.text.opacity(0.84),
+                                                                ),
+                                                            )),
                                                     )
                                                     .child(
-                                                        Icon::new(IconName::ArrowUpRight)
-                                                            .size(IconSize::XSmall)
-                                                            .color(Color::Muted),
+                                                        Icon::new(if unread {
+                                                            IconName::Check
+                                                        } else {
+                                                            IconName::ArrowUpRight
+                                                        })
+                                                        .size(IconSize::XSmall)
+                                                        .color(if unread {
+                                                            Color::Success
+                                                        } else {
+                                                            Color::Muted
+                                                        }),
                                                     ),
                                             )
                                             .child(
@@ -1935,20 +1976,24 @@ impl MenuView {
                                                         .unwrap_or(&work.title)
                                                         .to_owned(),
                                                 )
-                                                .size(LabelSize::Small)
+                                                .size(LabelSize::Default)
+                                                .weight(gpui::FontWeight::SEMIBOLD)
                                                 .truncate(),
                                             )
                                             .child(
-                                                div().h(px(34.)).overflow_hidden().child(
-                                                    small(
-                                                        preview
-                                                            .chars()
-                                                            .take(160)
-                                                            .collect::<String>(),
-                                                    )
-                                                    .color(Color::Default)
-                                                    .line_clamp(2),
-                                                ),
+                                                div()
+                                                    .h(gpui::rems(39. / 16.))
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        small(
+                                                            preview
+                                                                .chars()
+                                                                .take(160)
+                                                                .collect::<String>(),
+                                                        )
+                                                        .color(Color::Default)
+                                                        .line_clamp(2),
+                                                    ),
                                             ),
                                     )
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1956,17 +2001,60 @@ impl MenuView {
                                     })),
                             )
                             .when(codex, |card| {
+                                let version = work.updated_at;
+                                if self.delete_ready == Some((id, version)) {
+                                    return card.child(
+                                        h_flex()
+                                            .px_1()
+                                            .pb_1()
+                                            .justify_between()
+                                            .child(
+                                                action(
+                                                    SharedString::from(format!(
+                                                        "cancel-delete-{id}"
+                                                    )),
+                                                    "Cancel",
+                                                )
+                                                .aria_label(format!("Keep {}", work.title))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.delete_ready = None;
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                action(
+                                                    SharedString::from(format!(
+                                                        "confirm-delete-{id}"
+                                                    )),
+                                                    "Delete run",
+                                                )
+                                                .aria_label(format!(
+                                                    "Confirm deletion of {}",
+                                                    work.title
+                                                ))
+                                                .disabled(self.dot_submitting)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.run_action(
+                                                        id,
+                                                        RunAction::DeleteReady(version),
+                                                        cx,
+                                                    );
+                                                })),
+                                            ),
+                                    );
+                                }
                                 card.child(
                                     h_flex()
                                         .px_1()
                                         .pb_1()
                                         .child(self.work_actions(work, busy, cx))
+                                        .child(div().flex_1())
                                         .when(
                                             !self.projects.pins.is_empty()
                                                 && (work.temporary_until.is_none()
                                                     || work.meeting_id.is_some()),
                                             |row| {
-                                                row.child(div().flex_1()).child(
+                                                row.child(
                                                     IconButton::new(
                                                         SharedString::from(format!("project-{id}")),
                                                         IconName::Folder,
@@ -2011,6 +2099,25 @@ impl MenuView {
                                                     })),
                                                 )
                                             },
+                                        )
+                                        .child(
+                                            IconButton::new(
+                                                SharedString::from(format!("delete-ready-{id}")),
+                                                IconName::Trash,
+                                            )
+                                            .aria_label(format!("Delete run for {}", work.title))
+                                            .tab_index(0_isize)
+                                            .disabled(
+                                                self.dot_submitting || self.steering == Some(id),
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.delete_ready = Some((id, version));
+                                                    this.assigning_project = None;
+                                                    this.followup_options = None;
+                                                    cx.notify();
+                                                }),
+                                            ),
                                         ),
                                 )
                             }),

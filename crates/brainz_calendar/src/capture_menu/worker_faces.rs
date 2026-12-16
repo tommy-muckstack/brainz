@@ -334,6 +334,13 @@ pub(super) struct Portrait {
 }
 
 impl Face {
+    pub(super) fn miniature(self, phase: f32) -> Div {
+        let mut portrait = self.portrait(None);
+        portrait.pose.lift = 10. * phase;
+        portrait.pose.look_up = 4. * phase;
+        portrait.render(15.)
+    }
+
     pub(super) fn name(self) -> String {
         format!("{:?}", self.character)
     }
@@ -782,6 +789,31 @@ mod tests {
         assert!(second.right() <= MENU_WIDTH);
         cx.simulate_click(
             point(first.right() - px(16.), first.bottom() - px(16.)),
+            Default::default(),
+        );
+        cx.run_until_parked();
+        menu.read_with(cx, |menu, _| {
+            assert_eq!(
+                menu.delete_ready.map(|(id, _)| id),
+                Some(Uuid::from_u128(1))
+            );
+            assert!(menu.assigning_project.is_none());
+        });
+        let confirming = cx.debug_bounds("ready-card-0").expect("confirmation");
+        cx.simulate_click(
+            point(confirming.left() + px(22.), confirming.bottom() - px(14.)),
+            Default::default(),
+        );
+        cx.run_until_parked();
+        menu.read_with(cx, |menu, _| {
+            assert!(menu.delete_ready.is_none());
+            assert_eq!(
+                menu.dot_inbox.as_ref().map(|inbox| inbox.items.len()),
+                Some(3)
+            );
+        });
+        cx.simulate_click(
+            point(first.right() - px(38.), first.bottom() - px(16.)),
             Default::default(),
         );
         cx.run_until_parked();

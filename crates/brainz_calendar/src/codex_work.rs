@@ -283,7 +283,14 @@ impl Job {
             Some(proactive::Origin::Meeting(_)) => "Meeting prep",
             None => &self.work.title,
         };
-        crate::activity::record(root, self.provider.name(), event, Some(self.work.id), text);
+        crate::activity::record_worker(
+            root,
+            self.provider.name(),
+            event,
+            Some(self.work.id),
+            text,
+            self.work.worker_slot,
+        );
     }
 
     fn update(&mut self, status: Status, text: &str) {
@@ -334,30 +341,62 @@ impl Job {
     }
 }
 
-pub fn attention(root: &Path) -> Option<(usize, Option<Uuid>)> {
-    let queues = QUEUES.try_lock().ok()?;
-    let Some(queue) = queues.get(root) else {
-        return Some((0, None));
-    };
-    let mut decisions = 0;
-    let mut latest = None;
-    for job in &queue.jobs {
-        if job.dismissed
-            || job
-                .work
-                .temporary_until
-                .is_some_and(|until| until <= Utc::now())
-        {
+#[derive(Default, Debug, PartialEq)]
+pub(crate) struct Attention {
+    pub decisions: usize,
+    pub working: [bool; MAX_CONCURRENT_TASKS],
+    pub ready: Vec<(Uuid, chrono::DateTime<Utc>)>,
+}
+
+fn summarize(jobs: &[Job], now: chrono::DateTime<Utc>) -> Attention {
+    let mut attention = Attention::default();
+    for job in jobs {
+        let work = &job.work;
+        if job.dismissed || work.temporary_until.is_some_and(|until| until <= now) {
             continue;
         }
-        if job.work.status == Status::NeedsYou {
-            decisions += 1;
-        }
-        if job.work.status == Status::Ready && job.automatic.is_some() {
-            latest = Some(job.work.id);
+        match work.status {
+            Status::NeedsYou => attention.decisions += 1,
+            Status::Working => {
+                if let Some(slot) = work
+                    .worker_slot
+                    .and_then(|slot| attention.working.get_mut(slot))
+                {
+                    *slot = true;
+                }
+            }
+            Status::Ready if work.updated_at >= now - chrono::Duration::hours(24) => {
+                attention.ready.push((work.id, work.updated_at));
+            }
+            _ => {}
         }
     }
-    Some((decisions, latest))
+    attention
+        .ready
+        .sort_by_key(|(_, time)| std::cmp::Reverse(*time));
+    attention
+}
+
+pub(crate) fn recorded_slots(root: &Path) -> HashMap<Uuid, usize> {
+    let Ok(queues) = QUEUES.try_lock() else {
+        return HashMap::new();
+    };
+    queues
+        .get(root)
+        .into_iter()
+        .flat_map(|queue| &queue.jobs)
+        .filter_map(|job| Some((job.work.id, job.work.worker_slot?)))
+        .collect()
+}
+
+pub fn attention(root: &Path) -> Option<Attention> {
+    let queues = QUEUES.try_lock().ok()?;
+    Some(
+        queues
+            .get(root)
+            .map(|queue| summarize(&queue.jobs, Utc::now()))
+            .unwrap_or_default(),
+    )
 }
 
 pub fn snapshot(root: &Path) -> Result<Inbox> {
@@ -554,6 +593,33 @@ pub fn approve(root: &Path, id: Uuid, token: Uuid) -> Result<()> {
     job.work.reason = None;
     job.update(Status::Queued, "Waiting for a worker.");
     commit(root, queue, jobs, id, true)
+}
+
+pub(super) fn delete_ready(root: &Path, id: Uuid, version: chrono::DateTime<Utc>) -> Result<()> {
+    let mut queues = queues()?;
+    let queue = queues.get_mut(root).context("Missing task queue")?;
+    let mut jobs = queue.jobs.clone();
+    let index = jobs
+        .iter()
+        .position(|job| {
+            !job.dismissed
+                && job.work.id == id
+                && job.work.status == Status::Ready
+                && job.work.updated_at == version
+        })
+        .context("This run changed. Refresh before deleting it.")?;
+    let removed = jobs.remove(index);
+    if let Some(key) = removed.work.prep_key {
+        // Keep only an in-memory event key so the next calendar tick doesn't
+        // immediately regenerate a brief the user just deleted.
+        let mut marker = Job::new(String::new(), None, None);
+        marker.automatic = Some(proactive::Origin::Meeting(key));
+        marker.dismissed = true;
+        marker.work.temporary_until = removed.work.temporary_until;
+        marker.update(Status::Stopped, "Deleted");
+        jobs.push(marker);
+    }
+    commit(root, queue, jobs, id, false)
 }
 
 pub fn delete_failed(root: &Path, id: Uuid) -> Result<()> {
@@ -1307,6 +1373,57 @@ mod tests {
     }
 
     #[test]
+    fn delete_ready_is_scoped_versioned_and_preserves_meeting_suppression() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let mut manual = Job::new("Draft".into(), None, None);
+        manual.update(Status::Ready, "Done");
+        manual.work.edited_result = Some("Private edit".into());
+        let mut brief = Job::new("Brief".into(), None, None);
+        brief.automatic = Some(proactive::Origin::Meeting("event".into()));
+        brief.work.prep_key = Some("event".into());
+        brief.work.result = Some("Private brief".into());
+        brief.update(Status::Ready, "Done");
+        let keep = Job::new("Keep".into(), None, None);
+        let queue = Queue {
+            jobs: vec![manual.clone(), brief.clone(), keep.clone()],
+            provider: Default::default(),
+            authenticated: false,
+            checked: Instant::now(),
+            highlights: vec![],
+            series_projects: HashMap::new(),
+            _lock: fs::File::create(root.join("tasks.lock"))?,
+        };
+        queues()?.insert(root.into(), queue);
+        assert!(delete_ready(root, keep.work.id, keep.work.updated_at).is_err());
+        assert!(
+            delete_ready(
+                root,
+                manual.work.id,
+                manual.work.updated_at - chrono::Duration::seconds(1)
+            )
+            .is_err()
+        );
+        for job in [manual, brief] {
+            delete_ready(root, job.work.id, job.work.updated_at)?;
+            assert!(ready_result(root, job.work.id).is_err());
+            assert!(delete_ready(root, job.work.id, job.work.updated_at).is_err());
+        }
+        let persisted: Vec<Job> = serde_json::from_slice(&fs::read(root.join("tasks.json"))?)?;
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted.first().map(|job| job.work.id), Some(keep.work.id));
+        let queue = queues()?.remove(root).context("Missing queue")?;
+        assert!(queue.jobs.iter().any(|job| job.dismissed
+            && job.work.result.is_none()
+            && matches!(&job.automatic, Some(proactive::Origin::Meeting(key)) if key == "event")));
+        assert_eq!(summarize(&queue.jobs, Utc::now()), Attention::default());
+        let history = crate::activity::read(root)?;
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|group| group.latest.action == "Deleted"));
+        Ok(())
+    }
+
+    #[test]
     fn only_failed_manual_tasks_can_be_removed() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
@@ -1459,6 +1576,44 @@ mod tests {
         let restored: Job = serde_json::from_slice(&serde_json::to_vec(&job)?)?;
         assert!(restored.slack_draft());
         Ok(())
+    }
+
+    #[test]
+    fn avatar_only_shows_running_slots_and_recent_unexpired_results() {
+        let now = Utc::now();
+        let mut jobs: Vec<_> = [
+            Status::Working,
+            Status::Working,
+            Status::Queued,
+            Status::Stopping,
+            Status::Ready,
+            Status::Ready,
+            Status::Ready,
+            Status::NeedsYou,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(slot, status)| {
+            let mut job = Job::new("Example".to_owned(), None, None);
+            job.work.status = status;
+            job.work.worker_slot = Some(slot);
+            if slot == 5 {
+                job.work.updated_at = now - chrono::Duration::days(2);
+            }
+            if slot == 6 {
+                job.work.temporary_until = Some(now);
+            }
+            job
+        })
+        .collect();
+        let summary = summarize(&jobs, now);
+        assert_eq!(summary.working, [true, true, false, false, false]);
+        assert_eq!(summary.decisions, 1);
+        assert_eq!(summary.ready.len(), 1);
+        for job in &mut jobs {
+            job.dismissed = true;
+        }
+        assert_eq!(summarize(&jobs, now), Attention::default());
     }
 
     #[test]

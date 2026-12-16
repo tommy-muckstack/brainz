@@ -32,7 +32,7 @@ Configure the environment and secrets in GitHub before enabling tag releases.
 The workflow creates a temporary signing keychain and removes its credentials
 when finished. It does not read personal OpenAI or Anthropic API keys.
 
-Clean CI builds bundle DM Sans and can use locally installed Gellix. A local
+Clean CI builds bundle Google Sans and can use locally installed Gellix. A local
 checkout with Gellix font assets requires `BRAINZ_ALLOW_GELLIX=1` after the owner
 confirms redistribution rights. Do not commit commercial font files.
 

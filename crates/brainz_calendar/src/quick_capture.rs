@@ -667,6 +667,115 @@ mod native {
                 && (BADGE_TOP..BADGE_TOP + BADGE_SIZE).contains(&y))
     }
 
+    const STRIP_TOP: f32 = 88.;
+    const STRIP_HEIGHT: f32 = 25.;
+
+    fn presence_width(working: usize) -> f32 {
+        (working as f32 * 15. + 14.).min(90.).max(36.)
+    }
+
+    pub(super) fn over_presence(x: f32, y: f32, working: usize, ready: bool) -> bool {
+        let inside =
+            |top, width| (top..top + STRIP_HEIGHT).contains(&y) && (x - 48.).abs() < width * 0.5;
+        (working > 0 && inside(STRIP_TOP, presence_width(working)))
+            || (ready
+                && inside(
+                    STRIP_TOP + if working > 0 { STRIP_HEIGHT + 2. } else { 0. },
+                    72.,
+                ))
+    }
+
+    fn presence_strip(
+        status: crate::capture_menu::Presence,
+        reduce_motion: bool,
+    ) -> impl IntoElement {
+        let working = status.working.iter().filter(|slot| **slot).count();
+        let pill = |ready: bool, width: f32, label: String| {
+            h_flex()
+                .id(if ready {
+                    "open-finished-work"
+                } else {
+                    "open-working-crew"
+                })
+                .aria_label(label)
+                .w(px(width))
+                .h(px(STRIP_HEIGHT))
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .border_color(gpui::rgba(0xffffff38))
+                .bg(gpui::rgba(0x202229f5))
+                .shadow_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(0x363943)).border_color(gpui::rgba(0xffffff77)))
+                .on_click(move |_, window, cx| {
+                    let anchor = window.bounds();
+                    let display = window.display(cx).map(|display| display.id());
+                    cx.defer(move |cx| crate::capture_menu::show_crew(anchor, display, ready, cx));
+                })
+        };
+        let mut strip = v_flex()
+            .absolute()
+            .top(px(STRIP_TOP))
+            .w_full()
+            .gap(px(2.))
+            .items_center();
+        if working > 0 {
+            let mut workers = pill(
+                false,
+                presence_width(working),
+                format!("Show Crew · {working} working"),
+            );
+            for (slot, _) in status
+                .working
+                .iter()
+                .enumerate()
+                .filter(|(_, active)| **active)
+            {
+                let frame = move |face: gpui::Div, time: f32| {
+                    let wave = (time - slot as f32 * 0.055).rem_euclid(1.);
+                    let lift = (std::f32::consts::PI * (wave * 4.).min(1.)).sin().powi(2);
+                    face.when_some(crate::capture_menu::portrait(slot, lift), |face, icon| {
+                        face.child(icon)
+                    })
+                };
+                workers = if reduce_motion {
+                    workers.child(frame(div(), 0.6))
+                } else {
+                    workers.child(
+                        div().with_animation(
+                            ("crew-bob", slot),
+                            Animation::new(Duration::from_millis(3400))
+                                .repeat()
+                                .with_max_fps(20.),
+                            frame,
+                        ),
+                    )
+                };
+            }
+            strip = strip.child(workers);
+        }
+        if status.ready > 0 {
+            strip = strip.child(
+                pill(
+                    true,
+                    72.,
+                    format!("Open newest result · {} unread", status.ready),
+                )
+                .gap_1()
+                .text_size(px(11.))
+                .text_color(rgb(0xe3ffec))
+                .child(
+                    Icon::new(IconName::Check)
+                        .size(IconSize::XSmall)
+                        .color(Color::Custom(rgb(0x8ce7b2).into())),
+                )
+                .child(format!("{} ready", status.ready)),
+            );
+        }
+        strip
+    }
+
     /// How long a jiggle plays, in seconds.
     const JIGGLE_SECONDS: f32 = 1.1;
     /// A flick: at least this far (points) between two 50 ms looks, so
@@ -730,7 +839,14 @@ mod native {
                     let through = !avatar.palette_open
                         && avatar.pressed_at.is_none()
                         && !pointer.is_some_and(|(x, y)| {
+                            let status = crate::capture_menu::presence(cx);
                             over_avatar(x, y, crate::capture_menu::decisions(cx) > 0)
+                                || over_presence(
+                                    x,
+                                    y,
+                                    status.working.iter().filter(|slot| **slot).count(),
+                                    status.ready > 0,
+                                )
                         });
                     let changed = avatar.click_through != Some(through);
                     avatar.click_through = Some(through);
@@ -1350,6 +1466,7 @@ mod native {
             let reaction = self.reaction;
             let cursor = self.cursor;
             let sleepy = sleepy();
+            let status = crate::capture_menu::presence(cx);
             let has_news = crate::capture_menu::has_unseen(cx);
             let decisions = crate::capture_menu::decisions(cx);
             let news_color = cx.theme().colors().text_accent;
@@ -1756,6 +1873,9 @@ mod native {
                             )
                         }),
                 )
+                .when(!self.palette_open, |this| {
+                    this.child(presence_strip(status, cx.reduce_motion()))
+                })
                 .child(
                     v_flex()
                         .w(px(86.))
@@ -1946,7 +2066,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn body_and_visible_decision_badge_take_clicks() {
-        use native::{over_avatar, over_body};
+        use native::{over_avatar, over_body, over_presence};
+        assert!(!over_presence(48., 99., 0, false));
+        assert!(over_presence(48., 99., 1, false));
+        assert!(!over_presence(10., 99., 1, false));
+        assert!(over_presence(10., 99., 5, false));
+        assert!(over_presence(48., 127., 2, true));
+        assert!(!over_presence(48., 127., 2, false));
+        assert!(over_presence(48., 99., 0, true));
         assert!(!over_avatar(79., 20., false));
         assert!(over_avatar(79., 20., true));
         assert!(!over_avatar(87., 20., true));

@@ -47,7 +47,7 @@ const MENU_OPEN: Duration = Duration::from_millis(460);
 const MENU_CLOSE: Duration = Duration::from_millis(280);
 /// How far the panel drifts toward the avatar as it rolls in and out.
 const MENU_SLIDE: f32 = 12.;
-const TILE_WIDTH: Pixels = px(136.);
+const TILE_WIDTH: Pixels = px(160.);
 /// A tile's padding on each side; the title scrolls within what is left.
 const TILE_PADDING: Pixels = px(8.);
 /// How fast a title too long for its tile scrolls past, in pixels a second.
@@ -318,9 +318,8 @@ struct MenuState {
     calls: crate::call_cards::Stack,
     worker_faces: worker_faces::Faces,
     work_root: Option<PathBuf>,
-    decisions: usize,
-    latest_artifact: Option<uuid::Uuid>,
-    seen_artifact: Option<uuid::Uuid>,
+    attention: codex_work::Attention,
+    viewed: HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>,
     events: Vec<CalendarEvent>,
     needs_permission: bool,
     /// Notices that were dismissed; each later event still gets one.
@@ -383,8 +382,8 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
                 cx.update(|cx| {
                     let state = cx.default_global::<MenuState>();
                     state.work_root = active.clone();
-                    state.decisions = 0;
-                    state.latest_artifact = None;
+                    state.attention = codex_work::Attention::default();
+                    state.viewed.clear();
                     quick_capture::refresh_avatar(cx);
                 });
                 if let Some(root) = previous {
@@ -456,11 +455,11 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
             cx.update(|cx| {
                 let state = cx.default_global::<MenuState>();
                 if let Some(root) = &state.work_root
-                    && let Some((count, latest)) = codex_work::attention(root)
-                    && (state.decisions != count || state.latest_artifact != latest)
+                    && let Some(summary) = codex_work::attention(root)
+                    && summary != state.attention
                 {
-                    state.decisions = count;
-                    state.latest_artifact = latest;
+                    state.viewed.retain(|key| summary.ready.contains(key));
+                    state.attention = summary;
                     quick_capture::refresh_avatar(cx);
                 }
             });
@@ -523,14 +522,73 @@ fn seen_file() -> PathBuf {
 
 /// Whether the menu holds "For you" items the menu has not shown yet.
 pub fn decisions(cx: &mut App) -> usize {
-    cx.default_global::<MenuState>().decisions
+    cx.default_global::<MenuState>().attention.decisions
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct Presence {
+    pub working: [bool; 5],
+    pub ready: usize,
+    latest: Option<uuid::Uuid>,
+}
+
+pub(super) fn presence(cx: &App) -> Presence {
+    let Some(state) = cx.try_global::<MenuState>() else {
+        return Presence::default();
+    };
+    let mut unread = state
+        .attention
+        .ready
+        .iter()
+        .filter(|key| !state.viewed.contains(key));
+    let latest = unread.next().map(|(id, _)| *id);
+    Presence {
+        working: state.attention.working,
+        ready: usize::from(latest.is_some()) + unread.count(),
+        latest,
+    }
+}
+
+pub(super) fn portrait(slot: usize, phase: f32) -> Option<gpui::Div> {
+    worker_faces::FACES
+        .get(slot)
+        .map(|face| face.miniature(phase))
+}
+
+pub(super) fn show_crew(
+    anchor: Bounds<Pixels>,
+    display: Option<DisplayId>,
+    ready: bool,
+    cx: &mut App,
+) {
+    let result = if ready { presence(cx).latest } else { None };
+    if let Some(menu) = cx
+        .windows()
+        .into_iter()
+        .find_map(|window| window.downcast::<MenuView>())
+    {
+        menu.update(cx, |menu, window, cx| {
+            if menu.closing {
+                return;
+            }
+            if let Some(id) = result {
+                menu.open_result(id, window, cx);
+            } else if !menu.composing {
+                menu.dot_expanded = true;
+                menu.background_edit = false;
+                menu.projects.selected = None;
+                menu.panel_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                window.activate_window();
+                cx.notify();
+            }
+        })
+        .log_err();
+    } else {
+        open_menu(anchor, display, result, cx);
+    }
 }
 
 pub fn has_unseen(cx: &mut App) -> bool {
-    let state = cx.default_global::<MenuState>();
-    if state.latest_artifact.is_some() && state.latest_artifact != state.seen_artifact {
-        return true;
-    }
     let steps = next_steps(cx);
     let MenuState { seen, .. } = cx.default_global::<MenuState>();
     let seen = seen.get_or_insert_with(|| {
@@ -549,7 +607,6 @@ fn mark_seen(cx: &mut App) {
         .collect::<HashSet<_>>();
     let state = cx.default_global::<MenuState>();
     let text = keys.iter().cloned().collect::<Vec<_>>().join("\n");
-    state.seen_artifact = state.latest_artifact;
     state.seen = Some(keys);
     std::fs::write(seen_file(), text).log_err();
     quick_capture::refresh_avatar(cx);
@@ -1176,6 +1233,15 @@ pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) 
             .log_err();
         return;
     }
+    open_menu(anchor, display, None, cx);
+}
+
+fn open_menu(
+    anchor: Bounds<Pixels>,
+    display: Option<DisplayId>,
+    result: Option<uuid::Uuid>,
+    cx: &mut App,
+) {
     let brain = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
     let myman = MyMan::detect_for(brain.as_deref());
     cx.spawn(async move |cx| {
@@ -1215,6 +1281,7 @@ pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) 
                             cx,
                         )
                     });
+                    view.update(cx, |menu, _| menu.open_on_load = result);
                     focus_input_panel(view.read(cx).focus_handle(cx), window, cx);
                     view
                 })
@@ -1255,6 +1322,7 @@ pub struct MenuView {
     _task_input: gpui::Subscription,
     task_note: Option<String>,
     steering: Option<uuid::Uuid>,
+    open_on_load: Option<uuid::Uuid>,
     ready_expanded: bool,
     assigning_project: Option<uuid::Uuid>,
     dot_online: bool,
@@ -1270,6 +1338,7 @@ pub struct MenuView {
     dot_inbox: Option<DotInbox>,
     followup_options: Option<uuid::Uuid>,
     delete_task: Option<uuid::Uuid>,
+    delete_ready: Option<(uuid::Uuid, DateTime<chrono::Utc>)>,
     dot_editor: Entity<Editor>,
     dot_expanded: bool,
     dot_error: Option<String>,
@@ -1501,6 +1570,7 @@ impl MenuView {
             _task_input: task_input,
             task_note: None,
             steering: None,
+            open_on_load: None,
             ready_expanded: true,
             assigning_project: None,
             dot_online: false,
@@ -1511,6 +1581,7 @@ impl MenuView {
             dot_inbox: None,
             followup_options: None,
             delete_task: None,
+            delete_ready: None,
             dot_editor,
             dot_expanded: true,
             dot_error: None,
@@ -2108,13 +2179,14 @@ impl MenuView {
         // inside, so it reads as "a sticky could go here".
         let new_tile = div()
             .id("brainz-sticky-new")
+            .aria_label("New sticky")
             .tab_index(0)
             .tab_stop(true)
-            .focus_visible(|style| style.border_2())
+            .focus_visible(|style| style.border_2().border_color(paper).bg(paper.opacity(0.16)))
             .flex()
             .flex_none()
             .rounded_lg()
-            .border_2()
+            .border_1()
             .border_dashed()
             .border_color(paper.opacity(0.7))
             .items_center()
@@ -2135,20 +2207,15 @@ impl MenuView {
                             ),
                     )
                 } else {
-                    this.flex_col()
-                        .justify_center()
-                        .gap_1()
-                        .w(px(84.))
+                    this.justify_center()
+                        .w(px(32.))
                         .h(STICKY_TILE.height)
                         .child(plus)
-                        .child(
-                            Label::new("New")
-                                .size(LabelSize::XSmall)
-                                .color(Color::Custom(paper)),
-                        )
                 }
             });
-        tile_strip("brainz-sticky-tiles")
+        let notes = tile_strip("brainz-sticky-tiles")
+            .flex_1()
+            .min_w_0()
             .children(stickies.into_iter().map(|sticky| {
                 let id = sticky.id;
                 let matched = self
@@ -2230,7 +2297,7 @@ impl MenuView {
                             .overflow_hidden()
                             .child(
                                 div()
-                                    .text_size(TextSize::XSmall.rems(cx))
+                                    .text_size(TextSize::Small.rems(cx))
                                     .line_height(rems(1.3))
                                     .text_color(soft)
                                     .child(preview),
@@ -2262,7 +2329,7 @@ impl MenuView {
                             .when_some(footer, |this, footer| {
                                 this.child(
                                     div()
-                                        .text_size(TextSize::XSmall.rems(cx))
+                                        .text_size(TextSize::Small.rems(cx))
                                         .text_color(soft)
                                         .child(footer),
                                 )
@@ -2271,8 +2338,10 @@ impl MenuView {
                     .child(
                         h_flex()
                             .absolute()
-                            .top_1()
+                            .bottom_1()
+                            .left_1()
                             .right_1()
+                            .justify_between()
                             .rounded_md()
                             .bg(paper)
                             .visible_on_hover(group)
@@ -2369,8 +2438,14 @@ impl MenuView {
                     .when(coloring == Some(id), |this| {
                         this.child(color_picker(id, own_color, paper, ink, cx))
                     })
-            }))
-            .when(!show_archived, |this| this.child(new_tile))
+            }));
+        h_flex()
+            .w_full()
+            .flex_none()
+            .items_start()
+            .gap_2()
+            .when(!show_archived, |row| row.child(new_tile))
+            .when(!empty, |row| row.child(notes))
     }
 
     fn read_screenshot(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -2791,9 +2866,7 @@ fn tile_title(
     let font = theme_settings::ThemeSettings::get_global(cx)
         .ui_font
         .clone();
-    // The same size as the tile's other lines, so it follows the UI font
-    // size instead of outgrowing the tile.
-    let font_size = TextSize::XSmall.rems(cx).to_pixels(window.rem_size());
+    let font_size = gpui::rems(13. / 16.).to_pixels(window.rem_size());
     // Room for emoji, which stand taller than letters.
     let line_height = (font_size * 1.45).round();
     let width = window
@@ -2876,7 +2949,7 @@ fn color_picker(
         .on_click(|_, _, cx| cx.stop_propagation())
         .child(
             div()
-                .text_size(px(10.))
+                .text_size(px(12.))
                 .text_color(ink.opacity(0.62))
                 .child("Color"),
         )
@@ -2930,23 +3003,19 @@ fn color_picker(
 
 fn section_header(title: &'static str, count: Option<String>) -> impl IntoElement {
     h_flex()
-        .h(px(28.))
+        .h(px(32.))
         .px_1()
         .pt_2()
         .gap_1p5()
         .items_center()
         .child(
             Label::new(title)
-                .size(LabelSize::Small)
+                .size(LabelSize::Default)
                 .weight(gpui::FontWeight::SEMIBOLD)
-                .color(Color::Muted),
+                .color(Color::Default),
         )
         .when_some(count, |this, count| {
-            this.child(
-                Label::new(count)
-                    .size(LabelSize::XSmall)
-                    .color(Color::Disabled),
-            )
+            this.child(Label::new(count).size(LabelSize::Small).color(Color::Muted))
         })
 }
 
@@ -2966,6 +3035,20 @@ fn tile_strip(id: &'static str) -> Stateful<Div> {
 impl Render for MenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Local::now();
+        if self.dot_inbox.is_some()
+            && let Some(id) = self.open_on_load.take()
+        {
+            let menu = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                if let Some(menu) = menu.upgrade() {
+                    menu.update(cx, |menu, cx| {
+                        if !menu.closing {
+                            menu.open_result(id, window, cx);
+                        }
+                    });
+                }
+            });
+        }
         let steps = (!self.steps.is_empty() && !self.prep_in_crew())
             .then(|| self.render_steps(cx).into_any_element());
         let sticky_count = crate::sticky::by_recent(false, cx).len();
@@ -2989,7 +3072,11 @@ impl Render for MenuView {
             .gap_1()
             .child(workbench)
             .when_some(self.error.clone(), |this, error| {
-                this.child(Label::new(error).size(LabelSize::Small).color(Color::Error))
+                this.child(
+                    Label::new(error)
+                        .size(LabelSize::Default)
+                        .color(Color::Error),
+                )
             })
             .when_some(steps, |this, steps| this.child(steps))
             .when(self.brain.is_some() || !self.events.is_empty(), |this| {
@@ -3012,7 +3099,7 @@ impl Render for MenuView {
                                 )
                                 .child(
                                     Label::new("Allow calendar access to see what's next")
-                                        .size(LabelSize::Small),
+                                        .size(LabelSize::Default),
                                 ),
                         )
                     })
@@ -3020,7 +3107,7 @@ impl Render for MenuView {
                         this.child(
                             div().h(px(44.)).px_1().flex().items_center().child(
                                 Label::new("Nothing in the next week")
-                                    .size(LabelSize::Small)
+                                    .size(LabelSize::Default)
                                     .color(Color::Muted),
                             ),
                         )
@@ -3069,6 +3156,7 @@ impl Render for MenuView {
                                             .relative()
                                             .flex_none()
                                             .w(TILE_WIDTH)
+                                            .h(gpui::rems(106. / 16.))
                                             .p(TILE_PADDING)
                                             .gap_px()
                                             .rounded_lg()
@@ -3117,7 +3205,7 @@ impl Render for MenuView {
                                             )
                                             .child(
                                                 Label::new(day.clone())
-                                                    .size(LabelSize::XSmall)
+                                                    .size(LabelSize::Small)
                                                     .color(if day == "Today" {
                                                         Color::Accent
                                                     } else {
@@ -3127,8 +3215,8 @@ impl Render for MenuView {
                                             )
                                             .child(
                                                 Label::new(when)
-                                                    .size(LabelSize::XSmall)
-                                                    .color(Color::Muted)
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Custom(colors.text.opacity(0.84)))
                                                     .truncate(),
                                             )
                                             .child(tile_title(
@@ -3146,9 +3234,16 @@ impl Render for MenuView {
                                                         ))
                                                         .tab_index(0_isize)
                                                         .size(ButtonSize::Compact)
-                                                        .tooltip(ui::Tooltip::text(
-                                                            link.as_str().to_owned(),
-                                                        ))
+                                                        .label_size(LabelSize::Small)
+                                                        .color(Color::Accent)
+                                                        .end_icon(
+                                                            Icon::new(IconName::ArrowUpRight)
+                                                                .size(IconSize::XSmall)
+                                                                .color(Color::Accent),
+                                                        )
+                                                        .cursor_style(
+                                                            gpui::CursorStyle::PointingHand,
+                                                        )
                                                         .on_click(move |_, _, cx| {
                                                             cx.stop_propagation();
                                                             cx.open_url(link.as_str());
@@ -3186,7 +3281,7 @@ impl Render for MenuView {
                                         format!("Archived {archived_count}")
                                     },
                                 )
-                                .label_size(LabelSize::XSmall)
+                                .label_size(LabelSize::Small)
                                 .color(Color::Muted)
                                 .style(ButtonStyle::Transparent)
                                 .start_icon(
@@ -3218,6 +3313,7 @@ impl Render for MenuView {
                 .child(tiles)
             });
         let panel = v_flex()
+            .font_ui(cx)
             .rounded_xl()
             .border_1()
             .border_color(colors.border)
