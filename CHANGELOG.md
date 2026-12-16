@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.101 (2026-12-16)
+
 ### Added
 
 - Try `demo Brainz` for a scripted call and optional draft PR and Slack draft. Mark up screenshots and review Jira or Linear attachments. My Man is now opt-in.
