@@ -1,10 +1,8 @@
-//! A private log of finished agent work, kept in the brain's `Agent log`
-//! folder. Git's local exclude file keeps it out of commits, so it never
-//! syncs to GitHub, and nothing tracked changes to make that so.
+//! Private Markdown history under the same local per-Brain directory as tasks.json.
 
 use std::{
     fs,
-    io::Write as _,
+    os::unix::fs::DirBuilderExt as _,
     path::{Path, PathBuf},
 };
 
@@ -34,10 +32,10 @@ fn file_name(title: &str, id: uuid::Uuid) -> String {
 }
 
 /// The saved file for `id`, if one was written, newest day first.
-pub(crate) fn find(brain: &Path, id: uuid::Uuid) -> Option<PathBuf> {
+pub(crate) fn find(root: &Path, id: uuid::Uuid) -> Option<PathBuf> {
     let short: String = id.simple().to_string().chars().take(8).collect();
     let suffix = format!(" · {short}.md");
-    let mut days: Vec<_> = fs::read_dir(brain.join(FOLDER))
+    let mut days: Vec<_> = fs::read_dir(root.join(FOLDER))
         .ok()?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| path.is_dir())
@@ -53,31 +51,6 @@ pub(crate) fn find(brain: &Path, id: uuid::Uuid) -> Option<PathBuf> {
                     .is_some_and(|name| name.ends_with(&suffix))
             })
     })
-}
-
-/// Adds the log folder to `.git/info/exclude` when the brain is a repository.
-fn exclude(brain: &Path) -> Result<()> {
-    let git = brain.join(".git");
-    if !git.is_dir() {
-        return Ok(());
-    }
-    let info = git.join("info");
-    fs::create_dir_all(&info)?;
-    let path = info.join("exclude");
-    let rule = format!("/{FOLDER}/");
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    if existing.lines().any(|line| line.trim() == rule) {
-        return Ok(());
-    }
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        writeln!(file)?;
-    }
-    writeln!(file, "{rule}")?;
-    Ok(())
 }
 
 fn kind(job: &Job) -> &'static str {
@@ -133,15 +106,17 @@ pub(super) fn render(job: &Job) -> String {
 }
 
 /// Writes or rewrites the log entry for a finished job.
-pub(super) fn record(brain: &Path, job: &Job) -> Result<PathBuf> {
-    exclude(brain).context("Could not keep the agent log out of git")?;
-    let path = match find(brain, job.work.id) {
+pub(super) fn record(root: &Path, job: &Job) -> Result<PathBuf> {
+    let path = match find(root, job.work.id) {
         Some(path) => path,
         None => {
-            let day = brain
+            let day = root
                 .join(FOLDER)
                 .join(Local::now().format("%Y-%m-%d").to_string());
-            fs::create_dir_all(&day)?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&day)?;
             day.join(file_name(&job.work.title, job.work.id))
         }
     };
@@ -158,7 +133,8 @@ mod tests {
     #[test]
     fn finished_work_is_logged_and_kept_out_of_git() -> Result<()> {
         let folder = tempfile::tempdir()?;
-        let brain = folder.path();
+        let root = folder.path().join("local-data");
+        let brain = folder.path().join("brain");
         fs::create_dir_all(brain.join(".git/info"))?;
         fs::write(brain.join(".git/info/exclude"), "# local\n*.tmp")?;
         let mut job = Job::new("Prepare me".into(), Some("Meeting: Sync".into()), None);
@@ -166,8 +142,9 @@ mod tests {
         job.automatic = Some(Origin::Meeting("key".into()));
         job.update(crate::dot_work::Status::Ready, "Done");
         job.work.result = Some("Ship Friday.".into());
-        let path = record(brain, &job)?;
-        assert!(path.starts_with(brain.join(FOLDER)));
+        let path = record(&root, &job)?;
+        assert!(path.starts_with(root.join(FOLDER)));
+        assert!(!brain.join(FOLDER).exists());
         assert!(
             path.to_string_lossy()
                 .contains("Brief · Weekly sync - growth · ")
@@ -176,11 +153,11 @@ mod tests {
         assert!(text.contains("- Kind: Meeting brief") && text.contains("Ship Friday."));
         assert!(text.contains("## Given\n\nMeeting: Sync"));
         job.work.result = Some("Ship Monday.".into());
-        assert_eq!(record(brain, &job)?, path);
+        assert_eq!(record(&root, &job)?, path);
         assert!(fs::read_to_string(&path)?.contains("Ship Monday."));
-        assert_eq!(find(brain, job.work.id), Some(path));
+        assert_eq!(find(&root, job.work.id), Some(path));
         let exclude = fs::read_to_string(brain.join(".git/info/exclude"))?;
-        assert_eq!(exclude, "# local\n*.tmp\n/Agent log/\n");
+        assert_eq!(exclude, "# local\n*.tmp");
         Ok(())
     }
 }

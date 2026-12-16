@@ -54,9 +54,6 @@ struct Job {
     tools: tools::Session,
     #[serde(skip)]
     brain: Option<PathBuf>,
-    /// The brain whose agent log records this work when it finishes.
-    #[serde(skip)]
-    journal: Option<PathBuf>,
     work: Work,
     instructions: Vec<String>,
     note: Option<String>,
@@ -236,7 +233,6 @@ impl Job {
             connector_task: false,
             tools: Default::default(),
             brain: None,
-            journal: None,
             work: Work {
                 meeting_id: None,
                 temporary_until: None,
@@ -563,24 +559,14 @@ pub(super) fn save_result_edit(root: &Path, id: Uuid, original: &str, text: &str
         }
         return Err(error);
     }
-    if let Some(job) = queue.jobs.iter().find(|job| job.work.id == id)
-        && let Some(brain) = job.journal.as_ref().or(job.brain.as_ref())
-    {
-        journal::record(brain, job).log_err();
+    if let Some(job) = queue.jobs.iter().find(|job| job.work.id == id) {
+        journal::record(root, job).log_err();
     }
     Ok(())
 }
 
-/// Where finished work was saved in its brain's agent log, if it was.
 pub(crate) fn log_path(root: &Path, id: Uuid) -> Option<PathBuf> {
-    let queues = queues().ok()?;
-    let job = queues
-        .get(root)?
-        .jobs
-        .iter()
-        .find(|job| job.work.id == id)?;
-    let brain = job.journal.as_ref().or(job.brain.as_ref())?;
-    journal::find(brain, id)
+    journal::find(root, id)
 }
 
 pub fn approve(root: &Path, id: Uuid, token: Uuid) -> Result<()> {
@@ -1002,9 +988,7 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
                     current.update(Status::NeedsYou, &answer.summary);
                 } else {
                     current.update(Status::Ready, &answer.summary);
-                    if let Some(brain) = current.journal.clone().or_else(|| current.brain.clone()) {
-                        journal::record(&brain, current).log_err();
-                    }
+                    journal::record(root, current).log_err();
                 }
             } else if lookup_failed {
                 current.update(
