@@ -122,6 +122,18 @@ pub(super) fn render(job: &Job) -> String {
     text
 }
 
+/// The suffix is a short ID. Never unlink a collision or a hand-edited file.
+pub(super) fn remove_generated(root: &Path, job: &Job) -> Result<()> {
+    if let Some(path) = find(root, job.work.id)
+        && path.symlink_metadata()?.is_file()
+        && path.canonicalize()?.starts_with(root.canonicalize()?)
+        && fs::read_to_string(&path)? == render(job)
+    {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 /// Writes or rewrites the log entry for a finished job.
 pub(super) fn record(root: &Path, job: &Job) -> Result<PathBuf> {
     let path = match find(root, job.work.id) {

@@ -15,6 +15,14 @@ Only Brainz recordings and screenshots appear in Captures. MyMan is an optional,
 Shift Command S is global while Brainz is running and may take precedence
 over Save As in other apps.
 
+Brainz uses My Man’s frozen selection overlay.
+Each display is captured once before you drag. Space toggles between
+region selection and the visible rectangle of a window, including anything
+overlapping it. Check the highlighted pixels before clicking. Escape or
+right-click cancels. Only the selection is saved. The full display images
+are held in memory during selection. Meeting shots and interactive evidence
+use the same picker without copying to the clipboard or running OCR.
+
 Use headphones and get permission from the people being recorded.
 Close unrelated audio sources. Recording requires macOS 15 or later.
 If prompted, allow Screen & System Audio Recording and, for meetings,
@@ -86,8 +94,10 @@ decline when the evidence is insufficient. It cannot send the draft, file
 a ticket or book a meeting through this flow.
 
 **Review task** opens the Crew composer for suggestions that need review.
-Use the thumbs on an item to adjust future behavior for that category.
-Click the selected thumb to undo. **Snooze** hides cards for five minutes.
+**Thumbs down** saves a local preference, closes the card and deletes the
+associated result. Other sections of a meeting brief stay in place. Click a
+selected **thumbs up** again to undo a positive rating. **Snooze** hides cards
+for five minutes.
 Open the [meeting brief](DOT_WORK.md#live-questions) to edit or continue.
 
 ## Present a demo
@@ -239,7 +249,7 @@ Build with `script/brainz-local`. Test the helper without touching a live
 microphone or screen with the following commands on a Mac.
 
 ```sh
-swiftc -parse-as-library -D CAPTURE_TEST script/brainz-capture.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift script/brainz-capture-test.swift -o target/capture-checks
+swiftc -parse-as-library -D CAPTURE_TEST script/brainz-capture.swift script/brainz-selection.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift script/brainz-capture-test.swift -o target/capture-checks
 target/capture-checks
 ```
 

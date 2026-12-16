@@ -3913,7 +3913,11 @@ fn feedback(root: &Path, key: &str, window: &mut Window, cx: &mut App) -> impl I
     let mut row = h_flex().gap_0p5();
     for (up, icon, label) in [
         (true, IconName::ThumbsUp, "Helpful · more like this"),
-        (false, IconName::ThumbsDown, "Not helpful · fewer like this"),
+        (
+            false,
+            IconName::ThumbsDown,
+            "Not helpful · delete this result and suggest fewer like it",
+        ),
     ] {
         let root = root.to_owned();
         let key = key.to_owned();
@@ -3927,7 +3931,16 @@ fn feedback(root: &Path, key: &str, window: &mut Window, cx: &mut App) -> impl I
                 .tooltip(ui::Tooltip::text(label))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
-                    let value = proactive::Settings::rate(&root, &key, up);
+                    let value = if up {
+                        proactive::Settings::rate(&root, &key, true)
+                    } else {
+                        codex_work::meeting::reject(&root, &key).map(|outcome| {
+                            cx.default_global::<MenuState>().calls.reject(&key);
+                            let root = root.clone();
+                            cx.defer(move |cx| result_note::after_rejection(&root, outcome, cx));
+                            Some(false)
+                        })
+                    };
                     state.update(cx, |state, _| match value {
                         Ok(vote) => *state = (vote, false),
                         Err(error) => {
@@ -3941,7 +3954,7 @@ fn feedback(root: &Path, key: &str, window: &mut Window, cx: &mut App) -> impl I
     }
     row.when(failed, |row| {
         row.child(
-            Label::new("Not saved")
+            Label::new("Retry")
                 .size(LabelSize::Small)
                 .color(Color::Error),
         )

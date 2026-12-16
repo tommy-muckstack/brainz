@@ -35,6 +35,16 @@ pub enum Live {
     },
 }
 
+impl Live {
+    fn key(&self) -> &str {
+        match self {
+            Self::Answer { key, .. } | Self::Working { key, .. } | Self::Suggestion { key, .. } => {
+                key
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Packet {
     brain: String,
@@ -48,6 +58,7 @@ pub struct Stack {
     last: Option<Instant>,
     snooze: Option<Instant>,
     dismissed: HashSet<Uuid>,
+    rejected: HashSet<String>,
     selected: Option<Uuid>,
 }
 
@@ -62,6 +73,15 @@ impl Stack {
             *self = Self::default();
             self.packet.session = session;
             self.packet.brain = brain;
+        }
+        // A worker may have finished just before the click, with an answer
+        // already on its way to this window. Never put that card back.
+        if card
+            .live
+            .as_ref()
+            .is_some_and(|live| self.rejected.contains(live.key()))
+        {
+            return;
         }
         if let Some(Live::Answer { key, root, work }) = &card.live {
             self.packet.cards.retain(|previous| match &previous.live {
@@ -86,6 +106,21 @@ impl Stack {
         self.packet.cards.truncate(3);
         self.selected = None;
         self.last = Some(now);
+    }
+
+    pub fn reject(&mut self, key: &str) {
+        if self
+            .packet
+            .cards
+            .iter()
+            .any(|card| card.live.as_ref().is_some_and(|live| live.key() == key))
+        {
+            self.rejected.insert(key.to_owned());
+            self.packet
+                .cards
+                .retain(|card| card.live.as_ref().is_none_or(|live| live.key() != key));
+            self.selected = None;
+        }
     }
 
     pub fn remove_work(&mut self, root: &Path, id: Uuid) {
@@ -161,6 +196,42 @@ impl Stack {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejecting_in_flight_work_blocks_an_already_queued_answer() {
+        let mut stack = Stack::default();
+        let session = Uuid::new_v4();
+        let key = "live:ticket:abc".to_string();
+        let root = PathBuf::from("/example");
+        let card = |live| Card {
+            id: Uuid::new_v4(),
+            title: "Draft".into(),
+            excerpt: "A".into(),
+            draft: None,
+            live: Some(live),
+        };
+        stack.push_local(
+            session,
+            "brain".into(),
+            card(Live::Working {
+                root: root.clone(),
+                key: key.clone(),
+            }),
+            Instant::now(),
+        );
+        stack.reject(&key);
+        stack.push_local(
+            session,
+            "brain".into(),
+            card(Live::Answer {
+                root,
+                key,
+                work: Uuid::new_v4(),
+            }),
+            Instant::now(),
+        );
+        assert!(stack.packet.cards.is_empty());
+    }
+
     #[test]
     fn local_cards_stack_snooze_and_clear_on_switch() {
         let mut stack = Stack::default();

@@ -82,15 +82,32 @@ impl Settings {
         let mut settings = Self::load(root)?;
         let now = Utc::now().timestamp();
         let undo = settings.vote(key) == Some(up);
-        settings
-            .live_votes
-            .retain(|(id, _, time)| id != key && *time > now - 30 * 86400);
-        if !undo {
-            settings.live_votes.insert(0, (key.to_owned(), up, now));
-            settings.live_votes.truncate(200);
-        }
+        settings.set_vote(key, (!undo).then_some(up), now);
         settings.save(root)?;
         Ok(settings.vote(key))
+    }
+
+    fn set_vote(&mut self, key: &str, vote: Option<bool>, now: i64) {
+        self.live_votes
+            .retain(|(id, _, time)| id != key && *time > now - 30 * 86400);
+        if let Some(up) = vote {
+            self.live_votes.insert(0, (key.to_owned(), up, now));
+            self.live_votes.truncate(200);
+        }
+    }
+
+    // Hold the same queue lock as completion so rejection cannot race the
+    // transition from an in-flight run into a section of a meeting brief.
+    pub(super) fn reject(&mut self, root: &Path, key: &str, pattern: Option<&str>) -> Result<()> {
+        if self.vote(key) == Some(false) {
+            return Ok(());
+        }
+        let now = Utc::now().timestamp();
+        self.set_vote(key, Some(false), now);
+        if let Some(pattern) = pattern {
+            self.respond(pattern, false, now);
+        }
+        self.save(root)
     }
 
     pub(crate) fn live_preference(&self, category: &str) -> Option<bool> {

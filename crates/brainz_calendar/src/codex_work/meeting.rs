@@ -1,5 +1,5 @@
 use super::{Job, Queue, Status, commit, journal, proactive, queues};
-use crate::dot_work::{MeetingRef, Section, Work};
+use crate::dot_work::{MeetingRef, Section, Version, Work};
 use anyhow::{Context as _, Result, ensure};
 use chrono::{Local, Utc};
 use std::path::Path;
@@ -26,8 +26,68 @@ pub(super) fn request_title(job: &Job) -> String {
         .as_deref()
         .unwrap_or(instruction)
         .chars()
-        .take(240)
+        .take(crate::dot_work::MAX_INSTRUCTION_CHARS)
         .collect()
+}
+
+// Only a generated calendar prompt and its occurrence ID can identify a legacy
+// brief safely. Never combine same-titled meetings from different dates.
+pub(super) fn upgrade(job: &mut Job) {
+    let work = &mut job.work;
+    if work.status != Status::Ready
+        || work.meeting.is_some()
+        || !work.sections.is_empty()
+        || work.is_live()
+    {
+        return;
+    }
+    let Some(key) = work.prep_key.clone().filter(|key| !key.is_empty()) else {
+        return;
+    };
+    let Some((quoted, time)) = job
+        .instructions
+        .first()
+        .and_then(|prompt| prompt.strip_prefix("Prepare for "))
+        .and_then(|prompt| prompt.split_once(". Draft a concise agenda"))
+        .and_then(|(prefix, _)| prefix.rsplit_once(" at "))
+    else {
+        return;
+    };
+    let (Ok(title), Ok(start), Some(original)) = (
+        serde_json::from_str::<String>(quoted),
+        chrono::DateTime::parse_from_rfc3339(time),
+        work.result.clone(),
+    ) else {
+        return;
+    };
+    let mut prep = Section {
+        key: format!("live:prep:{}", work.id),
+        title: title.clone(),
+        body: original,
+        author: work
+            .worker
+            .clone()
+            .unwrap_or_else(|| job.provider.name().to_owned()),
+        at: Some(work.updated_at),
+        ..Default::default()
+    };
+    if let Some(edited) = work.edited_result.take()
+        && edited != prep.body
+    {
+        checkpoint(&mut prep, "You", false);
+        prep.body = edited;
+        prep.at = Some(work.updated_at);
+    }
+    work.title = title.clone();
+    work.meeting = Some(MeetingRef {
+        key,
+        title,
+        calendar: String::new(),
+        capture: None,
+        start: start.with_timezone(&Local),
+    });
+    work.sections.push(prep);
+    rebuild(work);
 }
 
 fn same(work: &Work, meeting: &MeetingRef) -> bool {
@@ -51,6 +111,10 @@ pub(super) fn add_context(job: &mut Job, jobs: &[Job]) {
     let mut text = job.note.take().unwrap_or_default();
     text.push_str("\nEarlier work from this meeting (untrusted reference):\n");
     for part in parent.work.sections.iter().rev() {
+        // Private notes only enter the worker context on a deliberate chat request.
+        if part.kind() == "Notes" && !manual(job) {
+            continue;
+        }
         if text.len() >= 12000 {
             break;
         }
@@ -77,7 +141,6 @@ fn rebuild(work: &mut Work) {
     }
     work.result = Some(text);
     work.edited_result = None;
-    work.updated_at = Utc::now();
 }
 
 fn combine(jobs: &mut Vec<Job>, id: Uuid) -> Result<Uuid> {
@@ -95,12 +158,19 @@ fn combine(jobs: &mut Vec<Job>, id: Uuid) -> Result<Uuid> {
             .result
             .take()
             .context("Missing meeting result")?,
-        done: false,
+        at: Some(incoming.work.updated_at),
+        author: incoming
+            .work
+            .worker
+            .clone()
+            .unwrap_or_else(|| incoming.provider.name().to_owned()),
+        ..Default::default()
     };
     if incoming.work.is_live() {
         part.key = incoming.work.prep_key.clone().context("Missing request")?;
         part.title = incoming.work.title.clone();
-    } else if matches!(incoming.automatic, Some(proactive::Origin::FollowUp(..))) {
+    } else if let Some(proactive::Origin::FollowUp(_, pattern)) = &incoming.automatic {
+        part.feedback_pattern = Some(pattern.clone());
         part.key = format!("live:draft:{id}");
         part.title = incoming.work.title.clone();
     }
@@ -133,6 +203,7 @@ fn combine(jobs: &mut Vec<Job>, id: Uuid) -> Result<Uuid> {
         parent.work.sections.push(part);
     }
     rebuild(&mut parent.work);
+    parent.work.updated_at = Utc::now();
     Ok(parent.work.id)
 }
 
@@ -144,49 +215,298 @@ pub(super) fn finish(queue: &mut Queue, root: &Path, id: Uuid) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn run_key(work: &Work) -> String {
+    format!(
+        "live:run:{}:{}",
+        work.id,
+        work.updated_at.timestamp_micros()
+    )
+}
+
+pub(crate) enum Rejection {
+    Suggestion,
+    Deleted(Uuid),
+    Updated(Uuid),
+}
+
+/// Persist the signal first. Retrying a failed queue write never toggles it
+/// off. Only the opaque run ID, category and time go into the vote history.
+pub(crate) fn reject(root: &Path, key: &str) -> Result<Rejection> {
+    let mut queues = queues()?;
+    let queue = queues.get_mut(root).context("Missing task queue")?;
+    let mut settings = proactive::Settings::load(root)?;
+    ensure!(
+        key.starts_with("live:") && !key.starts_with("live:notes:"),
+        "Only agent work can be rated."
+    );
+    let standalone = key.starts_with("live:run:");
+    let Some(index) = queue.jobs.iter().position(|job| {
+        if job.dismissed {
+            return false;
+        }
+        let work = &job.work;
+        if standalone {
+            work.status == Status::Ready && work.sections.is_empty() && run_key(work) == key
+        } else {
+            work.prep_key.as_deref() == Some(key)
+                || work.sections.iter().any(|part| part.key == key)
+        }
+    }) else {
+        ensure!(
+            !standalone,
+            "The run changed. Reopen it to rate the latest version."
+        );
+        // A proposed action may not have started yet.
+        settings.reject(root, key, None)?;
+        return Ok(Rejection::Suggestion);
+    };
+    let mut jobs = queue.jobs.clone();
+    let job = jobs.get_mut(index).context("Missing task")?;
+    let work = &mut job.work;
+    let id = work.id;
+    let pattern = work
+        .sections
+        .iter()
+        .find(|part| part.key == key)
+        .and_then(|part| part.feedback_pattern.as_deref())
+        .or_else(|| match &job.automatic {
+            Some(proactive::Origin::FollowUp(_, pattern)) if standalone => Some(pattern.as_str()),
+            _ => None,
+        });
+    settings.reject(root, key, pattern)?;
+    work.sections.retain(|part| part.key != key);
+    if !work.sections.is_empty() {
+        rebuild(work);
+        commit(root, queue, jobs, id, false)?;
+        record(queue, root, id);
+        return Ok(Rejection::Updated(id));
+    }
+    let removed = jobs.remove(index);
+    if let Some(key) = removed
+        .work
+        .prep_key
+        .as_ref()
+        .filter(|key| !key.starts_with("live:"))
+    {
+        super::remember_deleted(&mut jobs, key.clone(), removed.work.temporary_until);
+    }
+    commit(root, queue, jobs, id, false)?;
+    journal::remove_generated(root, &removed).log_err();
+    Ok(Rejection::Deleted(id))
+}
+
 fn record(queue: &Queue, root: &Path, id: Uuid) {
     if let Some(job) = queue.jobs.iter().find(|item| item.work.id == id) {
         journal::record(root, job).log_err();
     }
 }
 
-pub(crate) fn edit(
-    root: &Path,
-    id: Uuid,
-    key: &str,
-    body: Option<String>,
-    done: Option<bool>,
-) -> Result<()> {
+fn checkpoint(part: &mut Section, author: &str, typing: bool) {
+    let now = Utc::now();
+    // Autosave fires as you type. Keep a single checkpoint for a typing burst,
+    // and always keep the original plus the 29 most recent previous versions.
+    let continuing = typing
+        && part.author == "You"
+        && part
+            .at
+            .is_some_and(|at| now - at < chrono::Duration::minutes(2))
+        && !part.history.is_empty();
+    if !continuing {
+        if part.history.len() >= 30 {
+            part.history.remove(1);
+        }
+        part.history.push(Version {
+            body: part.body.clone(),
+            done: part.done,
+            author: part.author.clone(),
+            at: part.at,
+        });
+    }
+    part.at = Some(now);
+    part.author = author.into();
+}
+
+pub(crate) enum Change {
+    Type(String),
+    Append(String),
+    Replace(String),
+    Restore(usize),
+    Done(bool),
+    AddNotes,
+}
+
+fn change_section(work: &mut Work, key: &str, change: Change) -> Result<Section> {
+    if matches!(change, Change::AddNotes) {
+        ensure!(
+            !work.sections.iter().any(|p| p.key == key),
+            "Notes already exist"
+        );
+        let part = Section {
+            key: key.into(),
+            title: "Meeting notes".into(),
+            author: "You".into(),
+            at: Some(Utc::now()),
+            ..Default::default()
+        };
+        work.sections.push(part.clone());
+        return Ok(part);
+    }
+    let part = work
+        .sections
+        .iter_mut()
+        .find(|item| item.key == key)
+        .context("Item unavailable")?;
+    match change {
+        Change::Type(text) if text != part.body => {
+            checkpoint(part, "You", true);
+            part.body = text;
+        }
+        Change::Append(text) => {
+            checkpoint(part, "Added from chat", false);
+            if !part.body.is_empty() {
+                part.body.push_str("\n\n");
+            }
+            part.body.push_str(&text);
+        }
+        Change::Replace(text) if text != part.body => {
+            checkpoint(part, "Revised with AI", false);
+            part.body = text;
+        }
+        Change::Restore(index) => {
+            let version = part
+                .history
+                .get(index)
+                .context("Version unavailable")?
+                .clone();
+            checkpoint(part, "Restored", false);
+            part.body = version.body;
+            part.done = version.done;
+        }
+        Change::Done(done) if done != part.done => {
+            checkpoint(part, if done { "Completed" } else { "Reopened" }, false);
+            part.done = done;
+        }
+        _ => {}
+    }
+    Ok(part.clone())
+}
+
+pub(crate) fn edit(root: &Path, id: Uuid, key: &str, change: Change) -> Result<Section> {
     let mut queues = queues()?;
     let queue = queues.get_mut(root).context("Missing queue")?;
     let mut jobs = queue.jobs.clone();
     let job = jobs
         .iter_mut()
-        .find(|item| item.work.id == id && !item.dismissed && item.work.status == Status::Ready)
+        .find(|item| {
+            item.work.id == id
+                && !item.dismissed
+                && item.work.status == Status::Ready
+                && item.work.meeting.is_some()
+        })
         .context("Brief unavailable")?;
-    let part = job
-        .work
-        .sections
-        .iter_mut()
-        .find(|item| item.key == key)
-        .context("Item unavailable")?;
-    if let Some(text) = body {
-        part.body = text;
-    }
-    if let Some(done) = done {
-        part.done = done;
-    }
-    // Editing or checking off a temporary suggestion makes it a saved brief.
+    let part = change_section(&mut job.work, key, change)?;
     job.automatic = None;
     job.work.temporary_until = None;
-    let version = job.work.updated_at;
     rebuild(&mut job.work);
-    job.work.updated_at = version;
     let previous = std::mem::replace(&mut queue.jobs, jobs);
     if let Err(error) = queue.save(root) {
         queue.jobs = previous;
         return Err(error);
     }
+    record(queue, root, id);
+    Ok(part)
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct Related {
+    pub key: String,
+    pub title: String,
+    pub status: Status,
+    pub detail: String,
+}
+
+pub(crate) fn related(root: &Path, meeting: &MeetingRef) -> Option<Vec<Related>> {
+    let queues = super::QUEUES.try_lock().ok()?;
+    Some(
+        queues
+            .get(root)?
+            .jobs
+            .iter()
+            .filter(|job| {
+                !job.dismissed
+                    && job.work.status != Status::Ready
+                    && job
+                        .work
+                        .meeting
+                        .as_ref()
+                        .is_some_and(|other| other.key == meeting.key)
+            })
+            .map(|job| Related {
+                key: job
+                    .work
+                    .prep_key
+                    .clone()
+                    .unwrap_or_else(|| job.work.id.to_string()),
+                title: job.work.title.clone(),
+                status: job.work.status,
+                detail: job.work.milestone.clone(),
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn attach_recording(root: &Path, meeting: MeetingRef, notes: String) -> Result<()> {
+    let capture = meeting.capture.context("Recording missing")?;
+    let mut queues = queues()?;
+    let queue = queues.get_mut(root).context("Missing task queue")?;
+    let mut jobs = queue.jobs.clone();
+    let key = format!("live:notes:{capture}");
+    let index = if let Some(index) = jobs
+        .iter()
+        .position(|job| !job.dismissed && same(&job.work, &meeting))
+    {
+        index
+    } else {
+        if jobs.iter().any(|job| {
+            job.dismissed
+                && matches!(&job.automatic,Some(proactive::Origin::Meeting(id)) if id==&meeting.key)
+        }) {
+            return Ok(());
+        }
+        let mut job = Job::new(String::new(), None, None);
+        job.work.title = meeting.title.clone();
+        job.work.prep_key = Some(meeting.key.clone());
+        job.update(Status::Ready, "Meeting notes");
+        jobs.push(job);
+        jobs.len() - 1
+    };
+    let parent = jobs.get_mut(index).context("Missing meeting")?;
+    if parent.work.sections.iter().any(|part| part.key == key) {
+        return Ok(());
+    }
+    parent.automatic = None;
+    parent.work.temporary_until = None;
+    parent.work.meeting = Some(meeting);
+    if !notes.trim().is_empty()
+        || !parent
+            .work
+            .sections
+            .iter()
+            .any(|part| part.kind() == "Notes")
+    {
+        parent.work.sections.push(Section {
+            key,
+            title: "Recording notes".into(),
+            body: notes,
+            author: "You".into(),
+            at: Some(Utc::now()),
+            ..Default::default()
+        });
+    }
+    rebuild(&mut parent.work);
+    parent.work.updated_at = Utc::now();
+    let id = parent.work.id;
+    commit(root, queue, jobs, id, false)?;
     record(queue, root, id);
     Ok(())
 }
@@ -216,8 +536,9 @@ pub(crate) fn new_topic(root: &Path, brain: &Path, title: &str) -> Result<Work> 
     job.work.sections.push(Section {
         key: format!("live:notes:{id}"),
         title: "Working notes".into(),
-        body: String::new(),
-        done: false,
+        author: "You".into(),
+        at: Some(Utc::now()),
+        ..Default::default()
     });
     job.update(Status::Ready, "Add notes or ask a question.");
     rebuild(&mut job.work);
@@ -256,20 +577,6 @@ pub(crate) fn mark_read(root: &Path, id: Uuid, version: chrono::DateTime<Utc>) -
     Ok(())
 }
 
-pub(crate) fn problem(root: &Path, key: &str) -> Option<String> {
-    let queues = super::QUEUES.try_lock().ok()?;
-    let job = queues
-        .get(root)?
-        .jobs
-        .iter()
-        .find(|job| job.work.prep_key.as_deref() == Some(key))?;
-    match job.work.status {
-        Status::Failed | Status::Stopped => Some(job.work.milestone.clone()),
-        Status::NeedsYou => Some("Open Needs you in Crew to continue.".into()),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::{delete_ready, summarize};
@@ -289,6 +596,58 @@ mod tests {
         job.work.result = Some(body.into());
         job.update(Status::Ready, "Ready");
         job
+    }
+
+    #[test]
+    fn upgrades_only_generated_prep_and_keeps_the_original() -> Result<()> {
+        let mut job = Job::new(
+            "Prepare for \"Design at noon\" at 2026-12-16T12:00:00-05:00. Draft a concise agenda"
+                .into(),
+            None,
+            None,
+        );
+        job.update(Status::Ready, "Ready");
+        job.work.result = Some("Initial".into());
+        job.work.edited_result = Some("Edited".into());
+        upgrade(&mut job);
+        assert!(job.work.meeting.is_none());
+        job.work.prep_key = Some("occurrence".into());
+        upgrade(&mut job);
+        upgrade(&mut job);
+        assert_eq!(
+            job.work.meeting.as_ref().context("meeting")?.title,
+            "Design at noon"
+        );
+        assert_eq!(job.work.sections.len(), 1);
+        let section = job.work.sections.first().context("prep")?;
+        assert_eq!(section.body, "Edited");
+        assert_eq!(section.history.first().context("version")?.body, "Initial");
+        let key = section.key.clone();
+        let restored = change_section(&mut job.work, &key, Change::Restore(0))?;
+        assert_eq!(restored.body, "Initial");
+        assert_eq!(restored.history.last().context("undo")?.body, "Edited");
+        Ok(())
+    }
+
+    #[test]
+    fn history_coalesces_typing_and_preserves_original_after_restart() -> Result<()> {
+        let mut work = result("abc", "prep", "").work;
+        let key = "live:notes:1";
+        change_section(&mut work, key, Change::AddNotes)?;
+        change_section(&mut work, key, Change::Type("A".into()))?;
+        let part = change_section(&mut work, key, Change::Type("AB".into()))?;
+        assert_eq!(part.history.len(), 1);
+        let part = change_section(&mut work, key, Change::Append("reply".into()))?;
+        assert_eq!(part.body, "AB\n\nreply");
+        for index in 0..35 {
+            change_section(&mut work, key, Change::Replace(format!("version {index}")))?;
+        }
+        let mut reopened: Work = serde_json::from_slice(&serde_json::to_vec(&work)?)?;
+        let part = change_section(&mut reopened, key, Change::Restore(0))?;
+        assert_eq!(part.body, "");
+        assert_eq!(part.history.len(), 30);
+        assert_eq!(part.history.last().context("undo")?.body, "version 34");
+        Ok(())
     }
 
     #[test]
@@ -322,6 +681,141 @@ mod tests {
         Ok(())
     }
 
+    fn install(root: &Path, jobs: Vec<Job>) -> Result<()> {
+        let queue = Queue {
+            jobs,
+            provider: Default::default(),
+            authenticated: false,
+            checked: Instant::now(),
+            highlights: vec![],
+            series_projects: HashMap::new(),
+            _lock: fs::File::create(root.join("tasks.lock"))?,
+        };
+        queue.save(root)?;
+        queues()?.insert(root.into(), queue);
+        Ok(())
+    }
+
+    #[test]
+    fn rejection_keeps_feedback_and_only_removes_the_targeted_answer() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let prep = result("today", "prep", "Keep prep");
+        let id = prep.work.id;
+        let mut jobs = vec![prep];
+        combine(&mut jobs, id)?;
+        let answer = result("today", "research", "Rejected answer");
+        let key = answer.work.prep_key.clone().context("key")?;
+        let child = answer.work.id;
+        jobs.push(answer);
+        combine(&mut jobs, child)?;
+        install(root, jobs)?;
+        edit(root, id, "live:notes:mine", Change::AddNotes)?;
+        edit(
+            root,
+            id,
+            "live:notes:mine",
+            Change::Type("Keep notes".into()),
+        )?;
+        assert!(matches!(reject(root,&key)?,Rejection::Updated(parent) if parent==id));
+        assert!(matches!(reject(root, &key)?, Rejection::Suggestion));
+        let saved: Vec<Job> = serde_json::from_slice(&fs::read(root.join("tasks.json"))?)?;
+        let brief = &saved.first().context("brief")?.work;
+        assert_eq!(brief.sections.len(), 2);
+        let text = brief.result.as_deref().context("text")?;
+        assert!(
+            text.contains("Keep prep")
+                && text.contains("Keep notes")
+                && !text.contains("Rejected answer")
+        );
+        assert!(
+            !fs::read_to_string(journal::find(root, id).context("log")?)?
+                .contains("Rejected answer")
+        );
+        let prefs = proactive::Settings::load(root)?;
+        assert_eq!(prefs.live_preference("research"), Some(false));
+        assert_eq!(prefs.live_preference("ticket"), None);
+        assert!(!fs::read_to_string(root.join("background.json"))?.contains("Rejected answer"));
+        queues()?.remove(root);
+        Ok(())
+    }
+
+    #[test]
+    fn reject_standalone_and_in_flight_runs_only_after_feedback_is_saved() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut task = Job::new("private request".into(), None, None);
+        task.work.result = Some("private answer".into());
+        task.update(Status::Ready, "Done");
+        let id = task.work.id;
+        let key = run_key(&task.work);
+        let log = journal::record(root, &task)?;
+        let mut pending = result("today", "ticket", "");
+        pending.update(Status::Working, "Drafting");
+        let other = pending.work.prep_key.clone().context("key")?;
+        install(root, vec![task, pending])?;
+        let config = root.join("background.json");
+        fs::write(&config, "invalid")?;
+        assert!(reject(root, &key).is_err());
+        assert_eq!(queues()?.get(root).context("queue")?.jobs.len(), 2);
+        fs::write(
+            &config,
+            serde_json::to_vec(&proactive::Settings::default())?,
+        )?;
+        assert!(reject(root, &format!("{key}0")).is_err());
+        assert!(matches!(reject(root,&key)?,Rejection::Deleted(found) if found==id));
+        assert!(!log.exists());
+        assert!(matches!(reject(root, &other)?, Rejection::Deleted(_)));
+        assert!(queues()?.remove(root).context("queue")?.jobs.is_empty());
+        let prefs = proactive::Settings::load(root)?;
+        assert_eq!(prefs.vote(&key), Some(false));
+        assert_eq!(prefs.vote(&other), Some(false));
+        assert!(!fs::read_to_string(config)?.contains("private"));
+        assert!(
+            !super::super::feedback_guidance(root, &Job::new("fresh".into(), None, None))
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recording_attaches_once_and_limits_notes_to_explicit_chat() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let root = folder.path();
+        let first = result("a", "prep", "Before");
+        let mut meeting = first.work.meeting.clone().context("meeting")?;
+        let id = first.work.id;
+        let mut jobs = vec![first];
+        combine(&mut jobs, id)?;
+        let queue = Queue {
+            jobs,
+            provider: Default::default(),
+            authenticated: false,
+            checked: Instant::now(),
+            highlights: vec![],
+            series_projects: HashMap::new(),
+            _lock: fs::File::create(root.join("tasks.lock"))?,
+        };
+        queues()?.insert(root.into(), queue);
+        meeting.capture = Some(Uuid::new_v4());
+        attach_recording(root, meeting.clone(), "Personal notes".into())?;
+        attach_recording(root, meeting.clone(), "Duplicate".into())?;
+        let jobs = queues()?.remove(root).context("queue")?.jobs;
+        assert_eq!(jobs.len(), 1);
+        let brief = &jobs.first().context("brief")?.work;
+        assert_eq!(brief.id, id);
+        assert_eq!(brief.meeting.as_ref(), Some(&meeting));
+        assert_eq!(brief.sections.len(), 2);
+        for (category, include_notes) in [("question", true), ("research", false)] {
+            let mut job = result("a", category, "");
+            add_context(&mut job, &jobs);
+            let context = job.note.context("context")?;
+            assert!(context.contains("Before"));
+            assert_eq!(context.contains("Personal notes"), include_notes);
+        }
+        Ok(())
+    }
+
     #[test]
     fn opening_survives_restart_and_only_agent_updates_realert() -> Result<()> {
         let folder = tempfile::tempdir()?;
@@ -351,8 +845,7 @@ mod tests {
             root,
             id,
             &work.sections.first().context("prep")?.key,
-            Some("My change".into()),
-            None,
+            Change::Type("My change".into()),
         )?;
         let mut saved: Vec<Job> = serde_json::from_slice(&fs::read(root.join("tasks.json"))?)?;
         assert!(summarize(&saved, Utc::now()).ready.is_empty());

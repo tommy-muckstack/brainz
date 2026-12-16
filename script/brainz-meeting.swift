@@ -230,10 +230,7 @@ final class MeetingWidget: NSObject, ObservableObject {
         panel?.orderOut(nil)
         let url = folder.appendingPathComponent("Shot-\(shots.count + 1).png")
         captureTask = Task { @MainActor in
-            let result = await Task.detached { () -> Bool? in
-                do { return try screenshot(url, extractText: false) }
-                catch { return nil }
-            }.value
+            let result = try? await screenshot(url, extractText: false)
             if result == true { shots.append(url) }
             shotError = result == nil
             capturing = false
