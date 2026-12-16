@@ -711,6 +711,176 @@ fn render_table(
         .into_any_element()
 }
 
+const FLOW_BOX_HEIGHT: f32 = 40.;
+const FLOW_GAP_X: f32 = 36.;
+const FLOW_GAP_Y: f32 = 14.;
+const FLOW_PADDING: f32 = 12.;
+
+fn flow_rows(flow: &brief_format::Flow) -> usize {
+    flow.nodes.iter().map(|node| node.row + 1).max().unwrap_or(1)
+}
+
+fn flow_lines(flow: &brief_format::Flow) -> u32 {
+    let rows = flow_rows(flow) as f32;
+    let pixels = rows * FLOW_BOX_HEIGHT + (rows - 1.) * FLOW_GAP_Y + FLOW_PADDING * 2. + 8.;
+    (pixels / 24.).ceil() as u32 + 1
+}
+
+/// Box width that fits every column across `width`, within readable limits.
+fn flow_box_width(flow: &brief_format::Flow, width: f32) -> f32 {
+    let columns = flow.nodes.iter().map(|node| node.column + 1).max().unwrap_or(1) as f32;
+    ((width - FLOW_PADDING * 2. - (columns - 1.) * FLOW_GAP_X) / columns).clamp(84., 160.)
+}
+
+/// Boxes and arrows for a ```flow block. Click to edit its text.
+fn render_flow(
+    flow: &brief_format::Flow,
+    jump: Option<(gpui::WeakEntity<Editor>, usize)>,
+    cx: &mut editor::display_map::BlockContext,
+) -> AnyElement {
+    let colors = cx.app.theme().colors();
+    let (border, surface, text, arrow) = (
+        colors.border,
+        colors.element_background,
+        colors.text,
+        colors.text_muted,
+    );
+    let available = f32::from(cx.max_width - cx.margins.gutter.full_width()) - 8.;
+    let box_width = flow_box_width(flow, available);
+    let place = move |node: &brief_format::FlowNode| {
+        (
+            FLOW_PADDING + node.column as f32 * (box_width + FLOW_GAP_X),
+            FLOW_PADDING + node.row as f32 * (FLOW_BOX_HEIGHT + FLOW_GAP_Y),
+        )
+    };
+    let columns = flow.nodes.iter().map(|node| node.column + 1).max().unwrap_or(1) as f32;
+    let content_width = FLOW_PADDING * 2. + columns * box_width + (columns - 1.) * FLOW_GAP_X;
+    let rows = flow_rows(flow) as f32;
+    // Room below the last row for arrows that loop back.
+    let content_height =
+        FLOW_PADDING * 2. + rows * FLOW_BOX_HEIGHT + (rows - 1.) * FLOW_GAP_Y + 8.;
+    let segments: Vec<((f32, f32), (f32, f32), bool)> = flow
+        .edges
+        .iter()
+        .filter_map(|&(from, to)| {
+            let (source, target) = (flow.nodes.get(from)?, flow.nodes.get(to)?);
+            let ((sx, sy), (tx, ty)) = (place(source), place(target));
+            Some(if target.column > source.column {
+                (
+                    (sx + box_width, sy + FLOW_BOX_HEIGHT / 2.),
+                    (tx, ty + FLOW_BOX_HEIGHT / 2.),
+                    true,
+                )
+            } else {
+                (
+                    (sx + box_width / 2., sy + FLOW_BOX_HEIGHT),
+                    (tx + box_width / 2., ty + FLOW_BOX_HEIGHT),
+                    false,
+                )
+            })
+        })
+        .collect();
+    let arrows = gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let at = |(x, y): (f32, f32)| bounds.origin + point(px(x), px(y));
+            for (start, end, forward) in &segments {
+                let mut line = gpui::PathBuilder::stroke(px(1.5));
+                line.move_to(at(*start));
+                let tip = if *forward {
+                    let middle = (start.0 + end.0) / 2.;
+                    line.line_to(at((middle, start.1)));
+                    line.line_to(at((middle, end.1)));
+                    line.line_to(at(*end));
+                    [(end.0 - 7., end.1 - 4.), (end.0 - 7., end.1 + 4.)]
+                } else {
+                    let low = start.1.max(end.1) + 7.;
+                    line.line_to(at((start.0, low)));
+                    line.line_to(at((end.0, low)));
+                    line.line_to(at(*end));
+                    [(end.0 - 4., end.1 + 7.), (end.0 + 4., end.1 + 7.)]
+                };
+                if let Ok(path) = line.build() {
+                    window.paint_path(path, arrow);
+                }
+                let mut head = gpui::PathBuilder::fill();
+                head.move_to(at(*end));
+                head.line_to(at(tip[0]));
+                head.line_to(at(tip[1]));
+                head.close();
+                if let Ok(path) = head.build() {
+                    window.paint_path(path, arrow);
+                }
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .w(px(content_width))
+    .h(px(content_height));
+    let boxes = flow.nodes.iter().map(|node| {
+        let (x, y) = place(node);
+        div()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(box_width))
+            .h(px(FLOW_BOX_HEIGHT))
+            .px_2()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_lg()
+            .border_1()
+            .border_color(border)
+            .bg(surface)
+            .shadow_sm()
+            .text_size(px(12.5))
+            .line_height(px(15.))
+            .text_color(text)
+            .text_center()
+            .overflow_hidden()
+            .child(node.label.clone())
+    });
+    div()
+        .id(cx.block_id)
+        .w(cx.max_width - cx.margins.gutter.full_width() - px(8.))
+        .ml(cx.margins.gutter.full_width())
+        .h(cx.line_height * cx.height as f32)
+        .py_1()
+        .child(
+            div()
+                .id("flow-scroll")
+                .size_full()
+                .overflow_x_scroll()
+                .rounded_lg()
+                .border_1()
+                .border_color(colors.border_variant)
+                .child(
+                    div()
+                        .relative()
+                        .w(px(content_width))
+                        .h(px(content_height))
+                        .child(arrows)
+                        .children(boxes),
+                ),
+        )
+        .when_some(jump, |diagram, (editor, at)| {
+            diagram.cursor_text().on_click(move |_, window, cx| {
+                editor
+                    .update(cx, |editor, cx| {
+                        editor.change_selections(Default::default(), window, cx, |selections| {
+                            selections.select_ranges([MultiBufferOffset(at)..MultiBufferOffset(at)])
+                        });
+                        window.focus(&editor.focus_handle(cx), cx);
+                    })
+                    .log_err();
+            })
+        })
+        .into_any_element()
+}
+
 /// Makes the borderless note resizable from its edges like a window.
 #[cfg(target_os = "macos")]
 fn make_resizable(window: &Window) {
@@ -768,7 +938,7 @@ impl ResultNote {
                         .0
                 });
                 let buffer = editor.buffer().read(cx).snapshot(cx);
-                let blocks: Vec<_> = brief_format::tables(&text)
+                let mut blocks: Vec<_> = brief_format::tables(&text)
                     .into_iter()
                     .filter(|table| {
                         !caret.is_some_and(|at| table.lines.start <= at && at <= table.lines.end)
@@ -791,6 +961,33 @@ impl ResultNote {
                         }
                     })
                     .collect();
+                blocks.extend(
+                    brief_format::flows(&text)
+                        .into_iter()
+                        .filter(|flow| {
+                            !caret.is_some_and(|at| flow.lines.start <= at && at <= flow.lines.end)
+                        })
+                        .map(|flow| {
+                            let last_line = text[..flow.lines.end]
+                                .rfind('\n')
+                                .map_or(0, |index| index + 1);
+                            // Clicking puts the caret on the first line inside the fence.
+                            let inside = text[flow.lines.clone()]
+                                .find('\n')
+                                .map_or(flow.lines.start, |index| flow.lines.start + index + 1);
+                            let jump = (!source).then(|| (weak.clone(), inside));
+                            editor::display_map::BlockProperties {
+                                placement: editor::display_map::BlockPlacement::Replace(
+                                    buffer.anchor_after(MultiBufferOffset(flow.lines.start))
+                                        ..=buffer.anchor_after(MultiBufferOffset(last_line)),
+                                ),
+                                height: Some(flow_lines(&flow)),
+                                style: editor::display_map::BlockStyle::Flex,
+                                render: Arc::new(move |cx| render_flow(&flow, jump.clone(), cx)),
+                                priority: 0,
+                            }
+                        }),
+                );
                 editor.insert_blocks(blocks, None, cx)
             });
             if source {
@@ -799,6 +996,107 @@ impl ResultNote {
                 self.editor_tables = inserted;
             }
         }
+    }
+
+    /// Bold, italic, underline, lists, a table and a diagram, one click each.
+    fn format_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mark = |id: &'static str, label: &'static str, name: &'static str, mark: brief_format::Mark| {
+            ui::ButtonLike::new(id)
+                .size(ButtonSize::Compact)
+                .aria_label(name)
+                .child(
+                    div()
+                        .w(px(18.))
+                        .text_center()
+                        .text_size(px(13.))
+                        .map(|text| match mark {
+                            brief_format::Mark::Bold => text.font_weight(gpui::FontWeight::BOLD),
+                            brief_format::Mark::Italic => text.italic(),
+                            brief_format::Mark::Underline => text.underline(),
+                        })
+                        .child(label),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| this.toggle_mark(mark, window, cx)))
+        };
+        let list = |id: &'static str, icon: IconName, name: &'static str, kind: brief_format::List| {
+            IconButton::new(id, icon)
+                .icon_size(IconSize::Small)
+                .aria_label(name)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_list(kind, cx);
+                    window.focus(&this.editor.focus_handle(cx), cx);
+                }))
+        };
+        h_flex()
+            .flex_none()
+            .px_3()
+            .py_1()
+            .gap_0p5()
+            .border_t_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(mark("format-bold", "B", "Bold ⌘B", brief_format::Mark::Bold))
+            .child(mark("format-italic", "I", "Italic ⌘I", brief_format::Mark::Italic))
+            .child(mark("format-underline", "U", "Underline ⌘U", brief_format::Mark::Underline))
+            .child(div().w_px().h_4().mx_1().bg(cx.theme().colors().border_variant))
+            .child(list("format-bullets", IconName::ListTree, "Bullets ⌘⇧8", brief_format::List::Bullet))
+            .child(list("format-checklist", IconName::ListTodo, "Checklist ⌘⇧L", brief_format::List::Task))
+            .child(list("format-numbers", IconName::Hash, "Numbered list ⌘⇧7", brief_format::List::Numbered))
+            .child(div().w_px().h_4().mx_1().bg(cx.theme().colors().border_variant))
+            .child(
+                IconButton::new("format-table", IconName::Table)
+                    .icon_size(IconSize::Small)
+                    .aria_label("Insert table ⌘⇧T")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.insert_block(brief_format::TABLE_TEMPLATE, window, cx)
+                    })),
+            )
+            .child(
+                IconButton::new("format-diagram", IconName::GitBranch)
+                    .icon_size(IconSize::Small)
+                    .aria_label("Insert flow diagram ⌘⇧D")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.insert_block(brief_format::FLOW_TEMPLATE, window, cx)
+                    })),
+            )
+    }
+
+    /// Puts `block` on its own lines at the caret, then leaves the caret
+    /// after it so the table or diagram draws straight away.
+    fn insert_block(&mut self, block: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.viewing_original {
+            return;
+        }
+        self.editor.update(cx, |editor, cx| {
+            let text = editor.text(cx);
+            let snapshot = editor.display_snapshot(cx);
+            let at = editor
+                .selections
+                .newest::<MultiBufferOffset>(&snapshot)
+                .head()
+                .0
+                .min(text.len());
+            let line_end = text[at..].find('\n').map_or(text.len(), |index| at + index);
+            let before = if line_end == 0 || text[..line_end].ends_with("\n\n") {
+                ""
+            } else if text[..line_end].ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            let inserted = format!("{before}{block}\n");
+            let caret = line_end + inserted.len();
+            editor.transact(window, cx, |editor, window, cx| {
+                editor.edit(
+                    [(MultiBufferOffset(line_end)..MultiBufferOffset(line_end), inserted)],
+                    cx,
+                );
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([MultiBufferOffset(caret)..MultiBufferOffset(caret)])
+                });
+            });
+        });
+        window.focus(&self.editor.focus_handle(cx), cx);
+        self.refresh_tables(false, window, cx);
     }
 
     /// ⌘B, ⌘I or ⌘U on the selection.
@@ -916,7 +1214,15 @@ impl Render for ResultNote {
                     "7" | "&" if modifiers.shift => Some(brief_format::List::Numbered),
                     _ => None,
                 };
-                if let Some(mark) = mark {
+                let block = match key.key.as_str() {
+                    "d" if modifiers.shift => Some(brief_format::FLOW_TEMPLATE),
+                    "t" if modifiers.shift => Some(brief_format::TABLE_TEMPLATE),
+                    _ => None,
+                };
+                if let Some(block) = block {
+                    cx.stop_propagation();
+                    this.insert_block(block, window, cx);
+                } else if let Some(mark) = mark {
                     cx.stop_propagation();
                     this.toggle_mark(mark, window, cx);
                 } else if let Some(list) = list {
@@ -963,6 +1269,7 @@ impl Render for ResultNote {
                     ),
             )
             .child(div().flex_1().min_h_0().p_4().child(self.visible().clone()))
+            .when(!self.viewing_original, |note| note.child(self.format_bar(cx)))
             .child(
                 h_flex()
                     .flex_none()
@@ -1058,6 +1365,53 @@ mod tests {
             assert_eq!(note.editor.read(cx).text(cx), "my Original brief");
             assert_eq!(note.source.read(cx).text(cx), "Original brief");
             assert!(!note.dirty);
+        });
+    }
+
+    #[gpui::test]
+    fn command_b_bolds_the_selected_words(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let work = serde_json::from_value(serde_json::json!({
+            "id":Uuid::new_v4(),"title":"Brief","status":"ready","result":"Ship it Friday",
+            "milestone":"Finished","updated_at":chrono::Utc::now()
+        }))
+        .expect("fixture");
+        let (note, cx) = cx.add_window_view(|window, cx| {
+            ResultNote::new(
+                PathBuf::new(),
+                work,
+                "Growth".into(),
+                worker_faces::FACES[0],
+                true,
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(px(480.), px(540.)));
+        note.update_in(cx, |note, window, cx| {
+            note.focus(window, cx);
+            note.editor.update(cx, |editor, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([MultiBufferOffset(8)..MultiBufferOffset(14)])
+                });
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-b");
+        cx.run_until_parked();
+        note.read_with(cx, |note, cx| {
+            assert_eq!(note.editor.read(cx).text(cx), "Ship it **Friday**");
+        });
+        cx.simulate_keystrokes("cmd-shift-8");
+        cx.run_until_parked();
+        note.read_with(cx, |note, cx| {
+            assert_eq!(note.editor.read(cx).text(cx), "- Ship it **Friday**");
         });
     }
 }

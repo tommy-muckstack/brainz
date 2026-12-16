@@ -521,6 +521,153 @@ pub(super) fn tables(text: &str) -> Vec<Table> {
     tables
 }
 
+/// A box in a flow diagram, placed by column (steps from the start) and row.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct FlowNode {
+    pub label: String,
+    pub column: usize,
+    pub row: usize,
+}
+
+/// A fenced ```flow block drawn as boxes and arrows. Each line is a chain
+/// like `Idea -> Draft -> Ship`; a line without arrows is a lone box.
+/// Mermaid's `A[Label] --> B` lines work too.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Flow {
+    /// From the opening fence to the end of the closing fence.
+    pub lines: Range<usize>,
+    pub nodes: Vec<FlowNode>,
+    pub edges: Vec<(usize, usize)>,
+}
+
+pub(super) const FLOW_FENCES: [&str; 3] = ["```flow", "```diagram", "```mermaid"];
+
+/// The block inserted by the table shortcut.
+pub(super) const TABLE_TEMPLATE: &str = "| Item | Owner | Due |\n| --- | --- | --- |\n|  |  |  |";
+
+/// The block inserted by the diagram shortcut.
+pub(super) const FLOW_TEMPLATE: &str = "```flow\nIdea -> Draft -> Review\nReview -> Ship\n```";
+
+fn flow_node(segment: &str) -> Option<(String, String)> {
+    let segment = segment.trim().trim_end_matches(';').trim();
+    if segment.is_empty() {
+        return None;
+    }
+    for (open, close) in [('[', ']'), ('(', ')'), ('{', '}')] {
+        if let Some(start) = segment.find(open)
+            && segment.ends_with(close)
+            && start > 0
+        {
+            let id = segment[..start].trim();
+            let label = segment[start + 1..segment.len() - 1]
+                .trim_matches(|c| c == '(' || c == ')' || c == '[' || c == ']' || c == '"')
+                .trim();
+            if !id.is_empty() && !label.is_empty() {
+                return Some((id.to_owned(), plain(label)));
+            }
+        }
+    }
+    Some((segment.to_owned(), plain(segment)))
+}
+
+pub(super) fn flows(text: &str) -> Vec<Flow> {
+    let mut flows = Vec::new();
+    let mut at = 0;
+    let mut open: Option<(usize, Vec<&str>)> = None;
+    for line in text.split('\n') {
+        let trimmed = line.trim();
+        match &mut open {
+            None if FLOW_FENCES.contains(&trimmed) => open = Some((at, Vec::new())),
+            Some((start, body)) if trimmed == "```" => {
+                let flow = layout_flow(*start..at + line.len(), body);
+                if !flow.nodes.is_empty() {
+                    flows.push(flow);
+                }
+                open = None;
+            }
+            Some((_, body)) => body.push(line),
+            None => {}
+        }
+        at += line.len() + 1;
+    }
+    flows
+}
+
+fn layout_flow(lines: Range<usize>, body: &[&str]) -> Flow {
+    let mut ids: Vec<String> = Vec::new();
+    let mut labels: Vec<String> = Vec::new();
+    let mut edges = Vec::new();
+    let mut index_of = |id: String, label: String, ids: &mut Vec<String>| -> usize {
+        if let Some(index) = ids.iter().position(|known| *known == id) {
+            if label != id {
+                labels[index] = label;
+            }
+            index
+        } else {
+            ids.push(id);
+            labels.push(label);
+            ids.len() - 1
+        }
+    };
+    for line in body {
+        let lower = line.trim().to_lowercase();
+        if lower.starts_with("flowchart") || lower.starts_with("graph") || lower.starts_with("%%") {
+            continue;
+        }
+        let normalized = line
+            .replace("-->", "\u{1}")
+            .replace("==>", "\u{1}")
+            .replace("->", "\u{1}")
+            .replace("=>", "\u{1}")
+            .replace('→', "\u{1}");
+        let mut previous = None;
+        for segment in normalized.split('\u{1}') {
+            let Some((id, label)) = flow_node(segment) else {
+                previous = None;
+                continue;
+            };
+            let index = index_of(id, label, &mut ids);
+            if let Some(from) = previous
+                && from != index
+                && !edges.contains(&(from, index))
+            {
+                edges.push((from, index));
+            }
+            previous = Some(index);
+        }
+        if ids.len() >= 40 {
+            break;
+        }
+    }
+    // Columns: the longest path from a box with nothing pointing at it.
+    // Bounded passes keep loops from growing forever.
+    let mut columns = vec![0usize; ids.len()];
+    for _ in 0..ids.len() {
+        let mut changed = false;
+        for &(from, to) in &edges {
+            if columns[to] < columns[from] + 1 && columns[from] + 1 < ids.len() {
+                columns[to] = columns[from] + 1;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut used = std::collections::HashMap::new();
+    let nodes = labels
+        .into_iter()
+        .zip(columns)
+        .map(|(label, column)| {
+            let row = used.entry(column).or_insert(0usize);
+            let node = FlowNode { label, column, row: *row };
+            *row += 1;
+            node
+        })
+        .collect();
+    Flow { lines, nodes, edges }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,5 +773,37 @@ mod tests {
     fn headings_hide_their_hashes() {
         assert_eq!(heading("## Next steps"), Some((3, 2)));
         assert_eq!(heading("#hashtag"), None);
+    }
+
+    #[test]
+    fn flow_blocks_become_boxes_in_columns() {
+        let text = "Plan\n```flow\nIdea -> Draft -> Review\nReview -> Ship\nReview -> Draft\nNotes\n```\nafter";
+        let flows = flows(text);
+        assert_eq!(flows.len(), 1);
+        let flow = &flows[0];
+        assert_eq!(&text[flow.lines.clone()], "```flow\nIdea -> Draft -> Review\nReview -> Ship\nReview -> Draft\nNotes\n```");
+        let place = |label: &str| {
+            flow.nodes
+                .iter()
+                .find(|node| node.label == label)
+                .map(|node| (node.column, node.row))
+        };
+        assert_eq!(place("Idea"), Some((0, 0)));
+        assert_eq!(place("Draft"), Some((1, 0)));
+        assert_eq!(place("Review"), Some((2, 0)));
+        assert_eq!(place("Ship"), Some((3, 0)));
+        assert_eq!(place("Notes"), Some((0, 1)));
+        assert_eq!(flow.edges.len(), 4, "the loop back to Draft is kept as an arrow");
+    }
+
+    #[test]
+    fn mermaid_labels_unclosed_fences_and_empty_blocks() {
+        let flow = &flows("```mermaid\nflowchart LR\n  A[User signs up] --> B{Verified?}\n  B --> C(Welcome)\n```")[0];
+        let labels: Vec<_> = flow.nodes.iter().map(|node| node.label.as_str()).collect();
+        assert_eq!(labels, ["User signs up", "Verified?", "Welcome"]);
+        assert_eq!(flow.edges, [(0, 1), (1, 2)]);
+        assert!(flows("```flow\nA -> B").is_empty());
+        assert!(flows("```flow\n\n```").is_empty());
+        assert_eq!(flows(FLOW_TEMPLATE)[0].nodes.len(), 4);
     }
 }
