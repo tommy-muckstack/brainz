@@ -24,7 +24,7 @@ pub(super) struct Session {
     pub history: Vec<Value>,
 }
 
-fn eligible(root: &Path, server: &toml::Value) -> bool {
+pub(super) fn eligible(root: &Path, server: &toml::Value) -> bool {
     if server.get("enabled").and_then(|value| value.as_bool()) == Some(false) {
         return false;
     }
@@ -55,20 +55,26 @@ fn eligible(root: &Path, server: &toml::Value) -> bool {
     })
 }
 
-pub fn available(root: &Path) -> Vec<String> {
-    read_codex_servers()
-        .iter()
-        .filter(|(_, config)| eligible(root, config))
-        .map(|(name, _)| name.clone())
-        .collect()
+pub(super) fn fingerprint(name: &str, config: &toml::Value) -> String {
+    let mut hash = Sha256::new();
+    hash.update(name);
+    hash.update(config.to_string());
+    format!("{:x}", hash.finalize())
 }
 
 impl Session {
     pub fn select(servers: Vec<String>, root: &Path) -> Result<Self> {
+        Self::from_servers(servers, root, &read_codex_servers())
+    }
+
+    pub(super) fn from_servers(
+        servers: Vec<String>,
+        root: &Path,
+        all: &toml::Table,
+    ) -> Result<Self> {
         if servers.is_empty() {
             return Ok(Self::default());
         }
-        let all = read_codex_servers();
         let mut hash = Sha256::new();
         for name in &servers {
             let config = all
@@ -168,15 +174,13 @@ pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
     if job.slack_draft() || job.tools.servers.is_empty() {
         return Ok(Vec::new());
     }
-    if job.automatic.is_some() {
-        ensure!(
-            super::grants::Grants::load_for(root, job.provider)?
-                .session(root)?
-                .config
-                == job.tools.config,
-            "MCP permission changed"
-        );
-    }
+    ensure!(
+        super::grants::Grants::load_for(root, job.provider)?
+            .session(root)?
+            .config
+            == job.tools.config,
+        "MCP permission changed"
+    );
     let directory = tempfile::tempdir()?;
     let mut cmd = cli();
     cmd.current_dir(directory.path()).args([
@@ -188,11 +192,12 @@ pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
         "--disable",
         "hooks",
     ]);
+    let servers = read_codex_servers();
     ensure!(
-        Session::select(job.tools.servers.clone(), root)?.config == job.tools.config,
+        Session::from_servers(job.tools.servers.clone(), root, &servers)?.config
+            == job.tools.config,
         "Connector changed"
     );
-    let servers = read_codex_servers();
     for name in servers.keys() {
         if !job.tools.servers.contains(name) {
             ensure!(
@@ -227,33 +232,13 @@ pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
                 json!({"threadId":id,"serverName":name,"detail":"toolsAndAuthOnly"}),
             )
             .await?;
-        let status = response["data"]
-            .as_array()
-            .and_then(|items| items.iter().find(|item| item["name"] == *name))
-            .context("Connector unavailable")?;
-        ensure!(
-            status["authStatus"] != "notLoggedIn" && status["toolsError"].is_null(),
-            "Check connector sign-in"
-        );
-        let tools = status["tools"]
-            .as_object()
-            .filter(|tools| !tools.is_empty())
-            .context("No connector tools")?;
-        for (tool, schema) in tools {
-            if !allowed_for_slack(name, tool, schema)
-                || !servers
-                    .get(name)
-                    .is_some_and(|config| enabled(config, tool))
-            {
-                continue;
-            }
-            catalog.push(json!({"server":name,"tool":tool,"annotations":schema["annotations"],"description":schema["description"],"input":schema["inputSchema"]}));
+        if let Some(config) = servers.get(name) {
+            append_available_tools(&mut catalog, name, config, &response);
         }
     }
-    ensure!(!catalog.is_empty(), "No permitted tools");
     if let Some(call) = job.tools.approved.take() {
         ensure!(permitted(&catalog, &call), "Tool no longer available");
-        if job.automatic.is_some() {
+        {
             let grants = super::grants::Grants::load_for(root, job.provider)?;
             ensure!(
                 grants.session(root)?.config == job.tools.config,
@@ -298,6 +283,28 @@ pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
         })?;
     }
     Ok(catalog)
+}
+
+fn append_available_tools(
+    catalog: &mut Vec<Value>,
+    name: &str,
+    config: &toml::Value,
+    response: &Value,
+) {
+    let Some(tools) = response["data"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["name"] == name))
+        .filter(|status| status["authStatus"] != "notLoggedIn" && status["toolsError"].is_null())
+        .and_then(|status| status["tools"].as_object())
+    else {
+        return;
+    };
+    for (tool, schema) in tools {
+        if !allowed_for_slack(name, tool, schema) || !enabled(config, tool) {
+            continue;
+        }
+        catalog.push(json!({"server":name,"tool":tool,"annotations":schema["annotations"],"description":schema["description"],"input":schema["inputSchema"]}));
+    }
 }
 
 fn enabled(config: &toml::Value, tool: &str) -> bool {
@@ -388,6 +395,30 @@ mod tests {
         job.tools.approve()?;
         assert_eq!(job.tools.approved, Some(request));
         assert!(job.tools.approve().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn disconnected_services_do_not_hide_healthy_tools_or_relax_filters() -> Result<()> {
+        let mut catalog = Vec::new();
+        let config = toml::from_str("disabled_tools=['blocked']")?;
+        let response = json!({"data":[
+            {"name":"offline","authStatus":"notLoggedIn","tools":{"read":{}}},
+            {"name":"broken","toolsError":"offline","tools":{"read":{}}},
+            {"name":"online","tools":{"search":{}, "blocked":{}, "slack_post_message":{}}}
+        ]});
+        for name in ["offline", "online", "broken", "missing"] {
+            append_available_tools(&mut catalog, name, &config, &response);
+        }
+        assert_eq!(catalog.len(), 1);
+        assert!(permitted(
+            &catalog,
+            &json!({"server":"online","tool":"search","arguments":{}})
+        ));
+        assert!(!permitted(
+            &catalog,
+            &json!({"server":"offline","tool":"read","arguments":{}})
+        ));
         Ok(())
     }
 

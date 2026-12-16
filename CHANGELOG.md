@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Improved
+
+- Crew inherits compatible Brainz connectors, shows actionable meeting reminders with a link to the note, and greets you on hover unless Reduce Motion is on.
+
 ## 0.1.100 (2026-12-15)
 
 ### Added

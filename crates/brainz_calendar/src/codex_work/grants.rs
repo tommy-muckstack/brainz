@@ -1,11 +1,12 @@
 use super::{Job, tools::Session};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path};
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub(crate) enum Access {
+    Off,
     Review,
     Research,
 }
@@ -32,22 +33,29 @@ impl Grants {
     }
 
     pub fn sources(&self, root: &Path) -> Vec<(String, bool)> {
-        let available = super::tools::available(root);
-        let mut sources = available.clone();
-        sources.extend(self.0.keys().cloned());
-        sources.sort();
-        sources.dedup();
-        sources
-            .into_iter()
-            .map(|name| {
-                let active = available.contains(&name);
-                (name, active)
+        let servers = crate::mcp::read_codex_servers();
+        self.resolve(root, &servers)
+    }
+
+    fn resolve(&self, root: &Path, servers: &toml::Table) -> Vec<(String, bool)> {
+        servers
+            .iter()
+            .filter(|(_, config)| super::tools::eligible(root, config))
+            .map(|(name, config)| {
+                let current = self.0.get(name).is_none_or(|(hash, access)| {
+                    *access == Access::Off || *hash == super::tools::fingerprint(name, config)
+                });
+                (name.clone(), current)
             })
             .collect()
     }
 
     pub fn access(&self, name: &str) -> Option<Access> {
-        self.0.get(name).map(|(_, access)| *access)
+        match self.0.get(name).map(|(_, access)| *access) {
+            Some(Access::Off) => None,
+            Some(access) => Some(access),
+            None => Some(Access::Review),
+        }
     }
 
     pub fn set(root: &Path, name: &str, access: Option<Access>) -> Result<Self> {
@@ -58,7 +66,9 @@ impl Grants {
             let session = Session::select(vec![name.to_owned()], root)?;
             grants.0.insert(name.to_owned(), (session.config, access));
         } else {
-            grants.0.remove(name);
+            grants
+                .0
+                .insert(name.to_owned(), (String::new(), Access::Off));
         }
         let file = tempfile::NamedTempFile::new_in(root)?;
         serde_json::to_writer(file.as_file(), &grants)?;
@@ -67,16 +77,14 @@ impl Grants {
     }
 
     pub(super) fn session(&self, root: &Path) -> Result<Session> {
-        let mut names = Vec::new();
-        for (name, (hash, _)) in &self.0 {
-            let session = Session::select(vec![name.clone()], root)?;
-            ensure!(
-                session.config == *hash,
-                "Connector changed. Reconnect it in Background work."
-            );
-            names.push(name.clone());
-        }
-        Session::select(names, root)
+        let servers = crate::mcp::read_codex_servers();
+        let names = self
+            .resolve(root, &servers)
+            .into_iter()
+            .filter(|(name, current)| *current && self.access(name).is_some())
+            .map(|(name, _)| name)
+            .collect();
+        Session::from_servers(names, root, &servers)
     }
 
     pub(super) fn automatic(&self, call: &Value, catalog: &[Value]) -> bool {
@@ -137,6 +145,38 @@ pub(super) fn attach(job: &mut Job, root: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn inherit_enabled_connectors_and_respect_overrides() -> Result<()> {
+        let servers: toml::Table = toml::from_str(
+            r#"
+            [notes]
+            url = "https://example.org/notes"
+            [disabled]
+            url = "https://example.org/disabled"
+            enabled = false
+            [local]
+            command = "cli"
+        "#,
+        )?;
+        let root = Path::new("unassigned");
+        let mut grants = Grants::default();
+        assert_eq!(grants.resolve(root, &servers), [("notes".to_owned(), true)]);
+        assert_eq!(grants.access("notes"), Some(Access::Review));
+        grants
+            .0
+            .insert("notes".into(), ("old".into(), Access::Research));
+        assert_eq!(
+            grants.resolve(root, &servers),
+            [("notes".to_owned(), false)]
+        );
+        grants
+            .0
+            .insert("notes".into(), (String::new(), Access::Off));
+        let restored: Grants = serde_json::from_slice(&serde_json::to_vec(&grants)?)?;
+        assert_eq!(restored.access("notes"), None);
+        Ok(())
+    }
+
     #[test]
     fn exact_grant_and_read_annotation_are_both_required() {
         let mut grants = Grants::default();

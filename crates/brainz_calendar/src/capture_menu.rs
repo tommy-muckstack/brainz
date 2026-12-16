@@ -512,7 +512,7 @@ fn dismissed_steps_file() -> PathBuf {
 }
 
 fn is_step_key(key: &str) -> bool {
-    ["prep:", "loop:", "todo:"]
+    ["prep:", "loop:", "todo:", "meeting:"]
         .iter()
         .any(|prefix| key.starts_with(prefix))
 }
@@ -1249,6 +1249,7 @@ pub struct MenuView {
     _ask_observer: gpui::Subscription,
     projects: crate::avatar_projects::Projects,
     composing: bool,
+    hovered_crew: Option<usize>,
     requested_slot: Option<usize>,
     suggestion_key: Option<String>,
     _task_input: gpui::Subscription,
@@ -1263,8 +1264,6 @@ pub struct MenuView {
     background: proactive::Settings,
     background_edit: bool,
     show_research: bool,
-    connectors: Vec<String>,
-    selected_connectors: Vec<String>,
     grants: codex_work::grants::Grants,
     research_sources: Vec<(String, bool)>,
     dot_root: PathBuf,
@@ -1341,17 +1340,11 @@ impl MenuView {
             editor.set_placeholder_text("Task instructions…", window, cx);
             editor
         });
-        let task_input = cx.subscribe(
-            &dot_editor,
-            |this, editor, event: &editor::EditorEvent, cx| {
-                if matches!(event, editor::EditorEvent::BufferEdited) {
-                    if codex_work::mentions_slack(&editor.read(cx).text(cx)) {
-                        this.selected_connectors.clear();
-                    }
-                    cx.notify();
-                }
-            },
-        );
+        let task_input = cx.subscribe(&dot_editor, |_, _, event: &editor::EditorEvent, cx| {
+            if matches!(event, editor::EditorEvent::BufferEdited) {
+                cx.notify();
+            }
+        });
         let panel_scroll = gpui::ScrollHandle::new();
         let (dot_root, mode) = projects.route(dot_root);
         let refresh_root = dot_root.clone();
@@ -1494,8 +1487,6 @@ impl MenuView {
                 .unwrap_or_default(),
             background_edit: false,
             show_research: false,
-            connectors: Vec::new(),
-            selected_connectors: Vec::new(),
             grants: Default::default(),
             research_sources: Vec::new(),
             brain,
@@ -1504,6 +1495,7 @@ impl MenuView {
             _ask_observer: observer,
             projects,
             composing: false,
+            hovered_crew: None,
             requested_slot: None,
             suggestion_key: None,
             _task_input: task_input,
@@ -1681,7 +1673,6 @@ impl MenuView {
                             worker_slot: self.requested_slot,
                             prep_key: Some(prep_key),
                             series_key,
-                            connectors: Vec::new(),
                             instruction,
                             note: None,
                             project_id,
@@ -1771,8 +1762,12 @@ impl MenuView {
             return;
         }
         let step = self.steps.remove(index);
+        self.dismiss_key(step.key, cx);
+    }
+
+    fn dismiss_key(&mut self, key: String, cx: &mut Context<Self>) {
         let state = cx.default_global::<MenuState>();
-        state.dismissed.insert(step.key);
+        state.dismissed.insert(key);
         // Remembered across restarts, so a stale follow-up stays gone.
         let text = state
             .dismissed
@@ -1812,7 +1807,6 @@ impl MenuView {
                 worker_slot: self.requested_slot,
                 prep_key: None,
                 series_key: None,
-                connectors: self.selected_connectors.clone(),
                 project_id: self.projects.selected.clone().or_else(|| {
                     if mode == DotMode::Codex {
                         self.projects.suggest_project(&instruction, None, &[])
