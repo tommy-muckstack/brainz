@@ -370,7 +370,10 @@ pub(crate) fn chip(
     name: Option<&str>,
     ink: gpui::Hsla,
 ) -> gpui::AnyElement {
-    use gpui::{InteractiveElement as _, IntoElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _, px, rems};
+    use gpui::{
+        InteractiveElement as _, IntoElement as _, ParentElement as _,
+        StatefulInteractiveElement as _, Styled as _, px, rems,
+    };
     use ui::{Color, Icon, IconSize, h_flex};
     let (site, label) = label(link, name);
     let glyph = match site.logo() {
@@ -623,7 +626,10 @@ mod tests {
         let text = "Read [Q3 plan](https://docs.google.com/document/d/abc/edit) and https://github.com/a/b/pull/9.";
         let links = find(text);
         assert_eq!(links.len(), 2);
-        assert_eq!(&text[links[0].range.clone()], "[Q3 plan](https://docs.google.com/document/d/abc/edit)");
+        assert_eq!(
+            &text[links[0].range.clone()],
+            "[Q3 plan](https://docs.google.com/document/d/abc/edit)"
+        );
         assert_eq!(label(&links[0].url, links[0].name.as_deref()).1, "Q3 plan");
         assert_eq!(label(&links[1].url, None).1, "#9");
         assert!(!needs_title(&links[1].url));

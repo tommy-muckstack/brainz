@@ -69,7 +69,10 @@ fn exclude(brain: &Path) -> Result<()> {
     if existing.lines().any(|line| line.trim() == rule) {
         return Ok(());
     }
-    let mut file = fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
     if !existing.is_empty() && !existing.ends_with('\n') {
         writeln!(file)?;
     }
@@ -86,7 +89,7 @@ fn kind(job: &Job) -> &'static str {
     }
 }
 
-pub(crate) fn render(job: &Job) -> String {
+pub(super) fn render(job: &Job) -> String {
     let work = &job.work;
     let mut text = format!("# {}\n\n", work.title.trim());
     text.push_str(&format!(
@@ -130,7 +133,7 @@ pub(crate) fn render(job: &Job) -> String {
 }
 
 /// Writes or rewrites the log entry for a finished job.
-pub(crate) fn record(brain: &Path, job: &Job) -> Result<PathBuf> {
+pub(super) fn record(brain: &Path, job: &Job) -> Result<PathBuf> {
     exclude(brain).context("Could not keep the agent log out of git")?;
     let path = match find(brain, job.work.id) {
         Some(path) => path,
@@ -165,7 +168,10 @@ mod tests {
         job.work.result = Some("Ship Friday.".into());
         let path = record(brain, &job)?;
         assert!(path.starts_with(brain.join(FOLDER)));
-        assert!(path.to_string_lossy().contains("Brief · Weekly sync - growth · "));
+        assert!(
+            path.to_string_lossy()
+                .contains("Brief · Weekly sync - growth · ")
+        );
         let text = fs::read_to_string(&path)?;
         assert!(text.contains("- Kind: Meeting brief") && text.contains("Ship Friday."));
         assert!(text.contains("## Given\n\nMeeting: Sync"));

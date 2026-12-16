@@ -574,9 +574,13 @@ pub(super) fn save_result_edit(root: &Path, id: Uuid, original: &str, text: &str
 /// Where finished work was saved in its brain's agent log, if it was.
 pub(crate) fn log_path(root: &Path, id: Uuid) -> Option<PathBuf> {
     let queues = queues().ok()?;
-    let job = queues.get(root)?.jobs.iter().find(|job| job.work.id == id)?;
+    let job = queues
+        .get(root)?
+        .jobs
+        .iter()
+        .find(|job| job.work.id == id)?;
     let brain = job.journal.as_ref().or(job.brain.as_ref())?;
-    journal::find(brain, id).map(|path| path.clone())
+    journal::find(brain, id)
 }
 
 pub fn approve(root: &Path, id: Uuid, token: Uuid) -> Result<()> {

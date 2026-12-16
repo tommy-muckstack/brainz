@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Added
+
+- Finished agent work, from Claude or Codex, is saved in your brain's Agent log folder, including meeting briefs, follow-ups and tasks. The folder is kept out of git so it never syncs to GitHub. Open a brief's entry from its window.
+- Links in briefs and stickies show as chips. Named links show their name, pull requests show their number, and Mixpanel, Amplitude, PostHog, Jira and Loom links get labels. Press ⌘K or use the link button to turn selected words into a link.
+- A pin keeps a brief above other apps until you unpin it.
+- Git-ignored files and folders show a crossed-out icon in the sidebar, since they never sync.
+
+### Improved
+
+- Meeting briefs no longer expire. Their window drops the macOS title-bar buttons, the Original and Copy footer, and the status line. Copy shows on hover.
+- Selected text in stickies is visible on every color, and the first line can be selected without moving the note. Bold uses your font's heaviest installed weight.
+- The crew pill under the avatar is see-through, and the faces hop over a moving shadow.
+
 ## 0.1.107 (2026-12-16)
 
 ### Added

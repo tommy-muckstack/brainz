@@ -1601,7 +1601,7 @@ mod windows {
                 HighlightKey::BrainzStickyBold,
                 super::Mark::Bold,
                 HighlightStyle {
-                    font_weight: Some(gpui::FontWeight::BOLD),
+                    font_weight: Some(gpui::FontWeight::SEMIBOLD),
                     ..Default::default()
                 },
             ),
@@ -1978,7 +1978,12 @@ mod windows {
                     .map(|range| range.start.to_offset(&buffer).0..range.end.to_offset(&buffer).0)
                     .collect();
                 let mut creases = Vec::new();
-                for sticky_links::Link { range, url: link, name } in sticky_links::find(&text) {
+                for sticky_links::Link {
+                    range,
+                    url: link,
+                    name,
+                } in sticky_links::find(&text)
+                {
                     if folded.contains(&range) {
                         continue;
                     }

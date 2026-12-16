@@ -583,7 +583,7 @@ fn decorate(editor: &Entity<Editor>, window: &mut Window, cx: &mut App) {
                 editor::HighlightKey::BrainzStickyBold,
                 bold,
                 gpui::HighlightStyle {
-                    font_weight: Some(gpui::FontWeight::BOLD),
+                    font_weight: Some(gpui::FontWeight::SEMIBOLD),
                     ..Default::default()
                 },
             ),
@@ -1252,8 +1252,15 @@ impl ResultNote {
                 .selections
                 .newest::<MultiBufferOffset>(&snapshot)
                 .range();
-            let (start, end) = (selection.start.0.min(text.len()), selection.end.0.min(text.len()));
-            let words = if start == end { "link" } else { &text[start..end] };
+            let (start, end) = (
+                selection.start.0.min(text.len()),
+                selection.end.0.min(text.len()),
+            );
+            let words = if start == end {
+                "link"
+            } else {
+                &text[start..end]
+            };
             let url = copied.clone().unwrap_or_default();
             let inserted = format!("[{words}]({url})");
             // Without a copied link, the caret waits inside the parentheses.
@@ -1493,11 +1500,17 @@ impl Render for ResultNote {
                     .child(
                         IconButton::new(
                             "copy-result",
-                            if self.copied { IconName::Check } else { IconName::Copy },
+                            if self.copied {
+                                IconName::Check
+                            } else {
+                                IconName::Copy
+                            },
                         )
                         .aria_label("Copy as Markdown")
                         .tab_index(0_isize)
-                        .when(!self.copied, |button| button.visible_on_hover("result-note"))
+                        .when(!self.copied, |button| {
+                            button.visible_on_hover("result-note")
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(
                                 this.editor.read(cx).text(cx),
@@ -1509,7 +1522,11 @@ impl Render for ResultNote {
                     .child(
                         IconButton::new(
                             "pin-result",
-                            if self.pinned { IconName::Unpin } else { IconName::Pin },
+                            if self.pinned {
+                                IconName::Unpin
+                            } else {
+                                IconName::Pin
+                            },
                         )
                         .aria_label(if self.pinned {
                             "Unpin brief"

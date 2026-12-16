@@ -12450,10 +12450,19 @@ async fn test_ignored_entries_show_crossed_out_icons(cx: &mut gpui::TestAppConte
             .and_then(|(_, _, icon)| icon.clone())
     };
     let indicators = visible_entry_indicators(&panel, 0..50, cx);
-    assert_eq!(icon_of("build", &indicators).as_deref(), Some("folder-x.svg"));
-    assert_eq!(icon_of("secret.env", &indicators).as_deref(), Some("file-x.svg"));
+    assert_eq!(
+        icon_of("build", &indicators).as_deref(),
+        Some("folder-x.svg")
+    );
+    assert_eq!(
+        icon_of("secret.env", &indicators).as_deref(),
+        Some("file-x.svg")
+    );
     assert_eq!(icon_of("notes", &indicators).as_deref(), Some("folder.svg"));
-    assert_ne!(icon_of("plan.md", &indicators).as_deref(), Some("file-x.svg"));
+    assert_ne!(
+        icon_of("plan.md", &indicators).as_deref(),
+        Some("file-x.svg")
+    );
 }
 
 #[gpui::test]
