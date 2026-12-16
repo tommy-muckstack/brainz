@@ -203,11 +203,13 @@ fn invoke(
     let response: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     let saved = response["status"] != "cancelled";
     // Only a regular file inside this Brain's private capture library.
+    // Compared resolved, since a Brain can sit behind a symlinked folder.
     let file = response["file"].as_str().map(PathBuf::from).filter(|file| {
-        library(brain).is_ok_and(|root| file.starts_with(root))
-            && file
-                .symlink_metadata()
-                .is_ok_and(|metadata| metadata.is_file())
+        file.symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_file())
+            && library(brain)
+                .and_then(|root| Ok(root.canonicalize()?))
+                .is_ok_and(|root| file.canonicalize().is_ok_and(|file| file.starts_with(root)))
     });
     Ok((saved, file))
 }

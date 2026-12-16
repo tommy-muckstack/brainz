@@ -602,7 +602,7 @@ const CONTINUED_MARKERS: [(&str, &str); 3] = [(BULLET, BULLET), (BOX, BOX), (CHE
 /// Next to another line break the new one could be either of them ("a\nb"
 /// to "a\n\nb"), so `cursor`, where the caret ended up, says which: it sits
 /// just after the break that was typed.
-fn inserted_newline(old: &str, new: &str, cursor: Option<usize>) -> Option<usize> {
+pub(crate) fn inserted_newline(old: &str, new: &str, cursor: Option<usize>) -> Option<usize> {
     if new.len() != old.len() + 1 {
         return None;
     }

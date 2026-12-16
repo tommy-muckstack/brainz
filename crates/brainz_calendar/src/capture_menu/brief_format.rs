@@ -1,0 +1,630 @@
+//! Formatting for result notes. The text stays Markdown, so a brief reads the
+//! same wherever it is copied: `**bold**`, `_italic_`, `<u>underline</u>`,
+//! `- ` bullets, `- [ ] ` checkboxes, `1. ` numbers and pipe tables.
+
+use std::ops::Range;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Mark {
+    Bold,
+    Italic,
+    Underline,
+}
+
+impl Mark {
+    fn open(self) -> &'static str {
+        match self {
+            Mark::Bold => "**",
+            Mark::Italic => "_",
+            Mark::Underline => "<u>",
+        }
+    }
+
+    fn close(self) -> &'static str {
+        match self {
+            Mark::Bold => "**",
+            Mark::Italic => "_",
+            Mark::Underline => "</u>",
+        }
+    }
+}
+
+/// A styled run: the markers on either side and the words between them, as
+/// byte ranges of the whole text.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) struct Styled {
+    pub mark: Mark,
+    pub open: Range<usize>,
+    pub inner: Range<usize>,
+    pub close: Range<usize>,
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric()
+}
+
+/// Italic runs in one line, written `*words*` or `_words_`. A lone `*` that
+/// is part of `**`, a `* ` bullet, or an underscore inside a word such as
+/// `snake_case` is plain text.
+fn italic_runs(line: &str) -> Vec<(Range<usize>, Range<usize>)> {
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let bullet_at = {
+        let indent = line.len() - line.trim_start().len();
+        line[indent..].starts_with("* ").then_some(indent)
+    };
+    let mut runs = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let (at, delimiter) = chars[index];
+        let previous = index.checked_sub(1).map(|i| chars[i].1);
+        let next = chars.get(index + 1).map(|(_, c)| *c);
+        let opens = match delimiter {
+            '*' => {
+                previous != Some('*')
+                    && next.is_some_and(|c| c != '*' && !c.is_whitespace())
+                    && bullet_at != Some(at)
+            }
+            '_' => {
+                !previous.is_some_and(is_word)
+                    && next.is_some_and(|c| c != '_' && !c.is_whitespace())
+            }
+            _ => false,
+        };
+        if !opens {
+            index += 1;
+            continue;
+        }
+        let closing = (index + 2..chars.len()).find(|&end| {
+            let (_, c) = chars[end];
+            let before = chars[end - 1].1;
+            let after = chars.get(end + 1).map(|(_, c)| *c);
+            c == delimiter
+                && !before.is_whitespace()
+                && before != delimiter
+                && match delimiter {
+                    '*' => after != Some('*'),
+                    _ => !after.is_some_and(is_word),
+                }
+        });
+        match closing {
+            Some(end) => {
+                let close_at = chars[end].0;
+                runs.push((at..at + 1, close_at..close_at + 1));
+                index = end + 1;
+            }
+            None => index += 1,
+        }
+    }
+    runs
+}
+
+/// Every bold, italic and underlined run in `text`. A run never spans lines.
+pub(super) fn styled_runs(text: &str) -> Vec<Styled> {
+    let mut runs = Vec::new();
+    let mut line_start = 0;
+    for line in text.split('\n') {
+        for mark in [Mark::Bold, Mark::Underline] {
+            let mut from = 0;
+            while let Some(open) = line[from..].find(mark.open()).map(|at| from + at) {
+                let inner_start = open + mark.open().len();
+                let Some(close) = line[inner_start..]
+                    .find(mark.close())
+                    .map(|at| inner_start + at)
+                else {
+                    break;
+                };
+                let close_end = close + mark.close().len();
+                runs.push(Styled {
+                    mark,
+                    open: line_start + open..line_start + inner_start,
+                    inner: line_start + inner_start..line_start + close,
+                    close: line_start + close..line_start + close_end,
+                });
+                from = close_end;
+            }
+        }
+        for (open, close) in italic_runs(line) {
+            runs.push(Styled {
+                mark: Mark::Italic,
+                open: line_start + open.start..line_start + open.end,
+                inner: line_start + open.end..line_start + close.start,
+                close: line_start + close.start..line_start + close.end,
+            });
+        }
+        line_start += line.len() + 1;
+    }
+    runs.sort_by_key(|run| run.open.start);
+    runs
+}
+
+/// What ⌘B, ⌘I or ⌘U does to `text` with `selection`: the edits, in order,
+/// as `(range, replacement)`, and where the selection ends up.
+///
+/// Inside a run of that style it is taken off. A selection is wrapped one run
+/// per line, leaving out list markers and surrounding spaces. A bare caret
+/// wraps the word it is in, or between words starts an empty run.
+pub(super) fn toggle_mark(
+    text: &str,
+    selection: Range<usize>,
+    mark: Mark,
+) -> (Vec<(Range<usize>, String)>, Range<usize>) {
+    if let Some(run) = styled_runs(text).into_iter().find(|run| {
+        run.mark == mark && run.inner.start <= selection.start && selection.end <= run.inner.end
+    }) {
+        if selection.is_empty() && selection.start == run.inner.end && !run.inner.is_empty() {
+            return (Vec::new(), run.close.end..run.close.end);
+        }
+        let shift = run.open.len();
+        return (
+            vec![(run.open, String::new()), (run.close, String::new())],
+            selection.start - shift..selection.end - shift,
+        );
+    }
+    let (open, close) = (mark.open(), mark.close());
+    if selection.is_empty() {
+        let at = selection.start;
+        let word = |c: char| c.is_alphanumeric() || c == '\'';
+        let start = text[..at]
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| word(*c))
+            .last()
+            .map_or(at, |(index, _)| index);
+        let end = text[at..]
+            .char_indices()
+            .find(|(_, c)| !word(*c))
+            .map_or(text.len(), |(index, _)| at + index);
+        let caret = at + open.len();
+        if start == end {
+            return (vec![(at..at, format!("{open}{close}"))], caret..caret);
+        }
+        return (
+            vec![
+                (start..start, open.to_owned()),
+                (end..end, close.to_owned()),
+            ],
+            caret..caret,
+        );
+    }
+    let mut edits = Vec::new();
+    let mut line_start = 0;
+    for line in text.split('\n') {
+        let line_end = line_start + line.len();
+        let from = selection.start.max(line_start);
+        let to = selection.end.min(line_end);
+        if from < to {
+            let mut start = from;
+            if from == line_start
+                && let Some(prefix) = list_prefix(line)
+            {
+                start = line_start + prefix.len;
+            }
+            let part = &text[start.min(to)..to];
+            let trimmed = part.trim_start();
+            start = start.min(to) + part.len() - trimmed.len();
+            let end = start + trimmed.trim_end().len();
+            if start < end {
+                edits.push((start..start, open.to_owned()));
+                edits.push((end..end, close.to_owned()));
+            }
+        }
+        line_start = line_end + 1;
+    }
+    let added: usize = edits.iter().map(|(_, marker)| marker.len()).sum();
+    let selection = match edits.as_slice() {
+        [(first, _), (last, _)] => first.start + open.len()..last.start + open.len(),
+        _ => selection.start..selection.end + added,
+    };
+    (edits, selection)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum List {
+    Bullet,
+    Task,
+    Numbered,
+}
+
+/// The list marker a line starts with, after its indent.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Prefix {
+    pub kind: List,
+    /// Bytes of indent before the marker.
+    pub indent: usize,
+    /// Bytes from the start of the line to the end of the marker.
+    pub len: usize,
+    pub checked: bool,
+    pub number: u64,
+}
+
+pub(super) fn list_prefix(line: &str) -> Option<Prefix> {
+    let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let rest = &line[indent..];
+    for bullet in ["- ", "* ", "+ "] {
+        if let Some(after) = rest.strip_prefix(bullet) {
+            for (box_text, checked) in [("[ ] ", false), ("[x] ", true), ("[X] ", true)] {
+                if after.starts_with(box_text) {
+                    return Some(Prefix {
+                        kind: List::Task,
+                        indent,
+                        len: indent + bullet.len() + box_text.len(),
+                        checked,
+                        number: 0,
+                    });
+                }
+            }
+            return Some(Prefix {
+                kind: List::Bullet,
+                indent,
+                len: indent + bullet.len(),
+                checked: false,
+                number: 0,
+            });
+        }
+    }
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    if (1..=9).contains(&digits)
+        && (rest[digits..].starts_with(". ") || rest[digits..].starts_with(") "))
+    {
+        return Some(Prefix {
+            kind: List::Numbered,
+            indent,
+            len: indent + digits + 2,
+            checked: false,
+            number: rest[..digits].parse().ok()?,
+        });
+    }
+    None
+}
+
+/// The marker a new item after `prefix` on `line` starts with.
+fn next_marker(line: &str, prefix: Prefix) -> String {
+    let indent = &line[..prefix.indent];
+    let bullet = &line[prefix.indent..prefix.indent + 2];
+    match prefix.kind {
+        List::Bullet => format!("{indent}{bullet}"),
+        List::Task => format!("{indent}{bullet}[ ] "),
+        List::Numbered => format!("{indent}{}. ", prefix.number + 1),
+    }
+}
+
+/// Edits after Enter is pressed at the end of `old`'s list item, turning it
+/// into `new`: the next item gets the same kind of marker, and Enter on an
+/// empty item ends the list instead.
+pub(super) fn continue_list(
+    old: &str,
+    new: &str,
+    cursor: Option<usize>,
+) -> Vec<(Range<usize>, String)> {
+    let Some(newline) = crate::sticky::inserted_newline(old, new, cursor) else {
+        return Vec::new();
+    };
+    let previous_start = new[..newline].rfind('\n').map_or(0, |index| index + 1);
+    let previous = &new[previous_start..newline];
+    let Some(prefix) = list_prefix(previous) else {
+        return Vec::new();
+    };
+    if previous[prefix.len..].trim().is_empty() {
+        return vec![(previous_start..newline + 1, String::new())];
+    }
+    vec![(newline + 1..newline + 1, next_marker(previous, prefix))]
+}
+
+/// ⌘⇧8, ⌘⇧L or ⌘⇧7: makes the selected lines bullets, checkboxes or a
+/// numbered list, or plain again when they already all are.
+pub(super) fn toggle_list(
+    text: &str,
+    selection: Range<usize>,
+    kind: List,
+) -> Vec<(Range<usize>, String)> {
+    let first = text[..selection.start]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let mut lines = Vec::new();
+    let mut line_start = first;
+    for line in text[first..].split('\n') {
+        let touched = line_start <= selection.end
+            && (line_start < selection.end || selection.is_empty() || lines.is_empty());
+        if !touched {
+            break;
+        }
+        lines.push((line_start, line));
+        line_start += line.len() + 1;
+    }
+    let several = lines.len() > 1;
+    let lines: Vec<_> = lines
+        .into_iter()
+        .filter(|(_, line)| !several || !line.trim().is_empty())
+        .collect();
+    let all = !lines.is_empty()
+        && lines
+            .iter()
+            .all(|(_, line)| list_prefix(line).is_some_and(|prefix| prefix.kind == kind));
+    let mut number = 0;
+    lines
+        .into_iter()
+        .map(|(start, line)| {
+            let existing = list_prefix(line);
+            let indent = existing.map_or_else(
+                || line.len() - line.trim_start_matches([' ', '\t']).len(),
+                |prefix| prefix.indent,
+            );
+            let end = existing.map_or(indent, |prefix| prefix.len);
+            let marker = if all {
+                String::new()
+            } else {
+                number += 1;
+                match kind {
+                    List::Bullet => "- ".to_owned(),
+                    List::Task => "- [ ] ".to_owned(),
+                    List::Numbered => format!("{number}. "),
+                }
+            };
+            (start + indent..start + end, marker)
+        })
+        .collect()
+}
+
+/// The edit that ticks or unticks the checkbox of the item on `line_start`.
+pub(super) fn toggle_checkbox(text: &str, line_start: usize) -> Option<(Range<usize>, String)> {
+    let line = text[line_start..].split('\n').next()?;
+    let prefix = list_prefix(line).filter(|prefix| prefix.kind == List::Task)?;
+    let mark = line_start + prefix.len - 3;
+    Some((
+        mark..mark + 1,
+        if prefix.checked { " " } else { "x" }.to_owned(),
+    ))
+}
+
+/// A Markdown heading: the `#` marker to hide and how deep it is.
+pub(super) fn heading(line: &str) -> Option<(usize, usize)> {
+    let hashes = line.chars().take_while(|c| *c == '#').count();
+    ((1..=6).contains(&hashes) && line[hashes..].starts_with(' ')).then_some((hashes + 1, hashes))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// A pipe table: the whole lines it covers, and its cells as plain text.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) struct Table {
+    /// From the start of the header line to the end of the last row.
+    pub lines: Range<usize>,
+    pub header: Vec<String>,
+    pub align: Vec<Align>,
+    pub rows: Vec<Vec<String>>,
+}
+
+fn cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let trimmed = trimmed.strip_suffix('|').unwrap_or(trimmed);
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut escaped = false;
+    for c in trimmed.chars() {
+        match c {
+            '\\' if !escaped => escaped = true,
+            '|' if !escaped => cells.push(std::mem::take(&mut cell)),
+            _ => {
+                if escaped && c != '|' {
+                    cell.push('\\');
+                }
+                escaped = false;
+                cell.push(c);
+            }
+        }
+    }
+    cells.push(cell);
+    cells.into_iter().map(|cell| plain(cell.trim())).collect()
+}
+
+/// `text` with its inline formatting markers and code ticks taken out.
+pub(super) fn plain(text: &str) -> String {
+    let mut cuts: Vec<Range<usize>> = styled_runs(text)
+        .into_iter()
+        .flat_map(|run| [run.open, run.close])
+        .collect();
+    cuts.extend(
+        text.char_indices()
+            .filter(|(_, c)| *c == '`')
+            .map(|(at, _)| at..at + 1),
+    );
+    cuts.sort_by_key(|cut| cut.start);
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for cut in cuts {
+        if cut.start >= at {
+            out.push_str(&text[at..cut.start]);
+            at = cut.end;
+        }
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+fn delimiter_row(line: &str) -> Option<Vec<Align>> {
+    if !line.contains('-') || !line.contains('|') && !line.trim_start().starts_with('-') {
+        return None;
+    }
+    let trimmed = line.trim();
+    let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let trimmed = trimmed.strip_suffix('|').unwrap_or(trimmed);
+    trimmed
+        .split('|')
+        .map(|cell| {
+            let cell = cell.trim();
+            let left = cell.starts_with(':');
+            let right = cell.ends_with(':');
+            let dashes = cell.trim_matches(':');
+            (!dashes.is_empty() && dashes.chars().all(|c| c == '-')).then_some(
+                match (left, right) {
+                    (true, true) => Align::Center,
+                    (false, true) => Align::Right,
+                    _ => Align::Left,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Every pipe table in `text`: a header row, a `---` row, then rows until a
+/// line without a pipe.
+pub(super) fn tables(text: &str) -> Vec<Table> {
+    let mut starts = Vec::new();
+    let mut at = 0;
+    for line in text.split('\n') {
+        starts.push((at, line));
+        at += line.len() + 1;
+    }
+    let mut tables = Vec::new();
+    let mut index = 0;
+    while index + 1 < starts.len() {
+        let (start, header) = starts[index];
+        let Some(align) = header
+            .contains('|')
+            .then(|| delimiter_row(starts[index + 1].1))
+            .flatten()
+        else {
+            index += 1;
+            continue;
+        };
+        let header = cells(header);
+        if header.len() != align.len() {
+            index += 1;
+            continue;
+        }
+        let mut end = index + 1;
+        let mut rows = Vec::new();
+        while let Some((_, line)) = starts.get(end + 1)
+            && line.contains('|')
+            && !line.trim().is_empty()
+        {
+            let mut row = cells(line);
+            row.resize(header.len(), String::new());
+            rows.push(row);
+            end += 1;
+        }
+        let (last_start, last) = starts[end];
+        tables.push(Table {
+            lines: start..last_start + last.len(),
+            header,
+            align,
+            rows,
+        });
+        index = end + 1;
+    }
+    tables
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply(text: &str, edits: &[(Range<usize>, String)]) -> String {
+        let mut text = text.to_owned();
+        for (range, replacement) in edits.iter().rev() {
+            text.replace_range(range.clone(), replacement);
+        }
+        text
+    }
+
+    #[test]
+    fn finds_bold_italic_and_underline_without_mistaking_bullets_or_snake_case() {
+        let text = "* **Bold** and _soft_ and *lean* <u>under</u> snake_case_name";
+        let runs: Vec<_> = styled_runs(text)
+            .into_iter()
+            .map(|run| (run.mark, &text[run.inner]))
+            .collect();
+        assert_eq!(
+            runs,
+            vec![
+                (Mark::Bold, "Bold"),
+                (Mark::Italic, "soft"),
+                (Mark::Italic, "lean"),
+                (Mark::Underline, "under"),
+            ]
+        );
+    }
+
+    #[test]
+    fn toggles_marks_on_words_selections_and_back_off() {
+        let (edits, caret) = toggle_mark("say hi now", 5..5, Mark::Bold);
+        assert_eq!(apply("say hi now", &edits), "say **hi** now");
+        assert_eq!(caret, 7..7);
+        let (edits, _) = toggle_mark("say hi now", 4..6, Mark::Italic);
+        assert_eq!(apply("say hi now", &edits), "say _hi_ now");
+        let (edits, selection) = toggle_mark("say _hi_ now", 5..7, Mark::Italic);
+        assert_eq!(apply("say _hi_ now", &edits), "say hi now");
+        assert_eq!(selection, 4..6);
+        let (edits, _) = toggle_mark("- [ ] milk\n- eggs", 0..17, Mark::Underline);
+        assert_eq!(
+            apply("- [ ] milk\n- eggs", &edits),
+            "- [ ] <u>milk</u>\n- <u>eggs</u>"
+        );
+    }
+
+    #[test]
+    fn enter_continues_each_kind_of_list_and_ends_on_an_empty_item() {
+        let edits = continue_list("- a", "- a\n", Some(4));
+        assert_eq!(apply("- a\n", &edits), "- a\n- ");
+        let edits = continue_list("  - [x] done", "  - [x] done\n", Some(13));
+        assert_eq!(apply("  - [x] done\n", &edits), "  - [x] done\n  - [ ] ");
+        let edits = continue_list("9. nine", "9. nine\n", Some(8));
+        assert_eq!(apply("9. nine\n", &edits), "9. nine\n10. ");
+        let edits = continue_list("- a\n- ", "- a\n- \n", Some(7));
+        assert_eq!(apply("- a\n- \n", &edits), "- a\n");
+        assert!(continue_list("plain", "plain\n", Some(6)).is_empty());
+    }
+
+    #[test]
+    fn list_shortcuts_add_swap_and_remove_markers() {
+        let text = "milk\n\n- eggs";
+        let edits = toggle_list(text, 0..text.len(), List::Task);
+        assert_eq!(apply(text, &edits), "- [ ] milk\n\n- [ ] eggs");
+        let checked = "- [ ] milk\n- [ ] eggs";
+        let edits = toggle_list(checked, 0..checked.len(), List::Task);
+        assert_eq!(apply(checked, &edits), "milk\neggs");
+        let edits = toggle_list("a\nb", 0..3, List::Numbered);
+        assert_eq!(apply("a\nb", &edits), "1. a\n2. b");
+        let edits = toggle_list("x\ny", 2..2, List::Bullet);
+        assert_eq!(apply("x\ny", &edits), "x\n- y");
+    }
+
+    #[test]
+    fn ticks_and_unticks_checkboxes() {
+        let text = "intro\n- [ ] call Sam";
+        let edit = toggle_checkbox(text, 6).expect("a checkbox");
+        let ticked = apply(text, &[edit]);
+        assert_eq!(ticked, "intro\n- [x] call Sam");
+        let edit = toggle_checkbox(&ticked, 6).expect("a checkbox");
+        assert_eq!(apply(&ticked, &[edit]), text);
+        assert!(toggle_checkbox(text, 0).is_none());
+    }
+
+    #[test]
+    fn reads_pipe_tables_with_alignment_and_plain_cells() {
+        let text = "Intro\n| Who | **Owns** |\n|:--|--:|\n| Ada | `docs` |\n| Sam |\nAfter";
+        let found = tables(text);
+        assert_eq!(found.len(), 1);
+        let table = &found[0];
+        assert_eq!(
+            &text[table.lines.clone()],
+            "| Who | **Owns** |\n|:--|--:|\n| Ada | `docs` |\n| Sam |"
+        );
+        assert_eq!(table.header, vec!["Who", "Owns"]);
+        assert_eq!(table.align, vec![Align::Left, Align::Right]);
+        assert_eq!(table.rows, vec![vec!["Ada", "docs"], vec!["Sam", ""]]);
+        assert!(tables("a | b\nnot a divider").is_empty());
+    }
+
+    #[test]
+    fn headings_hide_their_hashes() {
+        assert_eq!(heading("## Next steps"), Some((3, 2)));
+        assert_eq!(heading("#hashtag"), None);
+    }
+}

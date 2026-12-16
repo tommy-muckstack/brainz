@@ -86,6 +86,11 @@ func screenshot(_ url: URL, extractText: Bool = true) throws -> Bool {
     process.waitUntilExit()
     guard regular(url) else { return false }
     if !extractText { return true }
+    // A screenshot is ready to paste straight away, before text recognition.
+    if let image = try? Data(contentsOf: url) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setData(image, forType: .png)
+    }
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     do { try VNImageRequestHandler(url: url).perform([request]) } catch { return true }

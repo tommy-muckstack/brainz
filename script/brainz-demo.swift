@@ -135,14 +135,14 @@ private struct Checkout: View {
     }
 }
 
-private enum Teammate { case brain, cloud, fox }
+private enum Teammate { case brain, cloud, fox, owl }
 private struct Buddy: View {
     var who: Teammate
     var size: CGFloat = 40
     var tick: Int
     @Environment(\.accessibilityReduceMotion) private var reduced
     var body: some View {
-        let color = who == .brain ? honey : who == .cloud ? sky : peach
+        let color = who == .brain ? honey : who == .cloud ? sky : who == .owl ? mint : peach
         let beat = !reduced && tick % 2 == (who == .cloud ? 1 : 0)
         Canvas { context, size in
             context.scaleBy(x:size.width/100,y:size.height/100)
@@ -184,6 +184,7 @@ struct DemoStage: View {
         (1,"Call","People keep dropping out at payment."),
         (4,"Me","What did we learn in the last checkout test?"),
         (8,"Call","Could you prepare a PR to keep Pay now above the keyboard?"),
+        (10,"Call","How many mobile checkouts did we lose last week?"),
         (13,"Me","I’ll draft a Slack update with a before and after."),
         (18,"Call","Perfect. Let’s review both before we ship.")
     ]
@@ -196,7 +197,6 @@ struct DemoStage: View {
                 Text("DEMO").font(.system(size:10,weight:.bold)).tracking(1.2).foregroundStyle(honey)
                     .padding(.horizontal,8).padding(.vertical,4).background(honey.opacity(0.13),in:Capsule())
                 Spacer()
-                Text("Scripted call  ·  Mic off").font(.callout).foregroundStyle(.secondary).padding(.trailing,10)
                 if t != 0 && t < 27 {
                     control(demo.paused ? "play.fill" : "pause.fill",demo.paused ? "Resume" : "Pause") { demo.paused.toggle() }
                 }
@@ -239,6 +239,17 @@ struct DemoStage: View {
 
     private var invitation: some View {
         VStack(spacing:18) {
+            if t >= 0 {
+                // The suggestion pops up over the avatar, the way it does in Brainz.
+                Button { demo.play(from:1) } label: {
+                    VStack(spacing:0) {
+                        Label("Record meeting",systemImage:"record.circle").fontWeight(.semibold).foregroundStyle(.black)
+                            .padding(.horizontal,16).padding(.vertical,10).background(honey,in:Capsule())
+                        Triangle().fill(honey).frame(width:14,height:7)
+                    }
+                }.keyboardShortcut(.defaultAction).buttonStyle(.plain)
+                    .transition(reduced ? .identity : .scale(scale:0.6,anchor:.bottom).combined(with:.opacity))
+            }
             ZStack {
                 Circle().stroke(honey.opacity(0.13),lineWidth:2)
                 Circle().trim(from:0,to: CGFloat(5+t)/5).stroke(honey,style:StrokeStyle(lineWidth:3,lineCap:.round))
@@ -249,19 +260,8 @@ struct DemoStage: View {
                 Text("Your next meeting starts in \(abs(t))").font(.system(size:24,weight:.semibold))
                 Text("Mobile checkout review   ·   20 seconds").foregroundStyle(.secondary)
             } else {
-                Button { demo.play(from:1) } label: {
-                    HStack(spacing:14) {
-                        Image(systemName:"calendar").font(.title).foregroundStyle(honey)
-                        VStack(alignment:.leading,spacing:4) {
-                            Text("Mobile checkout review").font(.system(size:17,weight:.semibold))
-                            Text("Now   ·   20 seconds with Maya").foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Label("Record demo",systemImage:"record.circle").fontWeight(.semibold).foregroundStyle(.black)
-                            .padding(.horizontal,14).padding(.vertical,10).background(honey,in:Capsule())
-                    }.padding(18).frame(width:470).background(honey.opacity(0.075),in:RoundedRectangle(cornerRadius:18))
-                        .overlay(RoundedRectangle(cornerRadius:18).stroke(honey.opacity(0.6)))
-                }.keyboardShortcut(.defaultAction).buttonStyle(.plain)
+                Text("Mobile checkout review").font(.system(size:24,weight:.semibold))
+                Text("Now   ·   20 seconds with Maya").foregroundStyle(.secondary)
             }
         }
     }
@@ -296,26 +296,41 @@ struct DemoStage: View {
                 } else {
                     VStack(alignment:.leading,spacing:10) {
                         Label("From your Brain",systemImage:"doc.text").fontWeight(.semibold).foregroundStyle(honey)
-                        Text("4 of 6 testers missed Pay now when the keyboard opened.").font(.system(size:17,weight:.medium))
+                        Text("4 of 6 testers missed Pay now when the keyboard opened.").font(.system(size:15,weight:.medium))
                             .fixedSize(horizontal:false,vertical:true)
                         Text("Mobile research   ·   Last Tuesday").font(.callout).foregroundStyle(.secondary)
-                    }.padding(16).frame(maxWidth:.infinity,alignment:.leading)
+                    }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
                         .background(honey.opacity(0.09),in:RoundedRectangle(cornerRadius:14))
                 }
-                if t >= 9 { crewRow(.cloud,"Suggested PR","Fix payment visibility") }
-                if t >= 14 { crewRow(.fox,"Suggested Slack draft","Share the comparison") }
+                // The crew works while the call is still going.
+                if t >= 9 {
+                    crewRow(.cloud,"Pull request",t < 12 ? "Reading the checkout code…" : t < 17 ? "Drafting the fix…" : "Fix drafted",done:t >= 17)
+                }
+                if t >= 11 {
+                    crewRow(.owl,"Data question",t < 13 ? "Checking last week’s checkouts…" : "212 mobile checkouts dropped, up 18%",done:t >= 13)
+                }
+                if t >= 14 {
+                    crewRow(.fox,"Slack update",t < 19 ? "Writing to #project-channel…" : "Waiting for the before and after",done:false)
+                }
             }.frame(width:272,alignment:.leading)
         }.frame(height:340,alignment:.top)
     }
 
-    private func crewRow(_ who: Teammate, _ role:String, _ task:String) -> some View {
-        HStack(spacing:12) {
-            Buddy(who:who,tick:t)
-            VStack(alignment:.leading,spacing:4) {
-                Text(role).font(.system(size:12,weight:.medium)).foregroundStyle(who == .cloud ? sky : peach)
-                Text(task).font(.system(size:14,weight:.medium))
+    private func crewRow(_ who: Teammate, _ role:String, _ task:String, done:Bool) -> some View {
+        HStack(spacing:10) {
+            Buddy(who:who,size:32,tick:t)
+            VStack(alignment:.leading,spacing:3) {
+                Text(role).font(.system(size:12,weight:.medium)).foregroundStyle(who == .cloud ? sky : who == .owl ? mint : peach)
+                Text(task).font(.system(size:13,weight:.medium)).fixedSize(horizontal:false,vertical:true)
+                    .contentTransition(.opacity)
             }
-        }.padding(14).frame(maxWidth:.infinity,alignment:.leading).background(.white.opacity(0.06),in:RoundedRectangle(cornerRadius:14))
+            Spacer(minLength:0)
+            if done {
+                Image(systemName:"checkmark.circle.fill").foregroundStyle(mint)
+                    .transition(reduced ? .identity : .scale.combined(with:.opacity))
+            }
+        }.padding(10).frame(maxWidth:.infinity,alignment:.leading).background(.white.opacity(0.06),in:RoundedRectangle(cornerRadius:14))
+            .transition(reduced ? .identity : .move(edge:.trailing).combined(with:.opacity))
     }
 
     private static let title = "Keep Pay now above the keyboard"
@@ -370,5 +385,16 @@ struct DemoStage: View {
         }.padding(.horizontal,14).padding(.top,9)
             .frame(maxWidth:.infinity,minHeight:116,alignment:.topLeading)
             .background(.white.opacity(0.06),in:RoundedRectangle(cornerRadius:14))
+    }
+}
+
+private struct Triangle: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to:CGPoint(x:rect.minX,y:rect.minY))
+        path.addLine(to:CGPoint(x:rect.maxX,y:rect.minY))
+        path.addLine(to:CGPoint(x:rect.midX,y:rect.maxY))
+        path.closeSubpath()
+        return path
     }
 }

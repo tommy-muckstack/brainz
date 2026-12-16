@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Added
+
+- Briefs and other results take formatting: ⌘B bold, ⌘I italic, ⌘U underline, ⌘⇧8 bullets, ⌘⇧L checkboxes and ⌘⇧7 numbers. Lists continue when you press Enter, checkboxes tick with a click, and Markdown tables show as clean tables. Click a table to edit it.
+- Result notes resize from their edges.
+- Meeting briefs start 30 minutes before a meeting, and Auto-prep is on unless you switch it off.
+- The demo shows the crew working during the call, including a teammate that answers a data question live.
+
+### Improved
+
+- Finished work sits in the Crew row with a small check instead of a separate Ready section.
+- Capture shortcuts show under a button only while you point at it.
+- Slack buttons and labels show the Slack logo. The demo starts with a Record meeting suggestion above the avatar.
+- Removed extra hint text under the task box and in the demo header.
+
+### Fixed
+
+- Working in a result note no longer closes the avatar menu.
+- Screenshots copy to the clipboard as soon as they are taken, even when the Brain sits behind a symlinked folder.
+
 ## 0.1.103 (2026-12-16)
 
 ### Added
