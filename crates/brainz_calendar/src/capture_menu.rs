@@ -1139,7 +1139,7 @@ fn open_menu(
         .recorder
         .draft
         .take()
-        .filter(|(root, _)| Some(root) == brain.as_ref());
+        .filter(|draft| Some(&draft.brain) == brain.as_ref());
     let capture_brain = brain.clone();
     cx.spawn(async move |cx| {
         let captures = cx
@@ -1176,12 +1176,15 @@ fn open_menu(
                     });
                     view.update(cx, |menu, _| menu.open_on_load = result);
                     focus_input_panel(view.read(cx).focus_handle(cx), window, cx);
-                    if let Some((_, draft)) = draft {
+                    if let Some(draft) = draft {
                         view.update(cx, |menu, cx| {
                             if menu.same_brain(cx) {
                                 menu.compose(None, window, cx);
-                                menu.dot_editor
-                                    .update(cx, |editor, cx| editor.set_text(draft, window, cx));
+                                menu.task_meeting = Some((draft.meeting, draft.key));
+                                menu.task_note = draft.note;
+                                menu.dot_editor.update(cx, |editor, cx| {
+                                    editor.set_text(draft.instruction, window, cx)
+                                });
                             }
                         });
                     }
@@ -1224,6 +1227,7 @@ pub struct MenuView {
     suggestion_key: Option<String>,
     _task_input: gpui::Subscription,
     task_note: Option<String>,
+    task_meeting: Option<(dot_work::MeetingRef, String)>,
     steering: Option<uuid::Uuid>,
     open_on_load: Option<uuid::Uuid>,
     assigning_project: Option<uuid::Uuid>,
@@ -1479,6 +1483,7 @@ impl MenuView {
             suggestion_key: None,
             _task_input: task_input,
             task_note: None,
+            task_meeting: None,
             steering: None,
             open_on_load: None,
             assigning_project: None,
@@ -1629,10 +1634,12 @@ impl MenuView {
         self.projects.selected = None;
         self.composing = false;
         self.task_note = None;
+        self.task_meeting = None;
         self.submit_dot_command(
             mode,
             DotCommand::Start {
                 worker_slot: self.requested_slot,
+                meeting: Some(event.into()),
                 prep_key: Some(prep_key),
                 series_key,
                 instruction,
@@ -1681,7 +1688,7 @@ impl MenuView {
                 .tab_index(0_isize)
                 .cursor_style(gpui::CursorStyle::PointingHand)
         };
-        let title = event.title.to_string();
+        let meeting = dot_work::MeetingRef::from(event);
         let event_id = event.id.clone();
         h_flex()
             .absolute()
@@ -1705,7 +1712,7 @@ impl MenuView {
                 row.child(small("brainz-event-record", "Record").on_click(cx.listener(
                     move |this, _, window, cx| {
                         cx.stop_propagation();
-                        native_capture::record_meeting(title.clone(), cx);
+                        native_capture::record_meeting(meeting.clone(), cx);
                         this.close(window, cx);
                     },
                 )))
@@ -1882,7 +1889,11 @@ impl MenuView {
             },
             (None, false) => DotCommand::Start {
                 worker_slot: self.requested_slot,
-                prep_key: None,
+                meeting: self
+                    .task_meeting
+                    .as_ref()
+                    .map(|(meeting, _)| meeting.clone()),
+                prep_key: self.task_meeting.as_ref().map(|(_, key)| key.clone()),
                 series_key: None,
                 project_id: self.projects.selected.clone().or_else(|| {
                     if mode == DotMode::Codex {
@@ -1965,6 +1976,7 @@ impl MenuView {
                             }
                             this.composing = false;
                             this.task_note = None;
+                            this.task_meeting = None;
                             this.steering = None;
                             this.dot_editor
                                 .update(cx, |editor, cx| editor.set_text("", window, cx));
@@ -3888,8 +3900,56 @@ fn free_time_label(until: Option<DateTime<Local>>, now: DateTime<Local>) -> Stri
     format!("{duration} free · {}", until.format("%-I:%M %p"))
 }
 
+fn feedback(root: &Path, key: &str, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    let state = window.use_keyed_state(SharedString::from(format!("rating-{key}")), cx, |_, _| {
+        (
+            proactive::Settings::load(root)
+                .log_err()
+                .and_then(|settings| settings.vote(key)),
+            false,
+        )
+    });
+    let (vote, failed) = *state.read(cx);
+    let mut row = h_flex().gap_0p5();
+    for (up, icon, label) in [
+        (true, IconName::ThumbsUp, "Helpful · more like this"),
+        (false, IconName::ThumbsDown, "Not helpful · fewer like this"),
+    ] {
+        let root = root.to_owned();
+        let key = key.to_owned();
+        let state = state.clone();
+        row = row.child(
+            IconButton::new(SharedString::from(format!("vote-{key}-{up}")), icon)
+                .icon_size(IconSize::Small)
+                .tab_index(0_isize)
+                .aria_label(label)
+                .toggle_state(vote == Some(up))
+                .tooltip(ui::Tooltip::text(label))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    let value = proactive::Settings::rate(&root, &key, up);
+                    state.update(cx, |state, _| match value {
+                        Ok(vote) => *state = (vote, false),
+                        Err(error) => {
+                            log::error!("Could not save feedback: {error:#}");
+                            state.1 = true;
+                        }
+                    });
+                    window.refresh();
+                }),
+        );
+    }
+    row.when(failed, |row| {
+        row.child(
+            Label::new("Not saved")
+                .size(LabelSize::Small)
+                .color(Color::Error),
+        )
+    })
+}
+
 impl Render for NoticeView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors();
         let now = Local::now();
         let urgency = match &self.kind {
@@ -3933,11 +3993,12 @@ impl Render for NoticeView {
                                 Label::new(format!(
                                     "{}  ·  {index} of {count}",
                                     match (&card.live, card.draft.is_some()) {
-                                        (Some(crate::call_cards::Live::Working), _) =>
+                                        (Some(crate::call_cards::Live::Working { .. }), _) =>
                                             "Crew is on it",
                                         (Some(crate::call_cards::Live::Answer { .. }), _) =>
                                             "From the crew",
-                                        (None, true) => "From this call",
+                                        (Some(crate::call_cards::Live::Suggestion { .. }), _)
+                                        | (None, true) => "From this call",
                                         (None, false) => "From your notes",
                                     }
                                 ))
@@ -3945,6 +4006,13 @@ impl Render for NoticeView {
                                 .color(Color::Accent),
                             ),
                         )
+                        .when_some(card.live.as_ref(), |row, live| {
+                            use crate::call_cards::Live;
+                            let (Live::Working { root, key }
+                            | Live::Suggestion { root, key, .. }
+                            | Live::Answer { root, key, .. }) = live;
+                            row.child(feedback(root, key, window, cx))
+                        })
                         .child(
                             IconButton::new("dismiss-call", IconName::Close)
                                 .style(ButtonStyle::Transparent)
@@ -3978,7 +4046,7 @@ impl Render for NoticeView {
                         )
                         .when_some(
                             match &card.live {
-                                Some(crate::call_cards::Live::Answer { root, work }) => {
+                                Some(crate::call_cards::Live::Answer { root, work, .. }) => {
                                     Some((root.clone(), *work))
                                 }
                                 _ => None,
@@ -4055,7 +4123,7 @@ impl Render for NoticeView {
             NoticeKind::Meeting(event) => {
                 let recording = native_capture::recording(cx);
                 if self.actions.join.is_some() && !recording {
-                    let title = event.title.to_string();
+                    let meeting = dot_work::MeetingRef::from(event.as_ref());
                     buttons.push(
                         Button::new("brainz-notice-join", "Join and record")
                             .style(ButtonStyle::Filled)
@@ -4067,7 +4135,7 @@ impl Render for NoticeView {
                             .cursor_style(gpui::CursorStyle::PointingHand)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.join_call(cx);
-                                native_capture::record_meeting(title.clone(), cx);
+                                native_capture::record_meeting(meeting.clone(), cx);
                             })),
                     );
                 } else {
@@ -4094,7 +4162,7 @@ impl Render for NoticeView {
                     // With no call link, or while recording, Record or Stop stays separate.
                     buttons.push(native_capture::control(
                         native_capture::Kind::Meeting,
-                        Some(event.title.to_string()),
+                        Some(event.as_ref().into()),
                         cx,
                     ));
                 }

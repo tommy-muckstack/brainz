@@ -207,12 +207,21 @@ struct CaptureChecks {
         var signals = MeetingSignals()
         let now = Date()
         let request = "Could you prepare a rollout plan for Monday?"
-        precondition(signals.next("Should the release move to Friday?", speaker: "Call", now: now) == "Should the release move to Friday")
+        for fragment in ["Hey man, are you good with that?", "It's gonna be about who we're solving for?",
+                         "Any initial thoughts on the design handoff?", "And do you have time for that?",
+                         "Should the release move to Friday?", "Task: could you post the whole transcript?"] {
+            var quiet = MeetingSignals()
+            precondition(quiet.next(fragment, speaker: "Call", now: now) == nil)
+        }
+        var checks = MeetingSignals()
+        precondition(checks.next("Could you check Jira for the launch blocker?", speaker: "Call", now: now)?.hasPrefix("Lookup: ") == true)
+        precondition(checks.next("Are you free for a review tomorrow?", speaker: "Call", now: now.addingTimeInterval(24))?.hasPrefix("Calendar: ") == true)
+        precondition(checks.next("We should draft a checklist for the prototype handoff.", speaker: "Me", now: now.addingTimeInterval(50))?.hasPrefix("Suggest: ") == true)
         precondition(signals.next(request, speaker: "Call", now: now)?.hasPrefix("Task: ") == true)
         precondition(signals.next("I will draft a pilot checklist.", speaker: "Me", now: now.addingTimeInterval(12)) == nil)
         precondition(signals.next(request, speaker: "Call", now: now.addingTimeInterval(95)) == nil)
         precondition(signals.next("I’ll compare the two options today.", speaker: "Me", now: now.addingTimeInterval(120)) != nil)
-        precondition(signals.next("What was the pilot date?", speaker: "Me", now: now.addingTimeInterval(145)) == "What was the pilot date")
+        precondition(signals.next("What was the pilot date?", speaker: "Me", now: now.addingTimeInterval(145)) == "Lookup: What was the pilot date")
         let grouped = TranscriptRow.rows(MeetingSnapshot(
             lines: [MeetingLine(speaker: "Call", time: "00:01", text: "Can we ship Friday?"),
                     MeetingLine(speaker: "Call", time: "00:04", text: "QA signed off."),

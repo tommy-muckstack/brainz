@@ -54,7 +54,52 @@ impl Status {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct MeetingRef {
+    pub key: String,
+    pub capture: Option<Uuid>,
+    pub title: String,
+    pub calendar: String,
+    pub start: DateTime<chrono::Local>,
+}
+
+#[cfg(target_os = "macos")]
+impl From<&crate::CalendarEvent> for MeetingRef {
+    fn from(event: &crate::CalendarEvent) -> Self {
+        Self {
+            key: crate::codex_work::proactive::key(event),
+            capture: None,
+            title: event.title.to_string(),
+            calendar: event.calendar.to_string(),
+            start: event.start,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Section {
+    pub key: String,
+    pub title: String,
+    pub body: String,
+    pub done: bool,
+}
+
+impl Section {
+    pub fn kind(&self) -> &'static str {
+        match self.key.split(':').nth(1) {
+            Some("prep") => "Pre-meeting brief",
+            Some("notes") => "Notes",
+            Some("research" | "calendar" | "question") => "Q&A",
+            _ => "Follow-up",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Work {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<Section>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meeting: Option<MeetingRef>,
     #[serde(skip)]
     pub meeting_id: Option<String>,
     #[serde(skip)]
@@ -81,6 +126,14 @@ pub struct Work {
     pub milestone: String,
     pub url: Option<String>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl Work {
+    pub(crate) fn is_live(&self) -> bool {
+        self.prep_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("live:"))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -138,6 +191,8 @@ pub enum Command {
     Start {
         #[serde(skip)]
         worker_slot: Option<usize>,
+        #[serde(skip)]
+        meeting: Option<MeetingRef>,
         #[serde(skip)]
         prep_key: Option<String>,
         #[serde(skip)]
@@ -207,6 +262,8 @@ fn parse(bytes: &[u8]) -> Result<Inbox> {
         // Only a local task can own a local edit.
         work.edited_result = None;
         work.worker_slot = None;
+        work.meeting = None;
+        work.sections.clear();
         work.prep_key = None;
         work.series_key = None;
         !work.title.trim().is_empty()
@@ -412,6 +469,7 @@ mod tests {
                     Mode::Bridge,
                     Command::Start {
                         worker_slot: None,
+                        meeting: None,
                         prep_key: None,
                         series_key: None,
                         instruction: "Sample".into(),

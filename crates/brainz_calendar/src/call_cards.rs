@@ -18,8 +18,21 @@ pub struct Card {
 /// The crew working on something said in the call.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Live {
-    Working,
-    Answer { root: PathBuf, work: Uuid },
+    Working {
+        root: PathBuf,
+        key: String,
+    },
+    Answer {
+        root: PathBuf,
+        work: Uuid,
+        key: String,
+    },
+    Suggestion {
+        root: PathBuf,
+        key: String,
+        meeting: crate::dot_work::MeetingRef,
+        note: Option<String>,
+    },
 }
 
 #[derive(Default)]
@@ -50,6 +63,17 @@ impl Stack {
             self.packet.session = session;
             self.packet.brain = brain;
         }
+        if let Some(Live::Answer { key, root, work }) = &card.live {
+            self.packet.cards.retain(|previous| match &previous.live {
+                Some(Live::Working { key: other, .. }) => key != other,
+                Some(Live::Answer {
+                    root: path,
+                    work: other,
+                    ..
+                }) => path != root || work != other,
+                _ => true,
+            });
+        }
         if self
             .packet
             .cards
@@ -62,6 +86,12 @@ impl Stack {
         self.packet.cards.truncate(3);
         self.selected = None;
         self.last = Some(now);
+    }
+
+    pub fn remove_work(&mut self, root: &Path, id: Uuid) {
+        self.packet.cards.retain(|card| {
+            !matches!(&card.live, Some(Live::Answer {root: path, work, ..}) if path == root && *work == id)
+        });
     }
 
     pub fn clear_local(&mut self) {

@@ -7,6 +7,7 @@
 - Keep the avatar picker open while trying shapes and colors. Shift Command S now starts screenshot capture.
 - Save new agent logs in local app data outside the paired Brain.
 - Edit table cells and links directly in briefs, draw diagrams on an embedded canvas, and see formatting and checkboxes more clearly in dark mode.
+- Collect meeting prep, live answers and follow-up drafts in one editable brief. Rate individual items, clear the ready badge on open and delete a run while its result is open.
 
 ## 0.1.108 (2026-12-16)
 

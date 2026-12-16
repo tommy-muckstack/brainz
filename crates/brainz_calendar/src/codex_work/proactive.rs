@@ -36,6 +36,8 @@ pub(crate) struct Settings {
     seen: HashMap<String, i64>,
     #[serde(default)]
     feedback: HashMap<String, (i8, i64)>,
+    #[serde(default)]
+    live_votes: Vec<(String, bool, i64)>,
 }
 
 #[derive(Clone)]
@@ -65,6 +67,43 @@ impl Settings {
             }),
             Err(error) => Err(error.into()),
         }
+    }
+
+    pub(crate) fn vote(&self, key: &str) -> Option<bool> {
+        let cutoff = Utc::now().timestamp() - 30 * 86400;
+        self.live_votes
+            .iter()
+            .find(|(id, _, time)| id == key && *time > cutoff)
+            .map(|(_, vote, _)| *vote)
+    }
+
+    pub(crate) fn rate(root: &Path, key: &str, up: bool) -> Result<Option<bool>> {
+        let _guard = queues()?;
+        let mut settings = Self::load(root)?;
+        let now = Utc::now().timestamp();
+        let undo = settings.vote(key) == Some(up);
+        settings
+            .live_votes
+            .retain(|(id, _, time)| id != key && *time > now - 30 * 86400);
+        if !undo {
+            settings.live_votes.insert(0, (key.to_owned(), up, now));
+            settings.live_votes.truncate(200);
+        }
+        settings.save(root)?;
+        Ok(settings.vote(key))
+    }
+
+    pub(crate) fn live_preference(&self, category: &str) -> Option<bool> {
+        let cutoff = Utc::now().timestamp() - 30 * 86400;
+        let prefix = format!("live:{category}:");
+        let score: i32 = self
+            .live_votes
+            .iter()
+            .filter(|(key, _, time)| key.starts_with(&prefix) && *time > cutoff)
+            .take(3)
+            .map(|(_, up, _)| if *up { 1 } else { -1 })
+            .sum();
+        (score != 0).then_some(score > 0)
     }
 
     fn score(&self, category: &str, now: i64) -> i8 {
@@ -107,6 +146,7 @@ impl Settings {
             Choice::Reset => {
                 settings.preferences.rules.clear();
                 settings.feedback.clear();
+                settings.live_votes.clear();
             }
             Choice::Set(id, rule) => {
                 let job = queue
@@ -350,6 +390,12 @@ fn named_recap(files: &[(SystemTime, PathBuf)], question: &str) -> Option<PathBu
 }
 
 pub(crate) fn matching_notes(brain: &Path, question: &str) -> Result<Option<String>> {
+    let mut text = matching_excerpts(brain, question)?.join("\n\n");
+    text.truncate(text.floor_char_boundary(5000));
+    Ok((!text.is_empty()).then_some(text))
+}
+
+pub(crate) fn matching_excerpts(brain: &Path, question: &str) -> Result<Vec<String>> {
     let config = preferences_for(brain)?;
     let mut keys = terms(question);
     let filler = "what who which how are was were will have that this about from into our can could you please tell give show find summary summarize prepare draft brain work";
@@ -361,7 +407,7 @@ pub(crate) fn matching_notes(brain: &Path, question: &str) -> Result<Option<Stri
                 .any(|stop| stop.eq_ignore_ascii_case(word))
     });
     if keys.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     ensure!(brain.is_dir(), "Brain unavailable");
     let mut files = notes(brain, &config);
@@ -436,14 +482,7 @@ pub(crate) fn matching_notes(brain: &Path, question: &str) -> Result<Option<Stri
         ));
     }
     matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    let mut text = matches
-        .into_iter()
-        .take(3)
-        .map(|(_, text)| text)
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    text.truncate(text.floor_char_boundary(5000));
-    Ok((!text.is_empty()).then_some(text))
+    Ok(matches.into_iter().take(3).map(|(_, text)| text).collect())
 }
 
 fn context(
@@ -615,6 +654,51 @@ pub fn clear(root: &Path) -> Result<()> {
     Ok(())
 }
 
+// Only use the capture header written by the recorder. A title on its own
+// cannot identify a particular occurrence of a recurring meeting.
+fn captured_meeting(
+    text: &str,
+    events: &[CalendarEvent],
+    works: &[dot_work::Work],
+) -> Option<dot_work::MeetingRef> {
+    let mut lines = text.strip_prefix("---\n")?.lines();
+    let session = Uuid::parse_str(lines.next()?.strip_prefix("brainz_capture: ")?).ok()?;
+    let start = DateTime::parse_from_rfc3339(lines.next()?.strip_prefix("recorded: ")?)
+        .ok()?
+        .with_timezone(&Local);
+    if lines.next()? != "---" {
+        return None;
+    }
+    let title = lines
+        .find(|line| !line.trim().is_empty())?
+        .strip_prefix("# ")?
+        .trim();
+    if let Some(previous) = works
+        .iter()
+        .filter_map(|work| work.meeting.as_ref())
+        .find(|meeting| meeting.capture == Some(session))
+    {
+        return Some(previous.clone());
+    }
+    let mut matching = events.iter().filter(|event| {
+        event.title.as_ref() == title
+            && event.start <= start + chrono::Duration::minutes(5)
+            && start < event.end
+    });
+    let mut meeting = match (matching.next(), matching.next()) {
+        (Some(event), None) => dot_work::MeetingRef::from(event),
+        _ => dot_work::MeetingRef {
+            key: session.to_string(),
+            capture: None,
+            title: title.chars().take(120).collect(),
+            calendar: String::new(),
+            start,
+        },
+    };
+    meeting.capture = Some(session);
+    Some(meeting)
+}
+
 pub fn tick(
     brain: &Path,
     root: &Path,
@@ -736,6 +820,7 @@ pub fn tick(
         job.work.series_key = series_key(event);
         job.work.title = format!("Brief · {}", event.title);
         job.start_before = Some(event.start.to_utc());
+        job.work.meeting = Some(event.into());
         job.work.meeting_id = Some(event.id.clone());
         job.work.prep_key = Some(key(event));
         job.automatic = Some(Origin::Meeting(key(event)));
@@ -800,6 +885,7 @@ pub fn tick(
             } else {
                 format!("Follow-up · {request}")
             };
+            job.work.meeting = captured_meeting(&text, events, &inbox.items);
             job.automatic = Some(Origin::FollowUp(id, category));
             job.work.temporary_until = Some(now.to_utc() + chrono::Duration::hours(24));
             if !auto {
@@ -1161,6 +1247,53 @@ mod tests {
         assert!(snapshot(root)?.items.is_empty());
         assert_eq!(attention(root).map(|state| state.decisions), Some(0));
         queues()?.remove(root);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod meeting_tests {
+    use super::*;
+
+    #[test]
+    fn capture_header_matches_same_recording_only() -> Result<()> {
+        let id = Uuid::new_v4();
+        let text =
+            format!("---\nbrainz_capture: {id}\nrecorded: 2026-01-01T13:00:00Z\n---\n\n# Weekly\n");
+        let found = captured_meeting(&text, &[], &[]).context("recording")?;
+        assert_eq!(found.key, id.to_string());
+        assert_eq!(found.title, "Weekly");
+        assert!(captured_meeting(&format!("## Example\n{text}"), &[], &[]).is_none());
+        let mut job = Job::new(String::new(), None, None);
+        job.work.meeting = Some(dot_work::MeetingRef {
+            key: "calendar-id".into(),
+            ..found
+        });
+        assert_eq!(
+            captured_meeting(&text, &[], &[job.work])
+                .context("existing")?
+                .key,
+            "calendar-id"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn feedback_is_local_reversible_and_category_specific() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let root = folder.path();
+        let key = "live:research:123";
+        assert_eq!(Settings::rate(root, key, false)?, Some(false));
+        let settings = Settings::load(root)?;
+        assert_eq!(settings.live_preference("research"), Some(false));
+        assert_eq!(settings.live_preference("ticket"), None);
+        assert_eq!(Settings::rate(root, key, true)?, Some(true));
+        assert_eq!(
+            Settings::load(root)?.live_preference("research"),
+            Some(true)
+        );
+        assert_eq!(Settings::rate(root, key, true)?, None);
+        assert_eq!(Settings::load(root)?.live_preference("research"), None);
         Ok(())
     }
 }
