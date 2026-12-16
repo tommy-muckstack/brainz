@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.110 (2026-12-16)
+
 ### Improved
 
 - Stopped tasks, and tasks stuck while stopping, can be deleted, not only retried.
