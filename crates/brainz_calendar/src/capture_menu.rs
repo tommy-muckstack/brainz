@@ -3934,7 +3934,8 @@ impl Render for NoticeView {
                                 Label::new(format!(
                                     "{}  ·  {index} of {count}",
                                     match (&card.live, card.draft.is_some()) {
-                                        (Some(crate::call_cards::Live::Working), _) => "Crew is on it",
+                                        (Some(crate::call_cards::Live::Working), _) =>
+                                            "Crew is on it",
                                         (Some(crate::call_cards::Live::Answer { .. }), _) =>
                                             "From the crew",
                                         (None, true) => "From this call",

@@ -640,18 +640,14 @@ fn layout_flow(lines: Range<usize>, body: &[&str]) -> Flow {
         }
     }
     // Columns: the longest path from a box with nothing pointing at it.
-    // Bounded passes keep loops from growing forever.
+    // Only arrows to boxes named later count, so an arrow looping back
+    // to an earlier step is drawn without pushing it rightward.
     let mut columns = vec![0usize; ids.len()];
-    for _ in 0..ids.len() {
-        let mut changed = false;
-        for &(from, to) in &edges {
-            if columns[to] < columns[from] + 1 && columns[from] + 1 < ids.len() {
-                columns[to] = columns[from] + 1;
-                changed = true;
+    for to in 0..ids.len() {
+        for &(from, target) in &edges {
+            if target == to && from < to {
+                columns[to] = columns[to].max(columns[from] + 1);
             }
-        }
-        if !changed {
-            break;
         }
     }
     let mut used = std::collections::HashMap::new();
@@ -660,12 +656,20 @@ fn layout_flow(lines: Range<usize>, body: &[&str]) -> Flow {
         .zip(columns)
         .map(|(label, column)| {
             let row = used.entry(column).or_insert(0usize);
-            let node = FlowNode { label, column, row: *row };
+            let node = FlowNode {
+                label,
+                column,
+                row: *row,
+            };
             *row += 1;
             node
         })
         .collect();
-    Flow { lines, nodes, edges }
+    Flow {
+        lines,
+        nodes,
+        edges,
+    }
 }
 
 #[cfg(test)]
@@ -781,7 +785,10 @@ mod tests {
         let flows = flows(text);
         assert_eq!(flows.len(), 1);
         let flow = &flows[0];
-        assert_eq!(&text[flow.lines.clone()], "```flow\nIdea -> Draft -> Review\nReview -> Ship\nReview -> Draft\nNotes\n```");
+        assert_eq!(
+            &text[flow.lines.clone()],
+            "```flow\nIdea -> Draft -> Review\nReview -> Ship\nReview -> Draft\nNotes\n```"
+        );
         let place = |label: &str| {
             flow.nodes
                 .iter()
@@ -793,12 +800,18 @@ mod tests {
         assert_eq!(place("Review"), Some((2, 0)));
         assert_eq!(place("Ship"), Some((3, 0)));
         assert_eq!(place("Notes"), Some((0, 1)));
-        assert_eq!(flow.edges.len(), 4, "the loop back to Draft is kept as an arrow");
+        assert_eq!(
+            flow.edges.len(),
+            4,
+            "the loop back to Draft is kept as an arrow"
+        );
     }
 
     #[test]
     fn mermaid_labels_unclosed_fences_and_empty_blocks() {
-        let flow = &flows("```mermaid\nflowchart LR\n  A[User signs up] --> B{Verified?}\n  B --> C(Welcome)\n```")[0];
+        let flow = &flows(
+            "```mermaid\nflowchart LR\n  A[User signs up] --> B{Verified?}\n  B --> C(Welcome)\n```",
+        )[0];
         let labels: Vec<_> = flow.nodes.iter().map(|node| node.label.as_str()).collect();
         assert_eq!(labels, ["User signs up", "Verified?", "Welcome"]);
         assert_eq!(flow.edges, [(0, 1), (1, 2)]);

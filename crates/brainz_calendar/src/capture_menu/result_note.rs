@@ -717,7 +717,11 @@ const FLOW_GAP_Y: f32 = 14.;
 const FLOW_PADDING: f32 = 12.;
 
 fn flow_rows(flow: &brief_format::Flow) -> usize {
-    flow.nodes.iter().map(|node| node.row + 1).max().unwrap_or(1)
+    flow.nodes
+        .iter()
+        .map(|node| node.row + 1)
+        .max()
+        .unwrap_or(1)
 }
 
 fn flow_lines(flow: &brief_format::Flow) -> u32 {
@@ -728,7 +732,12 @@ fn flow_lines(flow: &brief_format::Flow) -> u32 {
 
 /// Box width that fits every column across `width`, within readable limits.
 fn flow_box_width(flow: &brief_format::Flow, width: f32) -> f32 {
-    let columns = flow.nodes.iter().map(|node| node.column + 1).max().unwrap_or(1) as f32;
+    let columns = flow
+        .nodes
+        .iter()
+        .map(|node| node.column + 1)
+        .max()
+        .unwrap_or(1) as f32;
     ((width - FLOW_PADDING * 2. - (columns - 1.) * FLOW_GAP_X) / columns).clamp(84., 160.)
 }
 
@@ -753,12 +762,16 @@ fn render_flow(
             FLOW_PADDING + node.row as f32 * (FLOW_BOX_HEIGHT + FLOW_GAP_Y),
         )
     };
-    let columns = flow.nodes.iter().map(|node| node.column + 1).max().unwrap_or(1) as f32;
+    let columns = flow
+        .nodes
+        .iter()
+        .map(|node| node.column + 1)
+        .max()
+        .unwrap_or(1) as f32;
     let content_width = FLOW_PADDING * 2. + columns * box_width + (columns - 1.) * FLOW_GAP_X;
     let rows = flow_rows(flow) as f32;
     // Room below the last row for arrows that loop back.
-    let content_height =
-        FLOW_PADDING * 2. + rows * FLOW_BOX_HEIGHT + (rows - 1.) * FLOW_GAP_Y + 8.;
+    let content_height = FLOW_PADDING * 2. + rows * FLOW_BOX_HEIGHT + (rows - 1.) * FLOW_GAP_Y + 8.;
     let segments: Vec<((f32, f32), (f32, f32), bool)> = flow
         .edges
         .iter()
@@ -999,8 +1012,11 @@ impl ResultNote {
     }
 
     /// Bold, italic, underline, lists, a table and a diagram, one click each.
-    fn format_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mark = |id: &'static str, label: &'static str, name: &'static str, mark: brief_format::Mark| {
+    fn format_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mark = |id: &'static str,
+                    label: &'static str,
+                    name: &'static str,
+                    mark: brief_format::Mark| {
             ui::ButtonLike::new(id)
                 .size(ButtonSize::Compact)
                 .aria_label(name)
@@ -1016,17 +1032,20 @@ impl ResultNote {
                         })
                         .child(label),
                 )
-                .on_click(cx.listener(move |this, _, window, cx| this.toggle_mark(mark, window, cx)))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.toggle_mark(mark, window, cx)),
+                )
         };
-        let list = |id: &'static str, icon: IconName, name: &'static str, kind: brief_format::List| {
-            IconButton::new(id, icon)
-                .icon_size(IconSize::Small)
-                .aria_label(name)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.toggle_list(kind, cx);
-                    window.focus(&this.editor.focus_handle(cx), cx);
-                }))
-        };
+        let list =
+            |id: &'static str, icon: IconName, name: &'static str, kind: brief_format::List| {
+                IconButton::new(id, icon)
+                    .icon_size(IconSize::Small)
+                    .aria_label(name)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_list(kind, cx);
+                        window.focus(&this.editor.focus_handle(cx), cx);
+                    }))
+            };
         h_flex()
             .flex_none()
             .px_3()
@@ -1034,14 +1053,56 @@ impl ResultNote {
             .gap_0p5()
             .border_t_1()
             .border_color(cx.theme().colors().border_variant)
-            .child(mark("format-bold", "B", "Bold ⌘B", brief_format::Mark::Bold))
-            .child(mark("format-italic", "I", "Italic ⌘I", brief_format::Mark::Italic))
-            .child(mark("format-underline", "U", "Underline ⌘U", brief_format::Mark::Underline))
-            .child(div().w_px().h_4().mx_1().bg(cx.theme().colors().border_variant))
-            .child(list("format-bullets", IconName::ListTree, "Bullets ⌘⇧8", brief_format::List::Bullet))
-            .child(list("format-checklist", IconName::ListTodo, "Checklist ⌘⇧L", brief_format::List::Task))
-            .child(list("format-numbers", IconName::Hash, "Numbered list ⌘⇧7", brief_format::List::Numbered))
-            .child(div().w_px().h_4().mx_1().bg(cx.theme().colors().border_variant))
+            .child(mark(
+                "format-bold",
+                "B",
+                "Bold ⌘B",
+                brief_format::Mark::Bold,
+            ))
+            .child(mark(
+                "format-italic",
+                "I",
+                "Italic ⌘I",
+                brief_format::Mark::Italic,
+            ))
+            .child(mark(
+                "format-underline",
+                "U",
+                "Underline ⌘U",
+                brief_format::Mark::Underline,
+            ))
+            .child(
+                div()
+                    .w_px()
+                    .h_4()
+                    .mx_1()
+                    .bg(cx.theme().colors().border_variant),
+            )
+            .child(list(
+                "format-bullets",
+                IconName::ListTree,
+                "Bullets ⌘⇧8",
+                brief_format::List::Bullet,
+            ))
+            .child(list(
+                "format-checklist",
+                IconName::ListTodo,
+                "Checklist ⌘⇧L",
+                brief_format::List::Task,
+            ))
+            .child(list(
+                "format-numbers",
+                IconName::Hash,
+                "Numbered list ⌘⇧7",
+                brief_format::List::Numbered,
+            ))
+            .child(
+                div()
+                    .w_px()
+                    .h_4()
+                    .mx_1()
+                    .bg(cx.theme().colors().border_variant),
+            )
             .child(
                 IconButton::new("format-table", IconName::Table)
                     .icon_size(IconSize::Small)
@@ -1058,6 +1119,7 @@ impl ResultNote {
                         this.insert_block(brief_format::FLOW_TEMPLATE, window, cx)
                     })),
             )
+            .into_any_element()
     }
 
     /// Puts `block` on its own lines at the caret, then leaves the caret
@@ -1087,7 +1149,10 @@ impl ResultNote {
             let caret = line_end + inserted.len();
             editor.transact(window, cx, |editor, window, cx| {
                 editor.edit(
-                    [(MultiBufferOffset(line_end)..MultiBufferOffset(line_end), inserted)],
+                    [(
+                        MultiBufferOffset(line_end)..MultiBufferOffset(line_end),
+                        inserted,
+                    )],
                     cx,
                 );
                 editor.change_selections(Default::default(), window, cx, |selections| {
@@ -1161,6 +1226,7 @@ impl ResultNote {
 
 impl Render for ResultNote {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let format_bar = (!self.viewing_original).then(|| self.format_bar(cx));
         let colors = cx.theme().colors();
         let status = if self.error {
             "Save failed · Copy your edits".to_owned()
@@ -1269,7 +1335,7 @@ impl Render for ResultNote {
                     ),
             )
             .child(div().flex_1().min_h_0().p_4().child(self.visible().clone()))
-            .when(!self.viewing_original, |note| note.child(self.format_bar(cx)))
+            .children(format_bar)
             .child(
                 h_flex()
                     .flex_none()

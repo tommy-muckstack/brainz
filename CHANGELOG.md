@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- Briefs have a format bar: bold, italic, underline, bullets, checklists and numbered lists. Insert a table (⌘⇧T) or a flow diagram (⌘⇧D). Write steps like `Idea -> Draft -> Ship` in a flow block and they draw as boxes and arrows. Click the diagram to edit it. Mermaid flowcharts draw too.
+
+### Improved
+
+- The meeting window streams the live transcript. It opens on a Live tab with speakers grouped and words still being spoken in a lighter color. It follows the newest words until you scroll back, and the small window shows the latest line.
+
 ## 0.1.106 (2026-12-16)
 
 ### Added
