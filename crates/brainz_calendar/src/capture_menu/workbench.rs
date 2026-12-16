@@ -608,7 +608,11 @@ impl MenuView {
             .dot_inbox
             .as_ref()
             .is_some_and(|inbox| inbox.mode == DotMode::Codex);
-        if codex && work.status == Status::Failed && work.temporary_until.is_none() {
+        if codex
+            && work.status == Status::Failed
+            && work.temporary_until.is_none()
+            && work.meeting_id.is_none()
+        {
             let confirm = self.delete_task == Some(id);
             let connector = work.worker.as_deref().is_some_and(|worker| {
                 worker.starts_with("Codex · ") || worker.starts_with("Claude · ")
@@ -669,7 +673,8 @@ impl MenuView {
         h_flex()
             .gap_0p5()
             .when(
-                work.temporary_until.is_some() && work.status != Status::Ready,
+                (work.temporary_until.is_some() || work.meeting_id.is_some())
+                    && work.status != Status::Ready,
                 |row| {
                     row.child(
                         action(SharedString::from(format!("dismiss-{id}")), "Dismiss")

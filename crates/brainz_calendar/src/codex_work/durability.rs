@@ -61,8 +61,12 @@ impl Usage {
             "Daily worker run limit reached. Change it in Background work or retry tomorrow."
         );
         usage.runs = usage.runs.saturating_add(1);
+        // Briefs don't expire, so a day past the start stands in for the
+        // meeting being over when remembering which ones already ran.
         if let Some(super::proactive::Origin::Meeting(key)) = &job.automatic
-            && let Some(until) = job.work.temporary_until
+            && let Some(until) = job.work.temporary_until.or(job
+                .start_before
+                .map(|start| start + chrono::Duration::days(1)))
         {
             usage.meetings.insert(key.clone(), until.timestamp());
         }

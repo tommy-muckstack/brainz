@@ -739,7 +739,6 @@ pub fn tick(
         job.work.meeting_id = Some(event.id.clone());
         job.work.prep_key = Some(key(event));
         job.automatic = Some(Origin::Meeting(key(event)));
-        job.work.temporary_until = Some(event.end.to_utc());
         enqueue(root, job, true)?;
     }
     if !followups || !inbox.signed_in {

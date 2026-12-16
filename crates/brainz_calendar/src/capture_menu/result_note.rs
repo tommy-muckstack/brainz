@@ -16,7 +16,7 @@ pub(super) struct ResultNote {
     editor: Entity<Editor>,
     source: Entity<Editor>,
     viewing_original: bool,
-    temporary_until: Option<DateTime<chrono::Utc>>,
+    pinned: bool,
     local: bool,
     dirty: bool,
     error: bool,
@@ -30,7 +30,7 @@ pub(super) struct ResultNote {
     _edits: gpui::Subscription,
     _selections: gpui::Subscription,
     _quit: gpui::Subscription,
-    _expiry: Option<gpui::Task<()>>,
+    _removed: gpui::Task<()>,
     _transparent: gpui::Subscription,
 }
 
@@ -298,19 +298,19 @@ impl ResultNote {
             })
             .unwrap_or(true)
         });
-        let temporary_until = work.temporary_until;
-        let expiry = temporary_until.map(|until| {
+        // Closes only when the brief itself is gone, never on a timer.
+        let removed = {
             let root = root.clone();
             cx.spawn_in(window, async move |_, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_secs(1)).await;
-                    if chrono::Utc::now() >= until || !codex_work::result_available(&root, id) {
+                    if !codex_work::result_available(&root, id) {
                         cx.update(|window, _| window.remove_window()).log_err();
                         break;
                     }
                 }
             })
-        });
+        };
         Self {
             root,
             id,
@@ -321,7 +321,7 @@ impl ResultNote {
             editor,
             source,
             viewing_original: false,
-            temporary_until,
+            pinned: false,
             local,
             dirty: false,
             error: false,
@@ -338,7 +338,7 @@ impl ResultNote {
                 }
                 async {}
             }),
-            _expiry: expiry,
+            _removed: removed,
             _transparent: keep_transparent(window, cx),
         }
     }
@@ -916,6 +916,41 @@ fn make_resizable(window: &Window) {
         let mask: u64 = msg_send![ns_window, styleMask];
         let () = msg_send![ns_window, setStyleMask: mask | RESIZABLE];
         let () = msg_send![ns_window, setMinSize: cocoa::foundation::NSSize::new(320., 240.)];
+        // A resizable titled window brings back AppKit's close, minimize and
+        // zoom buttons over the header. The note has its own close button.
+        for button in 0..3_u64 {
+            let control: id = msg_send![ns_window, standardWindowButton: button];
+            if control != nil {
+                let () = msg_send![control, setHidden: true];
+            }
+        }
+    }
+    set_pinned(window, false);
+}
+
+/// Pinned, the brief floats above every app and stays when you switch away.
+/// Unpinned, it is an ordinary window that other windows can cover.
+#[cfg(target_os = "macos")]
+fn set_pinned(window: &Window, pinned: bool) {
+    use cocoa::base::{id, nil};
+    use objc::{msg_send, sel, sel_impl};
+    let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let raw_window_handle::RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    let view = appkit.ns_view.as_ptr() as id;
+    // SAFETY: the view belongs to this live gpui window, on the main thread.
+    unsafe {
+        let ns_window: id = msg_send![view, window];
+        if ns_window == nil {
+            return;
+        }
+        const NORMAL_LEVEL: i64 = 0;
+        const FLOATING_LEVEL: i64 = 3;
+        let () = msg_send![ns_window, setLevel: if pinned { FLOATING_LEVEL } else { NORMAL_LEVEL }];
+        let () = msg_send![ns_window, setHidesOnDeactivate: false];
     }
 }
 
@@ -1232,11 +1267,6 @@ impl Render for ResultNote {
             "Save failed · Copy your edits".to_owned()
         } else if self.viewing_original {
             "Original · Read only".to_owned()
-        } else if let Some(until) = self.temporary_until {
-            format!(
-                "Expires at {}",
-                until.with_timezone(&Local).format("%-I:%M %p")
-            )
         } else if !self.local {
             "Copy to keep edits".to_owned()
         } else if self.dirty {
@@ -1326,6 +1356,25 @@ impl Render for ResultNote {
                                     )
                                     .child(Label::new(self.title.clone()).truncate()),
                             ),
+                    )
+                    .child(
+                        IconButton::new(
+                            "pin-result",
+                            if self.pinned { IconName::Unpin } else { IconName::Pin },
+                        )
+                        .aria_label(if self.pinned {
+                            "Unpin brief"
+                        } else {
+                            "Pin brief above other windows"
+                        })
+                        .toggle_state(self.pinned)
+                        .tab_index(0_isize)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pinned = !this.pinned;
+                            #[cfg(target_os = "macos")]
+                            set_pinned(window, this.pinned);
+                            cx.notify();
+                        })),
                     )
                     .child(
                         IconButton::new("close-result", IconName::Close)
