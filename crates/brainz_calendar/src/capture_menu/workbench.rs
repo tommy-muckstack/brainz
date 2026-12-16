@@ -55,7 +55,12 @@ impl MenuView {
                     .child(div().flex_1().min_w_0().child(self.editor.clone()))
                     .child(
                         action("ask-submit", "Ask")
-                            .disabled(!state.configured())
+                            .disabled(
+                                !state.configured()
+                                    && !native_capture::demo_command(
+                                        &self.editor.read(cx).text(cx),
+                                    ),
+                            )
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.ask_question(window, cx)),
                             ),
@@ -864,14 +869,8 @@ impl MenuView {
                             cx.spawn(async move |this, cx| {
                                 let path = cx
                                     .background_spawn(async move {
-                                        if let Some(path) =
-                                            native_capture::latest_transcript(brain.as_deref())
-                                        {
-                                            return Ok(path);
-                                        }
-                                        MyMan::detect_for(brain.as_deref())
-                                            .context("No local meeting transcript yet.")?
-                                            .latest_transcript()
+                                        native_capture::latest_transcript(brain.as_deref())
+                                            .context("No local meeting transcript yet.")
                                     })
                                     .await;
                                 this.update(cx, |this, cx| {

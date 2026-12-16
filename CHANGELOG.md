@@ -4,6 +4,8 @@
 
 ### Added
 
+- Try `demo Brainz` for a scripted call and optional draft PR and Slack draft. Mark up screenshots and review Jira or Linear attachments. My Man is now opt-in.
+
 - Capture screenshots, video and meeting audio from Brainz on Mac. Use global shortcuts, local text extraction and optional agent tools.
 - Take notes during a call, link the transcript to your Brain and review suggested tasks above the avatar.
 - Open Quick Tools from the avatar for timers, time zones, unit conversions and color palettes.

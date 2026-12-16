@@ -444,11 +444,15 @@ struct BrainzCapture {
     @MainActor static func main() {
         umask(0o077)
         let recording = CommandLine.arguments.dropFirst().filter { $0 != "--managed" }.last
-        let hasMenu = recording == "video" || recording == "meeting"
+        let hasMenu = recording == "demo" || recording == "evidence" || recording == "video" || recording == "meeting"
         if hasMenu {
             let app = NSApplication.shared
             app.setActivationPolicy(.accessory)
-            Task { @MainActor in await execute() }
+            if recording == "demo" {
+                BrainzDemo.start()
+            } else {
+                Task { @MainActor in await execute() }
+            }
             app.run()
         } else {
             Task { @MainActor in await execute() }
@@ -499,6 +503,15 @@ struct BrainzCapture {
         case "stop":
             guard args.count == 2, let id = UUID(uuidString: args[1]) else { throw CaptureError.invalidCommand }
             try emit(try recordingStatus(root, stop: id))
+        case "evidence-tools":
+            try emit(Evidence.tools)
+        case "evidence":
+            guard scope != "local", let data = try FileHandle.standardInput.readToEnd(), data.count <= 32000,
+                  let request = try JSONSerialization.jsonObject(with:data) as? JSONObject,
+                  let name = request["name"] as? String, let args = request["arguments"] as? JSONObject else {
+                throw CaptureError.invalidCommand
+            }
+            try emit(await Evidence.perform(root,name,args))
         case "mcp":
             guard scope != "local" else { throw CaptureError.invalidWorkspace }
             try CaptureServer(workspace: CommandLine.arguments[2], root: root).serve()
@@ -544,6 +557,23 @@ struct CaptureServer {
     ]
 
     func call(_ name: String, _ arguments: [String: Any]) throws -> Any {
+        if Evidence.tools.contains(where: { $0["name"] as? String == name }) {
+            let data = try JSONSerialization.data(withJSONObject:["name":name,"arguments":arguments])
+            guard data.count <= 32000 else { throw CaptureError.invalidCommand }
+            let process = Process(), input = Pipe(), output = Pipe()
+            process.executableURL = Bundle.main.executableURL
+            process.arguments = ["--workspace",workspace,"evidence"]
+            process.standardInput = input
+            process.standardOutput = output
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            try input.fileHandleForWriting.write(contentsOf:data)
+            try input.fileHandleForWriting.close()
+            let response = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { throw CaptureError.invalidCommand }
+            return try JSONSerialization.jsonObject(with:response)
+        }
         let id = (arguments["id"] as? String).flatMap(UUID.init(uuidString:))
         let needsID = name == "capture_read" || name == "capture_stop"
         guard arguments.count == (needsID ? 1 : 0), !needsID || id != nil else {
@@ -592,7 +622,7 @@ struct CaptureServer {
                             "annotations":["readOnlyHint":["capture_list","capture_read","capture_status"].contains(name)],
                             "inputSchema":["type":"object","additionalProperties":false,"properties":properties,
                                            "required":required ? ["id"] : []]]
-                }]
+                } + Evidence.tools]
             case "tools/call":
                 do {
                     guard let name = params["name"] as? String else { throw CaptureError.invalidCommand }

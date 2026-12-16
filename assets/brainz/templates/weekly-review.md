@@ -6,12 +6,12 @@ kind: note
 icon: review
 group: Reviews
 path: 'reviews/{{date "%G"}}-W{{date "%V"}}.md'
-context: [git.changes, todo.open, open_loops, stale, myman.meetings, calendar.next_week]
+context: [git.changes, todo.open, open_loops, stale, calendar.next_week]
 ---
 # Week {{date "%V"}} review .. {{date "monday" "%b %-d"}} to {{date "%b %-d, %Y"}}
 
 ## What moved
-{{#ai "moved" context="git.changes,myman.meetings" format="bullets" words=150}}
+{{#ai "moved" context="git.changes" format="bullets" words=150}}
 Summarize what changed in the brain this week, grouped by project folder. One line per project, with the most important file linked.
 {{/ai}}
 

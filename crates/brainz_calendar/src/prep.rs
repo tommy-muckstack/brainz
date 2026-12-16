@@ -30,10 +30,61 @@ pub struct Banner {
     pub folder: String,
     pub prep_file: Option<String>,
     pub title: String,
-    pub attendee_names: Vec<String>,
-    /// The My Man transcript of the last recording that looks like this
+    /// The Brainz transcript of the last recording that looks like this
     /// event, and when it was recorded.
     pub transcript: Option<(PathBuf, DateTime<Local>)>,
+}
+
+fn previous_transcript(
+    repo: &std::path::Path,
+    title: &str,
+    before: DateTime<Local>,
+) -> Option<(PathBuf, DateTime<Local>)> {
+    use std::io::Read as _;
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() || title == "Meeting" {
+        return None;
+    }
+    let relative = std::path::Path::new("meetings/transcripts");
+    let folder = repo.join(relative);
+    if !folder
+        .canonicalize()
+        .ok()?
+        .starts_with(repo.canonicalize().ok()?)
+    {
+        return None;
+    }
+    let expected = format!("# {title} · Transcript");
+    std::fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            if !entry.file_type().ok()?.is_file() || entry.path().extension()? != "md" {
+                return None;
+            }
+            let path =
+                crate::avatar_projects::checked_target(repo, &relative.join(entry.file_name()))
+                    .ok()?;
+            let mut bytes = Vec::new();
+            std::fs::File::open(&path)
+                .ok()?
+                .take(2048)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            let text = String::from_utf8_lossy(&bytes);
+            let mut lines = text.lines();
+            if lines.next()? != "---" {
+                return None;
+            }
+            uuid::Uuid::parse_str(lines.next()?.strip_prefix("brainz_capture: ")?).ok()?;
+            let time: DateTime<Local> = lines.next()?.strip_prefix("recorded: ")?.parse().ok()?;
+            (time < before
+                && lines.next()? == "---"
+                && lines.next()?.is_empty()
+                && lines.next()? == expected)
+                .then_some((path, time))
+        })
+        .max_by_key(|(_, time)| *time)
 }
 
 impl Banner {
@@ -136,7 +187,6 @@ pub fn choose_banner(
             folder: found.folder.clone(),
             prep_file: found.prep_file.clone(),
             title: event.title.to_string(),
-            attendee_names: event.attendee_names.clone(),
             transcript: None,
         };
         if !dismissed.contains(&candidate.key())
@@ -204,17 +254,9 @@ impl PrepState {
                         let index = BrainIndex::load(&repo, &config);
                         let now = Local::now();
                         let mut banner = choose_banner(&events, &index, &config, now, &dismissed);
-                        if let Some(banner) = banner.as_mut()
-                            && let Some(myman) = crate::myman::MyMan::detect(&config)
-                        {
-                            banner.transcript = myman
-                                .last_meeting_for(
-                                    &banner.title,
-                                    &banner.attendee_names,
-                                    Some(&banner.who),
-                                    banner.start,
-                                )
-                                .map(|meeting| (myman.join(&meeting.path), meeting.started));
+                        if let Some(banner) = banner.as_mut() {
+                            banner.transcript =
+                                previous_transcript(&repo, &banner.title, banner.start);
                         }
                         banner
                     })
@@ -406,7 +448,7 @@ pub fn render_banner(workspace: &WeakEntity<Workspace>, cx: &mut App) -> Option<
             Button::new("brainz-prep-transcript", "Last transcript")
                 .style(ButtonStyle::Subtle)
                 .tooltip(Tooltip::text(format!(
-                    "Open the My Man transcript from {}",
+                    "Open the Brainz transcript from {}",
                     recorded.format("%b %-d")
                 )))
                 .on_click({
@@ -563,5 +605,32 @@ mod tests {
             links,
             vec!["https://docs.google.com/document/d/abc/edit?usp=sharing".to_owned()]
         );
+    }
+}
+
+#[cfg(test)]
+mod native_transcript_tests {
+    use super::*;
+    #[test]
+    fn recurring_calls_use_only_prior_matching_brainz_transcripts() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("meetings/transcripts");
+        std::fs::create_dir_all(&folder)?;
+        let file = folder.join("example.md");
+        let time = Local::now();
+        let body = format!(
+            "---\nbrainz_capture: {}\nrecorded: {}\n---\n\n# Weekly review · Transcript\n",
+            uuid::Uuid::new_v4(),
+            time.to_rfc3339()
+        );
+        std::fs::write(&file, body)?;
+        let later = time + chrono::Duration::days(1);
+        assert!(previous_transcript(temp.path(), "Other event", later).is_none());
+        assert!(previous_transcript(temp.path(), "Weekly review", time).is_none());
+        assert_eq!(
+            previous_transcript(temp.path(), "Weekly review", later).map(|(path, _)| path),
+            Some(file.canonicalize()?)
+        );
+        Ok(())
     }
 }

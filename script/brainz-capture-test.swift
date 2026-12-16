@@ -1,13 +1,68 @@
+import AppKit
 import AVFoundation
 import Foundation
 
 @main
 struct CaptureChecks {
+    @MainActor static func evidenceChecks(_ root: URL) async throws {
+        _ = NSApplication.shared
+        try BrainzDemo.checkDemo()
+        try DemoGitHub.checkDemoGitHub()
+        DemoDelivery.checkSettings()
+        precondition(DemoDelivery.validRepo("example/checkout") && !DemoDelivery.validRepo("example/.."))
+        precondition(DemoDelivery.validDM("https://demo.slack.com/archives/D12345678"))
+        precondition(!DemoDelivery.validDM("https://demo.slack.com/archives/C12345678"))
+        precondition(!DemoDelivery.validDM("https://demo.slack.com.attacker.example/archives/D12345678"))
+        let testFolder = root.appendingPathComponent("Images")
+        try privateFolder(testFolder)
+        let canvas = try Evidence.bitmap(200,120)
+        guard let plain = canvas.makeImage() else { throw CaptureError.invalidCommand }
+        canvas.setFillColor(CGColor(gray:0.6,alpha:1))
+        canvas.fill(CGRect(x:20,y:94,width:12,height:10))
+        guard let changed = canvas.makeImage() else { throw CaptureError.invalidCommand }
+        let difference = try Evidence.difference(plain,changed)
+        precondition(difference == CGRect(x:14,y:10,width:24,height:22))
+        let values = try [plain,changed].map { try Evidence.save(testFolder,Evidence.png($0),phase:"after") }
+        guard let first = values[0]["id"] as? String, let last = values[1]["id"] as? String,
+              let original = UUID(uuidString:last) else { throw CaptureError.missingCapture }
+        let marks: [JSONObject] = [
+            ["side":"after","kind":"redact","x":16,"y":10,"width":20,"height":20],
+            ["side":"before","kind":"arrow","x":60,"y":40,"width":90,"height":18,"label":"Here"]
+        ]
+        let args: JSONObject = ["before":first,"after":last,"marks":marks]
+        let output = try await Evidence.perform(testFolder,"evidence_markup",args)
+        guard let raw = output["id"] as? String, let result = UUID(uuidString:raw) else { throw CaptureError.missingCapture }
+        let rendered = try Evidence.source(testFolder,result,rendered:true)
+        let mark = NSBitmapImageRep(data:rendered)
+        precondition(mark?.pixelsWide == 416 && mark?.pixelsHigh == 172)
+        precondition(mark?.colorAt(x:240,y:72)?.redComponent == 0)
+        let unchanged = try Evidence.source(testFolder,original)
+        precondition(Evidence.digest(unchanged) == values[1]["sha256"] as? String)
+        let unapproved = try? Evidence.source(testFolder,original,rendered:true)
+        let foreign = try? Evidence.source(root,result)
+        precondition(unapproved == nil && foreign == nil)
+        var invalid = args
+        invalid["marks"] = [["side":"after","kind":"redact","x":198,"y":3,"width":40,"height":4]]
+        let over = try? await Evidence.perform(testFolder,"evidence_markup",invalid)
+        precondition(over == nil)
+        let path = testFolder.appendingPathComponent(raw).appendingPathComponent("Screenshot.png")
+        try unchanged.write(to:path,options:.atomic)
+        let altered = try? Evidence.source(testFolder,result,rendered:true)
+        precondition(altered == nil)
+        let jira = try EvidenceUpload.jira(host:"test.atlassian.net",issue:"QA-12",email:"test",token:"sample",image:rendered)
+        precondition(jira.url?.path == "/rest/api/3/issue/QA-12/attachments" && jira.httpMethod == "POST")
+        precondition(jira.httpBody?.range(of:rendered) != nil && jira.value(forHTTPHeaderField:"X-Atlassian-Token") == "no-check")
+        let fakeHost = try? EvidenceUpload.jira(host:"test.atlassian.net.example.com",issue:"QA-12",email:"test",token:"sample",image:rendered)
+        precondition(fakeHost == nil)
+        print("PASS demo timing, task signals, isolated GitHub draft, DM constraints, diff, redaction, bounds, original preservation, workspace isolation, review digest, Jira multipart")
+    }
+
     @MainActor static func main() async throws {
-        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
         try privateFolder(root)
         defer { try? files.removeItem(at: root) }
 
+        try await evidenceChecks(root)
         let entry = Entry(id: UUID(), kind: .screenshot, captured: formatter.string(from: Date()))
         let folder = root.appendingPathComponent(entry.id.uuidString)
         try privateFolder(folder)

@@ -339,7 +339,7 @@ drafts. Local expiry makes no guarantee about provider retention.
 
 Choose an available worker and select a Codex connector for that task. Brainz
 lists enabled HTTPS servers and local servers explicitly scoped to this
-Brain by a workspace argument or MyMan root. Claude-only connections need
+Brain by a workspace argument. Claude-only connections need
 to be configured in Codex separately. The worker uses the existing
 [Codex app server](https://developers.openai.com/codex/app-server/) for
 tool discovery and invocation. It does not copy credentials.
@@ -377,23 +377,11 @@ Claude-only servers still need Codex setup.
 
 ## Live question cards above the avatar
 
-Use the companion MyMan build with **Show question cards above the Brainz
-avatar** enabled in MyMan’s meeting settings. Related past context must
-also be on. Select the same Brain folder in MyMan’s Library and Brainz.
-While MyMan records, a short question from your microphone ending in a
-question mark can surface one prior note or meeting summary. Two matching
-words are required. A new match can appear at most every 15 seconds.
-These cards are visible to anyone viewing your screen.
+Start a Brainz meeting recording in the avatar or a calendar alert.
+[Capture, in-call suggestions and the demo](CAPTURE.md) covers local
+captions, suggested tasks, snooze, linked notes and visual evidence.
 
-**Next** cycles through up to three cards. The close button dismisses one
-card. **Snooze 5 min** pauses the stack for this call. The flyout temporarily
-hides notices. Stopping or hiding the stream clears cards, as does loss of
-the local heartbeat for 15 seconds. Audio and live transcript stay in MyMan.
-The local Unix datagram carries a workspace digest, random identifiers, titles
-and short excerpts. Brainz displays plain text only. It does not forward cards
-to a provider, create tasks or add spoken questions to Activity.
-
-## Meeting continuity and MyMan
+## Meeting continuity
 
 With **Meeting follow-ups** enabled, the avatar checks up to 60 recent
 meeting notes from the past 45 days. Use a matching meeting title as the
@@ -405,11 +393,9 @@ For repeating titles the newest note wins. With Auto-prep enabled too,
 the next brief includes the previous decisions and a reminder to check
 open assignments. The combined source text is capped at 7,200 characters.
 
-**Background work → MyMan notes** opens the newest
-exported meeting Markdown file locally. It never starts recording or
-uploads the transcript. Bring selected notes into the paired Brain for
-automatic follow-up. **Use text** appears on screenshots with recognized text in MyMan’s local
-export. Review or remove up to 3,500 characters in the task field before pressing
+**Background work → Meeting notes** opens the latest local Brainz
+meeting note or transcript. **Use text** appears on Brainz screenshots
+with recognized text. Review or remove up to 3,500 characters in the task field before pressing
 **Start**. Only the displayed text accompanies the task and enters its history.
 Recordings have no such action.
 

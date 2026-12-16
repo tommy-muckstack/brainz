@@ -5,7 +5,7 @@
 //! keeping the board reads the same file it always did. Nothing lands on
 //! the board unless the user adds it: below the board, a "Suggested" row of
 //! tiles offers lines from the suggestions file beside the board (where
-//! Claude's note action writes), tasks My Man heard in meetings, and the ⏳
+//! Claude's note action writes), and the ⏳
 //! and ⏰ lines flagged in notes, each with Add and Delete.
 
 use std::{
@@ -28,7 +28,7 @@ use workspace::{Item, OpenOptions, OpenVisible, Workspace};
 use crate::{
     brain_config::BrainConfig,
     insights::{Feature, Insight},
-    myman, open_loops,
+    open_loops,
     themes::runner,
     themes_signals::{self as signals, OpenLoop},
 };
@@ -696,9 +696,6 @@ pub struct TodoView {
     insight: Entity<Insight>,
     /// ⏳ and ⏰ lines from notes, oldest first, from the last signals pass.
     loops: Vec<OpenLoop>,
-    /// Open tasks My Man pulled out of meetings and notes, not yet on the
-    /// board or dismissed.
-    myman_tasks: Vec<myman::MyManTask>,
     suggestions_path: PathBuf,
     /// Lines in the suggestions file, waiting to be added or deleted.
     suggestions: Vec<Suggestion>,
@@ -764,7 +761,6 @@ impl TodoView {
             owner,
             board: TodoBoard::default(),
             loops: Vec::new(),
-            myman_tasks: Vec::new(),
             suggestions_path,
             suggestions: Vec::new(),
             error: None,
@@ -784,16 +780,12 @@ impl TodoView {
         let repo = self.repo.clone();
         let suggestions_path = self.suggestions_path.clone();
         self._load = Some(cx.spawn(async move |this, cx| {
-            let (result, loops, myman_tasks, file_missing, suggestions) = cx
+            let (result, loops, file_missing, suggestions) = cx
                 .background_spawn(async move {
-                    let myman_tasks = myman::MyMan::detect(&BrainConfig::load(&repo))
-                        .map(|myman| myman::pending_tasks(&myman))
-                        .unwrap_or_default();
                     let file_missing = !path.exists();
                     (
                         load_board(&path),
                         load_loops(&repo),
-                        myman_tasks,
                         file_missing,
                         load_suggestions(&suggestions_path),
                     )
@@ -809,12 +801,10 @@ impl TodoView {
                     Err(error) => this.error = Some(format!("{error:#}")),
                 }
                 this.loops = loops;
-                this.myman_tasks = myman_tasks;
                 this.suggestions = suggestions;
                 let context = crate::insights::todo_context(
                     &this.board,
                     &this.loops,
-                    &this.myman_tasks,
                     &this.relative,
                     this.error.is_some(),
                 );
@@ -824,41 +814,6 @@ impl TodoView {
             })
             .ok();
         }));
-    }
-
-    /// Copies a My Man task onto the board under Today (or just remembers
-    /// it as dismissed), so it stops showing here.
-    fn resolve_myman_task(&mut self, ix: usize, add: bool, cx: &mut Context<Self>) {
-        if ix >= self.myman_tasks.len() {
-            return;
-        }
-        let task = self.myman_tasks.remove(ix);
-        cx.notify();
-        let board = self.path.clone();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let _serialised = myman::TASK_LOCK
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if add {
-                        let text = read_board_text(&board)?;
-                        let output = open_loops::insert_board_line(&text, &task.board_line(), true);
-                        write_board_text(&board, &output)?;
-                    }
-                    myman::mark_task_handled(&task)
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                if let Err(error) = result {
-                    log::error!("brainz my man task: {error:#}");
-                    this.error = Some(format!("Could not update the board: {error:#}"));
-                }
-                this.refresh(cx);
-            })
-            .ok();
-        })
-        .detach();
     }
 
     /// Moves a line from the suggestions file onto the board under Today,
@@ -906,7 +861,7 @@ impl TodoView {
 
     fn render_suggestions(&self, cx: &mut Context<Self>) -> AnyElement {
         let today = Local::now().date_naive();
-        let count = self.suggestions.len() + self.myman_tasks.len() + self.loops.len();
+        let count = self.suggestions.len() + self.loops.len();
         let source = |icon: IconName, text: String, color: Color| {
             h_flex()
                 .gap_1p5()
@@ -937,30 +892,6 @@ impl TodoView {
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.resolve_suggestion(ix, false, cx)),
                     ),
-                cx,
-            ));
-        }
-        for (ix, task) in self.myman_tasks.iter().enumerate() {
-            tiles.push(suggestion_tile(
-                ("brainz-todo-myman", ix),
-                source(
-                    IconName::BrainzCalendar,
-                    format!("My Man {}", task.source),
-                    Color::Muted,
-                ),
-                task.title.clone(),
-                task.date.map(|date| date.to_string()),
-                Button::new(("brainz-todo-myman-add", ix), "Add")
-                    .label_size(LabelSize::Small)
-                    .style(ButtonStyle::Filled)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.resolve_myman_task(ix, true, cx);
-                    })),
-                Button::new(("brainz-todo-myman-dismiss", ix), "Delete")
-                    .label_size(LabelSize::Small)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.resolve_myman_task(ix, false, cx);
-                    })),
                 cx,
             ));
         }

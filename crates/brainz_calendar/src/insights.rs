@@ -82,7 +82,6 @@ pub(crate) fn themes_context(signals: &crate::themes_signals::Signals) -> String
 pub(crate) fn todo_context(
     board: &crate::todo::TodoBoard,
     loops: &[crate::themes_signals::OpenLoop],
-    tasks: &[crate::myman::MyManTask],
     source: &str,
     unavailable: bool,
 ) -> String {
@@ -97,7 +96,6 @@ pub(crate) fn todo_context(
             "note": item.note.as_deref().map(|v| bounded(v, 200)),
         }))).take(24).collect::<Vec<_>>(),
         "flagged_in_notes": loop_context(loops),
-        "meeting_tasks": tasks.iter().take(8).map(|task| bounded(&task.board_line(), 350)).collect::<Vec<_>>(),
         "scope": "A limited snapshot of open tasks. Completed tasks excluded. Suggestions do not change the board."
     }))
 }
@@ -237,7 +235,7 @@ mod tests {
         let board = crate::todo::parse_board(
             "# Tasks\n## Today\n- [ ] Call Ada\n- [x] Already completed\n",
         );
-        let snapshot = todo_context(&board, &[], &[], "TODO.md", false);
+        let snapshot = todo_context(&board, &[], "TODO.md", false);
         assert!(snapshot.contains("Call Ada"));
         assert!(!snapshot.contains("Already completed"));
         let signals = crate::themes_signals::Signals {

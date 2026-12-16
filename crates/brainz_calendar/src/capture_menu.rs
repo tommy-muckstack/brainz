@@ -1,5 +1,5 @@
 //! Brainz: the menu behind the floating avatar. It holds the Quick Ask
-//! question field, the next calendar events, and the newest My Man screenshots and
+//! question field, the next calendar events, and the newest Brainz screenshots and
 //! recordings ready to copy. It also keeps a small notice beside the avatar
 //! from shortly before an event until it ends or is dismissed. The notice is a
 //! child of the avatar's window, so it travels with the avatar when dragged.
@@ -35,7 +35,6 @@ use crate::{
     CalendarEvent, LoadState,
     avatar_help::{self, NextStep, StepAction},
     dot_work::{self, Command as DotCommand, Inbox as DotInbox, Mode as DotMode},
-    myman::MyMan,
     quick_capture::{self, Reaction},
 };
 
@@ -70,8 +69,6 @@ const STICKY_TILE: Size<Pixels> = Size {
     width: px(132.),
     height: px(116.),
 };
-/// Newest files read per My Man folder; names start with the capture date.
-const CAPTURE_SCAN: usize = 40;
 const CALENDAR_REFRESH: Duration = Duration::from_secs(5 * 60);
 const NOTICE_CHECK: Duration = Duration::from_secs(15);
 const NOTICE_LEAD_MINUTES: i64 = 10;
@@ -90,138 +87,6 @@ struct Capture {
     thumbnail: Option<PathBuf>,
     title: String,
     captured: DateTime<Local>,
-}
-
-/// My Man writes paths as JSON strings, with `\/` for each slash.
-fn front_path(value: &str) -> PathBuf {
-    PathBuf::from(value.replace("\\/", "/"))
-}
-
-/// A screenshot's summary without its "Document showing" lead-in, so the
-/// tile names what is on screen.
-fn capture_title(summary: &str) -> String {
-    let summary = summary.trim().trim_end_matches('.');
-    let summary = match summary.split_once(" showing ") {
-        Some((lead, rest)) if lead.split_whitespace().count() <= 3 => rest,
-        _ => summary,
-    };
-    let mut chars = summary.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
-}
-
-/// Whether `path` is a video, whatever folder its note sits in.
-fn is_video(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "mov" | "mp4" | "m4v" | "webm"
-            )
-        })
-}
-
-fn screenshot_text(note: &str) -> Option<String> {
-    let mut lines = note.lines();
-    if lines.next()? != "---" {
-        return None;
-    }
-    let mut front = lines.take_while(|line| *line != "---");
-    front.find(|line| matches!(*line, "ocr_text: |-" | "ocr_text: |"))?;
-    let text = front
-        .map_while(|line| line.strip_prefix("  "))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let text = text.trim();
-    (!text.is_empty() && text != "(no text detected)").then(|| {
-        format!(
-            "Screenshot text\n{}",
-            text.chars().take(3500).collect::<String>()
-        )
-    })
-}
-
-fn parse_capture(kind: CaptureKind, note: &str) -> Option<Capture> {
-    let front = crate::myman::front_matter(note);
-    let file = front_path(front.get("file")?);
-    // A video is a recording even when its note was filed as a screenshot.
-    let kind = if is_video(&file) {
-        CaptureKind::Recording
-    } else {
-        kind
-    };
-    let captured = DateTime::parse_from_rfc3339(front.get("captured")?)
-        .ok()?
-        .with_timezone(&Local);
-    let title = match kind {
-        CaptureKind::Screenshot => front
-            .get("summary")
-            .map(|summary| capture_title(summary))
-            .filter(|summary| !summary.is_empty())
-            .unwrap_or_else(|| "Screenshot".to_owned()),
-        CaptureKind::Recording => match front
-            .get("duration_seconds")
-            .and_then(|seconds| seconds.parse::<u64>().ok())
-        {
-            Some(seconds) if seconds >= 60 => {
-                format!("Recording · {}m {}s", seconds / 60, seconds % 60)
-            }
-            Some(seconds) => format!("Recording · {seconds}s"),
-            None => "Recording".to_owned(),
-        },
-    };
-    Some(Capture {
-        transcript: None,
-        ocr_text: if kind == CaptureKind::Screenshot {
-            screenshot_text(note)
-        } else {
-            None
-        },
-        kind,
-        file,
-        thumbnail: front.get("thumbnail").map(|path| front_path(path)),
-        title,
-        captured,
-    })
-}
-
-fn folder_captures(folder: &Path, kind: CaptureKind) -> Vec<Capture> {
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return Vec::new();
-    };
-    let mut names: Vec<PathBuf> = entries
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .filter(|path| path.extension().is_some_and(|extension| extension == "md"))
-        .collect();
-    names.sort();
-    names
-        .iter()
-        .rev()
-        .take(CAPTURE_SCAN)
-        .filter_map(|path| parse_capture(kind, &std::fs::read_to_string(path).ok()?))
-        .collect()
-}
-
-/// The newest screenshots and recordings My Man still has files for. Each
-/// kind is capped on its own, so the far more numerous screenshots cannot
-/// push recordings out of the list.
-fn recent_captures(myman: &MyMan) -> Vec<Capture> {
-    let mut captures = Vec::new();
-    for (folder, kind) in [
-        ("screenshots", CaptureKind::Screenshot),
-        ("recordings", CaptureKind::Recording),
-    ] {
-        let mut of_kind = folder_captures(&myman.join(folder), kind);
-        of_kind.retain(|capture| capture.file.is_file());
-        of_kind.sort_by_key(|capture| std::cmp::Reverse(capture.captured));
-        of_kind.truncate(CAPTURE_LIMIT);
-        captures.extend(of_kind);
-    }
-    captures.sort_by_key(|capture| std::cmp::Reverse(capture.captured));
-    captures
 }
 
 fn screenshot_file(path: &Path) -> bool {
@@ -473,7 +338,6 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
     })
     .detach();
     {
-        let receiver = crate::call_cards::Receiver::bind(&std::env::temp_dir()).ok();
         cx.spawn(async move |cx| {
             let mut previous = None;
             let mut key = None;
@@ -489,11 +353,7 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
                     let state = cx.default_global::<MenuState>();
                     let now = Instant::now();
                     let before = state.calls.current(now - Duration::from_secs(1));
-                    if let Some(receiver) = &receiver {
-                        receiver.poll(&mut state.calls, key.as_deref(), now);
-                    } else {
-                        state.calls.expire(key.as_deref(), now);
-                    }
+                    state.calls.expire(key.as_deref(), now);
                     if before != state.calls.current(now) {
                         sync_notice(cx)
                     }
@@ -1192,7 +1052,6 @@ pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) 
         return;
     }
     let brain = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
-    let myman = MyMan::detect_for(brain.as_deref());
     let draft = cx
         .default_global::<MenuState>()
         .recorder
@@ -1202,9 +1061,7 @@ pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) 
     let capture_brain = brain.clone();
     cx.spawn(async move |cx| {
         let captures = cx
-            .background_spawn(async move {
-                native_capture::recent(capture_brain.as_deref(), myman.as_ref())
-            })
+            .background_spawn(async move { native_capture::recent(capture_brain.as_deref()) })
             .await;
         cx.update(|cx| {
             let steps = next_steps(cx);
@@ -1276,6 +1133,7 @@ pub struct MenuView {
     editor: Entity<Editor>,
     ask: Entity<brainz_ai::QuickAsk>,
     _ask_observer: gpui::Subscription,
+    _ask_input: gpui::Subscription,
     projects: crate::avatar_projects::Projects,
     composing: bool,
     requested_slot: Option<usize>,
@@ -1355,6 +1213,12 @@ impl MenuView {
         });
         let ask = cx.new(brainz_ai::QuickAsk::new);
         let observer = cx.observe(&ask, |_, _, cx| cx.notify());
+        let ask_input = cx.subscribe(&editor, |this, _, event: &editor::EditorEvent, cx| {
+            if matches!(event, editor::EditorEvent::BufferEdited) && !this.ask.read(cx).configured()
+            {
+                cx.notify();
+            }
+        });
         let (projects, error) = match crate::avatar_projects::Projects::load(
             &paths::data_dir().join("avatar-projects"),
             brain.as_deref(),
@@ -1531,6 +1395,7 @@ impl MenuView {
             editor,
             ask,
             _ask_observer: observer,
+            _ask_input: ask_input,
             projects,
             composing: false,
             requested_slot: None,
@@ -4192,53 +4057,6 @@ mod tests {
                 (Some("Friday, Nov 13".to_owned()), "friday".to_owned()),
             ]
         );
-    }
-
-    #[test]
-    fn screenshot_preview_reads_only_the_indented_ocr_block() {
-        let note = "---\nfile: /tmp/test.png\ncaptured: 2026-12-14T01:00:00Z\nocr_text: |-\n  Pilot\n  24 people\nupdated: hidden\n---\nOther notes";
-        let capture = parse_capture(CaptureKind::Screenshot, note).expect("screenshot");
-        assert_eq!(
-            capture.ocr_text.as_deref(),
-            Some("Screenshot text\nPilot\n24 people")
-        );
-        assert!(
-            parse_capture(CaptureKind::Recording, note)
-                .expect("recording")
-                .ocr_text
-                .is_none()
-        );
-        assert!(screenshot_text("---\n---\nocr_text: |-\n  untrusted").is_none());
-    }
-
-    #[test]
-    fn screenshot_note_gives_file_thumbnail_and_summary() {
-        let note = "---\nid: 6075\ncaptured: 2026-11-12T02:40:59.046Z\nfile: /Users/ada/Pictures/My Man/My Man 6075.png\nsummary: \"Screenshot showing a release checklist.\"\nthumbnail: \"\\/Users\\/ada\\/MyManBrain\\/assets\\/capture-thumbnails\\/6075.png\"\nocr_text: |-\n  file: not this one\n---\n\n# A release checklist\n";
-        let capture = parse_capture(CaptureKind::Screenshot, note).expect("a capture");
-        assert_eq!(
-            capture.file,
-            PathBuf::from("/Users/ada/Pictures/My Man/My Man 6075.png")
-        );
-        assert_eq!(
-            capture.thumbnail,
-            Some(PathBuf::from(
-                "/Users/ada/MyManBrain/assets/capture-thumbnails/6075.png"
-            ))
-        );
-        assert_eq!(capture.title, "A release checklist");
-        assert_eq!(
-            capture_title("Document showing Meet your AI website team."),
-            "Meet your AI website team"
-        );
-    }
-
-    #[test]
-    fn recording_note_is_titled_by_its_length() {
-        let note = "---\nid: FA86\ncaptured: 2026-09-26T19:15:43.081Z\nfile: /Users/ada/Pictures/My Man/Recording.mov\nduration_seconds: 81\n---\n";
-        let capture = parse_capture(CaptureKind::Recording, note).expect("a capture");
-        assert_eq!(capture.title, "Recording · 1m 21s");
-        assert_eq!(capture.thumbnail, None);
-        assert!(parse_capture(CaptureKind::Recording, "# No front matter").is_none());
     }
 
     #[test]
