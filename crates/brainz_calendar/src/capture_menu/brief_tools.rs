@@ -393,7 +393,7 @@ impl ResultNote {
             )
             .child(
                 control("format-canvas", "Insert canvas  ⌘⇧D", false)
-                    .child(Icon::from_path("icons/brainz_canvas.svg").size(IconSize::Small))
+                    .child(Icon::new(IconName::BrainzCanvas).size(IconSize::Small))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.insert_block(brief_canvas::EMPTY, window, cx)
                     })),
