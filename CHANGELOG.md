@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.111 (2026-12-16)
+
 ### Improved
 
 - The canvas in meeting briefs works like a small whiteboard: pick Box, Text or Line, click or drag to drop shapes, type right away, drag boxes around, resize from the corner, draw lines from a box's side dots, color anything from the swatches, and delete with Backspace.
