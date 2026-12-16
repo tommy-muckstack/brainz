@@ -40,6 +40,12 @@ fn workspace_for(
 }
 
 impl MenuView {
+    pub(super) fn open_meeting_note(&self, note: &Path, cx: &mut Context<Self>) -> Result<()> {
+        let root = self.brain.as_deref().context("Open this Brain first.")?;
+        let relative = note.strip_prefix(root.canonicalize()?)?;
+        self.open_brain_file(relative, cx)
+    }
+
     fn ask_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let state = self.ask.read(cx);
         let mut panel = v_flex()
@@ -55,7 +61,12 @@ impl MenuView {
                     .child(div().flex_1().min_w_0().child(self.editor.clone()))
                     .child(
                         action("ask-submit", "Ask")
-                            .disabled(!state.configured())
+                            .disabled(
+                                !state.configured()
+                                    && !native_capture::demo_command(
+                                        &self.editor.read(cx).text(cx),
+                                    ),
+                            )
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.ask_question(window, cx)),
                             ),
@@ -867,16 +878,15 @@ impl MenuView {
                     brainz_ai::AvatarProvider::current().name()
                 )))
                 .child(
-                    action("open-myman-meeting", "MyMan notes ↗")
-                        .aria_label("Open latest MyMan meeting notes")
+                    action("open-latest-meeting", "Meeting notes ↗")
+                        .aria_label("Open latest local meeting notes")
                         .on_click(cx.listener(|this, _, _, cx| {
                             let brain = this.brain.clone();
                             cx.spawn(async move |this, cx| {
                                 let path = cx
                                     .background_spawn(async move {
-                                        MyMan::detect_for(brain.as_deref())
-                                            .context("Set up the MyMan export folder first.")?
-                                            .latest_transcript()
+                                        native_capture::latest_transcript(brain.as_deref())
+                                            .context("No local meeting transcript yet.")
                                     })
                                     .await;
                                 this.update(cx, |this, cx| {

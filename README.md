@@ -1,7 +1,6 @@
-> [!IMPORTANT]
-> Remove this line to confirm you've reviewed this PR before submitting.
-
 # Brainz
+
+[Mac capture and agent tools](docs/brainz/CAPTURE.md) · Use the avatar for screenshots, screen video and meeting audio. Use the four-square grid for timers, time zones, unit conversions and color palettes. The meeting widget pairs your notes with a timestamped transcript and suggests tasks for review. The guide covers Markdown sync, local OCR, optional on-device captions, CLI and MCP instructions. Type `demo Brainz` to walk through a scripted call, annotated before-and-after screenshots and optional real drafts.
 
 Canvas assistant development: [local CLI, MCP, and reviewable proposals](docs/brainz/CANVAS_AGENTS.md).
 Canvas persistence development: [incremental saves and external images](docs/brainz/CANVAS_STORAGE.md).
@@ -261,24 +260,12 @@ notes and the people files), an amber banner above the file tree says "Grace
 Hopper, 3:00pm." with **Open prep** (opens the day's `*-prep.md` from the
 matching dated subfolder and any Google Doc it links), **Open folder**, and
 **Dismiss**. A first name alone never matches, and two folders tied on the same
-evidence match nothing. The banner stays until the event ends. When My Man has
-recorded an earlier instance of the event (same title, or an attendee among the
-recording's participants), a **Last transcript** button opens that transcript.
-Logging the call afterwards is the agent's job: paste the Granola, Wispr Flow,
-and My Man sources into a conversation and the brain's granola-to-brain skill
-takes it from there.
+evidence match nothing. The banner stays until the event ends. **Last transcript** opens the last Brainz transcript with the same title in the paired Brain.
 
-**My Man, read alongside the brain.** When My Man's export folder
-(`~/MyManBrain`, or `root` in the `[myman]` table of `brainz.toml`) exists, the
-To-Do tab gains a **From My Man**
-section with the open tasks My Man heard in meetings, each with **Add to To-Do**
-(under Today, tagged `from-myman`) and **Dismiss**; My Man's own list is never
-edited. After every themes pass, the brain's proper nouns (people, companies,
-projects, acronyms, as the brain spells them) are appended to My Man's
-`vocabulary.md`, so dictation into Brainz spells names right; a term you delete
-there is never re-added. Claude launched from Brainz gets the folder listed in
-its `permissions.additionalDirectories` and a house rule explaining what lives
-there.
+**Optional My Man integration.** Add it explicitly from Integrations to use
+its companion tools in chat. Native capture and Crew work without it.
+Brainz no longer imports its files, grants folder access or writes vocabulary
+in the background. Existing recordings and user-configured permissions stay in place.
 
 **Screenshots are read for you.** Every image you attach is run through the
 bundled Vision OCR helper (`script/brainz-ocr.swift`) on your Mac as soon as it
@@ -346,7 +333,7 @@ Brainz knows how to set up (Granola, Notion, Vercel, Railway, Wispr Flow, and th
 companions bundled in `~/MyManBrain/tools`: **My Man** for searching meetings,
 notes, screenshots, and dictations, **My Man actions** for taking screenshots,
 starting recordings, and saving notes through the running app) appear under
-**Available** in the tab. When a conversation asks to install one or reports it
+**Available** in the tab. For other connectors, when a conversation asks to install one or reports it
 isn't connected, a **Connect** button in the chat adds it to the current agent
 and starts sign-in. Setup errors stay in the card with **Try again**. After
 sign-in, Brainz reloads the agent with the connector and resumes the request.

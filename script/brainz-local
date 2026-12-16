@@ -73,6 +73,9 @@ metadata = {
     'NSPrincipalClass': 'NSApplication',
     'NSHumanReadableCopyright': 'Brainz is a personal fork of Zed, licensed under GPL-3.0-or-later.',
     'NSCalendarsFullAccessUsageDescription': 'Brainz shows your next seven days in the Calendar tab.',
+    'NSMicrophoneUsageDescription': 'Brainz records your microphone when you choose to record a meeting.',
+    'NSAudioCaptureUsageDescription': 'Brainz records Mac audio in your meetings and screen recordings.',
+    'NSSpeechRecognitionUsageDescription': 'Brainz can transcribe meetings on this Mac.',
     # The CLI hands files to a running Brainz through these URL schemes.
     'CFBundleURLTypes': [{
         'CFBundleURLName': 'app.brainz.desktop',
@@ -101,6 +104,26 @@ if [[ ! -x "$repository/target/brainz-calendar" || "script/brainz-calendar.swift
         -o "$repository/target/brainz-calendar" script/brainz-calendar.swift
 fi
 cp "$repository/target/brainz-calendar" "$application/Contents/MacOS/brainz-calendar"
+
+# Keep the privacy strings on the responsible application and the capture process.
+capture_plist="$repository/target/brainz-capture-info.plist"
+python3 - "$application/Contents/Info.plist" "$capture_plist" <<'PYTHON'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as file:
+    info = plistlib.load(file)
+capture = {key: value for key, value in info.items() if key.endswith('UsageDescription')}
+capture.update(CFBundleIdentifier='app.brainz.desktop.capture', CFBundleName='Brainz Capture')
+with open(sys.argv[2], 'wb') as file:
+    plistlib.dump(capture, file)
+PYTHON
+swiftc -O -parse-as-library -module-cache-path "$repository/target/tools-swift-cache" \
+    -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$capture_plist" \
+    -o "$repository/target/brainz-capture" script/brainz-capture.swift script/brainz-meeting.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift
+cp "$repository/target/brainz-capture" "$application/Contents/MacOS/brainz-capture"
+
+swiftc -O -parse-as-library -module-cache-path "$repository/target/tools-swift-cache" \
+    -o "$repository/target/brainz-tools" script/brainz-tools.swift
+cp "$repository/target/brainz-tools" "$application/Contents/MacOS/brainz-tools"
 
 # OCR helper (Vision). Reads a pasted screenshot for the composer's
 # Log correspondence and Draft reply chips.

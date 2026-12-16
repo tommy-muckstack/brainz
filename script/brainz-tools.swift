@@ -1,0 +1,558 @@
+import AppKit
+import SwiftUI
+
+// Use the property wrapper on Command Line Tools installations without SwiftUIMacros.
+private typealias Stored<Value> = SwiftUI.State<Value>
+
+enum Tool: String, CaseIterable {
+    case timer = "Timer", zones = "Time zones", units = "Convert", palette = "Palette"
+
+    var icon: String {
+        switch self {
+        case .timer: return "timer"
+        case .zones: return "globe"
+        case .units: return "arrow.left.arrow.right"
+        case .palette: return "swatchpalette"
+        }
+    }
+}
+
+struct Countdown: Identifiable {
+    let id = UUID()
+    let duration: TimeInterval
+    var deadline: Date?
+    var remaining: TimeInterval
+    var audible = true
+
+    init(seconds: Int, now: Date = Date()) {
+        duration = Double(seconds)
+        remaining = duration
+        deadline = now.addingTimeInterval(duration)
+    }
+
+    static func seconds(_ input: String) -> Int? {
+        let parts = input.trimmingCharacters(in: .whitespaces)
+            .split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2, let minutes = Int(parts[0]),
+              (0...1440).contains(minutes) else { return nil }
+        let seconds = parts.count == 2 ? Int(parts[1]) : 0
+        guard let seconds, (0..<60).contains(seconds) else { return nil }
+        let value = minutes * 60 + seconds
+        return (1...86400).contains(value) ? value : nil
+    }
+
+    static func label(_ seconds: TimeInterval) -> String {
+        let value = Int(ceil(seconds))
+        return String(format: "%02d:%02d", value / 60, value % 60)
+    }
+
+    mutating func tick(_ now: Date) -> Bool {
+        guard let deadline else { return false }
+        remaining = max(0, deadline.timeIntervalSince(now))
+        if remaining > 0 { return false }
+        self.deadline = nil
+        return true
+    }
+
+    mutating func toggle(_ now: Date) {
+        if deadline != nil {
+            _ = tick(now)
+            deadline = nil
+        } else {
+            if remaining == 0 { remaining = duration }
+            deadline = now.addingTimeInterval(remaining)
+        }
+    }
+}
+
+struct Conversion {
+    let name: String
+    let units: [String]
+    let factors: [Double]
+
+    static let groups = [
+        Conversion(name: "Length", units: ["mi", "km", "m", "cm", "mm", "ft", "in", "yd"], factors: [1609.344, 1000, 1, 0.01, 0.001, 0.3048, 0.0254, 0.9144]),
+        Conversion(name: "Weight", units: ["lb", "kg", "oz", "g", "mg"], factors: [0.45359237, 1, 0.028349523125, 0.001, 0.000001]),
+        Conversion(name: "Temperature", units: ["°F", "°C", "K"], factors: []),
+        Conversion(name: "Volume", units: ["US gal", "L", "mL", "US fl oz", "US cup"], factors: [3.785411784, 1, 0.001, 0.0295735295625, 0.2365882365]),
+        Conversion(name: "Area", units: ["ft²", "m²", "acre", "ha", "km²"], factors: [0.09290304, 1, 4046.8564224, 10000, 1000000]),
+        Conversion(name: "Speed", units: ["mph", "km/h", "m/s"], factors: [1.609344, 1, 3.6]),
+        Conversion(name: "Time", units: ["hr", "min", "sec", "day", "ms"], factors: [3600, 60, 1, 86400, 0.001])
+    ]
+
+    func convert(_ input: String, from: String, to: String) -> Double? {
+        guard let value = Double(input.trimmingCharacters(in: .whitespaces)), value.isFinite,
+              let a = units.firstIndex(of: from), let b = units.firstIndex(of: to) else { return nil }
+        let result: Double
+        if factors.isEmpty {
+            let celsius = a == 0 ? (value - 32) * 5 / 9 : a == 2 ? value - 273.15 : value
+            result = b == 0 ? celsius * 9 / 5 + 32 : b == 2 ? celsius + 273.15 : celsius
+        } else {
+            result = value * factors[a] / factors[b]
+        }
+        return result.isFinite ? result : nil
+    }
+}
+
+func stamp(_ date: Date, in zone: TimeZone, format: String = "EEE, MMM d · h:mm a (XXX)") -> String {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = zone
+    formatter.dateFormat = format
+    return formatter.string(from: date)
+}
+
+enum Palette {
+    static func hex(_ color: NSColor) -> String {
+        guard let rgb = color.usingColorSpace(.sRGB) else { return "" }
+        let bytes = [rgb.redComponent, rgb.greenComponent, rgb.blueComponent]
+            .map { Int((min(1, max(0, $0)) * 255).rounded()) }
+        return String(format: "#%02X%02X%02X", bytes[0], bytes[1], bytes[2])
+    }
+
+    static func colors(_ input: String) -> [NSColor] {
+        var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("#") { text.removeFirst() }
+        if text.count == 3 { text = text.map { "\($0)\($0)" }.joined() }
+        guard text.count == 6, text.allSatisfy(\.isHexDigit), let rgb = Int(text, radix: 16) else { return [] }
+        func channel(_ shift: Int) -> CGFloat { CGFloat((rgb >> shift) & 255) / 255 }
+        let base = NSColor(srgbRed: channel(16), green: channel(8), blue: channel(0), alpha: 1)
+        let hue = base.saturationComponent < 0.04 ? 0.59 : base.hueComponent
+        let strength = max(0.24, min(0.86, base.saturationComponent))
+        func tint(_ shift: CGFloat, _ saturation: CGFloat, _ brightness: CGFloat) -> NSColor {
+            NSColor(hue: (hue + shift).truncatingRemainder(dividingBy: 1),
+                    saturation: saturation, brightness: brightness, alpha: 1)
+        }
+        return [base, tint(0, strength * 0.25, 0.99), tint(0.06, strength, 0.88),
+                tint(0.5, strength, 0.92), tint(0, strength * 0.65, 0.25)]
+    }
+}
+
+@MainActor
+final class Shelf: NSObject, ObservableObject, NSWindowDelegate {
+    @Published var tab = Tool.timer
+    @Published var timers = [Countdown]()
+    @Published var duration = "10"
+    private var ticker: Timer?
+    private var status: NSStatusItem?
+    private var window: NSWindow?
+
+    func show() {
+        if window == nil {
+            let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 336),
+                                 styleMask: [.titled, .closable, .fullSizeContentView],
+                                 backing: .buffered, defer: false)
+            panel.title = "Brainz Quick Tools"
+            panel.titleVisibility = .hidden
+            panel.titlebarAppearsTransparent = true
+            panel.isReleasedWhenClosed = false
+            panel.isMovableByWindowBackground = true
+            panel.level = .floating
+            panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+            panel.delegate = self
+            panel.contentView = NSHostingView(rootView: ToolsPanel(shelf: self))
+            panel.center()
+            window = panel
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc func reopen(_ notification: Notification) { show() }
+    @objc func showTimers() { tab = .timer; show() }
+
+    func windowWillClose(_ notification: Notification) {
+        if timers.isEmpty { NSApp.terminate(nil) }
+    }
+
+    func start() {
+        guard let seconds = Countdown.seconds(duration) else { return }
+        timers.insert(Countdown(seconds: seconds), at: 0)
+        if ticker == nil {
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            item.button?.target = self
+            item.button?.action = #selector(showTimers)
+            item.button?.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            status = item
+            let clock = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.update() }
+            }
+            RunLoop.main.add(clock, forMode: .common)
+            ticker = clock
+        }
+        update()
+    }
+
+    func update() {
+        guard !timers.isEmpty else {
+            ticker?.invalidate()
+            ticker = nil
+            if let status { NSStatusBar.system.removeStatusItem(status) }
+            status = nil
+            return
+        }
+        let now = Date()
+        var finished = false
+        var sound = false
+        for index in timers.indices where timers[index].deadline != nil {
+            if timers[index].tick(now) {
+                finished = true
+                if timers[index].audible { sound = true }
+            }
+        }
+        if sound { NSSound.beep() }
+        if finished {
+            if window?.isVisible != true {
+                tab = .timer
+                window?.orderFrontRegardless()
+            } else if tab != .timer {
+                NSApp.requestUserAttention(.informationalRequest)
+            }
+        }
+        let next = timers.filter { $0.deadline != nil }.map(\.remaining).min()
+        status?.button?.title = timers.contains(where: { $0.remaining == 0 }) ? "✓ Timer" :
+            next.map { "◷ " + Countdown.label($0) } ?? "Ⅱ Timer"
+    }
+}
+
+struct CountdownView: View {
+    @ObservedObject var shelf: Shelf
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                TextField("mm:ss", text: $shelf.duration).font(.system(size: 26, weight: .medium, design: .rounded))
+                    .textFieldStyle(.plain).frame(width: 116).accessibilityLabel("Minutes or minutes and seconds")
+                    .onSubmit { shelf.start() }
+                Text(shelf.duration.contains(":") ? "min : sec" : "minutes").foregroundStyle(.secondary)
+                Spacer()
+                Button("Start") { shelf.start() }
+                    .buttonStyle(.borderedProminent).controlSize(.large)
+                    .disabled(Countdown.seconds(shelf.duration) == nil)
+            }
+            HStack {
+                ForEach([1, 5, 10, 15, 25, 45], id: \.self) { value in
+                    Button("\(value)m") { shelf.duration = "\(value)" }.buttonStyle(.bordered)
+                }
+                Spacer()
+            }
+            Divider()
+            if shelf.timers.isEmpty {
+                Spacer()
+                Text("Enter minutes or mm:ss").foregroundStyle(.secondary)
+            }
+            ScrollView {
+                VStack {
+                    ForEach(shelf.timers) { timer in
+                        HStack {
+                            Text(Countdown.label(timer.remaining)).monospacedDigit().font(.title2)
+                            Text(timer.remaining == 0 ? "Done" : timer.deadline == nil ? "Paused" : "of " + Countdown.label(timer.duration))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                if let i = shelf.timers.firstIndex(where: { $0.id == timer.id }) { shelf.timers[i].audible.toggle() }
+                            } label: { Image(systemName: timer.audible ? "bell" : "bell.slash") }
+                            .accessibilityLabel(timer.audible ? "Mute timer" : "Enable timer sound")
+                            Button {
+                                if let i = shelf.timers.firstIndex(where: { $0.id == timer.id }) { shelf.timers[i].toggle(Date()); shelf.update() }
+                            } label: { Image(systemName: timer.deadline != nil ? "pause.fill" : timer.remaining == 0 ? "arrow.clockwise" : "play.fill") }
+                            .accessibilityLabel(timer.deadline != nil ? "Pause timer" : timer.remaining == 0 ? "Restart timer" : "Resume timer")
+                            Button {
+                                shelf.timers.removeAll { $0.id == timer.id }
+                                shelf.update()
+                            } label: { Image(systemName: "xmark") }.accessibilityLabel("Dismiss timer")
+                        }.padding(.vertical, 3)
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct ZoneChooser: View {
+    @Binding var zone: TimeZone
+    @Stored private var search = ""
+    @Stored private var choosing = false
+    let date: Date
+    let label: String
+
+    private var choices: [String] {
+        let common = [TimeZone.current.identifier, "UTC", "America/New_York", "America/Chicago",
+                      "America/Denver", "America/Los_Angeles", "Europe/London", "Europe/Paris",
+                      "Asia/Kolkata", "Asia/Tokyo", "Australia/Sydney"]
+        var seen = Set<String>()
+        return (common + TimeZone.knownTimeZoneIdentifiers).filter { id in
+            seen.insert(id).inserted && (search.isEmpty || id.replacingOccurrences(of: "_", with: " ").localizedCaseInsensitiveContains(search))
+        }
+    }
+
+    var body: some View {
+        Button {
+            search = ""
+            choosing = true
+        } label: {
+            HStack {
+                Text(zone.identifier.split(separator: "/").last.map(String.init)?.replacingOccurrences(of: "_", with: " ") ?? zone.identifier)
+                    .lineLimit(1).truncationMode(.tail)
+                Image(systemName: "chevron.down").font(.caption)
+            }
+        }
+        .accessibilityLabel("\(label) time zone, \(zone.identifier)")
+        .popover(isPresented: $choosing) {
+            VStack {
+                TextField("Find a city or region", text: $search)
+                ScrollView {
+                    LazyVStack(alignment: .leading) {
+                        if choices.isEmpty { Text("No matching zone").foregroundStyle(.secondary) }
+                        ForEach(choices, id: \.self) { id in
+                            if let choice = TimeZone(identifier: id) {
+                                Button {
+                                    zone = choice
+                                    choosing = false
+                                } label: {
+                                    HStack {
+                                        Text(id.replacingOccurrences(of: "_", with: " "))
+                                        Spacer()
+                                        Text(stamp(date, in: choice, format: "XXX")).foregroundStyle(.secondary)
+                                    }.padding(.vertical, 4).contentShape(Rectangle())
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }.padding(12).frame(width: 322, height: 244)
+        }
+    }
+}
+
+struct ZoneView: View {
+    @Stored private var date = Date()
+    @Stored private var from = TimeZone.current
+    @Stored private var to = TimeZone(identifier: TimeZone.current.identifier == "Europe/London" ? "America/New_York" : "Europe/London") ?? .gmt
+    var copy: (String) -> Void
+    var body: some View {
+        VStack(spacing: 16) {
+            HStack {
+                ZoneChooser(zone: $from, date: date, label: "From")
+                Spacer()
+                DatePicker("Source date and time", selection: $date, displayedComponents: [.date, .hourAndMinute])
+                    .labelsHidden().environment(\.timeZone, from)
+            }
+            HStack {
+                Button { (from, to) = (to, from) } label: { Image(systemName: "arrow.up.arrow.down") }
+                    .accessibilityLabel("Swap time zones")
+                Divider().frame(height: 16)
+                Text(stamp(date, in: from, format: "ZZZZ")).foregroundStyle(.secondary)
+                Spacer()
+                Button("Now") { date = Date() }
+            }
+            Divider()
+            HStack {
+                ZoneChooser(zone: $to, date: date, label: "To")
+                Spacer()
+                Text(stamp(date, in: to, format: "ZZZZ")).foregroundStyle(.secondary)
+            }
+            HStack {
+                VStack(alignment: .leading) {
+                    Text(stamp(date, in: to, format: "h:mm a")).font(.system(size: 30, weight: .medium, design: .rounded))
+                    Text(stamp(date, in: to, format: "EEEE, MMM d, yyyy")).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Copy") { copy("\(from.identifier) \(stamp(date, in: from)) → \(to.identifier) \(stamp(date, in: to))") }
+            }
+        }
+    }
+}
+
+struct UnitView: View {
+    @Stored private var group = 0
+    @Stored private var value = "5"
+    @Stored private var from = "mi"
+    @Stored private var to = "km"
+    var copy: (String) -> Void
+    var body: some View {
+        let conversion = Conversion.groups[group]
+        let answer = conversion.convert(value, from: from, to: to).map { String(format: "%.10g", $0) }
+        VStack(spacing: 16) {
+            Picker("Measure", selection: $group) {
+                ForEach(Conversion.groups.indices, id: \.self) { i in Text(Conversion.groups[i].name).tag(i) }
+            }.onChange(of: group) { index in
+                let units = Conversion.groups[index].units
+                from = units[0]
+                to = units[1]
+            }
+            HStack {
+                TextField("Value", text: $value).textFieldStyle(.roundedBorder).font(.title2)
+                Picker("Source unit", selection: $from) {
+                    ForEach(conversion.units, id: \.self) { Text($0) }
+                }.labelsHidden().frame(width: 104)
+            }
+            HStack {
+                Button { (from, to) = (to, from) } label: { Image(systemName: "arrow.up.arrow.down") }
+                    .accessibilityLabel("Swap units")
+                Divider().frame(height: 16)
+                Spacer()
+                Picker("Result unit", selection: $to) {
+                    ForEach(conversion.units, id: \.self) { Text($0) }
+                }.labelsHidden().frame(width: 104)
+            }
+            Divider()
+            HStack {
+                Text(answer.map { "\($0) \(to)" } ?? "Enter a number")
+                    .font(.system(size: 28, weight: .medium, design: .rounded))
+                    .lineLimit(1).minimumScaleFactor(0.55).textSelection(.enabled)
+                Spacer()
+                Button("Copy") { if let answer { copy(answer) } }.disabled(answer == nil)
+            }
+        }
+    }
+}
+
+struct PaletteView: View {
+    @Stored private var input = "#E6BE58"
+    @Stored private var sampler = NSColorSampler()
+    var copy: (String) -> Void
+
+    var body: some View {
+        let colors = Palette.colors(input)
+        VStack(spacing: 16) {
+            HStack {
+                TextField("#RRGGBB", text: $input).font(.system(.title3, design: .monospaced))
+                    .textFieldStyle(.roundedBorder).accessibilityLabel("Base hex color")
+                Button {
+                    sampler.show { color in
+                        if let color { input = Palette.hex(color) }
+                    }
+                } label: { Label("Pick", systemImage: "eyedropper") }
+                Button("Copy all") { copy(colors.map(Palette.hex).joined(separator: " ")) }.disabled(colors.isEmpty)
+            }
+            if colors.isEmpty {
+                Text("Enter a three- or six-digit hex color.").foregroundStyle(.secondary)
+            } else {
+                HStack(spacing: 6) {
+                    ForEach(colors.indices, id: \.self) { i in
+                        let hex = Palette.hex(colors[i])
+                        Button {
+                            copy(hex)
+                        } label: {
+                            VStack {
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(Color(nsColor: colors[i])).frame(height: 112)
+                                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(.primary.opacity(0.12)))
+                                Text(hex).font(.system(size: 12, design: .monospaced))
+                            }
+                        }.buttonStyle(.plain).accessibilityLabel("Copy \(hex)")
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct ToolsPanel: View {
+    @ObservedObject var shelf: Shelf
+    @Stored private var copied = false
+    @Stored private var reset: Task<Void, Never>?
+
+    private func copy(_ content: String) {
+        NSPasteboard.general.clearContents()
+        copied = NSPasteboard.general.setString(content, forType: .string)
+        reset?.cancel()
+        reset = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.4))
+            if !Task.isCancelled { copied = false }
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 14) {
+            HStack(spacing: 3) {
+                ForEach(Tool.allCases, id: \.self) { tool in
+                    Button { shelf.tab = tool } label: {
+                        VStack(spacing: 5) {
+                            Image(systemName: tool.icon).font(.system(size: 17, weight: .medium))
+                            Text(tool.rawValue).font(.system(size: 12, weight: .medium))
+                        }.frame(maxWidth: .infinity).frame(height: 55)
+                            .background(shelf.tab == tool ? Color.primary.opacity(0.09) : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: 11))
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityAddTraits(shelf.tab == tool ? .isSelected : [])
+                }
+            }
+            Divider()
+            ZStack(alignment: .top) {
+                CountdownView(shelf: shelf).visible(shelf.tab == .timer)
+                ZoneView(copy: copy).visible(shelf.tab == .zones)
+                UnitView(copy: copy).visible(shelf.tab == .units)
+                PaletteView(copy: copy).visible(shelf.tab == .palette)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        .padding(.horizontal, 18).padding(.top, 31).padding(.bottom, 16)
+        .frame(width: 420, height: 336)
+        .overlay(alignment: .topTrailing) {
+            if copied { Label("Copied", systemImage: "checkmark").foregroundStyle(.secondary).padding(.trailing, 20).padding(.top, 7) }
+        }
+        .onExitCommand { NSApp.keyWindow?.performClose(nil) }
+    }
+}
+
+extension View {
+    func visible(_ shown: Bool) -> some View {
+        opacity(shown ? 1 : 0).disabled(!shown).allowsHitTesting(shown).accessibilityHidden(!shown)
+    }
+}
+
+#if !TOOLS_TEST
+@main
+struct QuickTools {
+    @MainActor static func main() throws {
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        if !arguments.isEmpty {
+            let result: Any
+            switch arguments.first {
+            case "palette" where arguments.count == 2:
+                let colors = Palette.colors(arguments[1])
+                guard !colors.isEmpty else { exit(2) }
+                result = colors.map(Palette.hex)
+            case "convert" where arguments.count == 4:
+                guard let value = Conversion.groups.lazy.compactMap({ $0.convert(arguments[1], from: arguments[2], to: arguments[3]) }).first else { exit(2) }
+                result = ["value": value, "unit": arguments[3]] as [String: Any]
+            case "zone" where arguments.count == 3:
+                guard let instant = ISO8601DateFormatter().date(from: arguments[1]),
+                      let zone = TimeZone(identifier: arguments[2]) else { exit(2) }
+                result = ["time": stamp(instant, in: zone, format: "yyyy-MM-dd'T'HH:mm:ssXXX")]
+            default: exit(2)
+            }
+            print(String(decoding: try JSONSerialization.data(withJSONObject: result), as: UTF8.self))
+            return
+        }
+
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = edit
+        menu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        app.mainMenu = menu
+        let signal = Notification.Name("app.brainz.tools.open.\(getuid())")
+        let lock = open(FileManager.default.temporaryDirectory.appendingPathComponent("brainz-quick-tools.lock").path,
+                        O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard lock >= 0 else { exit(1) }
+        defer { close(lock) }
+        if flock(lock, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK else { exit(1) }
+            DistributedNotificationCenter.default().postNotificationName(signal, object: nil, userInfo: nil, deliverImmediately: true)
+            return
+        }
+        let shelf = Shelf()
+        DistributedNotificationCenter.default().addObserver(shelf, selector: #selector(Shelf.reopen(_:)), name: signal, object: nil)
+        withExtendedLifetime(shelf) {
+            shelf.show()
+            app.run()
+        }
+    }
+}
+#endif

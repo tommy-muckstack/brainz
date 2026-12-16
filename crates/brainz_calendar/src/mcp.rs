@@ -1056,7 +1056,8 @@ impl HostedConnector {
         .iter()
         .any(|phrase| lower.contains(phrase));
         HOSTED_CONNECTORS.iter().find(|hosted| {
-            (lower.contains(hosted.name) || lower.contains(&hosted.label.to_lowercase()))
+            !hosted.is_myman()
+                && (lower.contains(hosted.name) || lower.contains(&hosted.label.to_lowercase()))
                 && (!hosted.is_configured(configured) || reported_unavailable)
         })
     }
@@ -1064,6 +1065,10 @@ impl HostedConnector {
     /// Writes the connector into the client's config; the caller then runs
     /// the sign-in.
     pub fn add(&self, client: McpClient, myman: Option<&crate::myman::MyMan>) -> Result<()> {
+        if self.is_myman() {
+            let companion = myman.context("Install and configure the optional companion first.")?;
+            anyhow::ensure!(companion.has_companion(), "No companion found.");
+        }
         match (client, self.transport) {
             (McpClient::Claude, HostedTransport::Http { url }) => {
                 connect_claude(self.name, serde_json::json!({ "type": "http", "url": url }))
@@ -1155,19 +1160,6 @@ impl HostedConnector {
         Ok(())
     }
 
-    /// Whether the older `myman` entry (the stock filesystem server) is
-    /// still what a client has, so the launch should be rewritten.
-    pub fn legacy_myman_configured() -> bool {
-        let legacy = |text: String| text.contains("server-filesystem");
-        read_claude_servers()
-            .get(crate::myman::READ_CONNECTOR)
-            .is_some_and(|value| legacy(value.to_string()))
-            || read_codex_servers()
-                .get(crate::myman::READ_CONNECTOR)
-                .is_some_and(|value| legacy(value.to_string()))
-    }
-
-    /// Whether Connect also has to run the client's sign-in.
     pub fn needs_login(&self) -> bool {
         matches!(self.transport, HostedTransport::Http { .. })
     }
@@ -1914,19 +1906,18 @@ impl McpView {
                 .flatten();
             let (connectors, token_saved, backup, notion_token_saved) = cx
                 .background_spawn(async move {
-                    let myman = crate::myman::MyMan::detect_for(root.as_deref());
-                    if HostedConnector::legacy_myman_configured()
-                        && let Err(error) = HostedConnector::refresh_configured(myman.as_ref())
-                    {
-                        log::warn!("brainz mcp: could not update the My Man connector: {error:#}");
-                    }
+                    let connectors = load_connectors();
+                    let token_saved = connectors
+                        .iter()
+                        .any(|item| Connector::key(&item.name) == crate::myman::ACTIONS_CONNECTOR)
+                        && crate::myman::saved_token().is_some();
                     let backup = root.map(|root| {
                         let settings = crate::backup::settings(&root);
                         (root.to_path_buf(), settings)
                     });
                     (
-                        load_connectors(),
-                        crate::myman::saved_token().is_some(),
+                        connectors,
+                        token_saved,
                         backup,
                         crate::backup::saved_notion_token().is_some(),
                     )
@@ -2053,7 +2044,7 @@ impl McpView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let myman = self.myman(cx);
+        let myman = hosted.is_myman().then(|| self.myman(cx)).flatten();
         match hosted.add(McpClient::Claude, myman.as_ref()) {
             Ok(()) if hosted.needs_login() => {
                 self.error = None;
@@ -2580,12 +2571,9 @@ impl Render for McpView {
                 }
             }
             let configured: Vec<String> = connectors.iter().map(|c| c.name.clone()).collect();
-            // The My Man pair only makes sense when that My Man ships the companion.
-            let companion = self.myman(cx).is_some_and(|myman| myman.has_companion());
             let available: Vec<&'static HostedConnector> = HOSTED_CONNECTORS
                 .iter()
                 .filter(|hosted| !hosted.is_configured(&configured))
-                .filter(|hosted| !hosted.is_myman() || companion)
                 .collect();
             if !available.is_empty() {
                 rows.push(
