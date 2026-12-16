@@ -126,7 +126,7 @@ DEVELOPER_DIR="$capture_developer_dir" \
 SDKROOT="$(DEVELOPER_DIR="$capture_developer_dir" xcrun --sdk macosx --show-sdk-path)" \
 swiftc -O -parse-as-library -module-cache-path "$repository/target/capture-swift-cache" \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$capture_plist" \
-    -o "$repository/target/brainz-capture" script/brainz-capture.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-editor.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift
+    -o "$repository/target/brainz-capture" script/brainz-capture.swift script/brainz-selection.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-editor.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift
 cp "$repository/target/brainz-capture" "$application/Contents/MacOS/brainz-capture"
 
 swiftc -O -parse-as-library -module-cache-path "$repository/target/tools-swift-cache" \
@@ -134,6 +134,8 @@ swiftc -O -parse-as-library -module-cache-path "$repository/target/tools-swift-c
 cp "$repository/target/brainz-tools" "$application/Contents/MacOS/brainz-tools"
 
 # Native helper windows (the meeting recorder) use the same bundled UI font.
+mkdir -p "$application/Contents/Resources/licenses/myman"
+cp third_party/myman/LICENSE third_party/myman/NOTICE "$application/Contents/Resources/licenses/myman/"
 mkdir -p "$application/Contents/Resources/fonts"
 cp assets/fonts/google-sans/*.ttf assets/fonts/google-sans/OFL.txt "$application/Contents/Resources/fonts/"
 

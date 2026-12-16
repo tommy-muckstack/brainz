@@ -78,19 +78,13 @@ func entries(_ root: URL) throws -> [Entry] {
     }.sorted { $0.captured > $1.captured }
 }
 
-func screenshot(_ url: URL, extractText: Bool = true) throws -> Bool {
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-    process.arguments = ["-i", "-x", "-t", "png", url.path]
-    try process.run()
-    process.waitUntilExit()
-    guard regular(url) else { return false }
+@MainActor func screenshot(_ url: URL, extractText: Bool = true) async throws -> Bool {
+    guard let image = try await FrozenScreenshot.select() else { return false }
+    try image.write(to: url, options: .atomic)
     if !extractText { return true }
     // A screenshot is ready to paste straight away, before text recognition.
-    if let image = try? Data(contentsOf: url) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setData(image, forType: .png)
-    }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setData(image, forType: .png)
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     do { try VNImageRequestHandler(url: url).perform([request]) } catch { return true }
@@ -501,13 +495,15 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
 struct BrainzCapture {
     @MainActor static func main() {
         umask(0o077)
+        #if !CAPTURE_TEST
         let arguments = Array(CommandLine.arguments.dropFirst())
         if arguments.count == 2, arguments[0] == "edit" {
             openEditor(URL(fileURLWithPath: arguments[1]))
             return
         }
+        #endif
         let recording = CommandLine.arguments.dropFirst().filter { $0 != "--managed" }.last
-        let hasMenu = recording == "demo" || recording == "evidence" || recording == "video" || recording == "meeting"
+        let hasMenu = recording == "screenshot" || recording == "demo" || recording == "evidence" || recording == "video" || recording == "meeting"
         if hasMenu {
             let app = NSApplication.shared
             app.setActivationPolicy(.accessory)
@@ -523,6 +519,7 @@ struct BrainzCapture {
         }
     }
 
+    #if !CAPTURE_TEST
     /// The screenshot editor, in its own window until it closes.
     @MainActor static func openEditor(_ file: URL) {
         let app = NSApplication.shared
@@ -540,6 +537,8 @@ struct BrainzCapture {
         }
         withExtendedLifetime(editor) { app.run() }
     }
+
+    #endif
 
     @MainActor static func execute() async {
 
@@ -607,7 +606,13 @@ struct BrainzCapture {
             try privateFolder(folder)
             let saved: Bool
             if kind == .screenshot {
-                saved = try screenshot(folder.appendingPathComponent(kind.file))
+                do {
+                    saved = try await screenshot(folder.appendingPathComponent(kind.file))
+                } catch {
+                    // No capture was registered. Remove the empty folder on permission failures.
+                    if !regular(folder.appendingPathComponent(kind.file)) { try? files.removeItem(at: folder) }
+                    throw error
+                }
             } else if #available(macOS 15.0, *) {
                 saved = try await Recorder(folder: folder).record(entry, root: root, managed: managed, brain: brain)
             } else { throw CaptureError.unsupportedMac }

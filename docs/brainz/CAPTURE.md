@@ -15,6 +15,14 @@ Only Brainz recordings and screenshots appear in Captures. MyMan is an optional,
 Shift Command S is global while Brainz is running and may take precedence
 over Save As in other apps.
 
+Brainz uses My Man’s frozen selection overlay.
+Each display is captured once before you drag. Space toggles between
+region selection and the visible rectangle of a window, including anything
+overlapping it. Check the highlighted pixels before clicking. Escape or
+right-click cancels. Only the selection is saved. The full display images
+are held in memory during selection. Meeting shots and interactive evidence
+use the same picker without copying to the clipboard or running OCR.
+
 Use headphones and get permission from the people being recorded.
 Close unrelated audio sources. Recording requires macOS 15 or later.
 If prompted, allow Screen & System Audio Recording and, for meetings,
@@ -239,7 +247,7 @@ Build with `script/brainz-local`. Test the helper without touching a live
 microphone or screen with the following commands on a Mac.
 
 ```sh
-swiftc -parse-as-library -D CAPTURE_TEST script/brainz-capture.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift script/brainz-capture-test.swift -o target/capture-checks
+swiftc -parse-as-library -D CAPTURE_TEST script/brainz-capture.swift script/brainz-selection.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift script/brainz-capture-test.swift -o target/capture-checks
 target/capture-checks
 ```
 
