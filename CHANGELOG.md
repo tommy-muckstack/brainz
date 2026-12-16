@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.104 (2026-12-16)
+
 ### Added
 
 - Briefs and other results take formatting: ⌘B bold, ⌘I italic, ⌘U underline, ⌘⇧8 bullets, ⌘⇧L checkboxes and ⌘⇧7 numbers. Lists continue when you press Enter, checkboxes tick with a click, and Markdown tables show as clean tables. Click a table to edit it.
