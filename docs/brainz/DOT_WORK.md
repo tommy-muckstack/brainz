@@ -182,6 +182,11 @@ tested with Codex CLI 0.177.4.
    unmodified text. **My edits** returns to your draft. **Copy** takes the
    visible version. **Revise** sends a new instruction to the worker, which
    uses its own prior output. Local edits never enter that request.
+6. To remove a finished local run, close its result note, choose the trash
+   icon on the **Ready** card, then **Delete run**. **Cancel** leaves it
+   untouched. This removes the result and your edits. The source meeting,
+   Brain notes, other runs and local Activity history stay intact. Deleting
+   a follow-up does not train the suggestion preferences.
 
 Manual edits stay with the local task. Automatic briefs and follow-ups
 keep edits in memory until dismissal, expiry or quit. Copy them before

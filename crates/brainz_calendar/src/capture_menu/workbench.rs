@@ -4,6 +4,12 @@ use crate::{
     dot_work::{Status, Work},
 };
 
+enum RunAction {
+    Retry,
+    DeleteFailed,
+    DeleteReady(DateTime<chrono::Utc>),
+}
+
 fn action(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
     Button::new(id, label)
         .tab_index(0_isize)
@@ -541,12 +547,19 @@ impl MenuView {
             )
     }
 
-    fn failed_action(&mut self, id: uuid::Uuid, delete: bool, cx: &mut Context<Self>) {
+    fn run_action(&mut self, id: uuid::Uuid, action: RunAction, cx: &mut Context<Self>) {
         if self.dot_submitting {
             return;
         }
         let root = self.dot_root.clone();
-        if !delete && self.brain.is_some() && !self.same_brain(cx) {
+        let delete = !matches!(action, RunAction::Retry);
+        self.delete_ready = None;
+        if matches!(action, RunAction::DeleteReady(_)) && self.result_is_open(id, cx) {
+            self.error = Some("Close the result note before deleting this run.".into());
+            cx.notify();
+            return;
+        }
+        if !self.same_brain(cx) {
             self.error = Some("Brain changed. Reopen the avatar.".into());
             cx.notify();
             return;
@@ -558,10 +571,12 @@ impl MenuView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    if delete {
-                        codex_work::delete_failed(&root, id)
-                    } else {
-                        codex_work::retry_failed(&root, id, brain)
+                    match action {
+                        RunAction::DeleteReady(version) => {
+                            codex_work::delete_ready(&root, id, version)
+                        }
+                        RunAction::DeleteFailed => codex_work::delete_failed(&root, id),
+                        RunAction::Retry => codex_work::retry_failed(&root, id, brain),
                     }
                 })
                 .await;
@@ -623,7 +638,7 @@ impl MenuView {
                         } else if connector {
                             this.compose(Some(id), window, cx);
                         } else {
-                            this.failed_action(id, false, cx);
+                            this.run_action(id, RunAction::Retry, cx);
                         }
                     })),
                 )
@@ -644,7 +659,7 @@ impl MenuView {
                     .disabled(self.dot_submitting)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if confirm {
-                            this.failed_action(id, true, cx);
+                            this.run_action(id, RunAction::DeleteFailed, cx);
                         } else {
                             this.delete_task = Some(id);
                             cx.notify();
@@ -654,18 +669,21 @@ impl MenuView {
         }
         h_flex()
             .gap_0p5()
-            .when(work.temporary_until.is_some(), |row| {
-                row.child(
-                    action(SharedString::from(format!("dismiss-{id}")), "Dismiss")
-                        .aria_label(format!("Dismiss {}", work.title))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Err(error) = proactive::dismiss(&this.dot_root, id) {
-                                this.error = Some(error.to_string())
-                            }
-                            cx.notify();
-                        })),
-                )
-            })
+            .when(
+                work.temporary_until.is_some() && work.status != Status::Ready,
+                |row| {
+                    row.child(
+                        action(SharedString::from(format!("dismiss-{id}")), "Dismiss")
+                            .aria_label(format!("Dismiss {}", work.title))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Err(error) = proactive::dismiss(&this.dot_root, id) {
+                                    this.error = Some(error.to_string())
+                                }
+                                cx.notify();
+                            })),
+                    )
+                },
+            )
             .when(
                 codex
                     && work.meeting_id.is_none()
@@ -1928,17 +1946,60 @@ impl MenuView {
                                     })),
                             )
                             .when(codex, |card| {
+                                let version = work.updated_at;
+                                if self.delete_ready == Some((id, version)) {
+                                    return card.child(
+                                        h_flex()
+                                            .px_1()
+                                            .pb_1()
+                                            .justify_between()
+                                            .child(
+                                                action(
+                                                    SharedString::from(format!(
+                                                        "cancel-delete-{id}"
+                                                    )),
+                                                    "Cancel",
+                                                )
+                                                .aria_label(format!("Keep {}", work.title))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.delete_ready = None;
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                action(
+                                                    SharedString::from(format!(
+                                                        "confirm-delete-{id}"
+                                                    )),
+                                                    "Delete run",
+                                                )
+                                                .aria_label(format!(
+                                                    "Confirm deletion of {}",
+                                                    work.title
+                                                ))
+                                                .disabled(self.dot_submitting)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.run_action(
+                                                        id,
+                                                        RunAction::DeleteReady(version),
+                                                        cx,
+                                                    );
+                                                })),
+                                            ),
+                                    );
+                                }
                                 card.child(
                                     h_flex()
                                         .px_1()
                                         .pb_1()
                                         .child(self.work_actions(work, busy, cx))
+                                        .child(div().flex_1())
                                         .when(
                                             !self.projects.pins.is_empty()
                                                 && (work.temporary_until.is_none()
                                                     || work.meeting_id.is_some()),
                                             |row| {
-                                                row.child(div().flex_1()).child(
+                                                row.child(
                                                     IconButton::new(
                                                         SharedString::from(format!("project-{id}")),
                                                         IconName::Folder,
@@ -1983,6 +2044,25 @@ impl MenuView {
                                                     })),
                                                 )
                                             },
+                                        )
+                                        .child(
+                                            IconButton::new(
+                                                SharedString::from(format!("delete-ready-{id}")),
+                                                IconName::Trash,
+                                            )
+                                            .aria_label(format!("Delete run for {}", work.title))
+                                            .tab_index(0_isize)
+                                            .disabled(
+                                                self.dot_submitting || self.steering == Some(id),
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.delete_ready = Some((id, version));
+                                                    this.assigning_project = None;
+                                                    this.followup_options = None;
+                                                    cx.notify();
+                                                }),
+                                            ),
                                         ),
                                 )
                             }),

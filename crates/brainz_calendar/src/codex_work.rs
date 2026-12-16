@@ -595,6 +595,33 @@ pub fn approve(root: &Path, id: Uuid, token: Uuid) -> Result<()> {
     commit(root, queue, jobs, id, true)
 }
 
+pub(super) fn delete_ready(root: &Path, id: Uuid, version: chrono::DateTime<Utc>) -> Result<()> {
+    let mut queues = queues()?;
+    let queue = queues.get_mut(root).context("Missing task queue")?;
+    let mut jobs = queue.jobs.clone();
+    let index = jobs
+        .iter()
+        .position(|job| {
+            !job.dismissed
+                && job.work.id == id
+                && job.work.status == Status::Ready
+                && job.work.updated_at == version
+        })
+        .context("This run changed. Refresh before deleting it.")?;
+    let removed = jobs.remove(index);
+    if let Some(key) = removed.work.prep_key {
+        // Keep only an in-memory event key so the next calendar tick doesn't
+        // immediately regenerate a brief the user just deleted.
+        let mut marker = Job::new(String::new(), None, None);
+        marker.automatic = Some(proactive::Origin::Meeting(key));
+        marker.dismissed = true;
+        marker.work.temporary_until = removed.work.temporary_until;
+        marker.update(Status::Stopped, "Deleted");
+        jobs.push(marker);
+    }
+    commit(root, queue, jobs, id, false)
+}
+
 pub fn delete_failed(root: &Path, id: Uuid) -> Result<()> {
     let mut queues = queues()?;
     let queue = queues.get_mut(root).context("Missing task queue")?;
@@ -1339,6 +1366,57 @@ mod tests {
             proactive::matching_notes(&brain, "What activation workstreams are we proposing?")?;
         assert!(answer.is_some_and(|text| text.contains("H1 activation")));
         assert!(proactive::matching_notes(&brain, "How are you?")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn delete_ready_is_scoped_versioned_and_preserves_meeting_suppression() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let mut manual = Job::new("Draft".into(), None, None);
+        manual.update(Status::Ready, "Done");
+        manual.work.edited_result = Some("Private edit".into());
+        let mut brief = Job::new("Brief".into(), None, None);
+        brief.automatic = Some(proactive::Origin::Meeting("event".into()));
+        brief.work.prep_key = Some("event".into());
+        brief.work.result = Some("Private brief".into());
+        brief.update(Status::Ready, "Done");
+        let keep = Job::new("Keep".into(), None, None);
+        let queue = Queue {
+            jobs: vec![manual.clone(), brief.clone(), keep.clone()],
+            provider: Default::default(),
+            authenticated: false,
+            checked: Instant::now(),
+            highlights: vec![],
+            series_projects: HashMap::new(),
+            _lock: fs::File::create(root.join("tasks.lock"))?,
+        };
+        queues()?.insert(root.into(), queue);
+        assert!(delete_ready(root, keep.work.id, keep.work.updated_at).is_err());
+        assert!(
+            delete_ready(
+                root,
+                manual.work.id,
+                manual.work.updated_at - chrono::Duration::seconds(1)
+            )
+            .is_err()
+        );
+        for job in [manual, brief] {
+            delete_ready(root, job.work.id, job.work.updated_at)?;
+            assert!(ready_result(root, job.work.id).is_err());
+            assert!(delete_ready(root, job.work.id, job.work.updated_at).is_err());
+        }
+        let persisted: Vec<Job> = serde_json::from_slice(&fs::read(root.join("tasks.json"))?)?;
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted.first().map(|job| job.work.id), Some(keep.work.id));
+        let queue = queues()?.remove(root).context("Missing queue")?;
+        assert!(queue.jobs.iter().any(|job| job.dismissed
+            && job.work.result.is_none()
+            && matches!(&job.automatic, Some(proactive::Origin::Meeting(key)) if key == "event")));
+        assert_eq!(summarize(&queue.jobs, Utc::now()), Attention::default());
+        let history = crate::activity::read(root)?;
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|group| group.latest.action == "Deleted"));
         Ok(())
     }
 

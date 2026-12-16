@@ -25,7 +25,19 @@ pub(super) struct ResultNote {
 }
 
 impl MenuView {
+    pub(super) fn result_is_open(&self, id: Uuid, cx: &App) -> bool {
+        cx.windows()
+            .into_iter()
+            .filter_map(|handle| handle.downcast::<ResultNote>())
+            .any(|handle| {
+                handle
+                    .read(cx)
+                    .is_ok_and(|note| note.root == self.dot_root && note.id == id)
+            })
+    }
+
     pub(super) fn open_result(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        self.delete_ready = None;
         let Some(inbox) = &self.dot_inbox else { return };
         let Some(work) = inbox
             .items
