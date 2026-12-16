@@ -287,17 +287,15 @@ impl MenuView {
             panel = panel.child(
                 h_flex()
                     .gap_1()
-                    .when_some(pin.target.as_ref(), |row, path| {
-                        row.child(
-                            action("resume-project", "Resume workspace")
-                                .tooltip(ui::Tooltip::text(path.display().to_string()))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Err(error) = this.resume(cx) {
-                                        this.error = Some(error.to_string());
-                                        cx.notify();
-                                    }
-                                })),
-                        )
+                    .when(pin.target.is_some(), |row| {
+                        row.child(action("resume-project", "Resume workspace").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if let Err(error) = this.resume(cx) {
+                                    this.error = Some(error.to_string());
+                                    cx.notify();
+                                }
+                            }),
+                        ))
                     })
                     .when(pin.target.is_none() || self.projects.editing, |row| {
                         row.child(
@@ -315,9 +313,6 @@ impl MenuView {
                             row.child(
                                 action("project-next", format!("Next · {short}"))
                                     .aria_label(format!("Open {title}"))
-                                    .when(id.is_none(), |button| {
-                                        button.tooltip(ui::Tooltip::text(title))
-                                    })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if let Some(link) = &link {
                                             cx.open_url(link.as_str());
@@ -358,7 +353,6 @@ impl MenuView {
                     .child(
                         ui::ButtonLike::new(("suggest-work", index))
                             .aria_label(format!("Review suggested task {title}"))
-                            .tooltip(ui::Tooltip::text(format!("{title} · {}", step.why)))
                             .tab_index(0_isize)
                             .size(ButtonSize::Compact)
                             .child(
@@ -741,7 +735,6 @@ impl MenuView {
                     row.child(
                         action(SharedString::from(format!("open-{id}")), "Open")
                             .aria_label(format!("Open {}", work.title))
-                            .tooltip(ui::Tooltip::text(link.to_string()))
                             .on_click(move |_, _, cx| cx.open_url(link.as_str())),
                     )
                 },
@@ -752,7 +745,6 @@ impl MenuView {
         IconButton::new("background-settings", IconName::Settings)
             .tab_index(0_isize)
             .aria_label("Crew settings")
-            .tooltip(ui::Tooltip::text("Crew settings"))
             .toggle_state(self.background_edit)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.background_edit = !this.background_edit;
@@ -856,9 +848,6 @@ impl MenuView {
                             action("daily-run-cap", cap)
                                 .style(ButtonStyle::Filled)
                                 .aria_label("Change daily worker run limit")
-                                .tooltip(ui::Tooltip::text(
-                                    "Every attempt counts. Resets at local midnight.",
-                                ))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     match codex_work::durability::Usage::cycle(&this.dot_root) {
                                         Ok(_) => this.error = None,
@@ -1196,7 +1185,6 @@ impl MenuView {
                         .child(
                             IconButton::new(SharedString::from(format!("decision-{label}")), icon)
                                 .aria_label(format!("{label} decision"))
-                                .tooltip(ui::Tooltip::text(format!("{label} decision")))
                                 .tab_index(0_isize)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.selected_decision = Some(target);
@@ -1413,9 +1401,6 @@ impl MenuView {
             crew = crew.child(
                 ui::ButtonLike::new("queue-task")
                     .aria_label("Queue a task for the next available worker")
-                    .tooltip(ui::Tooltip::text(
-                        "Queue a task for the next available worker",
-                    ))
                     .tab_index(0_isize)
                     .size(ButtonSize::None)
                     .width(px(32.))
@@ -1464,7 +1449,6 @@ impl MenuView {
                         IconButton::new("activity", IconName::HistoryRerun)
                             .tab_index(0_isize)
                             .aria_label("Open local activity")
-                            .tooltip(ui::Tooltip::text("Activity on this Mac"))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_activity(window, cx)),
                             ),
@@ -1598,10 +1582,7 @@ impl MenuView {
                 let short = title.chars().take(38).collect::<String>();
                 panel = panel.child(
                     action("crew-prep", short)
-                        .aria_label(title.clone())
-                        .tooltip(ui::Tooltip::text(format!(
-                            "{title} · Start an unassigned brief"
-                        )))
+                        .aria_label(title)
                         .disabled(busy)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if this.dot_editor.read(cx).text(cx).trim().is_empty() {
@@ -1935,6 +1916,7 @@ impl MenuView {
                                 colors.border_variant
                             })
                             .bg(colors.element_background)
+                            .group(SharedString::from(format!("ready-card-{id}")))
                             .debug_selector(move || format!("ready-card-{index}"))
                             .child(
                                 ui::ButtonLike::new(SharedString::from(format!("open-ready-{id}")))
@@ -1965,19 +1947,23 @@ impl MenuView {
                                                                 ),
                                                             )),
                                                     )
-                                                    .child(
-                                                        Icon::new(if unread {
-                                                            IconName::Check
-                                                        } else {
-                                                            IconName::ArrowUpRight
-                                                        })
-                                                        .size(IconSize::XSmall)
-                                                        .color(if unread {
-                                                            Color::Success
-                                                        } else {
-                                                            Color::Muted
-                                                        }),
-                                                    ),
+                                                    .child(if unread {
+                                                        div().child(
+                                                            Icon::new(IconName::Check)
+                                                                .size(IconSize::XSmall)
+                                                                .color(Color::Success),
+                                                        )
+                                                    } else {
+                                                        div()
+                                                            .visible_on_hover(SharedString::from(
+                                                                format!("ready-card-{id}"),
+                                                            ))
+                                                            .child(
+                                                                Icon::new(IconName::ArrowUpRight)
+                                                                    .size(IconSize::XSmall)
+                                                                    .color(Color::Muted),
+                                                            )
+                                                    }),
                                             )
                                             .child(
                                                 Label::new(
@@ -2053,10 +2039,19 @@ impl MenuView {
                                             ),
                                     );
                                 }
+                                // Actions stay out of sight until the pointer is on this
+                                // card, unless one of its own choices is open.
+                                let choosing = self.assigning_project == Some(id)
+                                    || self.followup_options == Some(id);
                                 card.child(
                                     h_flex()
                                         .px_1()
                                         .pb_1()
+                                        .when(!choosing, |row| {
+                                            row.visible_on_hover(SharedString::from(format!(
+                                                "ready-card-{id}"
+                                            )))
+                                        })
                                         .child(self.work_actions(work, busy, cx))
                                         .child(div().flex_1())
                                         .when(

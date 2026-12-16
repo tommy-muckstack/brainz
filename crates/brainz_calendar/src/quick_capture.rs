@@ -763,7 +763,6 @@ mod native {
                 .bg(gpui::rgba(0x202229f5))
                 .shadow_sm()
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(0x363943)).border_color(gpui::rgba(0xffffff77)))
                 .on_click(move |_, window, cx| {
                     let anchor = window.bounds();
                     let display = window.display(cx).map(|display| display.id());
@@ -1950,8 +1949,6 @@ mod native {
                                     .justify_center()
                                     .cursor_pointer()
                                     .when(chosen, |this| this.bg(rgb(0x3a3a35)))
-                                    .hover(|this| this.bg(rgb(0x45453f)))
-                                    .tooltip(ui::Tooltip::text(shape.name))
                                     .on_click(
                                         cx.listener(move |this, _, _, cx| {
                                             this.pick_shape(index, cx)

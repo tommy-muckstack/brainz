@@ -787,10 +787,11 @@ mod tests {
         let second = cx.debug_bounds("ready-card-1").expect("second result");
         assert_eq!(first.size, second.size);
         assert!(second.right() <= MENU_WIDTH);
-        cx.simulate_click(
-            point(first.right() - px(16.), first.bottom() - px(16.)),
-            Default::default(),
-        );
+        // Card actions only appear while the pointer is on the card.
+        let trash = point(first.right() - px(16.), first.bottom() - px(16.));
+        cx.simulate_mouse_move(trash, None, Default::default());
+        cx.run_until_parked();
+        cx.simulate_click(trash, Default::default());
         cx.run_until_parked();
         menu.read_with(cx, |menu, _| {
             assert_eq!(

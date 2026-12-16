@@ -4,6 +4,10 @@ use sha2::{Digest as _, Sha256};
 use std::{fs, io::Read as _, os::unix::fs::OpenOptionsExt as _, process::Command};
 use uuid::Uuid;
 
+#[path = "preview.rs"]
+mod preview;
+pub(crate) use preview::edit_screenshot;
+
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Kind {
@@ -167,7 +171,12 @@ pub(super) fn recent(brain: Option<&Path>) -> Vec<Capture> {
 }
 
 #[allow(clippy::disallowed_methods, reason = "runs on the background executor")]
-fn invoke(brain: Option<&Path>, kind: Kind, stop: bool, title: Option<String>) -> Result<bool> {
+fn invoke(
+    brain: Option<&Path>,
+    kind: Kind,
+    stop: bool,
+    title: Option<String>,
+) -> Result<(bool, Option<PathBuf>)> {
     let executable = std::env::current_exe()?;
     let mut command = Command::new(executable.with_file_name("brainz-capture"));
     if let Some(brain) = brain {
@@ -188,7 +197,15 @@ fn invoke(brain: Option<&Path>, kind: Kind, stop: bool, title: Option<String>) -
     let output = command.output()?;
     anyhow::ensure!(output.status.success(), "Capture helper failed");
     let response: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    Ok(response["status"] != "cancelled")
+    let saved = response["status"] != "cancelled";
+    // Only a regular file inside this Brain's private capture library.
+    let file = response["file"].as_str().map(PathBuf::from).filter(|file| {
+        library(brain).is_ok_and(|root| file.starts_with(root))
+            && file
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_file())
+    });
+    Ok((saved, file))
 }
 
 pub(crate) fn trigger(kind: Kind, cx: &mut App) {
@@ -230,7 +247,14 @@ fn trigger_named(kind: Kind, title: Option<String>, cx: &mut App) {
                 recorder.saving = false;
             }
             match result {
-                Ok(true) if !stop => quick_capture::react(cx, Reaction::Wink),
+                Ok((true, file)) if !stop => {
+                    quick_capture::react(cx, Reaction::Wink);
+                    if kind == Kind::Screenshot
+                        && let Some(file) = file
+                    {
+                        cx.defer(move |cx| preview::show(file, cx));
+                    }
+                }
                 Ok(_) => {}
                 Err(_) if stop => {
                     recorder.saving = false;
@@ -270,9 +294,9 @@ pub(super) fn control(kind: Kind, title: Option<String>, cx: &App) -> Button {
         shortcut
     };
     let (icon, description) = match kind {
-        Kind::Screenshot => (IconName::Image, "Select a screenshot"),
-        Kind::Video => (IconName::Screen, "Record the main display"),
-        Kind::Meeting => (IconName::Mic, "Record meeting audio"),
+        Kind::Screenshot => (IconName::BrainzScreenshot, "Select a screenshot"),
+        Kind::Video => (IconName::BrainzVideo, "Record the main display"),
+        Kind::Meeting => (IconName::BrainzMeeting, "Record meeting audio"),
     };
     let description = if stop {
         "Stop and save recording"
@@ -295,7 +319,6 @@ pub(super) fn control(kind: Kind, title: Option<String>, cx: &App) -> Button {
         .aria_label(format!("{description} · {hint}"))
         .tab_index(0_isize)
         .cursor_style(gpui::CursorStyle::PointingHand)
-        .tooltip(ui::Tooltip::text(format!("{description}  {hint}")))
         .disabled(
             saving
                 || state.is_some_and(|recorder| recorder.selecting)
@@ -410,15 +433,11 @@ pub(super) fn toolbar(cx: &App) -> impl IntoElement {
                     ui::ButtonLike::new("quick-tools")
                         .cursor_style(gpui::CursorStyle::PointingHand)
                         .size(ButtonSize::Compact)
-                        .child(v_flex().gap(px(2.)).px_1().children((0..2).map(|_| {
-                            h_flex().gap(px(2.)).children((0..2).map(|_| {
-                                div()
-                                    .size(px(6.))
-                                    .rounded(px(1.5))
-                                    .border_1()
-                                    .border_color(cx.theme().colors().text)
-                            }))
-                        })))
+                        .child(
+                            Icon::new(IconName::BrainzQuickTools)
+                                .size(IconSize::Small)
+                                .color(Color::Default),
+                        )
                         .tab_index(0_isize)
                         .aria_label(
                             "Quick Tools · Timer, time zones, unit converter and color palette",
@@ -426,9 +445,38 @@ pub(super) fn toolbar(cx: &App) -> impl IntoElement {
                         .on_click(|_, _, cx| open_tools(cx)),
                 ),
         )
+        .child(
+            Label::new(shortcut_line(cx))
+                .size(LabelSize::XSmall)
+                .color(Color::Muted)
+                .mt_1()
+                .ml_1(),
+        )
         .when_some(error, |view, error| {
             view.child(Label::new(error).size(LabelSize::Small).color(Color::Error))
         })
+}
+
+fn shortcut_line(cx: &App) -> String {
+    let unavailable = |kind| {
+        cx.try_global::<MenuState>()
+            .is_some_and(|state| state.recorder.unavailable.contains(&kind))
+    };
+    [
+        (Kind::Screenshot, "⌃⌥S", "screenshot"),
+        (Kind::Video, "⌃⌥V", "video"),
+        (Kind::Meeting, "⌃⌥M", "meeting"),
+    ]
+    .into_iter()
+    .map(|(kind, keys, name)| {
+        if unavailable(kind) {
+            format!("{keys} {name} (in use by another app)")
+        } else {
+            format!("{keys} {name}")
+        }
+    })
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 fn hint(question: &str, notes: &str) -> Option<crate::call_cards::Card> {

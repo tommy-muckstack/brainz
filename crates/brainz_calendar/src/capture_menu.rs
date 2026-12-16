@@ -1929,20 +1929,15 @@ impl MenuView {
                                             .color(Color::Custom(colors.editor_background)),
                                     )
                                 } else {
-                                    this.border_color(colors.border)
-                                        .hover(|this| {
-                                            this.border_color(accent).bg(accent.opacity(0.12))
-                                        })
-                                        .child(
-                                            div().visible_on_hover(group.clone()).child(
-                                                Icon::new(IconName::Check)
-                                                    .size(IconSize::XSmall)
-                                                    .color(Color::Accent),
-                                            ),
-                                        )
+                                    this.border_color(colors.border).child(
+                                        div().visible_on_hover(group.clone()).child(
+                                            Icon::new(IconName::Check)
+                                                .size(IconSize::XSmall)
+                                                .color(Color::Accent),
+                                        ),
+                                    )
                                 }
                             })
-                            .tooltip(ui::Tooltip::text("Mark done"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.check_step(index, window, cx)
@@ -1974,7 +1969,6 @@ impl MenuView {
                         .px_2()
                         .gap_2p5()
                         .rounded_lg()
-                        .hover(|this| this.bg(colors.element_hover))
                         .child(h_flex().w(px(28.)).flex_none().justify_center().child(lead))
                         .child(
                             v_flex()
@@ -2029,7 +2023,6 @@ impl MenuView {
                                 .icon_size(IconSize::XSmall)
                                 .icon_color(Color::Muted)
                                 .visible_on_hover(group)
-                                .tooltip(ui::Tooltip::text("Not now — hide this suggestion"))
                                 .on_click(
                                     cx.listener(move |this, _, _, cx| this.dismiss_step(index, cx)),
                                 ),
@@ -2085,7 +2078,6 @@ impl MenuView {
             .border_color(paper.opacity(0.7))
             .items_center()
             .cursor_pointer()
-            .hover(|this| this.bg(paper.opacity(0.08)).border_color(paper))
             .on_click(cx.listener(|_, _, _, cx| crate::sticky::add(cx)))
             .map(|this| {
                 let plus = Icon::new(IconName::Plus).color(Color::Custom(paper));
@@ -2139,7 +2131,7 @@ impl MenuView {
                         .icon_size(IconSize::XSmall)
                         .icon_color(Color::Custom(ink))
                         .style(ButtonStyle::Transparent)
-                        .tooltip(ui::Tooltip::text(tip))
+                        .aria_label(tip)
                 };
                 v_flex()
                     .id(("brainz-sticky-row", id))
@@ -2167,7 +2159,6 @@ impl MenuView {
                     // "Hidden" in its footer say it is off screen. (Fading
                     // the whole tile made it murky and showed the preview's
                     // fade as a pale band.)
-                    .hover(|this| this.border_color(ink.opacity(0.3)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.close(window, cx);
                         crate::sticky::open(id, cx);
@@ -2428,7 +2419,6 @@ impl MenuView {
                                         .icon_size(IconSize::XSmall)
                                         .tab_index(0_isize)
                                         .aria_label(format!("Move {} to Trash", capture.title))
-                                        .tooltip(ui::Tooltip::text("Move screenshot to Trash"))
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -2446,7 +2436,6 @@ impl MenuView {
                                 .child(
                                     IconButton::new(("brainz-capture-copy", index), IconName::Copy)
                                         .icon_size(IconSize::XSmall)
-                                        .tooltip(ui::Tooltip::text("Copy to clipboard"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.copy(index, cx)
@@ -2458,7 +2447,6 @@ impl MenuView {
                                         IconName::FolderOpen,
                                     )
                                     .icon_size(IconSize::XSmall)
-                                    .tooltip(ui::Tooltip::text("Show in Finder"))
                                     .on_click(
                                         move |_, _, cx| {
                                             cx.stop_propagation();
@@ -2549,9 +2537,25 @@ impl MenuView {
                     .w(CAPTURE_TILE_WIDTH)
                     .gap_1()
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.copy(index, cx)))
-                    .tooltip(ui::Tooltip::text("Click to copy"))
+                    .on_click({
+                        let path = capture.file.clone();
+                        let screenshot = capture.kind == CaptureKind::Screenshot;
+                        move |_, _, cx| {
+                            if screenshot {
+                                native_capture::edit_screenshot(&path, cx);
+                            } else {
+                                cx.open_with_system(&path);
+                            }
+                        }
+                    })
                     .child(thumb)
+                    .when(capture.kind == CaptureKind::Screenshot, |tile| {
+                        tile.child(
+                            Label::new("Click to edit")
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                    })
                     .when_some(capture.transcript.clone(), |tile, note| {
                         tile.child(
                             Button::new(("meeting-text", index), "Notes")
@@ -2865,8 +2869,7 @@ fn color_picker(
             .border_2()
             .border_color(if chosen { ink } else { ink.opacity(0.18) })
             .cursor_pointer()
-            .hover(|this| this.border_color(ink.opacity(0.6)))
-            .tooltip(ui::Tooltip::text(tip))
+            .aria_label(tip)
     };
     let (avatar_paper, _) = crate::sticky::paper_and_ink();
     v_flex()
@@ -3002,7 +3005,6 @@ impl Render for MenuView {
             .w_full()
             .gap_1()
             .child(workbench)
-            .child(native_capture::toolbar(cx))
             .when_some(self.error.clone(), |this, error| {
                 this.child(
                     Label::new(error)
@@ -3022,7 +3024,6 @@ impl Render for MenuView {
                                 .gap_3()
                                 .rounded_md()
                                 .cursor_pointer()
-                                .hover(|this| this.bg(colors.element_hover))
                                 .on_click(cx.listener(|this, _, _, cx| this.allow_calendar(cx)))
                                 .child(
                                     Icon::new(IconName::BrainzCalendar)
@@ -3111,14 +3112,6 @@ impl Render for MenuView {
                                             // fill, a firmer edge, and an
                                             // arrow saying it opens the
                                             // calendar. Pressing dims it.
-                                            .hover(|this| {
-                                                let this = this.bg(colors.element_hover);
-                                                if happening {
-                                                    this
-                                                } else {
-                                                    this.border_color(colors.border)
-                                                }
-                                            })
                                             .active(|this| this.bg(colors.element_active))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_calendar(window, cx)
@@ -3252,7 +3245,6 @@ impl Render for MenuView {
             .bg(colors.elevated_surface_background)
             .shadow_lg()
             .id("brainz-avatar-panel")
-            .track_scroll(&self.panel_scroll)
             .key_context("BrainzQuickCapture")
             .capture_any_mouse_down(activate_on_press)
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
@@ -3299,10 +3291,30 @@ impl Render for MenuView {
             .w_full()
             .flex_none()
             .max_h(MENU_HEIGHT - px(8.))
-            .overflow_y_scroll()
-            .restrict_scroll_to_axis()
-            .p_3()
-            .child(contents);
+            .overflow_hidden()
+            // Everything scrolls except the capture bar, which stays along
+            // the bottom edge.
+            .child(
+                div()
+                    .id("brainz-avatar-panel-scroll")
+                    .track_scroll(&self.panel_scroll)
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .p_3()
+                    .child(contents),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .px_3()
+                    .pt_2()
+                    .pb_3()
+                    .border_t_1()
+                    .border_color(colors.border_variant)
+                    .child(native_capture::toolbar(cx)),
+            );
         // The panel slides out of the avatar like a drawer: a clip anchored
         // at the avatar's side grows to full height while the panel rides
         // its far edge, so the leading edge comes out first, then settles
@@ -3681,7 +3693,6 @@ impl Render for NoticeView {
                             .style(ButtonStyle::Subtle)
                             .size(ButtonSize::Compact)
                             .label_size(LabelSize::Small)
-                            .tooltip(ui::Tooltip::text("Open the prep note or the folder"))
                             .on_click(cx.listener(|this, _, _, cx| this.prep(cx))),
                     );
                 }
@@ -3698,9 +3709,6 @@ impl Render for NoticeView {
                     .style(ButtonStyle::Filled)
                     .size(ButtonSize::Compact)
                     .label_size(LabelSize::Small)
-                    .tooltip(ui::Tooltip::text(
-                        "Open Claude with a wrap-up request, ready to send",
-                    ))
                     .on_click(cx.listener(|this, _, window, cx| this.wrap_up(window, cx))),
             ),
         }
@@ -3741,7 +3749,6 @@ impl Render for NoticeView {
                             .size(ButtonSize::Default)
                             .icon_size(IconSize::Small)
                             .icon_color(Color::Muted)
-                            .tooltip(ui::Tooltip::text("Dismiss"))
                             .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))),
                     ),
             )

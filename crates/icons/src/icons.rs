@@ -194,6 +194,14 @@ pub enum IconName {
     BrainzCalendar,
     /// Brainz: MCP connectors tab button.
     BrainzMcp,
+    /// Brainz: avatar menu screenshot button.
+    BrainzScreenshot,
+    /// Brainz: avatar menu video button.
+    BrainzVideo,
+    /// Brainz: avatar menu meeting recording button.
+    BrainzMeeting,
+    /// Brainz: avatar menu Quick Tools button.
+    BrainzQuickTools,
     BrainzTheme,
     BrainzWhiteboard,
     Save,
@@ -349,6 +357,10 @@ impl IconName {
             Self::Launch => return "icons/brainz/launch.svg".into(),
             Self::BrainzCalendar => return "icons/brainz/calendar.svg".into(),
             Self::BrainzMcp => return "icons/brainz/mcp.svg".into(),
+            Self::BrainzScreenshot => return "icons/brainz/screenshot.svg".into(),
+            Self::BrainzVideo => return "icons/brainz/video.svg".into(),
+            Self::BrainzMeeting => return "icons/brainz/meeting.svg".into(),
+            Self::BrainzQuickTools => return "icons/brainz/quick-tools.svg".into(),
             Self::BrainzTheme => return "icons/brainz/theme.svg".into(),
             Self::BrainzWhiteboard => return "icons/brainz/whiteboard.svg".into(),
             Self::Save => return "icons/brainz/save.svg".into(),

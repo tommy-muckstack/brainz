@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- After a screenshot, a preview appears in the bottom-left corner. Click it to edit in Preview, or copy it, show it in Finder or dismiss it. It stays while your pointer is on it.
+
+### Improved
+
+- Screenshot, Video and Meeting buttons stay pinned to the bottom of the avatar menu, with new icons and their shortcuts (⌃⌥S, ⌃⌥V, ⌃⌥M) listed underneath.
+- Screenshot tiles in Captures say "Click to edit" and open in Preview.
+- Calmer avatar menu: no hover tooltips or color changes, and a Ready card's open arrow and Revise, folder and delete buttons only appear when you point at that card.
+
 ## 0.1.101 (2026-12-16)
 
 ### Added
