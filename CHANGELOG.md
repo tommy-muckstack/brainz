@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.108 (2026-12-16)
+
 ### Added
 
 - Finished agent work, from Claude or Codex, is saved in your brain's Agent log folder, including meeting briefs, follow-ups and tasks. The folder is kept out of git so it never syncs to GitHub. Open a brief's entry from its window.
