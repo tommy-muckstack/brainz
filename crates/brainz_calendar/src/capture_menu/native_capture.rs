@@ -256,7 +256,7 @@ fn trigger_named(kind: Kind, title: Option<String>, cx: &mut App) {
                     if kind == Kind::Screenshot
                         && let Some(file) = file
                     {
-                        cx.defer(move |cx| preview::show(file, cx));
+                        preview::captured(file, cx);
                     }
                 }
                 Ok(_) => {}

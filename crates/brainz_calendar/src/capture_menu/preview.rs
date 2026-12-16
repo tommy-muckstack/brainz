@@ -27,6 +27,48 @@ pub(crate) fn edit_screenshot(path: &Path, cx: &mut App) {
     .detach();
 }
 
+const SHUTTER: &[u8] = include_bytes!("../../../../assets/sounds/screenshot.wav");
+
+/// Like MyMan: a bloop, the image on the clipboard, then the preview.
+pub(super) fn captured(file: PathBuf, cx: &mut App) {
+    cx.background_spawn(play_shutter()).detach();
+    cx.spawn(async move |cx| {
+        let image = cx
+            .background_spawn({
+                let file = file.clone();
+                async move { std::fs::read(&file) }
+            })
+            .await;
+        cx.update(|cx| {
+            match image {
+                Ok(image) => cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(
+                    ImageFormat::Png,
+                    image,
+                ))),
+                Err(error) => log::error!("Couldn't copy the screenshot: {error}"),
+            }
+            show(file, cx);
+        });
+    })
+    .detach();
+}
+
+async fn play_shutter() {
+    let path = paths::data_dir().join("sounds").join("screenshot.wav");
+    if !path.is_file() {
+        let written = std::fs::create_dir_all(path.parent().unwrap_or(&path))
+            .and_then(|_| std::fs::write(&path, SHUTTER));
+        if written.log_err().is_none() {
+            return;
+        }
+    }
+    smol::process::Command::new("/usr/bin/afplay")
+        .arg(&path)
+        .status()
+        .await
+        .log_err();
+}
+
 pub(super) fn show(file: PathBuf, cx: &mut App) {
     for window in cx.windows() {
         if let Some(preview) = window.downcast::<ScreenshotPreview>() {
