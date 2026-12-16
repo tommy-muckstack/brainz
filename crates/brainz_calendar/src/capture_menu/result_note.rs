@@ -144,7 +144,8 @@ pub(super) fn show_result(
                             editor.set_text(latest.to_owned(), window, cx)
                         });
                     }
-                    note.viewing_original = had_edits;
+                    // Keep showing the user's edits; the revision stays the original.
+                    note.viewing_original = false;
                     note.copied = false;
                     decorate(&note.source.clone(), window, cx);
                     note.refresh_tables(true, window, cx);
@@ -1365,6 +1366,7 @@ impl Render for ResultNote {
         };
         v_flex()
             .id("result-note")
+            .group("result-note")
             .size_full()
             .rounded_xl()
             .overflow_hidden()
@@ -1453,6 +1455,22 @@ impl Render for ResultNote {
                     )
                     .child(
                         IconButton::new(
+                            "copy-result",
+                            if self.copied { IconName::Check } else { IconName::Copy },
+                        )
+                        .aria_label("Copy as Markdown")
+                        .tab_index(0_isize)
+                        .when(!self.copied, |button| button.visible_on_hover("result-note"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                this.editor.read(cx).text(cx),
+                            ));
+                            this.copied = true;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        IconButton::new(
                             "pin-result",
                             if self.pinned { IconName::Unpin } else { IconName::Pin },
                         )
@@ -1479,61 +1497,30 @@ impl Render for ResultNote {
             )
             .child(div().flex_1().min_h_0().p_4().child(self.visible().clone()))
             .children(format_bar)
-            .child(
-                h_flex()
-                    .flex_none()
-                    .gap_1()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(colors.border_variant)
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Label::new(status)
-                                .size(LabelSize::Small)
-                                .color(if self.error {
-                                    Color::Error
-                                } else {
-                                    Color::Muted
-                                }),
-                        ),
-                    )
-                    .child(
-                        Button::new(
-                            "compare-result",
-                            if self.viewing_original {
-                                "My edits"
-                            } else {
-                                "Original"
-                            },
+            // Only a failed save needs a footer: the edits can't be kept.
+            .when(self.error, |note| {
+                note.child(
+                    h_flex()
+                        .flex_none()
+                        .gap_1()
+                        .px_3()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(colors.border_variant)
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Label::new(status)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Error),
+                            ),
                         )
-                        .tab_index(0_isize)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.viewing_original = !this.viewing_original;
-                            this.copied = false;
-                            window.focus(&this.visible().focus_handle(cx), cx);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        Button::new("copy-result", if self.copied { "Copied" } else { "Copy" })
-                            .tab_index(0_isize)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    this.visible().read(cx).text(cx),
-                                ));
-                                this.copied = true;
-                                cx.notify();
-                            })),
-                    )
-                    .when(self.error, |row| {
-                        row.child(
+                        .child(
                             Button::new("discard-result-edits", "Discard")
                                 .tab_index(0_isize)
                                 .on_click(|_, window, _| window.remove_window()),
-                        )
-                    }),
-            )
+                        ),
+                )
+            })
     }
 }
 
