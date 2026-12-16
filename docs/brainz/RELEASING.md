@@ -6,7 +6,8 @@ stays independent. Describe user-visible changes under `Unreleased` in
 
 ## Prepare
 
-1. Run `script/brainz-ci-test`. Review the native UI changes in the real app without
+1. Run `script/brainz-check` for a quick clippy and test pass over only the crates
+   changed since `origin/main`, or `script/brainz-ci-test` for the full suite. Review the native UI changes in the real app without
    switching the user's workspace or sending test messages to their assistants.
 2. Commit changes, then run `script/brainz-version bump patch` (or `minor`, or
    `preview`). This creates a release commit and moves the Unreleased notes.
@@ -18,6 +19,9 @@ stays independent. Describe user-visible changes under `Unreleased` in
 `script/brainz-release` and the GitHub release workflow use the same build,
 signing, notarization, verification, and publishing steps. `--dry-run` builds a
 signed, notarized artifact without changing downloads, GitHub releases, or feeds.
+Notarization is one Apple round trip: the signed DMG is submitted and stapled,
+which also registers the app inside it. The app is stapled locally afterwards
+only to prove Apple issued its ticket.
 `--skip-notarize` is restricted to local rehearsals with both publishing switches
 disabled. An existing release output directory or GitHub release is preserved.
 

@@ -182,15 +182,11 @@ notarize() {
     return 1
 }
 
+# One notarization round: the DMG submission covers the signed app inside it.
+# Stapling the DMG alone saves a second 3-5 minute Apple round trip; the app
+# in the DMG relies on Gatekeeper's online ticket lookup at first launch.
 if $SKIP_NOTARIZE; then
     echo "==> Skipping notarization (--skip-notarize)"
-else
-    step "Notarizing app (2-10 minutes)..."
-    ZIP_PATH="$DIST/$SLUG-notarize.zip"
-    /usr/bin/ditto -c -k --keepParent "$APP_DIR" "$ZIP_PATH"
-    notarize "$ZIP_PATH"
-    rm -f "$ZIP_PATH"
-    DEVELOPER_DIR="$XCODE_DEV" xcrun stapler staple "$APP_DIR"
 fi
 
 step "Creating DMG..."
@@ -221,6 +217,8 @@ if ! $SKIP_NOTARIZE; then
     codesign --force --timestamp --sign "$DEV_ID_IDENTITY" "$DMG_PATH"
     notarize "$DMG_PATH"
     DEVELOPER_DIR="$XCODE_DEV" xcrun stapler staple "$DMG_PATH"
+    # Proves Apple issued a ticket for the app itself; fails the release if not.
+    DEVELOPER_DIR="$XCODE_DEV" xcrun stapler staple "$APP_DIR"
 fi
 
 VERSIONED_URL="$BLOB_HOST/$SLUG-$VERSION.dmg"

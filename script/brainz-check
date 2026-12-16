@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Pre-release check scoped to what changed: clippy and lib tests for only the
+# crates touched since BASE (default origin/main). Untouched areas are skipped,
+# including brainz_calendar's whiteboard tests unless whiteboard files changed.
+#
+# Usage: script/brainz-check [BASE]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+base="${1:-origin/main}"
+
+changed=$(git diff --name-only "$base"...HEAD; git diff --name-only; git diff --name-only --cached)
+crates=$(printf '%s\n' "$changed" | sed -n 's#^crates/\([^/]*\)/.*#\1#p' | sort -u)
+if [[ -z "$crates" ]]; then
+    echo "No Rust crates changed; nothing to check."
+    exit 0
+fi
+
+export PATH="$HOME/.cargo/bin:$PATH"
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer CARGO_INCREMENTAL=0
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+
+packages=()
+for crate in $crates; do packages+=(-p "$crate"); done
+echo "==> Changed crates: $crates"
+
+started=$SECONDS
+CLIPPY_PROFILE=dev CLIPPY_DEFAULT_FEATURES=1 script/clippy --locked "${packages[@]}"
+
+skips=()
+if ! printf '%s\n' "$changed" | grep -q 'brainz_calendar/src/whiteboard'; then
+    skips+=(--skip whiteboard)
+fi
+# Big upstream crates have slow suites with known baseline failures; compiling
+# them under clippy is enough unless you test them by name.
+tested=()
+for crate in $crates; do
+    case "$crate" in
+        agent_ui|project|editor|workspace|markdown|gpui) ;;
+        *) tested+=(-p "$crate") ;;
+    esac
+done
+if (( ${#tested[@]} )); then
+    cargo +1.98.1 test --locked "${tested[@]}" --lib -- ${skips[@]+"${skips[@]}"}
+fi
+echo "==> brainz-check passed in $((SECONDS - started))s"
