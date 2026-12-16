@@ -759,9 +759,8 @@ mod native {
                 .justify_center()
                 .rounded_full()
                 .border_1()
-                .border_color(gpui::rgba(0xffffff38))
-                .bg(gpui::rgba(0x202229f5))
-                .shadow_sm()
+                .border_color(gpui::rgba(0xffffff2e))
+                .bg(gpui::rgba(0x20222980))
                 .cursor_pointer()
                 .on_click(move |_, window, cx| {
                     let anchor = window.bounds();
@@ -788,11 +787,24 @@ mod native {
                 .filter(|(_, active)| **active)
             {
                 let frame = move |face: gpui::Div, time: f32| {
-                    let wave = (time - slot as f32 * 0.055).rem_euclid(1.);
-                    let lift = (std::f32::consts::PI * (wave * 4.).min(1.)).sin().powi(2);
-                    face.when_some(crate::capture_menu::portrait(slot, lift), |face, icon| {
-                        face.child(icon)
-                    })
+                    // Each face hops twice a cycle, a beat after its neighbor,
+                    // over a shadow that shrinks and fades as it rises.
+                    let wave = (time * 2. - slot as f32 * 0.12).rem_euclid(1.);
+                    let lift = (std::f32::consts::PI * (wave * 2.).min(1.)).sin().powi(2);
+                    face.relative()
+                        .when_some(crate::capture_menu::portrait(slot, lift), |face, icon| {
+                            face.child(icon)
+                        })
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom(px(-3.))
+                                .left(px(7.5 - 5. * (1. - 0.45 * lift)))
+                                .w(px(10. * (1. - 0.45 * lift)))
+                                .h(px(2.))
+                                .rounded_full()
+                                .bg(gpui::white().opacity(0.32 * (1. - 0.6 * lift))),
+                        )
                 };
                 workers = if reduce_motion {
                     workers.child(frame(div(), 0.6))

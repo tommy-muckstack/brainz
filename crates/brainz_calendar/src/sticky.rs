@@ -2413,6 +2413,12 @@ mod windows {
                 if editor.cursor_color() != Some(ink) {
                     editor.set_cursor_color(Some(ink), cx);
                 }
+                // The theme's selection tint vanishes on a colored note; the
+                // note's own ink shows on every swatch.
+                let selection = ink.opacity(if dark { 0.3 } else { 0.22 });
+                if editor.selection_color() != Some(selection) {
+                    editor.set_selection_color(Some(selection), cx);
+                }
                 editor.set_text_style_refinement(TextStyleRefinement {
                     font_family: Some(font_family.clone()),
                     font_size: Some(font_size.into()),
@@ -2826,8 +2832,11 @@ mod windows {
                         .id(("brainz-sticky-body", self.id))
                         .flex_1()
                         .min_h_0()
-                        // Room on the left for each row's drag grip.
+                        // Room on the left for each row's drag grip, and a
+                        // gap under the drag strip so selecting the first line
+                        // doesn't start moving the note.
                         .pl(px(20.))
+                        .pt(px(6.))
                         .pr_3()
                         .pb_3()
                         .overflow_y_scroll()

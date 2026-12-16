@@ -953,6 +953,9 @@ impl EditorElement {
                 }
 
                 let mut player = editor.current_user_player_color(cx);
+                if let Some(color) = editor.selection_color {
+                    player.selection = color;
+                }
                 if !editor.is_focused(window) {
                     const UNFOCUS_EDITOR_SELECTION_OPACITY: f32 = 0.5;
                     player.selection = player.selection.opacity(UNFOCUS_EDITOR_SELECTION_OPACITY);

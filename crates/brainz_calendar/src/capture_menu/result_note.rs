@@ -934,6 +934,34 @@ fn render_flow(
         .into_any_element()
 }
 
+/// Opens `path` in the Brainz window whose brain holds it.
+fn open_in_brain(path: &std::path::Path, cx: &mut App) {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let target = cx.windows().into_iter().find_map(|handle| {
+        let window = handle.downcast::<workspace::MultiWorkspace>()?;
+        let workspace = window.read(cx).ok()?.workspace().clone();
+        let holds = workspace.read(cx).visible_worktrees(cx).any(|tree| {
+            let root = tree.read(cx).abs_path();
+            canonical.starts_with(root.canonicalize().unwrap_or_else(|_| root.to_path_buf()))
+        });
+        holds.then_some((window, workspace))
+    });
+    let Some((window, workspace)) = target else {
+        cx.open_with_system(path);
+        return;
+    };
+    window
+        .update(cx, |_, window, cx| {
+            window.activate_window();
+            workspace.update(cx, |workspace, cx| {
+                workspace
+                    .open_abs_path(canonical, workspace::OpenOptions::default(), window, cx)
+                    .detach_and_log_err(cx);
+            });
+        })
+        .log_err();
+}
+
 /// Makes the borderless note resizable from its edges like a window.
 #[cfg(target_os = "macos")]
 fn make_resizable(window: &Window) {
@@ -1453,6 +1481,15 @@ impl Render for ResultNote {
                                     .child(Label::new(self.title.clone()).truncate()),
                             ),
                     )
+                    .when_some(codex_work::log_path(&self.root, self.id), |row, path| {
+                        row.child(
+                            IconButton::new("open-result-file", IconName::FileMarkdown)
+                                .aria_label("Open in your brain")
+                                .tab_index(0_isize)
+                                .visible_on_hover("result-note")
+                                .on_click(move |_, _, cx| open_in_brain(&path, cx)),
+                        )
+                    })
                     .child(
                         IconButton::new(
                             "copy-result",

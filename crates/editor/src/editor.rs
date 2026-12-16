@@ -984,6 +984,8 @@ pub struct Editor {
     /// Brainz: draws the local cursor in this color instead of the
     /// theme's, for editors on colored paper such as stickies.
     pub(crate) cursor_color: Option<gpui::Hsla>,
+    /// Brainz: a selection color for editors drawn on their own background.
+    pub(crate) selection_color: Option<gpui::Hsla>,
     columnar_selection_state: Option<ColumnarSelectionState>,
     add_selections_state: Option<AddSelectionsState>,
     select_next_state: Option<SelectNextState>,
@@ -2355,6 +2357,7 @@ impl Editor {
             focus_handle,
             show_cursor_when_unfocused: false,
             cursor_color: None,
+            selection_color: None,
             last_focused_descendant: None,
             buffer: multi_buffer.clone(),
             display_map: display_map.clone(),
@@ -9951,6 +9954,15 @@ impl Editor {
 
     pub fn set_cursor_color(&mut self, color: Option<gpui::Hsla>, cx: &mut Context<Self>) {
         self.cursor_color = color;
+        cx.notify();
+    }
+
+    pub fn selection_color(&self) -> Option<gpui::Hsla> {
+        self.selection_color
+    }
+
+    pub fn set_selection_color(&mut self, color: Option<gpui::Hsla>, cx: &mut Context<Self>) {
+        self.selection_color = color;
         cx.notify();
     }
 
