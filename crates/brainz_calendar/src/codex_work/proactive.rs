@@ -739,7 +739,6 @@ pub fn tick(
         job.work.meeting_id = Some(event.id.clone());
         job.work.prep_key = Some(key(event));
         job.automatic = Some(Origin::Meeting(key(event)));
-        job.journal = Some(brain.clone());
         enqueue(root, job, true)?;
     }
     if !followups || !inbox.signed_in {
@@ -802,7 +801,6 @@ pub fn tick(
                 format!("Follow-up · {request}")
             };
             job.automatic = Some(Origin::FollowUp(id, category));
-            job.journal = Some(brain.clone());
             job.work.temporary_until = Some(now.to_utc() + chrono::Duration::hours(24));
             if !auto {
                 job.work.decision = Some(format!("Draft this? {request}"));
