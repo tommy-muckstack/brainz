@@ -6,6 +6,7 @@ pub(crate) mod specialists;
 use specialists::Plan;
 pub(crate) mod journal;
 pub(crate) mod meeting;
+pub(crate) mod ownership;
 pub(crate) mod proactive;
 pub(crate) mod prompts;
 pub(crate) mod tools;
@@ -42,6 +43,8 @@ const MAX_CONCURRENT_TASKS: usize = 5;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Job {
+    #[serde(skip)]
+    monitor: Option<Uuid>,
     #[serde(default)]
     wait: Option<actions::Wait>,
     #[serde(default)]
@@ -212,7 +215,7 @@ impl Queue {
         let permanent: Vec<_> = self
             .jobs
             .iter()
-            .filter(|job| job.automatic.is_none())
+            .filter(|job| job.automatic.is_none() && job.monitor.is_none())
             .collect();
         serde_json::to_writer(file.as_file(), &permanent)?;
         file.persist(root.join("tasks.json"))?;
@@ -254,6 +257,7 @@ impl Job {
         let provider = AvatarProvider::current();
         Self {
             provider,
+            monitor: None,
             plan: None,
             wait: None,
             receipts: Vec::new(),
@@ -485,7 +489,7 @@ pub fn snapshot(root: &Path) -> Result<Inbox> {
     let mut items: Vec<_> = queue
         .jobs
         .iter()
-        .filter(|job| !job.dismissed)
+        .filter(|job| !job.dismissed && job.monitor.is_none())
         .map(|job| queue.display_work(job))
         .collect();
     items.sort_by_key(|work| (!work.status.active(), std::cmp::Reverse(work.updated_at)));
@@ -653,6 +657,99 @@ pub(crate) fn log_path(root: &Path, id: Uuid) -> Option<PathBuf> {
     journal::find(root, id)
 }
 
+fn pending(queue: &Queue, id: Uuid, token: Uuid) -> Result<&Job> {
+    queue
+        .jobs
+        .iter()
+        .find(|job| {
+            job.work.id == id
+                && !job.dismissed
+                && job.work.status == Status::NeedsYou
+                && job
+                    .work
+                    .approval
+                    .as_ref()
+                    .is_some_and(|(pending, _)| *pending == token)
+                && job
+                    .work
+                    .temporary_until
+                    .is_none_or(|until| until > Utc::now())
+        })
+        .context("This request has changed or expired.")
+}
+
+pub(crate) fn reviewing(root: &Path, id: Uuid, token: Uuid) -> bool {
+    let Ok(queues) = QUEUES.try_lock() else {
+        return true;
+    };
+    queues
+        .get(root)
+        .is_some_and(|queue| pending(queue, id, token).is_ok())
+}
+
+pub(crate) fn approval_document(root: &Path, id: Uuid, token: Uuid) -> Result<Work> {
+    let queues = queues()?;
+    let queue = queues.get(root).context("Missing task queue")?;
+    let job = pending(queue, id, token)?;
+    let mut work = queue.display_work(job);
+    let (_, arguments) = work.approval.as_ref().context("No permission requested")?;
+    let body = if arguments.is_empty() {
+        job.note.clone().unwrap_or_else(|| work.title.clone())
+    } else {
+        arguments.clone()
+    };
+    // Render a read-only snapshot. Never persist approval arguments into the editable document.
+    work.sections = vec![crate::dot_work::Section {
+        key: format!("live:approval:{token}"),
+        title: work.title.clone(),
+        body,
+        ..Default::default()
+    }];
+    Ok(work)
+}
+
+pub(crate) fn deny(root: &Path, id: Uuid, token: Uuid) -> Result<()> {
+    let mut queues = queues()?;
+    let queue = queues.get_mut(root).context("Missing task queue")?;
+    let job = pending(queue, id, token)?;
+    if job.automatic.is_some() {
+        return proactive::dismiss_locked(queue, root, id);
+    }
+    let mut jobs = queue.jobs.clone();
+    let job = jobs
+        .iter_mut()
+        .find(|job| job.work.id == id)
+        .context("Task unavailable")?;
+    job.edit(None)?;
+    job.work.decision = None;
+    job.work.reason = None;
+    job.update(Status::Stopped, "Request denied.");
+    commit(root, queue, jobs, id, false)
+}
+
+pub(crate) fn revise(
+    root: &Path,
+    id: Uuid,
+    token: Uuid,
+    instruction: String,
+    brain: Option<PathBuf>,
+) -> Result<()> {
+    ensure!(
+        !instruction.trim().is_empty()
+            && instruction.chars().count() <= crate::dot_work::MAX_INSTRUCTION_CHARS,
+        "Use 1–2,000 characters."
+    );
+    submit_checked(
+        root,
+        Command::Steer {
+            task_id: id,
+            instruction,
+        },
+        brain,
+        Some((id, token)),
+    )
+}
+
 pub fn approve(root: &Path, id: Uuid, token: Uuid) -> Result<()> {
     let mut queues = queues()?;
     let queue = queues.get_mut(root).context("Missing task queue")?;
@@ -799,6 +896,15 @@ pub fn retry_failed(root: &Path, id: Uuid, brain: Option<PathBuf>) -> Result<()>
 }
 
 pub fn submit(root: &Path, command: Command, brain: Option<PathBuf>) -> Result<()> {
+    submit_checked(root, command, brain, None)
+}
+
+fn submit_checked(
+    root: &Path,
+    command: Command,
+    brain: Option<PathBuf>,
+    approval: Option<(Uuid, Uuid)>,
+) -> Result<()> {
     let mut queues = queues()?;
     let queue = queues
         .get_mut(root)
@@ -808,6 +914,17 @@ pub fn submit(root: &Path, command: Command, brain: Option<PathBuf>) -> Result<(
         "Sign in to the selected provider in Brainz first."
     );
     let mut jobs = queue.jobs.clone();
+    if let Some((id, token)) = approval {
+        let current = pending(queue, id, token)?;
+        ensure!(
+            current.tools.pending.is_some(),
+            "Approve or deny the private draft first."
+        );
+        ensure!(
+            current.provider == AvatarProvider::current(),
+            "Switch back to the task’s provider."
+        );
+    }
     let (id, launch) = match command {
         Command::Start {
             plan,
@@ -827,7 +944,11 @@ pub fn submit(root: &Path, command: Command, brain: Option<PathBuf>) -> Result<(
             if !adding_section
                 && jobs
                     .iter()
-                    .filter(|job| job.automatic.is_none() && job.work.sections.is_empty())
+                    .filter(|job| {
+                        job.monitor.is_none()
+                            && job.automatic.is_none()
+                            && job.work.sections.is_empty()
+                    })
                     .count()
                     >= 32
             {
@@ -1072,7 +1193,7 @@ fn with_job<T>(root: &Path, id: Uuid, change: impl FnOnce(&mut Job) -> T) -> Res
         return Ok(result);
     }
     let changed = status != job.work.status;
-    if before != job.work.updated_at && job.automatic.is_none() {
+    if before != job.work.updated_at && job.automatic.is_none() && job.monitor.is_none() {
         queue.save(root)?;
     }
     if changed && let Some(job) = queue.jobs.iter().find(|j| j.work.id == id) {
@@ -1089,7 +1210,10 @@ fn slot_available(jobs: &[Job]) -> bool {
 }
 
 fn free_slot(jobs: &[Job], id: Uuid) -> Option<usize> {
-    let preferred = jobs.iter().find(|job| job.work.id == id)?.work.worker_slot;
+    let preferred = jobs
+        .iter()
+        .find(|job| job.work.id == id)
+        .and_then(|job| job.work.worker_slot);
     preferred
         .into_iter()
         .chain(0..MAX_CONCURRENT_TASKS)
