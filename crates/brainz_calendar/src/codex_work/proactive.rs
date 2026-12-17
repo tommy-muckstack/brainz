@@ -823,6 +823,7 @@ pub fn tick(
                 root,
                 inbox.mode,
                 dot_work::Command::Start {
+                    plan: None,
                     worker_slot: None,
                     meeting: None,
                     prep_key: Some(format!("schedule:{}:{today}", prompt.id)),

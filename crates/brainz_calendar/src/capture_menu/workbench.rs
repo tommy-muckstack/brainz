@@ -51,27 +51,7 @@ impl MenuView {
         let mut panel = v_flex()
             .gap_1()
             .w_full()
-            .pb_1()
-            .border_b_1()
-            .border_color(cx.theme().colors().border_variant)
-            .child(
-                h_flex()
-                    .gap_1()
-                    .h(px(32.))
-                    .child(div().flex_1().min_w_0().child(self.editor.clone()))
-                    .child(
-                        action("ask-submit", "Ask")
-                            .disabled(
-                                !state.configured()
-                                    && !native_capture::demo_command(
-                                        &self.editor.read(cx).text(cx),
-                                    ),
-                            )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.ask_question(window, cx)),
-                            ),
-                    ),
-            );
+            .when(!self.composing, |row| row.child(self.command_center(cx)));
         if state.account.is_none() && !state.connecting {
             panel = panel.child(
                 h_flex()
@@ -1348,6 +1328,143 @@ impl MenuView {
             })
     }
 
+    fn recent_work(&self, tasks: &[&Work], cx: &Context<Self>) -> impl IntoElement {
+        let mut list = v_flex().w_full().gap_1();
+        let mut older = false;
+        // Running workers are in slot order, other groups in inbox order.
+        let group = |status| tasks.iter().copied().filter(move |w| w.status == status);
+        let slots = self
+            .running_workers(cx)
+            .into_iter()
+            .chain(group(Status::Queued))
+            .chain(
+                tasks
+                    .iter()
+                    .copied()
+                    .filter(|w| matches!(w.status, Status::Failed | Status::Stopped)),
+            )
+            .chain(group(Status::Ready))
+            .enumerate()
+            .map(|(index, work)| (work.id, index))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut meetings = HashSet::new();
+        let today = Local::now().date_naive();
+        for (i, work) in tasks
+            .iter()
+            .filter(|item| item.status != Status::NeedsYou)
+            .enumerate()
+        {
+            // Show a meeting once even while a new answer is running.
+            let mut open_id = work.id;
+            if let Some(meeting) = &work.meeting {
+                if !meetings.insert(&meeting.key) {
+                    continue;
+                }
+                if let Some(parent) = tasks.iter().find(|p| {
+                    p.status == Status::Ready
+                        && p.meeting.as_ref().is_some_and(|m| m.key == meeting.key)
+                }) {
+                    open_id = parent.id;
+                }
+            }
+            let id = work.id;
+            let ready = work.status == Status::Ready;
+            let at = work.updated_at.with_timezone(&Local);
+            if !older && !work.status.active() && at.date_naive() < today {
+                older = true;
+                list = list.child(small("Earlier").mt_2());
+            }
+            let face = if work.meeting.is_some() {
+                codex_work::specialists::Role::Meetings.face()
+            } else {
+                cx.try_global::<MenuState>()
+                    .map(|state| state.worker_faces.result_face(id))
+                    .unwrap_or(worker_faces::FACES[4])
+            };
+            let unread = cx.try_global::<MenuState>().is_some_and(|state| {
+                let version = (id, work.updated_at);
+                state.attention.ready.contains(&version) && !state.viewed.contains(&version)
+            });
+            let status = if ready && !unread {
+                if work.edited_result.is_some() {
+                    "Edited"
+                } else {
+                    "Open"
+                }
+            } else {
+                work.status.label()
+            };
+            let caption = if let Some(meeting) = &work.meeting {
+                format!("{} · {status}", meeting.start.format("%b %-d, %-I:%M %p"))
+            } else {
+                format!(
+                    "{} · {status} · {}",
+                    work.worker.as_deref().unwrap_or("Brainz"),
+                    age(at, Local::now())
+                )
+            };
+            let title = work
+                .meeting
+                .as_ref()
+                .map_or_else(|| work.title.clone(), |m| m.title.clone());
+            let index = slots.get(&id).copied().unwrap_or(i);
+            let details = move |this: &mut Self, cx: &mut Context<Self>| {
+                this.show_cards = true;
+                this.selected_worker = Some(id);
+                this.worker_scroll
+                    .set_offset(point(-px(167.) * (index as f32), px(0.)));
+                cx.notify();
+            };
+            list = list.child(
+                h_flex()
+                    .id(SharedString::from(format!("recent-{id}")))
+                    .debug_selector(move || format!("recent-{i}"))
+                    .rounded_lg()
+                    .p_2()
+                    .gap_3()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().colors().element_hover))
+                    .child(face.portrait(None).render(34.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                Label::new(title)
+                                    .weight(gpui::FontWeight::SEMIBOLD)
+                                    .truncate(),
+                            )
+                            .child(small(caption).truncate()),
+                    )
+                    .when(unread, |row| {
+                        row.child(
+                            div()
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(cx.theme().colors().text_accent),
+                        )
+                    })
+                    .child(
+                        IconButton::new(("details", i), IconName::Ellipsis)
+                            .aria_label("Show work details")
+                            .tooltip(ui::Tooltip::text("Show details and actions"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                details(this, cx);
+                            })),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if ready || open_id != id {
+                            this.open_result(open_id, window, cx);
+                        } else {
+                            details(this, cx);
+                        }
+                    })),
+            );
+        }
+        list
+    }
+
     pub(super) fn render_workbench(&mut self, cx: &Context<Self>) -> impl IntoElement {
         let mut panel = v_flex().gap_1().w_full().child(self.ask_panel(cx));
         if let Some(error) = &self.dot_error {
@@ -1364,6 +1481,7 @@ impl MenuView {
             .collect();
         let count = |status| tasks.iter().filter(|work| work.status == status).count();
         let codex = inbox.mode == DotMode::Codex;
+        let compact_list = codex && !self.show_cards;
         // Inbox snapshots change order when other workers report progress.
         // Keep the current question in place until it leaves this filter.
         let decisions: Vec<_> = tasks
@@ -1397,6 +1515,14 @@ impl MenuView {
         let state = cx.try_global::<MenuState>();
         for (slot, face) in worker_faces::FACES.into_iter().enumerate() {
             use gpui::{Animation, AnimationExt as _};
+            let face = state
+                .and_then(|state| {
+                    running
+                        .iter()
+                        .find(|w| state.worker_faces.position(w.id) == slot)
+                        .and_then(|w| state.worker_faces.get(w.id))
+                })
+                .unwrap_or(face);
             let icon = |busy: bool, active: bool| {
                 let hovered = self.hovered_crew == Some(slot) && !cx.reduce_motion();
                 let role = if active { "portrait" } else { "idle" };
@@ -1487,10 +1613,14 @@ impl MenuView {
             .filter(|work| worker_faces::running(work))
             .count()
             >= worker_faces::FACES.len();
-        if full {
+        if compact_list || (codex && running.is_empty()) {
+            crew = h_flex().gap_1().child(div().flex_1());
+        }
+        if full || compact_list || (codex && running.is_empty()) {
             crew = crew.child(
                 ui::ButtonLike::new("queue-task")
-                    .aria_label("Queue a task for the next available worker")
+                    .aria_label("New task with Brain sources")
+                    .tooltip(ui::Tooltip::text("New task with Brain sources"))
                     .tab_index(0_isize)
                     .size(ButtonSize::None)
                     .width(px(32.))
@@ -1526,14 +1656,58 @@ impl MenuView {
                 h_flex()
                     .justify_between()
                     .child(
-                        action("crew-toggle", "Crew")
-                            .start_icon(disclosure(self.dot_expanded))
-                            .aria_label("Toggle task list")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dot_expanded = !this.dot_expanded;
-                                cx.notify();
-                            })),
+                        action(
+                            "crew-toggle",
+                            if compact_list {
+                                if tasks.iter().any(|w| {
+                                    w.status.active()
+                                        || w.updated_at.with_timezone(&Local).date_naive()
+                                            == Local::now().date_naive()
+                                }) {
+                                    "Today"
+                                } else {
+                                    "Work"
+                                }
+                            } else if codex {
+                                "Details"
+                            } else {
+                                "Crew"
+                            },
+                        )
+                        .start_icon(disclosure(self.dot_expanded))
+                        .aria_label("Toggle task list")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dot_expanded = !this.dot_expanded;
+                            cx.notify();
+                        })),
                     )
+                    .when(codex, |row| {
+                        row.child(
+                            div().debug_selector(|| "work-view".into()).child(
+                                IconButton::new(
+                                    "show-work",
+                                    if compact_list {
+                                        IconName::Ellipsis
+                                    } else {
+                                        IconName::ListTree
+                                    },
+                                )
+                                .aria_label("Toggle work details")
+                                .tooltip(ui::Tooltip::text(if compact_list {
+                                    "Show details and actions"
+                                } else {
+                                    "Back to list"
+                                }))
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.show_cards = !this.show_cards;
+                                        this.dot_expanded = true;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                        )
+                    })
                     .child(crew)
                     .child(
                         IconButton::new("activity", IconName::HistoryRerun)
@@ -1544,7 +1718,7 @@ impl MenuView {
                             ),
                     )
                     .when(
-                        self.brain.is_some() || !self.projects.pins.is_empty(),
+                        codex || self.brain.is_some() || !self.projects.pins.is_empty(),
                         |row| row.child(self.background_button(cx)),
                     ),
             )
@@ -1876,6 +2050,9 @@ impl MenuView {
                 );
             }
         }
+        if compact_list {
+            return panel.child(self.recent_work(&tasks, cx));
+        }
         let mut strip = tile_strip("workers")
             .gap(CARD_GAP)
             .track_scroll(&self.worker_scroll);
@@ -1887,7 +2064,7 @@ impl MenuView {
         let last_finished = tasks
             .iter()
             .copied()
-            .find(|work| matches!(work.status, Status::Failed | Status::Stopped));
+            .filter(|work| matches!(work.status, Status::Failed | Status::Stopped));
         for work in running.into_iter().chain(queued).chain(last_finished) {
             let card_index = cards;
             cards += 1;

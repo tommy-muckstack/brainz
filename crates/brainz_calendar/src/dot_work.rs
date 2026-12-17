@@ -83,8 +83,19 @@ pub struct Version {
     pub at: Option<DateTime<Utc>>,
 }
 
+/// A proposed change is separate from the draft, clipboard and future prompts.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Suggestion {
+    pub reviewer: String,
+    pub quote: String,
+    pub reason: String,
+    pub replacement: String,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Section {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<Suggestion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<Version>,
     // Hashed follow-up pattern, retained when a worker joins an existing brief.
@@ -113,6 +124,8 @@ impl Section {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Work {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<Suggestion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<Section>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,6 +219,9 @@ pub fn external(value: &str) -> Option<url::Url> {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Command {
     Start {
+        #[cfg(target_os = "macos")]
+        #[serde(skip)]
+        plan: Option<crate::codex_work::specialists::Plan>,
         #[serde(skip)]
         worker_slot: Option<usize>,
         #[serde(skip)]
@@ -326,6 +342,11 @@ pub fn submit_for_brain(
             "Slack drafts require a local worker. Nothing was queued."
         );
     }
+    #[cfg(target_os = "macos")]
+    ensure!(
+        !matches!(&command, Command::Start { plan: Some(_), .. }),
+        "Private tasks cannot use a bridge."
+    );
     let inbox = load(root)?.context("Dot inbox isn't configured")?;
     ensure!(
         inbox.mode == expected_mode,
@@ -446,6 +467,25 @@ mod tests {
         assert!(submit(root, Mode::Bridge, Command::Stop { task_id }).is_err());
         assert!(!root.join("outbox").exists());
         snapshot("bridge", "working")?;
+        #[cfg(target_os = "macos")]
+        {
+            use crate::codex_work::specialists::{Plan, Role};
+            let private = Command::Start {
+                plan: Some(Plan {
+                    lead: Role::Strategy,
+                    reviewer: Some(Role::Coding),
+                }),
+                worker_slot: None,
+                meeting: None,
+                prep_key: None,
+                series_key: None,
+                note: None,
+                instruction: "Review a private draft".into(),
+                project_id: None,
+            };
+            assert!(submit(root, Mode::Bridge, private).is_err());
+            assert!(!root.join("outbox").exists());
+        }
         assert_eq!(load(root)?.context("missing bridge")?.items.len(), 1);
         submit(
             root,
@@ -485,6 +525,8 @@ mod tests {
                     root.path(),
                     Mode::Bridge,
                     Command::Start {
+                        #[cfg(target_os = "macos")]
+                        plan: None,
                         worker_slot: None,
                         meeting: None,
                         prep_key: None,

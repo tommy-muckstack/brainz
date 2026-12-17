@@ -326,7 +326,11 @@ impl ResultNote {
                         div()
                             .w_full()
                             .text_center()
-                            .font_family("Helvetica Neue")
+                            .font_family(if self.brief.is_some() {
+                                "Google Sans"
+                            } else {
+                                "Helvetica Neue"
+                            })
                             .text_color(if active { accent } else { ink })
                             .text_size(px(15.))
                             .map(|text| match mark {

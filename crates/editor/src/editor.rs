@@ -1114,6 +1114,7 @@ pub struct Editor {
     gutter_dimensions: GutterDimensions,
     style: Option<EditorStyle>,
     text_style_refinement: Option<TextStyleRefinement>,
+    surface_color: Option<gpui::Hsla>,
     next_editor_action_id: EditorActionId,
     editor_actions: Rc<
         RefCell<BTreeMap<EditorActionId, Box<dyn Fn(&Editor, &mut Window, &mut Context<Self>)>>>,
@@ -2571,6 +2572,7 @@ impl Editor {
             serialize_selections: Task::ready(()),
             serialize_folds: Task::ready(()),
             text_style_refinement: None,
+            surface_color: None,
             load_diff_task: None,
             diff_hunk_renderer: None,
             diff_hunk_action_target: None,
@@ -11499,6 +11501,12 @@ impl Editor {
         }
     }
 
+    /// Override the editor surface for an embedded document with its own palette.
+    pub fn set_surface_color(&mut self, color: Option<gpui::Hsla>, cx: &mut Context<Self>) {
+        self.surface_color = color;
+        cx.notify();
+    }
+
     fn create_style(&self, cx: &App) -> EditorStyle {
         let settings = ThemeSettings::get_global(cx);
 
@@ -11536,7 +11544,7 @@ impl Editor {
         };
 
         EditorStyle {
-            background,
+            background: self.surface_color.unwrap_or(background),
             border: cx.theme().colors().border,
             local_player: cx.theme().players().local(),
             text: text_style,

@@ -1,6 +1,42 @@
 # Work from the Brainz avatar
 
-![Mac avatar with three available workers, two busy workers and sample results](images/avatar-ready.png)
+## Choose a specialist
+
+Type in the avatar. **Auto** shows the proposed lead before you send.
+Brainz handles general work, Meetings prepares agendas and follow-ups,
+Strategy weighs options and Coding reviews pasted code and proposes patches.
+Coding has no shell or file access. Select the name to override the lead.
+The pencil edits that role’s instructions on this Mac for this Brain.
+Choose **Default** and then **Save** to restore the built-in instructions.
+
+Use **+** beside a specialist for a particular check. Strategy looks for
+unsupported assumptions, Coding looks for technical risks and Meetings
+checks commitments. The lead must identify a unique passage that benefits
+from the check. Without one, Brainz skips the second run. When needed,
+the same provider evaluates your request and that passage in a fresh
+session with the reviewer’s instructions. A passage may quote source
+material. The reviewer can return one proposed edit with a reason.
+Use **Apply** to accept it or **Keep draft** to dismiss it. The original stays intact until you edit it.
+A missing suggestion is not a guarantee that the work is correct.
+If the lead needs a decision, answer it first. **Today** lists current
+work and recently finished results. Select a row to open it or use the
+ellipsis to see actions, including revision and deletion.
+
+### What stays private
+
+- Direct specialist tasks use the text you supply. They skip automatic
+  Brain searches and connector discovery. The selected AI provider still
+  processes your request. Use **Quick chat** for a conversation with
+  matching notes, or the dotted **+** for work with Brain sources.
+- Role instructions, tasks, logs and feedback live under the local app
+  data directory, scoped to the paired Brain. A private plan cannot be
+  submitted through a bridge. **Brain prompts** in the meeting menu
+  opens Markdown files in the paired repository. Those files may sync.
+- There is no person-to-person handoff. A shared repository is not a
+  grant to another person to read your conversation. Any future sharing
+  must identify the recipient and allowed action, preview the precise
+  excerpt, check access at delivery and allow revocation. Keep versions,
+  notes, prompts, credentials and prior turns out of that payload by default.
 
 ## Ask a quick question {#quick-ask}
 
@@ -39,7 +75,7 @@ Optional API keys for other Brainz features
 remain in **Settings → AI → API Keys (Optional)**. The avatar does not
 read these keys or fall back to separately billed API calls.
 
-Press Enter in **Ask Brainz…** to open a floating answer note. Each new
+Select **Quick chat** in the role picker and press Enter in **Ask Brainz…** to open a floating answer note. Each new
 question from the avatar opens its own session. For a follow-up, type
 in the note. The last two completed exchanges provide context. Use
 **Stop** to interrupt or **Retry** to try again. Select text or **Copy**
@@ -98,7 +134,7 @@ local results only.
 
 ## Local activity
 
-Click the history icon in **Crew** to review the latest 500 events for
+Click the history icon next to the work list to review the latest 500 events for
 this Brain. **Refresh** reads new events. **Clear…** asks for confirmation.
 Each task has one row with its latest status. Select it to read the timeline,
 including the provider and task ID. The face matches the worker recorded for
@@ -116,7 +152,7 @@ queues. It can be included in ordinary Mac backups.
 
 ## Organize a Brain {#projects}
 
-The avatar opens with all projects together. Use the gear beside **Crew** to
+The avatar opens with all projects together. Use the gear beside the work list to
 manage projects or focus on one temporarily. Closing the gear returns to all
 work. New local tasks can use an explicit tag such as `#growth` or a label
 such as `[Growth]` without picking a project. The example pins use IDs `growth`,
@@ -167,7 +203,7 @@ expression. Reduce Motion keeps the row still.
 
 ![Cat greets the pointer above a sample reminder](images/crew-hover.gif)
 
-1. Choose a colorful face and type your instructions. Try “Draft a short release announcement. Ask me which date
+1. Choose the dotted **+** and type your instructions. Try “Draft a short release announcement. Ask me which date
    to use before you write it.”
 2. To supply a project note, first save a Markdown tab to that project.
    **Attach saved note** shows the exact saved text before you send.
@@ -217,13 +253,9 @@ Click the **Ready** count to open the newest unread result from the last
 opening the menu keeps it unread. Read state resets when you switch Brains
 or restart the app. Dismissed and expired jobs are excluded.
 
-The **Crew** row has five workers. Choose a colorful face to start a
-task. A gray face is unavailable for new work. Click a busy worker in
-the selected project to jump to its card. The card keeps the worker’s
-color. Workers in other projects still occupy slots. If all five are
-busy, choose the dotted **+** to queue work for the next free slot.
-If a selected worker becomes busy before launch, the next available
-worker takes the job. Local results retain the assigned face.
+The queue supports five concurrent jobs. A role can have more than one
+job in progress. Open **Details** to inspect the active workers or steer a
+task. The dotted **+** queues work when all five slots are busy.
 
 With local Codex connected, **All** shows up to two suggestions within
 Crew. Choose one to review the task, edit it or assign a colorful worker.
@@ -281,7 +313,7 @@ cannot replay. Active duplicates in the same project are rejected. Quick Ask nev
 Queued briefs get the next available slot in meeting order. A queued brief
 that misses the start time is skipped. Work already running keeps its slot.
 
-Choose the gear beside **Crew** to open **Background work** for the current Brain's daily Codex runs and
+Choose the gear beside the work list to open **Background work** for the current Brain's daily Codex runs and
 reported input plus output tokens. The daily limit cycles through off,
 5, 10, 25 and 50 starts. Each attempt reserves a start before launch,
 including retries and tool continuations. A failed launch still counts.
@@ -293,7 +325,7 @@ Codex clients or the separate bridge.
 
 ## Meeting briefs and follow-ups {#background}
 
-On macOS open the paired Brain, click the avatar and choose the gear by **Crew**. Auto-prep starts on. Meeting follow-ups are opt-in. Keep Brainz
+On macOS open the paired Brain, click the avatar and choose the gear beside the work list. Auto-prep starts on. Meeting follow-ups are opt-in. Keep Brainz
 running with that Brain open and Codex signed in. The avatar menu can stay
 closed. These options use your Codex account. They appear on the local
 Codex route only. Look under **All** for work without a project assignment.
@@ -416,19 +448,22 @@ Claude-only servers still need Codex setup.
 Start recording from a calendar event to associate the brief with that
 occurrence. The calendar label opens the meeting day. A recording without
 a unique calendar match has its own ad hoc brief. For a separate conversation,
-type a title in the Crew composer and choose **New topic**.
+select the dotted **+**, type a title and choose **New topic**.
 
-Use **Pre-meeting**, **Notes** and **Follow-ups** to edit the document.
-The chat button opens a side panel with two tabs. On a narrow screen,
-choose **Back to brief** to return to the document.
+The brief opens as a light document. Use **Contents** to jump to headings,
+notes, questions and follow-ups. Select text or use the pencil to open
+formatting tools. On small screens the outline and chat take the place of
+the page. Use their toolbar controls to return to the document.
 
-- **Chat** keeps the meeting’s Q&A and drafts together. **Ask** and
-  **Draft follow-up** share the selected section and recent meeting items
-  with the worker, including notes. Press Enter to ask or Shift-Enter to
-  add a line. Use **Append** to add a reply to the current section or
-  **Replace** to confirm a revision. Drafts stay private until you share
-  them. Mark a follow-up **Done** when finished.
-- **Activity** shows related worker progress and changes. Select a version
+- **Ask Brainz** opens chat. Press Enter to ask or Shift-Enter for a new
+  line. A solo question includes the selected section and recent items
+  from this meeting, including notes. Start with “Draft a follow-up” for
+  a private draft that can be marked **Done**. Use the reply controls to
+  open, append or replace the current section.
+- Select **+** in chat to request Strategy or Coding review. Meetings
+  works from the selected section and request. The reviewer receives
+  the request and one passage if a check is needed. The choice resets after submission.
+- The history icon opens **Activity** and shows related worker progress and changes. Select a version
   to preview or restore it. Each section keeps the original and up to
   29 more past versions. Edits made in a typing session are grouped.
 

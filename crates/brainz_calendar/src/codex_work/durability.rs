@@ -129,6 +129,7 @@ pub(super) fn duplicate(jobs: &[Job], candidate: &Job) -> bool {
     jobs.iter().any(|job| {
         job.automatic.is_none()
             && job.work.status.active()
+            && job.plan == candidate.plan
             && job.work.project_id == candidate.work.project_id
             && job.instructions.first() == candidate.instructions.first()
             && job.note == candidate.note

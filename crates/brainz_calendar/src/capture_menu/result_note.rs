@@ -16,6 +16,7 @@ mod brief_tools;
 use brief_tools::Insert;
 
 pub(super) struct ResultNote {
+    suggestion: Option<dot_work::Suggestion>,
     brief: Option<Brief>,
     rating_key: String,
     insert: Option<Insert>,
@@ -234,6 +235,7 @@ pub(super) fn show_result(
                     return;
                 }
                 note.rating_key = codex_work::meeting::run_key(&work);
+                note.suggestion = work.suggestion.clone();
                 // A revision may have finished while this note was open.
                 if let Some(latest) = work.result.as_deref()
                     && note.original != latest
@@ -250,7 +252,7 @@ pub(super) fn show_result(
                     // Keep showing the user's edits; the revision stays the original.
                     note.viewing_original = false;
                     note.copied = false;
-                    decorate(&note.source.clone(), window, cx);
+                    decorate(&note.source.clone(), false, window, cx);
                     note.refresh_tables(true, window, cx);
                     cx.notify();
                 }
@@ -271,7 +273,7 @@ pub(super) fn show_result(
             let view = cx.new(|cx| ResultNote::new(root, work, project, face, local, window, cx));
             view.update(cx, |note, cx| {
                 note.decorate(window, cx);
-                decorate(&note.source.clone(), window, cx);
+                decorate(&note.source.clone(), false, window, cx);
             });
             focus_input_panel(view.read(cx).editor.focus_handle(cx), window, cx);
             view
@@ -411,8 +413,8 @@ impl ResultNote {
         let rating_key = codex_work::meeting::run_key(&work);
         let original = brief
             .as_ref()
-            .and_then(|brief| brief.current())
-            .map(|part| part.body.clone())
+            .and_then(Brief::body)
+            .map(str::to_owned)
             .or(work.result)
             .unwrap_or(work.milestone);
         let opening = work
@@ -420,6 +422,9 @@ impl ResultNote {
             .clone()
             .unwrap_or_else(|| original.clone());
         let editor = note_editor(&opening, false, window, cx);
+        if grouped {
+            meeting_brief::paper_editor(&editor, cx);
+        }
         let source = note_editor(&original, true, window, cx);
         let (edits, selections) = Self::subscribe_editor(&editor, window, cx);
         #[cfg(target_os = "macos")]
@@ -456,6 +461,11 @@ impl ResultNote {
         Self {
             root,
             id,
+            suggestion: if local && work.edited_result.is_none() {
+                work.suggestion
+            } else {
+                None
+            },
             brief,
             rating_key,
             insert: None,
@@ -564,13 +574,24 @@ fn marker_crease(
 /// Draws the Markdown in `editor` as formatting: markers and heading hashes
 /// fold away, bullets become dots, checkboxes become boxes you can tick, and
 /// styled words are bold, italic or underlined.
-fn decorate(editor: &Entity<Editor>, window: &mut Window, cx: &mut App) {
+fn decorate(editor: &Entity<Editor>, paper: bool, window: &mut Window, cx: &mut App) {
     let weak = editor.downgrade();
     let muted = cx.theme().colors().text_muted;
     let accent = cx.theme().colors().text_accent;
     let border = cx.theme().colors().text.opacity(0.76);
     let check_ink = cx.theme().colors().editor_background;
     let ink = cx.theme().colors().text;
+    let (muted, accent, border, check_ink, ink) = if paper {
+        (
+            gpui::rgb(0x728195).into(),
+            gpui::rgb(0x405aa3).into(),
+            gpui::rgb(0x79879b).into(),
+            gpui::white(),
+            gpui::rgb(0x1b2733).into(),
+        )
+    } else {
+        (muted, accent, border, check_ink, ink)
+    };
     let mut wanted = Vec::new();
     editor.update(cx, |editor, cx| {
         let text = editor.text(cx);
@@ -1295,17 +1316,15 @@ fn set_pinned(window: &Window, pinned: bool) {
 
 impl ResultNote {
     fn decorate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        decorate(&self.editor, window, cx);
+        decorate(&self.editor, self.brief.is_some(), window, cx);
         self.refresh_tables(true, window, cx);
     }
 
     fn refresh_tables(&mut self, source_too: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let width = f32::from(window.bounds().size.width)
-            - 40.
-            - self
-                .brief
-                .as_ref()
-                .map_or(0., |brief| brief.sidebar_width(window));
+        let width = self.brief.as_ref().map_or_else(
+            || f32::from(window.bounds().size.width) - 40.,
+            |brief| brief.page_width(window) - 14.,
+        );
         for source in [false, true] {
             if source && !source_too {
                 continue;
@@ -1498,6 +1517,112 @@ impl ResultNote {
     }
 }
 
+impl ResultNote {
+    fn suggestion_view(&self, suggestion: &dot_work::Suggestion, cx: &Context<Self>) -> AnyElement {
+        let paper = self.brief.is_some();
+        let colors = cx.theme().colors();
+        let ink = if paper {
+            Color::Custom(gpui::rgb(0x243752).into())
+        } else {
+            Color::Default
+        };
+        let change = suggestion.clone();
+        let dismiss = change.clone();
+        v_flex()
+            .flex_none()
+            .mx_2()
+            .mb_2()
+            .p_3()
+            .gap_1()
+            .rounded_xl()
+            .bg(if paper {
+                gpui::rgb(0xeff4fd).into()
+            } else {
+                colors.element_background
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Label::new(format!("{} suggestion", suggestion.reviewer))
+                            .weight(gpui::FontWeight::SEMIBOLD)
+                            .color(ink),
+                    )
+                    .child(div().flex_1())
+                    .child(Button::new("keep-draft", "Keep draft").color(ink).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            let section = this
+                                .brief
+                                .as_ref()
+                                .and_then(Brief::current)
+                                .map(|part| part.key.as_str());
+                            if codex_work::dismiss_suggestion(
+                                &this.root, this.id, section, &dismiss,
+                            )
+                            .log_err()
+                            .is_some()
+                            {
+                                if let Some(brief) = &mut this.brief {
+                                    brief.clear_suggestion();
+                                } else {
+                                    this.suggestion = None;
+                                }
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                    .child(
+                        Button::new("apply-review", "Apply")
+                            .color(ink)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let text = this.editor.read(cx).text(cx);
+                                if text != this.original
+                                    || !codex_work::specialists::target(&text, &change.quote)
+                                {
+                                    return;
+                                }
+                                if let Some(start) = text.find(&change.quote) {
+                                    this.editor.update(cx, |ed, cx| {
+                                        ed.edit(
+                                            [(
+                                                MultiBufferOffset(start)
+                                                    ..MultiBufferOffset(start + change.quote.len()),
+                                                change.replacement.clone(),
+                                            )],
+                                            cx,
+                                        );
+                                    });
+                                    this.focus(window, cx);
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("review-change")
+                    .max_h(px(118.))
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(Label::new(suggestion.reason.clone()).color(ink))
+                            .child(
+                                Label::new(format!("“{}”", suggestion.quote))
+                                    .size(LabelSize::Small)
+                                    .color(ink),
+                            )
+                            .child(
+                                Label::new(format!("→ {}", suggestion.replacement))
+                                    .size(LabelSize::Small)
+                                    .color(ink),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
 impl Render for ResultNote {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rating = (self.local && self.brief.is_none())
@@ -1526,9 +1651,17 @@ impl Render for ResultNote {
             .size_full()
             .rounded_xl()
             .overflow_hidden()
-            .bg(colors.editor_background)
+            .bg(if self.brief.is_some() {
+                gpui::white()
+            } else {
+                colors.editor_background
+            })
             .border_1()
-            .border_color(colors.border)
+            .border_color(if self.brief.is_some() {
+                gpui::rgb(0xe6e8ec).into()
+            } else {
+                colors.border
+            })
             .capture_any_mouse_down(activate_on_press)
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
@@ -1604,114 +1737,115 @@ impl Render for ResultNote {
                     this.toggle_list(list, cx);
                 }
             }))
-            .child(
-                h_flex()
-                    .flex_none()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(colors.border_variant)
-                    .bg(colors.elevated_surface_background)
-                    .child(
-                        h_flex()
-                            .id("result-grip")
-                            .flex_1()
-                            .min_w_0()
-                            .gap_2()
-                            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                window.start_window_move()
-                            })
-                            .child(self.face.portrait(None).render(38.))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        Label::new(self.project.clone())
-                                            .size(LabelSize::Small)
-                                            .color(Color::Muted),
-                                    )
-                                    .child(Label::new(self.title.clone()).truncate()),
-                            ),
-                    )
-                    .children(rating)
-                    .when(self.brief.is_some(), |row| {
-                        row.child(
-                            IconButton::new("toggle-brief-chat", IconName::Chat)
-                                .toggle_state(self.brief.as_ref().is_some_and(|brief| brief.open))
-                                .aria_label("Toggle contents and chat")
-                                .tooltip(ui::Tooltip::text("Toggle contents and chat"))
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.toggle_chat(window, cx)),
+            .when(self.brief.is_none(), |note| {
+                note.child(
+                    h_flex()
+                        .flex_none()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .border_b_1()
+                        .border_color(colors.border_variant)
+                        .bg(colors.elevated_surface_background)
+                        .child(
+                            h_flex()
+                                .id("result-grip")
+                                .flex_1()
+                                .min_w_0()
+                                .gap_2()
+                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                    window.start_window_move()
+                                })
+                                .child(self.face.portrait(None).render(38.))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            Label::new(self.project.clone())
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted),
+                                        )
+                                        .child(Label::new(self.title.clone()).truncate()),
                                 ),
                         )
-                    })
-                    .when_some(codex_work::log_path(&self.root, self.id), |row, path| {
-                        row.child(
-                            IconButton::new("open-result-file", IconName::FileMarkdown)
-                                .aria_label("Open local agent log")
-                                .tooltip(ui::Tooltip::text("Open local agent log"))
-                                .tab_index(0_isize)
-                                .visible_on_hover("result-note")
-                                .on_click(move |_, _, cx| cx.open_with_system(&path)),
-                        )
-                    })
-                    .child(
-                        IconButton::new(
-                            "copy-result",
-                            if self.copied {
-                                IconName::Check
-                            } else {
-                                IconName::Copy
-                            },
-                        )
-                        .aria_label("Copy as Markdown")
-                        .tab_index(0_isize)
-                        .when(!self.copied, |button| {
-                            button.visible_on_hover("result-note")
+                        .children(rating)
+                        .when_some(codex_work::log_path(&self.root, self.id), |row, path| {
+                            row.child(
+                                IconButton::new("open-result-file", IconName::FileMarkdown)
+                                    .aria_label("Open local agent log")
+                                    .tooltip(ui::Tooltip::text("Open local agent log"))
+                                    .tab_index(0_isize)
+                                    .visible_on_hover("result-note")
+                                    .on_click(move |_, _, cx| cx.open_with_system(&path)),
+                            )
                         })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                this.editor.read(cx).text(cx),
-                            ));
-                            this.copied = true;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        IconButton::new(
-                            "pin-result",
-                            if self.pinned {
-                                IconName::Unpin
-                            } else {
-                                IconName::Pin
-                            },
-                        )
-                        .aria_label(if self.pinned {
-                            "Unpin brief"
-                        } else {
-                            "Pin brief above other windows"
-                        })
-                        .toggle_state(self.pinned)
-                        .tab_index(0_isize)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.pinned = !this.pinned;
-                            #[cfg(target_os = "macos")]
-                            set_pinned(window, this.pinned);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        IconButton::new("close-result", IconName::Close)
-                            .aria_label("Close result note")
+                        .child(
+                            IconButton::new(
+                                "copy-result",
+                                if self.copied {
+                                    IconName::Check
+                                } else {
+                                    IconName::Copy
+                                },
+                            )
+                            .aria_label("Copy as Markdown")
                             .tab_index(0_isize)
-                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
-                    ),
-            )
+                            .when(!self.copied, |button| {
+                                button.visible_on_hover("result-note")
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    this.editor.read(cx).text(cx),
+                                ));
+                                this.copied = true;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            IconButton::new(
+                                "pin-result",
+                                if self.pinned {
+                                    IconName::Unpin
+                                } else {
+                                    IconName::Pin
+                                },
+                            )
+                            .aria_label(if self.pinned {
+                                "Unpin brief"
+                            } else {
+                                "Pin brief above other windows"
+                            })
+                            .toggle_state(self.pinned)
+                            .tab_index(0_isize)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.pinned = !this.pinned;
+                                    #[cfg(target_os = "macos")]
+                                    set_pinned(window, this.pinned);
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            IconButton::new("close-result", IconName::Close)
+                                .aria_label("Close result note")
+                                .tab_index(0_isize)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.close(window, cx)),
+                                ),
+                        ),
+                )
+            })
             .map(|note| match meeting_body {
                 Some(body) => note.child(body),
                 None => note
+                    .when_some(
+                        self.suggestion
+                            .as_ref()
+                            .filter(|_| self.original == self.last_text),
+                        |note, s| note.child(self.suggestion_view(s, cx)),
+                    )
                     .child(div().flex_1().min_h_0().p_4().child(self.visible().clone()))
                     .children(format_bar),
             })

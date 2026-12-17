@@ -533,6 +533,13 @@ pub(super) fn toolbar(cx: &App) -> impl IntoElement {
                         .map(|kind| with_shortcut(kind, control(kind, None, cx), cx)),
                 )
                 .child(
+                    IconButton::new("capture-sticky", IconName::BrainzStickyNotes)
+                        .icon_size(IconSize::Small)
+                        .aria_label("New sticky")
+                        .tooltip(ui::Tooltip::text("New sticky"))
+                        .on_click(|_, _, cx| crate::sticky::add(cx)),
+                )
+                .child(
                     ui::ButtonLike::new("quick-tools")
                         .cursor_style(gpui::CursorStyle::PointingHand)
                         .size(ButtonSize::Compact)
@@ -971,6 +978,7 @@ fn dispatch(
         &root,
         DotMode::Codex,
         DotCommand::Start {
+            plan: None,
             worker_slot: None,
             prep_key: Some(key.clone()),
             meeting: Some(meeting),

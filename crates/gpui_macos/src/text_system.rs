@@ -167,7 +167,36 @@ impl PlatformTextSystem for MacTextSystem {
                 },
             )?;
 
-            let font_id = candidates[ix];
+            let mut font_id = candidates[ix];
+            // The bundled Google Sans files contain one variable face per style.
+            // FontKit sees only the default weight. Resolve the requested instance
+            // before caching, keeping the original descriptor (features and fallbacks).
+            if font.family.as_ref() == "Google Sans" && font.weight != FontWeight::NORMAL {
+                let base = lock.fonts[font_id.0].native_font();
+                let desc = base.copy_descriptor();
+                let axis = CFNumber::from(i32::from_be_bytes(*b"wght"));
+                let variant = unsafe {
+                    core_text::font_descriptor::CTFontDescriptorCreateCopyWithVariation(
+                        desc.as_concrete_TypeRef(),
+                        axis.as_concrete_TypeRef(),
+                        font.weight.0.into(),
+                    )
+                };
+                if !variant.is_null() {
+                    let descriptor = unsafe { CTFontDescriptor::wrap_under_create_rule(variant) };
+                    let weighted =
+                        core_text::font::new_from_descriptor(&descriptor, base.pt_size());
+                    let name = weighted.postscript_name();
+                    if name != base.postscript_name() {
+                        font_id = FontId(lock.fonts.len());
+                        lock.font_ids_by_postscript_name
+                            .insert(name.clone(), font_id);
+                        lock.postscript_names_by_font_id.insert(font_id, name);
+                        lock.fonts
+                            .push(unsafe { FontKitFont::from_native_font(&weighted) });
+                    }
+                }
+            }
             lock.font_selections.insert(font.clone(), font_id);
             Ok(font_id)
         }
