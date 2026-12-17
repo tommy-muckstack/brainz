@@ -1348,6 +1348,7 @@ mod native {
     }
 
     /// The pose for the trick playing at `elapsed`, or rest between tricks.
+    #[cfg(test)]
     pub(super) fn trick(elapsed: f32) -> Pose {
         trick_for(elapsed, false)
     }
