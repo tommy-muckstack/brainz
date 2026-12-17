@@ -1349,10 +1349,71 @@ mod native {
 
     /// The pose for the trick playing at `elapsed`, or rest between tricks.
     pub(super) fn trick(elapsed: f32) -> Pose {
+        trick_for(elapsed, false)
+    }
+
+    /// Metal barely gives: the wrench keeps this share of any squash or stretch.
+    const WRENCH_GIVE: f32 = 0.3;
+
+    /// The wrench plays tool tricks in place of the softer ones: it twirls
+    /// twice like a mechanic flipping it in hand, and ratchets instead of
+    /// wobbling like jelly.
+    pub(super) fn trick_for(elapsed: f32, wrench: bool) -> Pose {
         use std::f32::consts::{PI, TAU};
         let Some((trick, progress)) = trick_at(elapsed) else {
             return REST;
         };
+        if wrench {
+            match trick {
+                Trick::Spin => {
+                    const CROUCH: f32 = 0.16;
+                    const LAND: f32 = 0.86;
+                    let air = ((progress - CROUCH) / (LAND - CROUCH)).clamp(0., 1.);
+                    // Two turns, quick in the middle, settling flat-footed.
+                    let angle = (0.5 - (air * PI).cos() / 2.) * 2. * TAU;
+                    let clank = if progress > LAND {
+                        (((progress - LAND) / (1. - LAND)) * PI).sin()
+                    } else {
+                        0.
+                    };
+                    return Pose {
+                        turn: angle.cos(),
+                        side: angle.sin(),
+                        spin: true,
+                        hop: (air * PI).sin() * AVATAR_HOP,
+                        squash: clank * 0.6,
+                        brows: clank,
+                        ..REST
+                    };
+                }
+                Trick::Jelly => {
+                    // Three cranks: wind round under load, then snap back
+                    // with a click, like tightening a bolt.
+                    let crank = (progress * 3.).fract();
+                    let wind = (crank / 0.7).min(1.);
+                    let angle = if crank < 0.7 {
+                        -0.95 * wind * wind
+                    } else {
+                        -0.95 * (1. - ((crank - 0.7) / 0.08).min(1.))
+                    };
+                    let click = if (0.76..0.95).contains(&crank) {
+                        ((crank - 0.76) / 0.19 * PI).sin()
+                    } else {
+                        0.
+                    };
+                    return Pose {
+                        turn: angle.cos(),
+                        side: angle.sin(),
+                        spin: true,
+                        hop: click * 2.5,
+                        squint: wind.min(1.) * 0.7 * (1. - click),
+                        brows: click,
+                        ..REST
+                    };
+                }
+                _ => {}
+            }
+        }
         let bump = |from: f32, to: f32| -> f32 {
             if progress <= from || progress >= to {
                 0.
@@ -1588,6 +1649,7 @@ mod native {
             // The open jaw cuts into the forehead. Keep the brows below the notch
             // and the glint on the left jaw as the head turns.
             let open_jaw = shape.name == "Wrench";
+            let wrench = open_jaw;
             let face_travel = if open_jaw {
                 FACE_TRAVEL * 0.5
             } else {
@@ -1611,7 +1673,7 @@ mod native {
                     Animation::new(AVATAR_LOOP).repeat(),
                     move |this, delta| {
                         let time = delta * AVATAR_LOOP.as_secs_f32();
-                        let mut pose = trick(born.elapsed().as_secs_f32());
+                        let mut pose = trick_for(born.elapsed().as_secs_f32(), wrench);
                         let cycle =
                             (born.elapsed().as_secs_f32() / AVATAR_LOOP.as_secs_f32()) as u64;
                         let beat = idle_beat(cycle);
@@ -1635,6 +1697,9 @@ mod native {
                         }
                         if let Some((reaction, began)) = reaction {
                             react_body(reaction, began.elapsed().as_secs_f32(), &mut pose);
+                        }
+                        if wrench {
+                            pose.squash *= WRENCH_GIVE;
                         }
                         // A turning solid keeps its depth edge-on; the face
                         // rides round the curve, squeezing towards the edge
@@ -2359,6 +2424,33 @@ mod tests {
             );
             assert!((-1. ..=1.).contains(&pose.squash), "{pose:?}");
             assert!((0. ..=1.).contains(&pose.shut) && (0. ..=1.).contains(&pose.arm));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wrench_twirls_twice_and_ratchets_instead_of_wobbling() {
+        use native::{AVATAR_HOP_FOR_TESTS, Trick, trick, trick_at, trick_for};
+        // Between tricks it rests like the others.
+        assert_eq!(trick_for(10., true), trick(10.));
+        // The twirl shows its back twice in the air: two full turns.
+        let backs = (0..200)
+            .map(|step| trick_for(38.7 + step as f32 * 0.0065, true).turn < -0.9)
+            .collect::<Vec<_>>();
+        let turns = backs.windows(2).filter(|pair| !pair[0] && pair[1]).count();
+        assert_eq!(turns, 2, "{backs:?}");
+        // Where the others wobble like jelly, it cranks round and snaps back.
+        let jelly = 3. * 40. + 39.;
+        assert_eq!(trick_at(jelly).map(|(trick, _)| trick), Some(Trick::Jelly));
+        let length = 1.4;
+        let start = jelly + 1. - length;
+        let wound = trick_for(start + length * 0.22, true);
+        let snapped = trick_for(start + length * 0.28, true);
+        assert!(wound.spin && wound.side < -0.5 && snapped.side.abs() < 0.05, "{wound:?} {snapped:?}");
+        for step in 0..(10 * 400) {
+            let pose = trick_for(step as f32 * 0.7, true);
+            assert!((-1e-3..=AVATAR_HOP_FOR_TESTS + 1e-3).contains(&pose.hop), "{pose:?}");
+            assert!((-1. ..=1.).contains(&pose.squash), "{pose:?}");
         }
     }
 
