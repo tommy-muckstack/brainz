@@ -1,6 +1,7 @@
 # Capture in Brainz
 
-Open the floating avatar. Use **Screenshot**, **Video**, or **Meeting**.
+Open the floating avatar. Hover over the capture icons for their names and shortcuts.
+Use the folder icon for Calendar, Sticky Notes and Captures.
 A meeting alert also has **Record** beside Join. Joining never records.
 The bundled Mac helper runs without MyMan, a web service or an API key.
 Only Brainz recordings and screenshots appear in Captures. MyMan is an optional, manually added connector.
@@ -179,12 +180,17 @@ and match fields. Set `enabled: false` to pause it without deleting it.
 
 To run a prompt on a schedule, set `trigger: schedule`, `schedule: daily HH:MM`
 in local time, and `enabled: true`. Brainz starts it once per day after that
-time while the Brain is open and its worker is online. Scheduled prompts receive
-the five most recently changed Markdown notes as reference. The starter
+time while the Brain is open and its worker is online. For each due schedule, Brainz checks up to 120 recent eligible notes.
+It ranks matching lines by topic and gives extra weight to corrections,
+decisions and commitments. Use `contains: pilot, launch` to supply topic
+words instead of inferring them from your template. The default daily
+review looks for decisions and open work across topics. The provider
+receives at most five distinct lines with their paths. No matching lines
+means no run. The starter
 `Daily review.md` is disabled until you enable it.
 
 If Ask Brainz has no signed-in account, **Connect Claude** starts Claude CLI
-sign-in and **Connect Codex** starts the Codex account sign-in. Choosing either
+sign-in and **Connect ChatGPT** starts Quick Ask sign-in. Choosing either
 also selects it as the active Ask Brainz provider; change the provider later in
 **Settings → AI → Ask Brainz**.
 

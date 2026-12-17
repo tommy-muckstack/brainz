@@ -209,6 +209,18 @@ fn main() {
     #[cfg(unix)]
     util::prevent_root_execution();
 
+    #[cfg(target_os = "macos")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--brainz-myman-actions")
+    {
+        if let Err(error) = brainz_calendar::myman::run_actions() {
+            eprintln!("MyMan actions unavailable. Reconnect in Integrations. {error}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let args = Args::parse();
 
     // `zed --askpass` Makes zed operate in nc/netcat mode for use with askpass

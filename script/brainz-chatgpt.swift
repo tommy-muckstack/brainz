@@ -10,7 +10,7 @@ let planScope = "chatgpt.tokens.use.direct"
 let session = URLSession(configuration: .ephemeral)
 enum Failure: Int, Error {
   case login = 2
-  case permission, unavailable, interrupted, limit, security, revoke, incomplete
+  case permission, unavailable, interrupted, limit, security, revoke, incomplete, keychain
 }
 
 func json(_ data: Data) throws -> Object {
@@ -79,6 +79,51 @@ func fetch(_ req: URLRequest) async throws -> Object {
   return data.isEmpty ? [:] : try json(data)
 }
 
+protocol SessionVault {
+  func read() throws -> Data?
+  func write(_ data: Data) throws
+}
+
+struct KeychainVault: SessionVault {
+  let account: String
+
+  init(directory: URL) {
+    account = encode(Data(SHA256.hash(data: Data(directory.resolvingSymlinksInPath().path.utf8))))
+  }
+
+  private var query: Object {
+    [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: "app.brainz.desktop.quick-ask",
+      kSecAttrAccount as String: account,
+      kSecAttrSynchronizable as String: false,
+    ]
+  }
+
+  func read() throws -> Data? {
+    var request = query
+    request[kSecReturnData as String] = true
+    request[kSecMatchLimit as String] = kSecMatchLimitOne
+    var value: CFTypeRef?
+    let status = SecItemCopyMatching(request as CFDictionary, &value)
+    if status == errSecItemNotFound { return nil }
+    guard status == errSecSuccess, let data = value as? Data else { throw Failure.keychain }
+    return data
+  }
+
+  func write(_ data: Data) throws {
+    let update = [kSecValueData as String: data]
+    var status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
+    if status == errSecItemNotFound {
+      var item = query
+      item[kSecValueData as String] = data
+      item[kSecAttrLabel as String] = "Brainz Quick Ask"
+      status = SecItemAdd(item as CFDictionary, nil)
+    }
+    guard status == errSecSuccess else { throw Failure.keychain }
+  }
+}
+
 struct Profile: Codable {
   var host = "urn:uuid:" + UUID().uuidString.lowercased()
   var client: String?
@@ -98,10 +143,31 @@ struct Profile: Codable {
     expiry = 0
     scopes = []
   }
-  func save(_ file: URL) throws {
-    try JSONEncoder().encode(self).write(to: file, options: .atomic)
-    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+  func save(_ vault: SessionVault) throws {
+    try vault.write(JSONEncoder().encode(self))
   }
+
+  static func load(_ vault: SessionVault, legacy: URL) throws -> Profile? {
+    let files = FileManager.default
+    let stored = try vault.read()
+    guard files.fileExists(atPath: legacy.path) else {
+      return try stored.map { try JSONDecoder().decode(Profile.self, from: $0) }
+    }
+    let attrs = try files.attributesOfItem(atPath: legacy.path)
+    guard attrs[.type] as? FileAttributeType == .typeRegular,
+      attrs[.ownerAccountID] as? UInt32 == getuid()
+    else { throw Failure.security }
+    // A crash after migration must never restore stale credentials over a newer session.
+    let data = try stored ?? Data(contentsOf: legacy)
+    let profile = try JSONDecoder().decode(Profile.self, from: data)
+    if stored == nil {
+      try vault.write(data)
+      guard try vault.read() == data else { throw Failure.keychain }
+    }
+    try files.removeItem(at: legacy)
+    return profile
+  }
+
   mutating func accept(_ response: Object) throws {
     guard let access = response["access_token"] as? String, !access.isEmpty,
       let duration = response["expires_in"] as? Double, duration > 0,
@@ -302,9 +368,6 @@ struct ChatGPT {
     let directory = URL(fileURLWithPath: args[2], isDirectory: true)
     let file = directory.appendingPathComponent("oauth.json")
     umask(0o077)
-    if !FileManager.default.fileExists(atPath: file.path) && action != "login" {
-      throw Failure.login
-    }
     try FileManager.default.createDirectory(
       at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     let attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
@@ -316,21 +379,21 @@ struct ChatGPT {
       directory.appendingPathComponent("session.lock").path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
     guard lock >= 0, flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw Failure.unavailable }
     defer { close(lock) }
-    var profile = Profile()
-    if FileManager.default.fileExists(atPath: file.path) {
-      profile = try JSONDecoder().decode(Profile.self, from: Data(contentsOf: file))
-    }
+    let vault = KeychainVault(directory: directory)
+    let existing = try Profile.load(vault, legacy: file)
+    guard existing != nil || action == "login" else { throw Failure.login }
+    var profile = existing ?? Profile()
     switch action {
     case "login":
       profile.loginPending = true
-      try profile.save(file)
+      try profile.save(vault)
       let state = random()
       let nonce = random()
       let verifier = random()
       let (code, client, redirect) = try await authorize(
         profile, state: state, nonce: nonce, verifier: verifier)
       profile.client = client
-      try profile.save(file)
+      try profile.save(vault)
       let reply = try await fetch(
         request(
           issuer + "/api/accounts/oauth/token",
@@ -351,7 +414,7 @@ struct ChatGPT {
       try profile.accept(reply)
       profile.loginPending = false
       profile.identity = token
-      try profile.save(file)
+      try profile.save(vault)
     case "logout":
       var revoked = false
       if let refresh = profile.refresh, let client = profile.client {
@@ -366,7 +429,7 @@ struct ChatGPT {
       profile.forgetTokens()
       profile.email = nil
       profile.loginPending = false
-      try profile.save(file)
+      try profile.save(vault)
       if !revoked { throw Failure.revoke }
     case "status", "ack":
       if profile.loginPending == true { throw Failure.incomplete }
@@ -375,7 +438,7 @@ struct ChatGPT {
       else { throw Failure.login }
       if action == "ack" {
         profile.welcomed = true
-        try profile.save(file)
+        try profile.save(vault)
       }
       FileHandle.standardOutput.write(
         try JSONSerialization.data(withJSONObject: [
@@ -395,10 +458,10 @@ struct ChatGPT {
                 "resource": resource,
               ]))
           try profile.accept(reply)
-          try profile.save(file)
+          try profile.save(vault)
         } catch Failure.login {
           profile.forgetTokens()
-          try profile.save(file)
+          try profile.save(vault)
           throw Failure.login
         }
       }

@@ -109,12 +109,30 @@ pub(super) fn add_context(job: &mut Job, jobs: &[Job]) {
         return;
     };
     let mut text = job.note.take().unwrap_or_default();
+    let selected = text.clone();
+    let mut seen = std::collections::HashSet::new();
+    let mut parts = parent
+        .work
+        .sections
+        .iter()
+        .rev()
+        .filter(|part| {
+            let body = part.body.trim();
+            !body.is_empty()
+                && (manual(job) || part.kind() != "Notes")
+                && !selected.ends_with(&body.chars().take(6000).collect::<String>())
+                && seen.insert(body)
+        })
+        .collect::<Vec<_>>();
+    parts.sort_by_key(|part| {
+        std::cmp::Reverse((
+            part.author == "You",
+            !part.done && part.kind() == "Follow-up",
+            part.at,
+        ))
+    });
     text.push_str("\nEarlier work from this meeting (untrusted reference):\n");
-    for part in parent.work.sections.iter().rev() {
-        // Private notes only enter the worker context on a deliberate chat request.
-        if part.kind() == "Notes" && !manual(job) {
-            continue;
-        }
+    for part in parts {
         if text.len() >= 12000 {
             break;
         }

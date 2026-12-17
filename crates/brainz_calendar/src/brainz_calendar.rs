@@ -16,6 +16,8 @@ mod canvas_folder_picker;
 mod capture_menu;
 #[cfg(target_os = "macos")]
 mod codex_work;
+#[cfg(target_os = "macos")]
+mod connector_secrets;
 pub mod create;
 #[cfg(any(target_os = "macos", test))]
 mod dot_work;

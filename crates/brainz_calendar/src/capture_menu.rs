@@ -204,8 +204,6 @@ struct MenuState {
     avatar: Option<fn(&mut App) -> Option<AnyWindowHandle>>,
     snapshot: avatar_help::Snapshot,
     top_today: Option<String>,
-    /// "Right now" steps already shown in the menu; read from disk once.
-    seen: Option<HashSet<String>>,
 }
 
 impl Global for MenuState {}
@@ -389,11 +387,6 @@ fn is_step_key(key: &str) -> bool {
         .any(|prefix| key.starts_with(prefix))
 }
 
-fn seen_file() -> PathBuf {
-    paths::data_dir().join("avatar-seen")
-}
-
-/// Whether the menu holds "For you" items the menu has not shown yet.
 pub fn decisions(cx: &mut App) -> usize {
     cx.default_global::<MenuState>().attention.decisions
 }
@@ -401,24 +394,14 @@ pub fn decisions(cx: &mut App) -> usize {
 #[derive(Default, Clone, Copy)]
 pub(super) struct Presence {
     pub working: [bool; 5],
-    pub ready: usize,
-    latest: Option<uuid::Uuid>,
 }
 
 pub(super) fn presence(cx: &App) -> Presence {
     let Some(state) = cx.try_global::<MenuState>() else {
         return Presence::default();
     };
-    let mut unread = state
-        .attention
-        .ready
-        .iter()
-        .filter(|key| !state.viewed.contains(key));
-    let latest = unread.next().map(|(id, _)| *id);
     Presence {
         working: state.attention.working,
-        ready: usize::from(latest.is_some()) + unread.count(),
-        latest,
     }
 }
 
@@ -428,13 +411,7 @@ pub(super) fn portrait(slot: usize, phase: f32) -> Option<gpui::Div> {
         .map(|face| face.miniature(phase))
 }
 
-pub(super) fn show_crew(
-    anchor: Bounds<Pixels>,
-    display: Option<DisplayId>,
-    ready: bool,
-    cx: &mut App,
-) {
-    let result = if ready { presence(cx).latest } else { None };
+pub(super) fn show_crew(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) {
     if let Some(menu) = cx
         .windows()
         .into_iter()
@@ -444,12 +421,11 @@ pub(super) fn show_crew(
             if menu.closing {
                 return;
             }
-            if let Some(id) = result {
-                menu.open_result(id, window, cx);
-            } else if !menu.composing {
+            if !menu.composing {
                 menu.dot_expanded = true;
                 menu.background_edit = false;
                 menu.projects.selected = None;
+                menu.command.sources = Default::default();
                 menu.panel_scroll.set_offset(gpui::point(px(0.), px(0.)));
                 window.activate_window();
                 cx.notify();
@@ -457,32 +433,8 @@ pub(super) fn show_crew(
         })
         .log_err();
     } else {
-        open_menu(anchor, display, result, cx);
+        open_menu(anchor, display, cx);
     }
-}
-
-pub fn has_unseen(cx: &mut App) -> bool {
-    let steps = next_steps(cx);
-    let MenuState { seen, .. } = cx.default_global::<MenuState>();
-    let seen = seen.get_or_insert_with(|| {
-        std::fs::read_to_string(seen_file())
-            .map(|text| text.lines().map(str::to_owned).collect())
-            .unwrap_or_default()
-    });
-    steps.iter().any(|step| !seen.contains(&step.key))
-}
-
-/// Remembers everything "For you" as shown, which clears the avatar's dot.
-fn mark_seen(cx: &mut App) {
-    let keys = next_steps(cx)
-        .into_iter()
-        .map(|step| step.key)
-        .collect::<HashSet<_>>();
-    let state = cx.default_global::<MenuState>();
-    let text = keys.iter().cloned().collect::<Vec<_>>().join("\n");
-    state.seen = Some(keys);
-    std::fs::write(seen_file(), text).log_err();
-    quick_capture::refresh_avatar(cx);
 }
 
 /// The event the notice is about: the soonest one starting within the lead
@@ -1104,6 +1056,7 @@ pub(super) fn show_decisions(anchor: Bounds<Pixels>, display: Option<DisplayId>,
             // Keep the destination of an unsent task or steering instruction intact.
             if !menu.composing {
                 menu.projects.selected = None;
+                menu.command.sources = Default::default();
                 menu.projects.editing = false;
             }
             window.activate_window();
@@ -1125,15 +1078,10 @@ pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) 
             .log_err();
         return;
     }
-    open_menu(anchor, display, None, cx);
+    open_menu(anchor, display, cx);
 }
 
-fn open_menu(
-    anchor: Bounds<Pixels>,
-    display: Option<DisplayId>,
-    result: Option<uuid::Uuid>,
-    cx: &mut App,
-) {
+fn open_menu(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) {
     let brain = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
     let draft = cx
         .default_global::<MenuState>()
@@ -1175,7 +1123,6 @@ fn open_menu(
                             cx,
                         )
                     });
-                    view.update(cx, |menu, _| menu.open_on_load = result);
                     focus_input_panel(view.read(cx).focus_handle(cx), window, cx);
                     if let Some(draft) = draft {
                         view.update(cx, |menu, cx| {
@@ -1197,7 +1144,6 @@ fn open_menu(
                 native::dismiss_on_outside_press(menu, true, MenuView::close, cx);
             }
             sync_notice(cx);
-            mark_seen(cx);
             // The avatar looks up (or down) at the menu as it opens.
             quick_capture::react(cx, Reaction::Toss(-0.35, if above { -1. } else { 1. }));
         });
@@ -1231,7 +1177,7 @@ pub struct MenuView {
     task_note: Option<String>,
     task_meeting: Option<(dot_work::MeetingRef, String)>,
     steering: Option<uuid::Uuid>,
-    open_on_load: Option<uuid::Uuid>,
+    library: bool,
     assigning_project: Option<uuid::Uuid>,
     dot_online: bool,
     events: Vec<CalendarEvent>,
@@ -1488,7 +1434,7 @@ impl MenuView {
             task_note: None,
             task_meeting: None,
             steering: None,
-            open_on_load: None,
+            library: false,
             assigning_project: None,
             dot_online: false,
             events,
@@ -3249,20 +3195,6 @@ fn tile_strip(id: &'static str) -> Stateful<Div> {
 impl Render for MenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Local::now();
-        if self.dot_inbox.is_some()
-            && let Some(id) = self.open_on_load.take()
-        {
-            let menu = cx.weak_entity();
-            window.defer(cx, move |window, cx| {
-                if let Some(menu) = menu.upgrade() {
-                    menu.update(cx, |menu, cx| {
-                        if !menu.closing {
-                            menu.open_result(id, window, cx);
-                        }
-                    });
-                }
-            });
-        }
         let steps = (!self.steps.is_empty() && !self.prep_in_crew())
             .then(|| self.render_steps(cx).into_any_element());
         let sticky_count = crate::sticky::by_recent(false, cx).len();
@@ -3271,11 +3203,12 @@ impl Render for MenuView {
             self.show_archived = false;
         }
         let show_archived = self.show_archived;
-        let sticky_tiles = self
-            .render_stickies(crate::sticky::by_recent(show_archived, cx), now, cx)
-            .into_any_element();
-        let capture_tiles =
-            (!self.captures.is_empty()).then(|| self.render_captures(now, cx).into_any_element());
+        let sticky_tiles = self.library.then(|| {
+            self.render_stickies(crate::sticky::by_recent(show_archived, cx), now, cx)
+                .into_any_element()
+        });
+        let capture_tiles = (self.library && !self.captures.is_empty())
+            .then(|| self.render_captures(now, cx).into_any_element());
         let workbench = self.render_workbench(cx).into_any_element();
         let calendar_open = !section_collapsed("calendar", cx);
         let stickies_open = !section_collapsed("stickies", cx);
@@ -3326,7 +3259,7 @@ impl Render for MenuView {
                 )
             })
             .when_some(steps, |this, steps| this.child(steps))
-            .when(self.brain.is_some() || !self.events.is_empty(), |this| {
+            .when(self.library, |this| {
                 this.child(calendar_header)
                     .when(calendar_open && self.needs_permission, |this| {
                         this.child(
@@ -3517,48 +3450,52 @@ impl Render for MenuView {
                         },
                     )
             })
-            .child(h_flex().justify_between().child(stickies_header).when(
-                archived_count > 0,
-                |this| {
-                    this.child(
-                        div().pt_2().child(
-                            Button::new(
-                                "brainz-sticky-archive-toggle",
-                                if show_archived {
-                                    "Back".to_owned()
-                                } else {
-                                    format!("Archived {archived_count}")
-                                },
-                            )
-                            .label_size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .style(ButtonStyle::Transparent)
-                            .start_icon(
-                                Icon::new(if show_archived {
-                                    IconName::ArrowLeft
-                                } else {
-                                    IconName::Archive
-                                })
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_archived = !this.show_archived;
-                                this.coloring = None;
-                                cx.notify();
-                            })),
-                        ),
-                    )
-                },
-            ))
-            .when(stickies_open, |this| this.child(sticky_tiles))
+            .when(self.library, |this| {
+                this.child(h_flex().justify_between().child(stickies_header).when(
+                    archived_count > 0,
+                    |this| {
+                        this.child(
+                            div().pt_2().child(
+                                Button::new(
+                                    "brainz-sticky-archive-toggle",
+                                    if show_archived {
+                                        "Back".to_owned()
+                                    } else {
+                                        format!("Archived {archived_count}")
+                                    },
+                                )
+                                .label_size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .style(ButtonStyle::Transparent)
+                                .start_icon(
+                                    Icon::new(if show_archived {
+                                        IconName::ArrowLeft
+                                    } else {
+                                        IconName::Archive
+                                    })
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.show_archived = !this.show_archived;
+                                        this.coloring = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                        )
+                    },
+                ))
+            })
+            .when(stickies_open, |this| this.children(sticky_tiles))
             .when_some(capture_tiles, |this, tiles| {
                 this.child(captures_header)
                     .when(captures_open, |this| this.child(tiles))
             });
         let panel = v_flex()
             .font_ui(cx)
-            .rounded_xl()
+            .rounded(px(24.))
             .border_1()
             .border_color(colors.border)
             .bg(colors.elevated_surface_background)
@@ -3612,8 +3549,6 @@ impl Render for MenuView {
             .flex_none()
             .max_h(MENU_HEIGHT - px(8.))
             .overflow_hidden()
-            // Everything scrolls except the capture bar, which stays along
-            // the bottom edge.
             .child(
                 div()
                     .id("brainz-avatar-panel-scroll")
@@ -3625,14 +3560,24 @@ impl Render for MenuView {
                     .p_3()
                     .child(contents),
             )
+            .when(!self.composing, |panel| {
+                panel.child(
+                    div()
+                        .id("command-dock")
+                        .flex_none()
+                        .max_h(px(410.))
+                        .overflow_y_scroll()
+                        .px_3()
+                        .pb_1()
+                        .child(self.ask_panel(cx)),
+                )
+            })
             .child(
                 div()
                     .flex_none()
                     .px_3()
                     .pt_2()
                     .pb_3()
-                    .border_t_1()
-                    .border_color(colors.border_variant)
                     .child(native_capture::toolbar(cx)),
             );
         // The panel slides out of the avatar like a drawer: a clip anchored
@@ -4436,13 +4381,19 @@ mod tests {
         menu.read_with(cx, |menu, cx| {
             assert_eq!(menu.editor.read(cx).text(cx), "ask")
         });
-        menu.update_in(cx, |menu, window, cx| {
+        menu.update(cx, |menu, cx| {
             let mut inbox: DotInbox = serde_json::from_value(serde_json::json!({
                 "version": 1, "mode": "codex", "items": []
             }))
             .expect("empty task snapshot");
             inbox.signed_in = true;
             menu.dot_inbox = Some(inbox);
+            menu.dot_online = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("local-start").is_some());
+        menu.update_in(cx, |menu, window, cx| {
             menu.dot_online = true;
             menu.compose(None, window, cx);
         });
@@ -4452,6 +4403,10 @@ mod tests {
             assert_eq!(menu.dot_editor.read(cx).text(cx), "draft");
             assert_eq!(menu.editor.read(cx).text(cx), "ask");
         });
+        assert!(cx.debug_bounds("calendar-tile-0").is_none());
+        let library = cx.debug_bounds("library-toggle").expect("library control");
+        cx.simulate_click(library.center(), Default::default());
+        cx.run_until_parked();
         let first = cx.debug_bounds("calendar-tile-0").expect("document tile");
         let second = cx.debug_bounds("calendar-tile-1").expect("plain tile");
         assert_eq!(first.size.height, second.size.height);

@@ -56,11 +56,35 @@ struct OAuthTests {
     try profile.accept(reply)
     let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: file) }
-    try profile.save(file)
-    let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
-    precondition(attributes[.posixPermissions] as? Int == 0o600)
+    final class MemoryVault: SessionVault {
+      var data: Data?
+      var locked = true
+      func read() throws -> Data? { data }
+      func write(_ value: Data) throws {
+        if locked { throw Failure.keychain }
+        data = value
+      }
+    }
+    let vault = MemoryVault()
+    profile.refresh = "test-refresh"
+    profile.identity = "test-identity"
+    let legacy = try JSONEncoder().encode(profile)
+    try legacy.write(to: file)
+    do {
+      _ = try Profile.load(vault, legacy: file)
+      preconditionFailure("Migration must fail closed when locked")
+    } catch Failure.keychain {}
+    precondition(FileManager.default.fileExists(atPath: file.path))
+    vault.locked = false
+    let restored = try Profile.load(vault, legacy: file)
+    precondition(restored?.refresh == profile.refresh && restored?.access == profile.access)
+    precondition(!FileManager.default.fileExists(atPath: file.path))
     profile.forgetTokens()
-    precondition(profile.access == nil && profile.scopes.isEmpty)
-    print("Passed callback, signed identity, expiry, scope, permissions and local sign-out checks.")
+    try profile.save(vault)
+    try legacy.write(to: file)
+    let cleared = try Profile.load(vault, legacy: file)
+    precondition(cleared != nil && cleared?.access == nil && cleared?.refresh == nil && cleared?.identity == nil)
+    precondition(!FileManager.default.fileExists(atPath: file.path))
+    print("Passed callback, signed identity, expiry, scope, vault migration and local sign-out checks.")
   }
 }

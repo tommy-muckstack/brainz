@@ -406,33 +406,41 @@ pub(super) fn control(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &Ap
     } else {
         description
     };
-    Button::new(("capture-action", kind as usize), label)
-        .start_icon(
-            Icon::new(if stop { IconName::Stop } else { icon })
-                .size(IconSize::XSmall)
-                .color(if stop { Color::Error } else { Color::Default }),
-        )
-        .style(if stop {
-            ButtonStyle::Filled
-        } else {
-            ButtonStyle::Subtle
-        })
-        .label_size(LabelSize::Small)
-        .size(ButtonSize::Compact)
-        .aria_label(format!("{description} · {hint}"))
-        .tab_index(0_isize)
-        .cursor_style(gpui::CursorStyle::PointingHand)
-        .disabled(
-            saving
-                || state.is_some_and(|recorder| recorder.selecting)
-                || (kind != Kind::Screenshot && active.is_some() && !stop),
-        )
-        .on_click(move |_, _, cx| {
-            if !notice {
-                cx.defer(close_menu);
-            }
-            trigger_named(kind, meeting.clone(), cx);
-        })
+    Button::new(
+        ("capture-action", kind as usize),
+        if notice || stop { label } else { "" },
+    )
+    .tooltip(ui::Tooltip::text(format!("{description} · {hint}")))
+    .start_icon(
+        Icon::new(if stop { IconName::Stop } else { icon })
+            .size(if notice {
+                IconSize::XSmall
+            } else {
+                IconSize::Small
+            })
+            .color(if stop { Color::Error } else { Color::Default }),
+    )
+    .style(if stop {
+        ButtonStyle::Filled
+    } else {
+        ButtonStyle::Subtle
+    })
+    .label_size(LabelSize::Small)
+    .size(ButtonSize::Compact)
+    .aria_label(format!("{description} · {hint}"))
+    .tab_index(0_isize)
+    .cursor_style(gpui::CursorStyle::PointingHand)
+    .disabled(
+        saving
+            || state.is_some_and(|recorder| recorder.selecting)
+            || (kind != Kind::Screenshot && active.is_some() && !stop),
+    )
+    .on_click(move |_, _, cx| {
+        if !notice {
+            cx.defer(close_menu);
+        }
+        trigger_named(kind, meeting.clone(), cx);
+    })
 }
 
 pub(super) fn demo_command(question: &str) -> bool {
@@ -530,7 +538,7 @@ pub(super) fn toolbar(cx: &App) -> impl IntoElement {
                 .bg(cx.theme().colors().element_background)
                 .children(
                     [Kind::Screenshot, Kind::Video, Kind::Meeting]
-                        .map(|kind| with_shortcut(kind, control(kind, None, cx), cx)),
+                        .map(|kind| control(kind, None, cx)),
                 )
                 .child(
                     IconButton::new("capture-sticky", IconName::BrainzStickyNotes)
@@ -549,46 +557,16 @@ pub(super) fn toolbar(cx: &App) -> impl IntoElement {
                                 .color(Color::Default),
                         )
                         .tab_index(0_isize)
+                        .tooltip(ui::Tooltip::text("Quick tools"))
                         .aria_label(
                             "Quick Tools · Timer, time zones, unit converter and color palette",
                         )
                         .on_click(|_, _, cx| open_tools(cx)),
                 ),
         )
-        // Room for the shortcut that shows under a hovered button.
-        .child(div().h(px(16.)))
         .when_some(error, |view, error| {
             view.child(Label::new(error).size(LabelSize::Small).color(Color::Error))
         })
-}
-
-/// The button, with its keyboard shortcut shown under it while hovered.
-fn with_shortcut(kind: Kind, button: Button, cx: &App) -> impl IntoElement {
-    let group = SharedString::from(format!("capture-shortcut-{}", kind as usize));
-    let unavailable = cx
-        .try_global::<MenuState>()
-        .is_some_and(|state| state.recorder.unavailable.contains(&kind));
-    let keys = match kind {
-        Kind::Screenshot => "⇧⌘S",
-        Kind::Video => "⌃⌥V",
-        Kind::Meeting => "⌃⌥M",
-    };
-    div().relative().group(group.clone()).child(button).child(
-        h_flex()
-            .absolute()
-            .top_full()
-            .left_0()
-            .right_0()
-            .mt(px(6.))
-            .justify_center()
-            .child(
-                Label::new(if unavailable { "Shortcut in use" } else { keys })
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted)
-                    .single_line(),
-            )
-            .visible_on_hover(group),
-    )
 }
 
 fn topic_words(text: &str) -> HashSet<String> {

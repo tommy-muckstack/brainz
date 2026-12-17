@@ -62,15 +62,11 @@ pub fn machine_id() -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The env the companion servers need: folder, machine id, and the agent
-/// credential when one has been saved.
+/// Registration data only. Connector JSON and TOML can be copied or backed up.
 pub fn companion_env(root: &Path) -> Vec<(String, String)> {
     let mut env = vec![(ROOT_ENV.to_owned(), root.to_string_lossy().into_owned())];
     if let Some(machine) = machine_id() {
         env.push((MACHINE_ENV.to_owned(), machine));
-    }
-    if let Some(token) = saved_token() {
-        env.push((TOKEN_ENV.to_owned(), token));
     }
     env
 }
@@ -91,6 +87,15 @@ pub fn saved_token() -> Option<String> {
     let issued = std::fs::read_to_string(issued_credential_path())
         .ok()
         .and_then(|text| token_from_env_file(&text));
+    #[cfg(target_os = "macos")]
+    {
+        use util::ResultExt as _;
+        let pasted = crate::connector_secrets::load(&token_path())
+            .log_err()
+            .flatten();
+        issued.or(pasted)
+    }
+    #[cfg(not(target_os = "macos"))]
     issued.or_else(|| {
         std::fs::read_to_string(token_path())
             .ok()
@@ -113,19 +118,119 @@ pub fn save_token(token: &str) -> Result<()> {
     let token = token.trim();
     anyhow::ensure!(!token.is_empty(), "paste the credential first");
     let path = token_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, format!("{token}\n"))
-        .with_context(|| format!("writing {}", path.display()))?;
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("restricting {}", path.display()))?;
+        crate::connector_secrets::save(&path, token)
     }
-    Ok(())
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, format!("{token}\n"))
+            .with_context(|| format!("writing {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("restricting {}", path.display()))?;
+        }
+        Ok(())
+    }
 }
+
+// The actions connector needs a token in its process environment. Store only the
+// approved executable and script identities so config edits cannot redirect it.
+#[cfg(target_os = "macos")]
+mod actions {
+    use super::*;
+    use sha2::{Digest as _, Sha256};
+    use std::{fs, io::Write as _, os::unix::process::CommandExt as _};
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Launch {
+        node: PathBuf,
+        root: PathBuf,
+        digest: String,
+    }
+
+    fn pinned() -> PathBuf {
+        paths::config_dir().join("myman-actions.json")
+    }
+
+    fn digest(node: &Path, root: &Path) -> Result<String> {
+        let mut hash = Sha256::new();
+        for file in [node, &root.join("tools/app-server.mjs")] {
+            let path = file.canonicalize()?;
+            anyhow::ensure!(
+                path == file && path.is_file(),
+                "Check the MyMan installation"
+            );
+            hash.update(Sha256::digest(fs::read(file)?));
+        }
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
+    pub(crate) fn register(root: &Path) -> Result<()> {
+        let root = root.canonicalize()?;
+        let search = std::env::var_os("PATH").unwrap_or_default();
+        let node = std::env::split_paths(&search)
+            .chain([
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+            ])
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join("node"))
+            .find(|bin| bin.is_file())
+            .context("Install Node.js to connect MyMan actions")?
+            .canonicalize()?;
+        let digest = digest(&node, &root)?;
+        fs::create_dir_all(paths::config_dir())?;
+        let mut temp = tempfile::NamedTempFile::new_in(paths::config_dir())?;
+        temp.write_all(&serde_json::to_vec(&Launch { node, root, digest })?)?;
+        temp.persist(pinned())?;
+        Ok(())
+    }
+
+    pub fn run() -> Result<()> {
+        let launch: Launch = serde_json::from_slice(&fs::read(pinned())?)?;
+        anyhow::ensure!(
+            digest(&launch.node, &launch.root)? == launch.digest,
+            "MyMan or Node changed. Reconnect MyMan actions."
+        );
+        let mut command = std::process::Command::new(launch.node);
+        command
+            .env_clear()
+            .env("HOME", paths::home_dir())
+            .env("PATH", "/usr/bin:/bin")
+            .envs(companion_env(&launch.root))
+            .current_dir(&launch.root)
+            .arg(launch.root.join("tools/app-server.mjs"));
+        if let Some(token) = saved_token() {
+            command.env(TOKEN_ENV, token);
+        }
+        Err(command.exec().into())
+    }
+
+    #[test]
+    fn changed_companion_needs_new_approval() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let node = root.join("node");
+        let script = root.join("tools/app-server.mjs");
+        fs::create_dir(root.join("tools"))?;
+        fs::write(&node, "fixture")?;
+        fs::write(&script, "original")?;
+        let approved = digest(&node, &root)?;
+        fs::write(&script, "modified")?;
+        assert_ne!(approved, digest(&node, &root)?);
+        Ok(())
+    }
+}
+#[cfg(target_os = "macos")]
+pub(crate) use actions::register as register_actions;
+#[cfg(target_os = "macos")]
+pub use actions::run as run_actions;
 
 #[cfg(test)]
 mod tests {
