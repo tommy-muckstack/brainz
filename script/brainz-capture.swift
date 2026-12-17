@@ -660,7 +660,7 @@ struct CaptureServer {
         ("capture_read", "Get a capture's file path and local OCR or transcript by ID."),
         ("capture_status", "Check for an active recording in this Brain."),
         ("capture_screenshot", "Ask the user to select a region or window on their Mac."),
-        ("capture_video", "Ask the user to record the main display with Mac audio."),
+        ("capture_video", "Ask the user to select a screen area with Mac audio and optional camera and microphone."),
         ("capture_meeting", "Ask the user to record Mac audio and microphone, with optional on-device transcription."),
         ("capture_stop", "Stop and save the specified active recording. Use only when requested.")
     ]

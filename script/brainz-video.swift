@@ -48,8 +48,8 @@ final class VideoOptions: ObservableObject {
     }
 
     init() {
-        camera = defaults.object(forKey: "BrainzVideo.camera") as? Bool ?? true
-        microphone = defaults.object(forKey: "BrainzVideo.microphone") as? Bool ?? true
+        camera = defaults.bool(forKey: "BrainzVideo.camera")
+        microphone = defaults.bool(forKey: "BrainzVideo.microphone")
         clicks = defaults.object(forKey: "BrainzVideo.clicks") as? Bool ?? true
         zoom = defaults.object(forKey: "BrainzVideo.zoom") as? Bool ?? false
         backdrop = VideoBackdrop(rawValue: defaults.string(forKey: "BrainzVideo.backdrop") ?? "") ?? .none
