@@ -2,6 +2,7 @@ use super::*;
 use crate::codex_work::tools::slack;
 use brainz_ai::QuickAsk;
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownOptions, MarkdownStyle};
+use ui::Tooltip;
 
 fn paired_brain(cx: &App) -> Option<PathBuf> {
     crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned())
@@ -292,7 +293,12 @@ impl AnswerNote {
     }
 
     fn send(&mut self, notes: Option<String>, cx: &mut Context<Self>) {
-        let mut prompt = self.question.clone();
+        let mut prompt = self
+            .brain
+            .as_deref()
+            .and_then(|brain| crate::codex_work::prompts::question(brain, &self.question).ok())
+            .map(|(instructions, request)| format!("{instructions}\n\nQuestion: {request}"))
+            .unwrap_or_else(|| self.question.clone());
         if self.slack_message {
             prompt.push_str("\n\nIf drafting or revising a Slack message, return just the message in my voice. No preamble, citation paths, placeholders, sign-off instructions or claims of delivery. Use supported details suitable for the audience. Leave out private 1:1 feedback, personal details and missing information. If the requested meeting is missing, ask one clarifying question instead of inventing a draft.");
         }
@@ -607,6 +613,22 @@ impl Render for AnswerNote {
                             )
                         },
                     )
+                    .when_some(self.brain.clone(), |row, brain| {
+                        row.child(
+                            Button::new("answer-agent-prompts", "Prompts")
+                                .tab_index(0_isize)
+                                .tooltip(Tooltip::text(
+                                    "Edit this Brain’s agent prompt Markdown files",
+                                ))
+                                .on_click(move |_, _, cx| {
+                                    if let Ok(directory) =
+                                        crate::codex_work::prompts::directory(&brain)
+                                    {
+                                        crate::reveal_in_finder(&directory, cx);
+                                    }
+                                }),
+                        )
+                    })
                     .when(!reviewing && self.sources.is_some(), |row| {
                         row.child(
                             Button::new(

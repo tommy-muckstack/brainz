@@ -3,6 +3,7 @@ pub(crate) mod grants;
 pub(crate) mod journal;
 pub(crate) mod meeting;
 pub(crate) mod proactive;
+pub(crate) mod prompts;
 pub(crate) mod tools;
 use crate::{
     dot_work::{Command, Inbox, Mode, Status, Work},

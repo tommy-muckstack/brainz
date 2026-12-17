@@ -1,0 +1,296 @@
+//! Brain-local prompt files define both agent instructions and their triggers.
+use anyhow::{Context as _, Result, bail};
+use chrono::{Local, NaiveTime};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+const DIRECTORY: &str = "Agent Prompts";
+const MAX_PROMPT_BYTES: u64 = 32 * 1024;
+
+struct DefaultPrompt {
+    filename: &'static str,
+    frontmatter: &'static str,
+    body: &'static str,
+}
+
+const DEFAULTS: &[DefaultPrompt] = &[
+    DefaultPrompt {
+        filename: "Meeting prep.md",
+        frontmatter: "id: meeting-prep\ntrigger: meeting\nmatch: default\nenabled: true\nmanual: true",
+        body: "Prepare a concise briefing for this meeting. Highlight the latest relevant decisions, open questions, and my next move. Cite Brain filenames when using supplied excerpts. Mark gaps instead of asking me for input.",
+    },
+    DefaultPrompt {
+        filename: "Interview prep.md",
+        frontmatter: "id: interview-prep\ntrigger: meeting\nmatch: title\ncontains: interview\nenabled: true\nmanual: true",
+        body: "Prepare me for this interview. Summarize the candidate or interviewer context, role-specific topics, evidence from prior conversations, and thoughtful questions I can ask. Separate verified facts from suggested questions.",
+    },
+    DefaultPrompt {
+        filename: "1-1 prep.md",
+        frontmatter: "id: one-on-one-prep\ntrigger: meeting\nmatch: title\ncontains: 1:1, 1-1, one-on-one, one on one, one to one\nenabled: true\nmanual: true",
+        body: "Prepare me for this one-on-one. Focus on the other person's current priorities, our open commitments, decisions since the last conversation, and useful questions. Keep sensitive feedback discreet and distinguish evidence from suggestions.",
+    },
+    DefaultPrompt {
+        filename: "Follow-up.md",
+        frontmatter: "id: follow-up\ntrigger: follow-up\nenabled: true\nmanual: true",
+        body: "Draft the requested follow-up as a private, ready-to-review message. Keep it concise, use only supported details, and do not send or post it.",
+    },
+    DefaultPrompt {
+        filename: "Question.md",
+        frontmatter: "id: question\ntrigger: question\nmatch: default\nenabled: true\nmanual: true",
+        body: "Answer directly and clearly. Use relevant Brain excerpts as evidence, cite source paths when supplied, and mark uncertainty.",
+    },
+    DefaultPrompt {
+        filename: "Data question.md",
+        frontmatter: "id: data-question\ntrigger: question\nmatch: keywords\ncontains: how many, what percent, percentage, average, median, total, count, trend, revenue, conversion, rate, metric, data, numbers, quantify\nenabled: true\nmanual: true",
+        body: "Answer the data question with the exact values, definitions, time period, and source. Show the calculation or comparison when useful. Separate observed data from interpretation and call out missing or conflicting data.",
+    },
+    DefaultPrompt {
+        filename: "Qualitative question.md",
+        frontmatter: "id: qualitative-question\ntrigger: question\nmatch: keywords\ncontains: why, how do people, what do users think, feedback, theme, sentiment, experience, opinion, qualitative, interview, verbatim\nenabled: true\nmanual: true",
+        body: "Answer the qualitative question using specific evidence and representative examples. Identify recurring themes and meaningful disagreement, preserve context, and distinguish what the source says from interpretation.",
+    },
+    DefaultPrompt {
+        filename: "Research question.md",
+        frontmatter: "id: research-question\ntrigger: live-research\nmatch: default\nenabled: true\nmanual: true",
+        body: "Find the requested fact from the available connected sources. Lead with the answer and cite specific supporting records. Use only verified evidence.",
+    },
+    DefaultPrompt {
+        filename: "Daily review.md",
+        frontmatter: "id: daily-review\ntrigger: schedule\nschedule: daily 09:00\nenabled: false\nmanual: true",
+        body: "Review recent Brain notes and summarize important updates, unresolved questions, and suggested next steps. Cite the source files and keep observations separate from recommendations.",
+    },
+];
+
+#[derive(Clone)]
+pub(crate) struct Prompt {
+    pub id: String,
+    pub trigger: String,
+    pub match_rule: String,
+    pub contains: Vec<String>,
+    pub schedule: Option<String>,
+    pub enabled: bool,
+    pub manual: bool,
+    pub body: String,
+}
+
+pub(crate) fn directory(brain: &Path) -> Result<PathBuf> {
+    let directory = brain.join(DIRECTORY);
+    fs::create_dir_all(&directory).with_context(|| format!("Create {}", directory.display()))?;
+    for prompt in DEFAULTS {
+        let path = directory.join(prompt.filename);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    "---\n{}\n---\n\n# {}\n\n{}",
+                    prompt.frontmatter,
+                    prompt.filename.trim_end_matches(".md"),
+                    prompt.body
+                )?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).with_context(|| format!("Create {}", path.display())),
+        }
+    }
+    Ok(directory)
+}
+
+fn parse(path: &Path) -> Result<Prompt> {
+    let metadata = fs::metadata(path)?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() <= MAX_PROMPT_BYTES,
+        "Prompt must be a regular Markdown file under 32 KB: {}",
+        path.display()
+    );
+    let text = fs::read_to_string(path)?;
+    let mut lines = text.lines();
+    anyhow::ensure!(
+        lines.next() == Some("---"),
+        "Prompt needs YAML-style front matter: {}",
+        path.display()
+    );
+    let mut fields = std::collections::HashMap::new();
+    let mut body = String::new();
+    let mut closed = false;
+    for line in lines.by_ref() {
+        if line.trim() == "---" {
+            closed = true;
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            fields.insert(key.trim(), value.trim());
+        }
+    }
+    anyhow::ensure!(
+        closed,
+        "Prompt front matter is not closed: {}",
+        path.display()
+    );
+    body.push_str(lines.collect::<Vec<_>>().join("\n").trim());
+    Ok(Prompt {
+        id: fields
+            .get("id")
+            .context("Prompt is missing id")?
+            .to_string(),
+        trigger: fields
+            .get("trigger")
+            .context("Prompt is missing trigger")?
+            .to_string(),
+        match_rule: fields
+            .get("match")
+            .copied()
+            .unwrap_or("default")
+            .to_string(),
+        contains: fields
+            .get("contains")
+            .map(|items| {
+                items
+                    .split(',')
+                    .map(|item| item.trim().to_lowercase())
+                    .filter(|item| !item.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        schedule: fields.get("schedule").map(|value| value.to_string()),
+        enabled: fields.get("enabled").is_some_and(|value| *value == "true"),
+        manual: fields.get("manual").is_some_and(|value| *value == "true"),
+        body,
+    })
+}
+
+pub(crate) fn all(brain: &Path) -> Result<Vec<Prompt>> {
+    let directory = directory(brain)?;
+    let mut prompts = Vec::new();
+    for path in fs::read_dir(directory)?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+    {
+        match parse(&path) {
+            Ok(prompt) => prompts.push(prompt),
+            Err(error) => log::warn!(
+                "brainz: skipping invalid agent prompt {}: {error:#}",
+                path.display()
+            ),
+        }
+    }
+    prompts.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(prompts)
+}
+
+pub(crate) fn load(brain: &Path, id: &str) -> Result<String> {
+    all(brain)?
+        .into_iter()
+        .find(|prompt| prompt.id == id)
+        .map(|prompt| prompt.body)
+        .with_context(|| format!("No prompt with id `{id}`"))
+}
+
+pub(crate) fn by_trigger(brain: &Path, trigger: &str) -> Result<String> {
+    all(brain)?
+        .into_iter()
+        .find(|prompt| {
+            prompt.enabled && prompt.trigger == trigger && prompt.match_rule == "default"
+        })
+        .map(|prompt| prompt.body)
+        .with_context(|| format!("No enabled `{trigger}` prompt"))
+}
+
+fn matches(prompt: &Prompt, text: &str) -> bool {
+    let text = text.to_lowercase();
+    match prompt.match_rule.as_str() {
+        "default" => prompt.contains.is_empty(),
+        "title" | "keywords" => prompt.contains.iter().any(|term| text.contains(term)),
+        _ => false,
+    }
+}
+
+pub(crate) fn meeting_prep(brain: &Path, title: &str) -> Result<String> {
+    let prompts = all(brain)?;
+    let selected = prompts
+        .iter()
+        .find(|prompt| {
+            prompt.enabled
+                && prompt.trigger == "meeting"
+                && prompt.match_rule != "default"
+                && matches(prompt, title)
+        })
+        .or_else(|| {
+            prompts.iter().find(|prompt| {
+                prompt.enabled && prompt.trigger == "meeting" && prompt.match_rule == "default"
+            })
+        })
+        .context("No enabled meeting prompt")?;
+    Ok(selected.body.clone())
+}
+
+/// Return (prompt body, actual request), supporting explicit `/prompt-id request` calls.
+pub(crate) fn question(brain: &Path, request: &str) -> Result<(String, String)> {
+    let prompts = all(brain)?;
+    if let Some((command, rest)) = request.trim().split_once(char::is_whitespace) {
+        if let Some(id) = command.strip_prefix('/')
+            && let Some(prompt) = prompts
+                .iter()
+                .find(|prompt| prompt.id == id && prompt.enabled && prompt.manual)
+        {
+            return Ok((prompt.body.clone(), rest.trim().to_owned()));
+        }
+    }
+    let selected = prompts
+        .iter()
+        .find(|prompt| {
+            prompt.enabled
+                && prompt.trigger == "question"
+                && prompt.match_rule == "keywords"
+                && matches(prompt, request)
+        })
+        .or_else(|| {
+            prompts.iter().find(|prompt| {
+                prompt.enabled && prompt.trigger == "question" && prompt.match_rule == "default"
+            })
+        })
+        .context("No enabled question prompt")?;
+    Ok((selected.body.clone(), request.trim().to_owned()))
+}
+
+pub(crate) fn research_question(brain: &Path, question: &str) -> Result<String> {
+    let prompts = all(brain)?;
+    prompts
+        .iter()
+        .find(|prompt| {
+            prompt.enabled
+                && prompt.trigger == "question"
+                && prompt.match_rule == "keywords"
+                && matches(prompt, question)
+        })
+        .or_else(|| {
+            prompts.iter().find(|prompt| {
+                prompt.enabled && prompt.trigger == "live-research" && matches(prompt, question)
+            })
+        })
+        .map(|prompt| prompt.body.clone())
+        .context("No enabled live research prompt")
+}
+
+pub(crate) fn scheduled(brain: &Path) -> Result<Vec<Prompt>> {
+    Ok(all(brain)?
+        .into_iter()
+        .filter(|prompt| {
+            prompt.enabled && prompt.trigger == "schedule" && prompt.schedule.is_some()
+        })
+        .collect())
+}
+
+pub(crate) fn schedule_due(schedule: &str, now: chrono::DateTime<Local>) -> Result<bool> {
+    let Some(time) = schedule.strip_prefix("daily ") else {
+        bail!("Unsupported schedule `{schedule}`; use `daily HH:MM`")
+    };
+    let time = NaiveTime::parse_from_str(time, "%H:%M")?;
+    Ok(now.time() >= time)
+}

@@ -284,10 +284,13 @@ impl ResultNote {
                 proactive::route(&brain)?.as_deref() == Some(self.root.as_path()),
                 "Switch back to this brief’s Brain."
             );
-            let goal = if action {
-                "Produce the actual requested follow-up as a ready-to-use private draft."
+            let (goal, request) = if action {
+                (
+                    crate::codex_work::prompts::by_trigger(&brain, "follow-up")?,
+                    question.to_owned(),
+                )
             } else {
-                "Answer the question or return the complete revised version of the selected item, preserving the user's edits."
+                crate::codex_work::prompts::question(&brain, question)?
             };
             let context = brief.current().map(|part| {
                 format!(
@@ -309,8 +312,8 @@ impl ResultNote {
                     note: context,
                     project_id: brief.project.clone(),
                     instruction: format!(
-                        "{goal} Use the meeting and preceding conversation as reference. Never send or post anything.\nRequest: {}",
-                        serde_json::to_string(question)?
+                        "{goal}\n\nUse the meeting and preceding conversation as reference. Answer the question or return the complete revised version of the selected item, preserving the user's edits. Never send or post anything.\nRequest: {}",
+                        serde_json::to_string(&request)?
                     ),
                 },
                 Some(brain),
@@ -388,6 +391,21 @@ impl ResultNote {
                     })),
             );
         }
+        header = header.child(
+            Button::new("brief-agent-prompts", "Prompts")
+                .label_size(LabelSize::Small)
+                .tooltip(Tooltip::text(
+                    "Edit this Brain’s agent prompt Markdown files",
+                ))
+                .on_click(move |_, _, cx| {
+                    if let Some(brain) = crate::github_sync::state(cx)
+                        .and_then(|state| state.read(cx).repo().cloned())
+                        && let Ok(directory) = crate::codex_work::prompts::directory(&brain)
+                    {
+                        crate::reveal_in_finder(&directory, cx);
+                    }
+                }),
+        );
         let mut body = h_flex().flex_1().min_h_0().items_start();
         if !brief.open || !compact(window) {
             body = body.child(self.document(brief, window, cx));

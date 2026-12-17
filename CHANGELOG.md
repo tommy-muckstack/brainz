@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Added editable Brain-local agent prompts with event, keyword, manual, and daily schedule triggers, plus separate Claude and Codex connection buttons.
+
 ## 0.1.112 (2026-12-16)
 
 ### Improved

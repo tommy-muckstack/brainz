@@ -149,13 +149,23 @@ impl QuickAsk {
         cx.notify();
         if self.provider == AvatarProvider::Claude {
             cx.spawn(async move |this, cx| {
-                let connected = crate::claude_signed_in().await;
+                let connected = if action == "login" {
+                    let mut command = smol::process::Command::from(crate::claude_command());
+                    command.args(["auth", "login"]);
+                    command
+                        .status()
+                        .await
+                        .is_ok_and(|status| status.success())
+                        && crate::claude_signed_in().await
+                } else {
+                    crate::claude_signed_in().await
+                };
                 if let Some(this) = this.upgrade() {
                     this.update(cx, |this, cx| {
                         this.connecting = false;
                         this.account = connected.then(|| "Claude".to_owned());
                         if !connected {
-                            this.error = Some("Sign in to Claude in Brainz Chat, then retry.");
+                            this.error = Some("Claude sign-in did not complete. Retry, or run `claude auth login` in Terminal.");
                         }
                         cx.notify();
                     });

@@ -74,20 +74,38 @@ impl MenuView {
             );
         if state.account.is_none() && !state.connecting {
             panel = panel.child(
-                h_flex().child(
-                    action(
-                        "ask-connect",
-                        if state.provider == brainz_ai::AvatarProvider::Claude {
-                            "Check Claude sign-in"
-                        } else {
-                            "Continue with ChatGPT"
-                        },
+                h_flex()
+                    .gap_1()
+                    .child(
+                        action("ask-connect-claude", "Connect Claude")
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Err(error) = brainz_ai::AvatarProvider::Claude.select() {
+                                    this.error = Some(error.to_string());
+                                    cx.notify();
+                                    return;
+                                }
+                                this.ask.update(cx, |ask, cx| {
+                                    ask.provider = brainz_ai::AvatarProvider::Claude;
+                                    ask.connect("login", cx);
+                                });
+                            })),
                     )
-                    .style(ButtonStyle::Filled)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.ask.update(cx, |ask, cx| ask.connect("login", cx))
-                    })),
-                ),
+                    .child(
+                        action("ask-connect-codex", "Connect Codex")
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Err(error) = brainz_ai::AvatarProvider::Codex.select() {
+                                    this.error = Some(error.to_string());
+                                    cx.notify();
+                                    return;
+                                }
+                                this.ask.update(cx, |ask, cx| {
+                                    ask.provider = brainz_ai::AvatarProvider::Codex;
+                                    ask.connect("login", cx);
+                                });
+                            })),
+                    ),
             );
         } else if state.welcome {
             panel = panel.child(

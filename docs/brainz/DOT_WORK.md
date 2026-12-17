@@ -307,6 +307,12 @@ notes using words in the title. It skips all-day, free, canceled and declined
 events. Opening Brainz within the window can still start a brief. No match
 means no automatic request. Use manual Prep if you want a title-only draft.
 
+Briefs use editable Markdown prompts in the paired Brain’s `Agent Prompts/`
+folder. **Prompts** in a brief opens the folder in Finder. Interview and one-on-one
+titles select their matching prompt; other meetings use the general meeting
+prompt. See [customize agent prompts](CAPTURE.md#customize-agent-prompts) for
+the question and follow-up prompt files too.
+
 The search checks up to 600 recent notes, skips hidden folders, symlinks,
 nested repositories and configured exclusion paths, and ranks filename
 and content matches. Calendar supplies the title and start time. Up to
