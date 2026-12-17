@@ -12,6 +12,8 @@
 
 ### Improved
 
+- Scroll through agent runs in one horizontal row as soon as the avatar opens.
+- Background reviews distinguish open release blockers from resolved issues and exclude design references when reconsidering rejected ideas.
 - Select and copy chat messages. Requested rewrites can update the open document with a restorable version.
 - Auto recognizes direct analytics requests. Research can find Mixpanel reports with the current connector tool names. GitHub and Jira approval guidance is clearer.
 - Reports use clearer headings and editable tables, including consistently spaced rows without a Markdown divider.

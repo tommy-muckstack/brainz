@@ -208,6 +208,7 @@ impl MenuView {
             work.clone()
         };
         let version = work.updated_at;
+        let signal = Self::priority_signal(&work).map(|(key, _)| key.to_owned());
         let project = self.project_name(&work);
         let face = cx
             .default_global::<MenuState>()
@@ -219,6 +220,9 @@ impl MenuView {
             self.error = Some(format!("Could not open result. {error}"));
             cx.notify();
         } else if local {
+            if let Some(key) = signal {
+                jump_to_section(&self.dot_root, id, &key, cx);
+            }
             let state = cx.default_global::<MenuState>();
             if state.work_root.as_deref() == Some(self.dot_root.as_path()) {
                 state.viewed.insert((id, version));
