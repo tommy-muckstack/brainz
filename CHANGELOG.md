@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Personal agent prompts and schedules now live on this Mac for each workspace. Review and copy any custom instructions from old repository templates using **My prompts**.
+- Meeting notes and transcripts now stay local by default. Use the recording widget to share individual meetings, even if you previously enabled automatic export.
+
 ## 0.1.114 (2026-12-17)
 
 ### Improved

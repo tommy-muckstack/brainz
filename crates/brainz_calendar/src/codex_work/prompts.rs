@@ -1,12 +1,13 @@
-//! Brain-local prompt files define both agent instructions and their triggers.
+//! Per-user, per-workspace prompt files define both agent instructions and their triggers.
 use anyhow::{Context as _, Result, bail};
 use chrono::{Local, NaiveTime};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 
-const DIRECTORY: &str = "Agent Prompts";
+pub(super) const LEGACY_DIRECTORY: &str = "Agent Prompts";
 const MAX_PROMPT_BYTES: u64 = 32 * 1024;
 
 struct DefaultPrompt {
@@ -76,13 +77,39 @@ pub(crate) struct Prompt {
 }
 
 pub(crate) fn directory(brain: &Path) -> Result<PathBuf> {
-    let directory = brain.join(DIRECTORY);
-    fs::create_dir_all(&directory).with_context(|| format!("Create {}", directory.display()))?;
+    directory_in(paths::data_dir(), brain)
+}
+
+// Never import instructions or enabled schedules from a shared checkout.
+fn directory_in(data: &Path, brain: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    let brain = brain.canonicalize()?;
+    let key = Sha256::digest(brain.as_os_str().as_encoded_bytes());
+    let directory = data.join("agent-prompts").join(format!("{key:x}"));
+    anyhow::ensure!(
+        !directory.starts_with(&brain),
+        "Prompt storage must be outside the Brain"
+    );
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&directory)?;
+    let canonical = directory.canonicalize()?;
+    anyhow::ensure!(
+        canonical
+            == data
+                .canonicalize()?
+                .join("agent-prompts")
+                .join(format!("{key:x}"))
+            && !canonical.starts_with(&brain),
+        "Prompt storage must be a private local folder"
+    );
     for prompt in DEFAULTS {
         let path = directory.join(prompt.filename);
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&path)
         {
             Ok(mut file) => {
@@ -103,7 +130,7 @@ pub(crate) fn directory(brain: &Path) -> Result<PathBuf> {
 }
 
 fn parse(path: &Path) -> Result<Prompt> {
-    let metadata = fs::metadata(path)?;
+    let metadata = fs::symlink_metadata(path)?;
     anyhow::ensure!(
         metadata.is_file() && metadata.len() <= MAX_PROMPT_BYTES,
         "Prompt must be a regular Markdown file under 32 KB: {}",
@@ -166,7 +193,10 @@ fn parse(path: &Path) -> Result<Prompt> {
 }
 
 pub(crate) fn all(brain: &Path) -> Result<Vec<Prompt>> {
-    let directory = directory(brain)?;
+    read_prompts(&directory(brain)?)
+}
+
+fn read_prompts(directory: &Path) -> Result<Vec<Prompt>> {
     let mut prompts = Vec::new();
     for path in fs::read_dir(directory)?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -187,7 +217,7 @@ pub(crate) fn all(brain: &Path) -> Result<Vec<Prompt>> {
 pub(crate) fn load(brain: &Path, id: &str) -> Result<String> {
     all(brain)?
         .into_iter()
-        .find(|prompt| prompt.id == id)
+        .find(|prompt| prompt.enabled && prompt.id == id)
         .map(|prompt| prompt.body)
         .with_context(|| format!("No prompt with id `{id}`"))
 }
@@ -293,4 +323,53 @@ pub(crate) fn schedule_due(schedule: &str, now: chrono::DateTime<Local>) -> Resu
     };
     let time = NaiveTime::parse_from_str(time, "%H:%M")?;
     Ok(now.time() >= time)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_and_schedules_belong_to_one_local_user_and_workspace() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let brain = temp.path().join("team");
+        let other = temp.path().join("other");
+        let alice = temp.path().join("alice");
+        let bob = temp.path().join("bob");
+        fs::create_dir(&brain)?;
+        fs::create_dir(&other)?;
+        let dir = directory_in(&alice, &brain)?;
+        assert_eq!(fs::read_dir(&brain)?.count(), 0);
+        let legacy = brain.join(LEGACY_DIRECTORY);
+        fs::create_dir(&legacy)?;
+        let schedule =
+            "---\nid: team\ntrigger: schedule\nschedule: daily 09:00\nenabled: true\n---\nshared";
+        fs::write(legacy.join("Team.md"), schedule)?;
+        std::os::unix::fs::symlink(legacy.join("Team.md"), dir.join("Linked.md"))?;
+        let initial = read_prompts(&dir)?;
+        assert_eq!(initial.len(), DEFAULTS.len());
+        assert!(!initial.iter().any(|p| p.enabled && p.trigger == "schedule"));
+        let daily = dir.join("Daily review.md");
+        fs::write(&daily, schedule.replace("shared", "mine"))?;
+        assert!(
+            read_prompts(&directory_in(&alice, &brain)?)?
+                .iter()
+                .any(|p| p.enabled && p.body == "mine")
+        );
+        for folder in [directory_in(&bob, &brain)?, directory_in(&alice, &other)?] {
+            assert!(
+                !read_prompts(&folder)?
+                    .iter()
+                    .any(|p| p.enabled && p.trigger == "schedule")
+            );
+        }
+        assert_eq!(fs::read_to_string(legacy.join("Team.md"))?, schedule);
+        fs::remove_file(daily)?;
+        assert!(
+            !read_prompts(&directory_in(&alice, &brain)?)?
+                .iter()
+                .any(|p| p.enabled && p.trigger == "schedule")
+        );
+        Ok(())
+    }
 }

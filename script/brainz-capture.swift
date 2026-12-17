@@ -333,29 +333,19 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         if !defaults.bool(forKey: "BrainzMeeting.agreed") {
             let confirm = NSAlert()
             confirm.messageText = "Record meetings with Brainz?"
-            confirm.informativeText = "Brainz saves your microphone and all Mac audio on this Mac. Make sure everyone agrees. Stop from the meeting window, the menu bar or the avatar.\n\nBrainz won’t ask again."
+            confirm.informativeText = "Brainz saves your microphone and all Mac audio on this Mac. Make sure everyone agrees. Stop from the meeting window, the menu bar or the avatar.\n\nNotes and transcripts stay on this Mac unless you choose to share them for an individual meeting."
             confirm.addButton(withTitle: "Start recording")
             confirm.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-            let saveToBrain = NSButton(checkboxWithTitle: "Save notes and transcript in Brain", target: nil, action: nil)
-            saveToBrain.state = .on
-            if let brain {
-                saveToBrain.sizeToFit()
-                confirm.accessoryView = saveToBrain
-                confirm.informativeText += "\n\nMarkdown in \(brain.lastPathComponent) may sync with your repo. Audio and screenshots stay on this Mac."
-            }
             confirm.showsSuppressionButton = true
             confirm.suppressionButton?.title = "Transcribe on this Mac"
             confirm.suppressionButton?.state = .on
             guard confirm.runModal() == .alertFirstButtonReturn else { return false }
             defaults.set(true, forKey: "BrainzMeeting.agreed")
-            defaults.set(saveToBrain.state == .on, forKey: "BrainzMeeting.saveToBrain")
             defaults.set(confirm.suppressionButton?.state == .on, forKey: "BrainzMeeting.transcribe")
         }
         let wantsTranscript = defaults.object(forKey: "BrainzMeeting.transcribe") as? Bool ?? true
-        let savesToBrain = defaults.object(forKey: "BrainzMeeting.saveToBrain") as? Bool ?? true
-        let export = savesToBrain ? brain : nil
-        let destination = export.flatMap(BrainDestination.init)
-        if export != nil && destination == nil { throw CaptureError.invalidWorkspace }
+        // A previous global preference cannot authorize this recording or destination.
+        let destination = brain.flatMap(BrainDestination.init)
         let log = MeetingLog()
         var captionStatus = "Transcription off · Audio only"
         var transcribe = false
@@ -411,6 +401,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         if let title = ProcessInfo.processInfo.environment["BRAINZ_MEETING_TITLE"] {
             widget?.title = String(title.prefix(120))
         }
+        widget?.brainName = destination?.root.lastPathComponent
         widget?.show()
         defer {
             widget?.close()
@@ -462,7 +453,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
             async let mixed: Void = mix([microphone, system], into: output)
             try await widget?.finish()
             try await mixed
-            if let widget, let destination {
+            if let widget, widget.shareMeeting, let destination {
                 do {
                     if let name = try destination.save(entry: entry, title: widget.title,
                                                        notes: widget.note, lines: widget.snapshot.lines) {
