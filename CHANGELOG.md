@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.117 (2026-12-17)
+
 ### Added
 
 - Research mode in the avatar: read-only product research across your connected sources, with cited evidence and gaps called out.
