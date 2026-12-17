@@ -36,6 +36,8 @@ struct Entry: Codable {
     let id: UUID
     let kind: Kind
     let captured: String
+    var liveCaptions: Bool?
+    var durationSeconds: Int?
 
     func dictionary(in root: URL) -> [String: String] {
         let folder = root.appendingPathComponent(id.uuidString)
@@ -296,6 +298,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
     var videoStarted: Double?
     var failure: Error?
     var stop = false
+    private(set) var durationSeconds: Int?
 
     init(folder: URL) {
         self.folder = folder
@@ -417,7 +420,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
             try? files.removeItem(at: folder.appendingPathComponent("Question.txt"))
         }
         do {
-            try JSONEncoder().encode(entry).write(to: live, options: .atomic)
+            let began = Date()
+            var status = Entry(id: entry.id, kind: entry.kind, captured: formatter.string(from: began))
+            status.liveCaptions = meeting && captionStatus.isEmpty
+            try JSONEncoder().encode(status).write(to: live, options: .atomic)
             while !stop && !files.fileExists(atPath: signal.path) && !(managed && getppid() == 1) {
                 if queue.sync(execute: { failure != nil || videoDone }) { break }
                 if let widget {
@@ -430,8 +436,18 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
                                         warning: log.warning)
                     }
                     if widget.snapshot != snapshot { widget.snapshot = snapshot }
+                    let listening = captionStatus.isEmpty && snapshot.warning == nil
+                    if status.liveCaptions != listening {
+                        status.liveCaptions = listening
+                        try? JSONEncoder().encode(status).write(to: live, options: .atomic)
+                    }
                 }
                 try await Task.sleep(for: .milliseconds(250))
+            }
+            if meeting {
+                durationSeconds = max(0, Int(Date().timeIntervalSince(began)))
+                status.durationSeconds = durationSeconds
+                try? JSONEncoder().encode(status).write(to: live, options: .atomic)
             }
         } catch {
             try? await stream.stopCapture()
@@ -630,7 +646,7 @@ struct BrainzCapture {
             if kind != .screenshot && flock(lock, LOCK_EX | LOCK_NB) != 0 { throw CaptureError.recordingBusy }
             // Finish transcripts an earlier run left behind (quit, crash or sleep).
             if kind == .meeting { TranscriptJob.resume(root, workspace: workspace) }
-            let entry = Entry(id: UUID(), kind: kind, captured: formatter.string(from: Date()))
+            var entry = Entry(id: UUID(), kind: kind, captured: formatter.string(from: Date()))
             let folder = root.appendingPathComponent(entry.id.uuidString)
             try privateFolder(folder)
             let saved: Bool
@@ -643,8 +659,10 @@ struct BrainzCapture {
                     throw error
                 }
             } else if #available(macOS 15.0, *) {
-                saved = try await Recorder(folder: folder).record(entry, root: root, managed: managed,
-                                                                  brain: brain, workspace: workspace)
+                let recorder = Recorder(folder: folder)
+                saved = try await recorder.record(entry, root: root, managed: managed,
+                                                  brain: brain, workspace: workspace)
+                entry.durationSeconds = recorder.durationSeconds
             } else { throw CaptureError.unsupportedMac }
             if saved {
                 try JSONEncoder().encode(entry).write(to: folder.appendingPathComponent("capture.json"), options: .atomic)

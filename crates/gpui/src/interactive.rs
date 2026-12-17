@@ -689,6 +689,10 @@ impl Deref for MouseExitEvent {
     }
 }
 
+/// Plain text dropped from another application on an opt-in window.
+#[derive(Clone)]
+pub struct ExternalText(pub String);
+
 /// A collection of paths from the platform, such as from a file drop.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct ExternalPaths(pub SmallVec<[PathBuf; 2]>);
@@ -735,6 +739,13 @@ impl Render for ExternalPaths {
 /// A file drop event from the platform, generated when files are dragged and dropped onto the window.
 #[derive(Debug, Clone)]
 pub enum FileDropEvent {
+    /// Text or a URL entered a window registered for external text drops.
+    EnteredText {
+        /// The pointer location in the window.
+        position: Point<Pixels>,
+        /// The plain text supplied by the drag source.
+        text: String,
+    },
     /// The files have entered the window.
     Entered {
         /// The position of the mouse relative to the window.

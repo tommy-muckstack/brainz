@@ -532,6 +532,7 @@ mod tests {
             has_other_attendees: None,
             location: None,
             color: None,
+            external_uid: None,
             url: None,
             notes: None,
             attendee_names: vec![],

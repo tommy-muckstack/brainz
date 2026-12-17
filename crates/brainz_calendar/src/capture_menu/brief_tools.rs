@@ -3,6 +3,7 @@ use brief_format::{List, Mark};
 use ui::Tooltip;
 
 pub(super) enum Insert {
+    Color,
     Link {
         range: Range<usize>,
         original: String,
@@ -145,6 +146,7 @@ impl ResultNote {
                 let block = grid(*columns, *rows);
                 self.insert_block(&block, window, cx);
             }
+            Some(Insert::Color) => {}
             None => return,
         }
         self.cancel_insert(window, cx);
@@ -156,6 +158,55 @@ impl ResultNote {
             (colors.border, colors.text_accent, colors.element_background);
         let mut panel = v_flex().p_2().gap_1().border_t_1().border_color(border);
         match insert {
+            Insert::Color => {
+                let mut palette = h_flex()
+                    .w_full()
+                    .max_w(px(472.))
+                    .flex_wrap()
+                    .justify_between()
+                    .px_1()
+                    .py_1()
+                    .bg(surface)
+                    .rounded_lg();
+                for index in 0..=brief_format::INKS.len() {
+                    let choice = index.checked_sub(1);
+                    let (label, color) =
+                        choice.map_or(("Default text", 0xffffff), |i| ui::BRAINZ_TAB_COLORS[i]);
+                    palette = palette.child(
+                        ui::ButtonLike::new(("text-ink", index))
+                            .size(ButtonSize::None)
+                            .width(px(26.))
+                            .height(px(28.).into())
+                            .tooltip(Tooltip::text(label))
+                            .aria_label(label)
+                            .tab_index(0_isize)
+                            .child(
+                                div()
+                                    .size(px(17.))
+                                    .rounded_full()
+                                    .bg(gpui::rgb(color))
+                                    .border_1()
+                                    .border_color(border)
+                                    .when(choice.is_none(), |swatch| {
+                                        swatch
+                                            .text_center()
+                                            .text_size(px(11.))
+                                            .text_color(gpui::black())
+                                            .child("A")
+                                    }),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.insert = None;
+                                this.toggle_mark(Mark::Color(choice), window, cx);
+                            })),
+                    );
+                }
+                return palette
+                    .child(IconButton::new("close-ink", IconName::Close).on_click(
+                        cx.listener(|this, _, window, cx| this.cancel_insert(window, cx)),
+                    ))
+                    .into_any_element();
+            }
             Insert::Link {
                 label,
                 url,
@@ -337,6 +388,7 @@ impl ResultNote {
                                 Mark::Bold => text.font_weight(gpui::FontWeight::BOLD),
                                 Mark::Italic => text.italic(),
                                 Mark::Underline => text.underline(),
+                                Mark::Color(_) => text,
                             })
                             .child(letter),
                     )
@@ -345,18 +397,34 @@ impl ResultNote {
                     ),
             );
         }
+        if !self.selection.is_empty() {
+            bar = bar.child(
+                control("format-ink", "Text color", false)
+                    .child(
+                        div()
+                            .text_color(ink)
+                            .border_b_2()
+                            .border_color(gpui::rgb(0x7c86d6))
+                            .child("A"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.insert = Some(Insert::Color);
+                        cx.notify();
+                    })),
+            );
+        }
         bar = bar.child(divider());
         for (id, icon, name, kind) in [
             (
                 "format-bullets",
                 IconName::ListTree,
-                "Bulleted list  ⌘⇧8",
+                "Bulleted list  ⌘⇧8 · Indent ⇥ · Outdent ⇧⇥",
                 List::Bullet,
             ),
             (
                 "format-checklist",
                 IconName::ListTodo,
-                "Checklist  ⌘⇧L",
+                "Checklist  ⌘⇧L · Indent ⇥ · Outdent ⇧⇥",
                 List::Task,
             ),
             (

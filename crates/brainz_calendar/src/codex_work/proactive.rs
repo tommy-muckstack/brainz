@@ -414,6 +414,109 @@ fn named_recap(files: &[(SystemTime, PathBuf)], question: &str) -> Option<PathBu
     Some(best.6.clone())
 }
 
+fn one_on_one(title: &str) -> bool {
+    let lower = title.to_lowercase();
+    ["<>", "1:1", "1-on-1", "one-on-one", "1-1 ", "1 on 1"]
+        .iter()
+        .any(|separator| lower.contains(separator))
+}
+
+fn series_note(files: &[(SystemTime, PathBuf)], title: &str) -> Option<PathBuf> {
+    if !one_on_one(title) {
+        return None;
+    }
+    named_recap(files, &format!("meeting {title}"))
+}
+
+// Keep links from personal notes on this device. Only return links from
+// matching notes or lines, never the surrounding text to the provider.
+pub(crate) fn meeting_links(brain: &Path, title: &str) -> Result<Vec<crate::sticky_links::Link>> {
+    let config = preferences_for(brain)?;
+    let mut keys = terms(title);
+    keys.retain(|word| {
+        !config
+            .stop_words
+            .iter()
+            .any(|stop| stop.eq_ignore_ascii_case(word))
+    });
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut files = notes(brain, &config);
+    let latest = series_note(&files, title);
+    files.sort_by_cached_key(|(modified, path)| {
+        std::cmp::Reverse((
+            latest.as_ref() == Some(path),
+            terms(&path.to_string_lossy()).intersection(&keys).count(),
+            *modified,
+        ))
+    });
+    let owner = terms(&config.owner_label());
+    let mut links = Vec::new();
+    for (_, path) in files.iter().take(350) {
+        let Some(text) = read(&brain.join(path)) else {
+            continue;
+        };
+        if !text.contains("https://") {
+            continue;
+        }
+        let matches = |value: &str| {
+            let words = terms(value);
+            keys.is_subset(&words)
+                || (keys.len() > 1
+                    && keys.difference(&owner).any(|word| words.contains(word))
+                    && (value.contains("1:1") || value.contains("1-on-1"))
+                    && keys.difference(&owner).all(|word| words.contains(word)))
+        };
+        let whole = latest.as_ref() == Some(path)
+            || matches(&path.to_string_lossy())
+            || text
+                .lines()
+                .take(8)
+                .any(|line| line.starts_with("# ") && matches(line));
+        for line in text.lines().filter(|line| whole || matches(line)) {
+            let label = match line.trim_start().split_once(':').map(|(key, _)| key) {
+                Some("agenda-doc") => Some("Meeting agenda"),
+                Some("google-transcript") => Some("Meeting transcript"),
+                _ => None,
+            };
+            if label.is_some() && latest.as_ref() != Some(path) {
+                continue;
+            }
+            for mut link in crate::sticky_links::find(line) {
+                if let Some(label) = label {
+                    link.name = Some(label.to_owned());
+                }
+                if links
+                    .iter()
+                    .any(|other: &crate::sticky_links::Link| other.url == link.url)
+                {
+                    continue;
+                }
+                links.push(link);
+                if links.len() >= 12 {
+                    return Ok(links);
+                }
+            }
+        }
+    }
+    Ok(links)
+}
+
+pub(super) fn prep_notes(brain: &Path, title: &str) -> Result<Option<String>> {
+    let config = preferences_for(brain)?;
+    let mut files = notes(brain, &config);
+    files.sort_unstable_by(|left, right| right.cmp(left));
+    let recaps = continuity::scan(brain, &files, &config, Local::now());
+    let mut text = continuity::previous(&recaps, title)
+        .into_iter()
+        .chain(context(brain, &files, title, title, &mut Vec::new()))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    text.truncate(text.floor_char_boundary(7200));
+    Ok((!text.is_empty()).then_some(text))
+}
+
 pub(crate) fn matching_notes(brain: &Path, question: &str) -> Result<Option<String>> {
     let mut text = matching_excerpts(brain, question)?.join("\n\n");
     text.truncate(text.floor_char_boundary(5000));
@@ -667,7 +770,15 @@ fn context(
         return None;
     }
     let mut ranked = Vec::new();
-    for (_, relative) in files.iter().take(600) {
+    let latest = series_note(files, meeting);
+    let candidates = latest.iter().chain(
+        files
+            .iter()
+            .map(|(_, path)| path)
+            .filter(|path| latest.as_ref() != Some(path))
+            .take(600),
+    );
+    for relative in candidates {
         let name = relative.to_string_lossy();
         let Some(note) = read(&brain.join(relative)) else {
             continue;
@@ -689,12 +800,21 @@ fn context(
                 .join(" ");
             evidence.push((relative.clone(), tags));
         }
-        let name_hits = terms(&name).intersection(&keys).count();
-        let body_hits = terms(&note).intersection(&keys).count();
-        if name_hits == 0 && body_hits < keys.len().min(2) {
+        let is_latest = latest.as_ref() == Some(relative);
+        if one_on_one(meeting) && !is_latest && name.contains("/1-1s/") {
             continue;
         }
-        let lines = note.lines().collect::<Vec<_>>();
+        let name_hits = terms(&name).intersection(&keys).count();
+        let body_hits = terms(&note).intersection(&keys).count();
+        if !is_latest && name_hits == 0 && body_hits < keys.len().min(2) {
+            continue;
+        }
+        // Agenda and transcript URLs in note metadata belong in the local sidebar.
+        let body = note
+            .strip_prefix("---\n")
+            .and_then(|rest| rest.split_once("\n---\n"))
+            .map_or(note.as_str(), |(_, body)| body);
+        let lines = body.lines().collect::<Vec<_>>();
         let best = lines
             .iter()
             .position(|line| !terms(line).is_disjoint(&keys))
@@ -707,11 +827,14 @@ fn context(
             .collect::<Vec<_>>()
             .join("\n");
         ranked.push((
-            name_hits * 3 + body_hits,
+            name_hits * 3 + body_hits + if is_latest { 100 } else { 0 },
             format!(
                 "{}\n{}",
                 name,
-                excerpt.chars().take(1800).collect::<String>()
+                super::prep_context::without_urls(&excerpt)
+                    .chars()
+                    .take(1800)
+                    .collect::<String>()
             ),
         ));
     }
@@ -861,8 +984,10 @@ fn captured_meeting(
     let mut meeting = match (matching.next(), matching.next()) {
         (Some(event), None) => dot_work::MeetingRef::from(event),
         _ => dot_work::MeetingRef {
+            event: None,
             key: session.to_string(),
             capture: None,
+            duration_seconds: None,
             title: title.chars().take(120).collect(),
             calendar: String::new(),
             start,
@@ -1005,13 +1130,17 @@ pub fn tick(
             return Ok(());
         }
     }
-    let recaps = if settings.followups {
+    let recaps = if settings.followups || !upcoming.is_empty() {
         continuity::scan(&brain, &files, &config, now)
     } else {
         Vec::new()
     };
     if let Some(queue) = queues()?.get_mut(root) {
-        queue.highlights = continuity::highlights(&brain, &recaps);
+        queue.highlights = if settings.followups {
+            continuity::highlights(&brain, &recaps)
+        } else {
+            Vec::new()
+        };
     }
     let projects = Projects::load(&paths::data_dir().join("avatar-projects"), Some(&brain))?;
     for event in upcoming {
@@ -1034,7 +1163,12 @@ pub fn tick(
             .chain(excerpts)
             .collect::<Vec<_>>()
             .join("\n\n");
-        if sources.is_empty() && !settings.connected_prep {
+        let has_local = event
+            .notes
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+            || super::prep_context::has_previous(root, event)?;
+        if sources.is_empty() && !has_local && !settings.connected_prep {
             continue;
         }
         let sources = sources.chars().take(7200).collect::<String>();
@@ -1051,6 +1185,7 @@ pub fn tick(
             )),
             projects.suggest_project(&event.title, event.notes.as_deref(), &evidence),
         );
+        job.brain = Some(brain.clone());
         job.work.series_key = series_key(event);
         job.work.title = format!("Brief · {}", event.title);
         job.start_before = Some(event.start.to_utc());
@@ -1067,7 +1202,10 @@ pub fn tick(
             {
                 job.tools = session;
                 job.instructions.push("Check only directly relevant changes since the last meeting with the available read-only sources. Use minimal topic keywords or ticket IDs. Cite dated records and flag changed decisions, blocked commitments and dependencies. Do not post, send, or make changes.".into());
-            } else if sources.is_empty() {
+            } else if sources.is_empty()
+                && !has_local
+                && !super::integrations::prep_enabled(&grants)
+            {
                 continue;
             }
         }
@@ -1342,6 +1480,7 @@ mod tests {
             has_other_attendees: None,
             location: None,
             color: None,
+            external_uid: None,
             url: None,
             notes: Some("private".into()),
             attendee_names: vec![],
@@ -1388,6 +1527,61 @@ mod tests {
             assert_eq!(has_prep(std::slice::from_ref(&job), "first"), blocked);
             assert!(!has_prep(std::slice::from_ref(&job), "second"));
         }
+    }
+
+    #[test]
+    #[ignore = "Reads matching local meeting notes only when explicitly configured"]
+    fn live_meeting_agenda_lookup() -> Result<()> {
+        let brain = PathBuf::from(std::env::var("BRAINZ_TEST_BRAIN")?);
+        let title = std::env::var("BRAINZ_TEST_MEETING")?;
+        let links = meeting_links(&brain, &title)?;
+        let agenda = links
+            .iter()
+            .find(|link| link.name.as_deref() == Some("Meeting agenda"))
+            .context("No named agenda found")?;
+        ensure!(
+            agenda.url.starts_with("https://docs.google.com/document/"),
+            "Expected a Google Doc"
+        );
+        let text = prep_notes(&brain, &title)?.context("No previous notes")?;
+        ensure!(
+            text.contains("/1-1s/") && !text.contains(&agenda.url),
+            "Check prep excerpt scope"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn meeting_resources_are_scoped_to_related_local_notes() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let brain = folder.path().canonicalize()?;
+        fs::write(
+            brain.join("Index.md"),
+            "Alex Sam [Agenda](https://docs.google.com/document/d/a)\nAlex Pat https://example.test/wrong",
+        )?;
+        fs::write(brain.join(".Alex Sam.md"), "https://example.test/private")?;
+        fs::write(
+            brain.join("Other.md"),
+            "Alex and Sam\nhttps://example.test/unrelated",
+        )?;
+        let links = meeting_links(&brain, "👋 Alex <> Sam [w]")?;
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].name.as_deref(), Some("Agenda"));
+        assert!(meeting_links(&brain, "Weekly sync")?.is_empty());
+        let folder = brain.join("personal/people/sam-example/1-1s");
+        fs::create_dir_all(&folder)?;
+        fs::write(
+            folder.join("2026-11-01-sam.md"),
+            "---\ntitle: Alex and Sam · November 1\nsource_links:\n  agenda-doc: https://docs.google.com/document/d/run (private)\n---\n## Decisions\n- Hold rollout",
+        )?;
+        let links = meeting_links(&brain, "👋 Alex <> Sam [w]")?;
+        assert_eq!(
+            links.first().and_then(|l| l.name.as_deref()),
+            Some("Meeting agenda")
+        );
+        let text = prep_notes(&brain, "👋 Alex <> Sam [w]")?.context("missing recap")?;
+        assert!(text.contains("Hold rollout") && !text.contains("/d/run"));
+        Ok(())
     }
 
     #[test]

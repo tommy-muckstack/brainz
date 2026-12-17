@@ -221,11 +221,15 @@ fn receipt(entry: &Value) -> Option<String> {
 
 pub(crate) fn research_reads(root: &Path, id: Uuid) -> Option<Vec<String>> {
     let queues = super::QUEUES.try_lock().ok()?;
-    let job = queues
-        .get(root)?
-        .jobs
-        .iter()
-        .find(|job| job.work.id == id && job.product_research() && !job.dismissed)?;
+    let job = queues.get(root)?.jobs.iter().find(|job| {
+        job.work.id == id
+            && (job.product_research()
+                || job
+                    .receipts
+                    .iter()
+                    .any(|receipt| receipt == "Slack · Linked thread read"))
+            && !job.dismissed
+    })?;
     Some(job.receipts.clone())
 }
 
@@ -712,7 +716,10 @@ pub(super) fn review(job: &mut Job, call: Value) -> Result<()> {
         arguments.len() <= if job.actions() { 16000 } else { 4000 },
         "Argument preview too large"
     );
-    if job.actions()
+    if call["server"] == slack::THREADS {
+        job.work.decision = Some("Read this Slack thread?".into());
+        job.work.reason=Some("Share up to 50 messages from the linked thread with your selected AI provider for this task.".into());
+    } else if job.actions()
         && let Some((title, reason)) = super::actions::decision(&call)
     {
         job.work.decision = Some(title.into());

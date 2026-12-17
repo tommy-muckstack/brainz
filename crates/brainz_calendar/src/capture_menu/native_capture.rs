@@ -39,6 +39,41 @@ struct Entry {
     id: Uuid,
     kind: Kind,
     captured: DateTime<Local>,
+    #[serde(rename = "liveCaptions")]
+    live_captions: Option<bool>,
+    #[serde(rename = "durationSeconds")]
+    duration_seconds: Option<u64>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct LiveCall {
+    pub session: Uuid,
+    root: Option<PathBuf>,
+    pub started: DateTime<Local>,
+    pub listening: bool,
+    pub stopped: Option<u64>,
+}
+
+impl Recorder {
+    fn notice_to_retire(&self, now: DateTime<Local>) -> Option<String> {
+        let call = self.live.as_ref()?;
+        let event = self.meeting.as_ref()?.event.as_deref()?;
+        (call.stopped.is_some() || now - call.started >= chrono::Duration::seconds(90))
+            .then(|| notice_key(event))
+    }
+
+    pub(super) fn live_for(
+        &self,
+        root: &Path,
+        meeting: &dot_work::MeetingRef,
+    ) -> Option<&LiveCall> {
+        let live = self.live.as_ref()?;
+        let matches = self.meeting.as_ref().map_or_else(
+            || meeting.capture == Some(live.session),
+            |recorded| recorded.key == meeting.key,
+        );
+        (live.root.as_deref() == Some(root) && matches).then_some(live)
+    }
 }
 
 pub(super) struct Review {
@@ -51,6 +86,7 @@ pub(super) struct Review {
 
 #[derive(Default)]
 pub(super) struct Recorder {
+    live: Option<LiveCall>,
     meeting: Option<dot_work::MeetingRef>,
     active: Option<(Kind, Option<PathBuf>)>,
     pub(super) draft: Option<Review>,
@@ -119,13 +155,16 @@ fn link_recording(brain: &Path, meeting: Option<dot_work::MeetingRef>, file: &Pa
         "Recording changed"
     );
     let mut meeting = meeting.unwrap_or_else(|| dot_work::MeetingRef {
+        event: None,
         key: entry.id.to_string(),
         title: "Ad hoc meeting".into(),
         calendar: String::new(),
         start: entry.captured,
         capture: None,
+        duration_seconds: None,
     });
     meeting.capture = Some(entry.id);
+    meeting.duration_seconds = entry.duration_seconds;
     let notes = read_private(&folder.join("Notes.md"), 256_000).unwrap_or_default();
     codex_work::snapshot(&root)?;
     codex_work::meeting::attach_recording(&root, meeting, notes)
@@ -312,12 +351,17 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
         recorder.saving = true;
         (brain.clone(), true)
     } else {
+        recorder.live = None;
         recorder.meeting = meeting.clone();
         recorder.active = Some((kind, current.clone()));
         (current, false)
     };
     recorder.error = None;
     cx.refresh_windows();
+    let joined_notice = meeting
+        .as_ref()
+        .and_then(|meeting| meeting.event.as_deref())
+        .map(notice_key);
     let ui_font = {
         use settings::Settings as _;
         Some(
@@ -347,11 +391,24 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
             } else if !stop {
                 recorder.active = None;
                 recorder.meeting = None;
+                recorder.live=None;
                 recorder.saving = false;
             }
             match result {
                 Ok((true, file)) if !stop => {
+                    if let Some(key)=joined_notice{
+                        cx.default_global::<MenuState>().dismissed.insert(key);
+                    }
                     quick_capture::react(cx, Reaction::Wink);
+                    if file.is_some() && let Some(menu)=cx.windows().into_iter().find_map(|window|window.downcast::<MenuView>()) {
+                        menu.update(cx,|menu,_,cx|{
+                            let brain=menu.brain.clone();
+                            cx.spawn(async move|this,cx|{
+                                let captures=cx.background_spawn(async move{recent(brain.as_deref())}).await;
+                                this.update(cx,|menu,cx|{menu.captures=captures;cx.notify();}).log_err();
+                            }).detach();
+                        }).log_err();
+                    }
                     match (kind, file) {
                         (Kind::Screenshot, Some(file)) => preview::captured(file, cx),
                         (Kind::Video, Some(file)) => preview::video_saved(file, cx),
@@ -382,11 +439,11 @@ pub(super) fn control(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &Ap
     let state = cx.try_global::<MenuState>().map(|state| &state.recorder);
     let active = state.and_then(|recorder| recorder.active.as_ref().map(|(running, _)| *running));
     let stop = active == Some(kind);
-    let (label, shortcut) = match kind {
-        Kind::Screenshot => ("Screenshot", "⇧⌘S"),
-        Kind::Video => ("Video", "⌃⌥V"),
-        Kind::Meeting if notice => ("Record", "⌃⌥M"),
-        Kind::Meeting => ("Meeting", "⌃⌥M"),
+    let label = match kind {
+        Kind::Screenshot => "Screenshot",
+        Kind::Video => "Video",
+        Kind::Meeting if notice => "Record",
+        Kind::Meeting => "Meeting",
     };
     let saving = state.is_some_and(|recorder| recorder.saving);
     let label = if stop {
@@ -394,29 +451,19 @@ pub(super) fn control(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &Ap
     } else {
         label
     };
-    let hint = if state.is_some_and(|recorder| recorder.unavailable.contains(&kind)) {
-        "Shortcut in use"
-    } else {
-        shortcut
-    };
-    let (icon, description) = match kind {
-        Kind::Screenshot => (
-            IconName::BrainzScreenshot,
-            "Select a screenshot · Kept locally for 90 days",
-        ),
-        Kind::Video => (IconName::BrainzVideo, "Record your screen"),
-        Kind::Meeting => (IconName::BrainzMeeting, "Record meeting audio"),
-    };
-    let description = if stop {
-        "Stop and save recording"
-    } else {
-        description
+    let hint = control_hint(kind, cx);
+    let icon = match kind {
+        Kind::Screenshot => IconName::BrainzScreenshot,
+        Kind::Video => IconName::BrainzVideo,
+        Kind::Meeting => IconName::BrainzMeeting,
     };
     Button::new(
         ("capture-action", kind as usize),
         if notice || stop { label } else { "" },
     )
-    .tooltip(ui::Tooltip::text(format!("{description} · {hint}")))
+    .when(notice, |button| {
+        button.tooltip(ui::Tooltip::text(hint.clone()))
+    })
     .start_icon(
         Icon::new(if stop { IconName::Stop } else { icon })
             .size(if notice {
@@ -433,7 +480,7 @@ pub(super) fn control(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &Ap
     })
     .label_size(LabelSize::Small)
     .size(ButtonSize::Compact)
-    .aria_label(format!("{description} · {hint}"))
+    .aria_label(hint)
     .tab_index(0_isize)
     .cursor_style(gpui::CursorStyle::PointingHand)
     .disabled(
@@ -528,7 +575,35 @@ fn launch_panel(
     .detach();
 }
 
-pub(super) fn toolbar(cx: &App) -> impl IntoElement {
+fn control_hint(kind: Kind, cx: &App) -> String {
+    let state = cx.try_global::<MenuState>().map(|state| &state.recorder);
+    let (label, shortcut) = match kind {
+        Kind::Screenshot => ("Screenshot", "⇧⌘S"),
+        Kind::Video => ("Record video", "⌃⌥V"),
+        Kind::Meeting => ("Record meeting", "⌃⌥M"),
+    };
+    let label = if let Some(recorder) = state
+        && recorder
+            .active
+            .as_ref()
+            .is_some_and(|(active, _)| *active == kind)
+    {
+        if recorder.saving {
+            return "Saving recording…".to_owned();
+        }
+        "Stop and save"
+    } else {
+        label
+    };
+    let shortcut = if state.is_some_and(|recorder| recorder.unavailable.contains(&kind)) {
+        "Shortcut in use"
+    } else {
+        shortcut
+    };
+    format!("{label}   {shortcut}")
+}
+
+pub(super) fn toolbar(hovered: Option<Kind>, cx: &Context<MenuView>) -> impl IntoElement {
     let error = cx
         .try_global::<MenuState>()
         .and_then(|state| state.recorder.error);
@@ -543,10 +618,41 @@ pub(super) fn toolbar(cx: &App) -> impl IntoElement {
                 .py_1()
                 .rounded_lg()
                 .bg(cx.theme().colors().element_background)
-                .children(
-                    [Kind::Screenshot, Kind::Video, Kind::Meeting]
-                        .map(|kind| control(kind, None, cx)),
-                )
+                .children([Kind::Screenshot, Kind::Video, Kind::Meeting].map(|kind| {
+                    div()
+                        .relative()
+                        .id(("capture-hover", kind as usize))
+                        .debug_selector(move || format!("capture-hover-{}", kind as usize))
+                        .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                            if *over {
+                                this.hovered_capture = Some(kind);
+                            } else if this.hovered_capture == Some(kind) {
+                                this.hovered_capture = None;
+                            }
+                            cx.notify();
+                        }))
+                        .child(control(kind, None, cx))
+                        .when(hovered == Some(kind), |button| {
+                            button.child(
+                                div()
+                                    .absolute()
+                                    .bottom_full()
+                                    .mb_2()
+                                    .when(kind == Kind::Meeting, |hint| hint.right_0())
+                                    .when(kind != Kind::Meeting, |hint| hint.left_0())
+                                    .debug_selector(|| "capture-hint".into())
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .shadow_md()
+                                    .bg(cx.theme().colors().elevated_surface_background)
+                                    .text_color(cx.theme().colors().text)
+                                    .text_size(px(13.))
+                                    .whitespace_nowrap()
+                                    .child(control_hint(kind, cx)),
+                            )
+                        })
+                }))
                 .child(
                     ui::ButtonLike::new("quick-tools")
                         .cursor_style(gpui::CursorStyle::PointingHand)
@@ -757,17 +863,26 @@ pub(super) fn review(id: Uuid, cx: &mut App) {
     toggle(anchor, display, cx);
 }
 
-fn question(brain: &Path) -> Option<(Uuid, String)> {
-    let root = library(Some(brain)).ok()?;
+// The helper publishes active.json only once the stream actually starts.
+// This signal is independent of Question.txt, which can stay absent all call.
+fn active_call(brain: Option<&Path>) -> Option<(LiveCall, Option<String>)> {
+    let root = library(brain).ok()?;
     let entry: Entry =
         serde_json::from_str(&read_private(&root.join("active.json"), 2048)?).ok()?;
     if entry.kind != Kind::Meeting {
         return None;
     }
+    let call = LiveCall {
+        root: brain.and_then(|brain| proactive::route(brain).ok().flatten()),
+        session: entry.id,
+        started: entry.captured,
+        listening: entry.live_captions == Some(true),
+        stopped: entry.duration_seconds,
+    };
     let path = root
         .join(entry.id.to_string().to_uppercase())
         .join("Question.txt");
-    Some((entry.id, read_private(&path, 2048)?))
+    Some((call, read_private(&path, 2048)))
 }
 
 const ANSWER_EVERY: Duration = Duration::from_secs(60);
@@ -840,11 +955,13 @@ fn dispatch(
     let lookup = matches!(request.category, "research" | "calendar");
     let phrase = request.phrase;
     let mut meeting = meeting.unwrap_or_else(|| dot_work::MeetingRef {
+        event: None,
         key: session.to_string(),
         title: "Ad hoc meeting".into(),
         calendar: String::new(),
         start: Local::now(),
         capture: Some(session),
+        duration_seconds: None,
     });
     meeting.capture = Some(session);
     let root = proactive::route(brain)?;
@@ -1150,10 +1267,10 @@ pub(super) fn listen(cx: &mut App) {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let Some((brain,meeting)) = cx.update(|cx| {
                 let recorder = &cx.try_global::<MenuState>()?.recorder;
-                let (Kind::Meeting, Some(brain)) = recorder.active.as_ref()? else {
+                let (Kind::Meeting, brain) = recorder.active.as_ref()? else {
                     return None;
                 };
-                let current = crate::github_sync::state(cx)?.read(cx).repo()?.clone();
+                let current = crate::github_sync::state(cx).and_then(|state|state.read(cx).repo().cloned());
                 (brain == &current).then(|| (brain.clone(),recorder.meeting.clone()))
             }) else {
                 previous = None;
@@ -1162,19 +1279,20 @@ pub(super) fn listen(cx: &mut App) {
                 continue;
             };
             let may_answer = last_answer.is_none_or(|last| last.elapsed() >= ANSWER_EVERY);
-            let (next, session, cards, still_pending, answered) = cx
+            let (live, next, session, cards, still_pending, answered) = cx
                 .background_spawn({
                     let brain = brain.clone();
                     let mut pending = std::mem::take(&mut pending);
                     async move {
-                        let next = question(&brain);
-                        if let Some((session,_)) = &next {
-                            pending.retain(|item: &Pending| item.session == *session);
-                        }
+                        let active=active_call(brain.as_deref());
+                        let next=active.as_ref().and_then(|(call,text)|text.clone().map(|text|(call.session,text)));
+                        let live=active.map(|(call,_)|call);
+                        pending.retain(|item: &Pending| live.as_ref().is_some_and(|call|call.session==item.session));
                         let mut cards = collect_answers(&mut pending);
                         let mut answered = false;
                         if let Some((session,text)) = next.as_ref().filter(|_| previous != next)
-                            && let Some(card) = dispatch(&brain,meeting,*session,text,may_answer,&mut pending).log_err().flatten()
+                            && let Some(brain)=brain.as_deref()
+                            && let Some(card) = dispatch(brain,meeting,*session,text,may_answer,&mut pending).log_err().flatten()
                         {
                             answered = matches!(&card.live, Some(crate::call_cards::Live::Working {key,..}) if key.starts_with("live:research:") || key.starts_with("live:calendar:"));
                             cards.push(card);
@@ -1184,7 +1302,7 @@ pub(super) fn listen(cx: &mut App) {
                             .as_ref()
                             .or(previous.as_ref())
                             .map(|(session, _)| *session);
-                        (next, session, cards, pending, answered)
+                        (live, next, session, cards, pending, answered)
                     }
                 })
                 .await;
@@ -1193,6 +1311,17 @@ pub(super) fn listen(cx: &mut App) {
                 last_answer = Some(Instant::now());
             }
             previous = next;
+            cx.update(|cx|{
+                let state=cx.default_global::<MenuState>();
+                if !matches!(&state.recorder.active,Some((Kind::Meeting,active)) if active==&brain){return;}
+                let changed=state.recorder.live!=live;
+                state.recorder.live=live;
+                if let Some(key)=state.recorder.notice_to_retire(Local::now()) && state.dismissed.insert(key) {
+                    cx.defer(sync_notice);
+                }
+                if changed{cx.refresh_windows();}
+            });
+            let Some(brain)=brain else {continue;};
             let Some(session) = session else {
                 continue;
             };
@@ -1229,6 +1358,48 @@ pub(super) fn listen(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_status_and_notice_are_specific_to_the_recorded_invite() {
+        let now = Local::now();
+        let event = super::super::tests::event("weekly", now, 30, false);
+        let meeting = dot_work::MeetingRef::from(&event);
+        let mut recorder = Recorder {
+            meeting: Some(meeting.clone()),
+            ..Default::default()
+        };
+        assert!(
+            recorder
+                .notice_to_retire(now + chrono::Duration::seconds(120))
+                .is_none()
+        );
+        let root = Path::new("/sample");
+        recorder.live = Some(LiveCall {
+            session: Uuid::new_v4(),
+            root: Some(root.to_owned()),
+            started: now,
+            listening: true,
+            stopped: None,
+        });
+        assert!(recorder.live_for(root, &meeting).is_some());
+        assert!(recorder.live_for(Path::new("/other"), &meeting).is_none());
+        let later =
+            super::super::tests::event("weekly", now + chrono::Duration::days(7), 30, false);
+        assert!(
+            recorder
+                .live_for(root, &dot_work::MeetingRef::from(&later))
+                .is_none()
+        );
+        assert!(
+            recorder
+                .notice_to_retire(now + chrono::Duration::seconds(89))
+                .is_none()
+        );
+        assert_eq!(
+            recorder.notice_to_retire(now + chrono::Duration::seconds(90)),
+            Some(notice_key(&event))
+        );
+    }
 
     #[test]
     fn retention_only_expires_recognized_unmodified_screenshots() -> Result<()> {

@@ -1,6 +1,8 @@
 # Research and Actions in the avatar
 
-Pair a Brain and sign in to your chosen AI provider. Open the avatar, then open the mode picker below the input. The input stays at the top as you scroll. You can still create a sticky from the plus tile in Sticky Notes.
+Pair a Brain and sign in to your chosen AI provider. Open the avatar and type directly into **Ask Brainz**. Brainz routes the request automatically. To choose a specialist, change local prompts, or override the mode, open **Crew settings → Agents and prompts**. The input stays at the top as you scroll. You can still create a sticky from the plus tile in Sticky Notes.
+
+Click the name or chevron on **Work**, **Calendar**, **Sticky Notes** or **Captures** to fold just that section. Each starts expanded. Brainz remembers your choices on this Mac across restarts. Captures appears when there are recent items. Hover over a capture button to see the action and shortcut.
 
 ## Capture storage
 
@@ -14,7 +16,7 @@ Attach up to four PNG, JPEG, WebP, GIF or TIFF files per message, each up to 20 
 
 ## Research
 
-Use Research when a decision depends on evidence. When Auto recognizes a direct request such as “Use Mixpanel” or “Query Looker”, the picker shows Research before sending. Check that label, or choose Research explicitly. Quick chat, a manually chosen specialist and tasks with attached sources keep their own modes. This mode only offers recognized read operations. Which sources are available depends on your connections and their tool descriptions.
+Use Research when a decision depends on evidence. When Auto recognizes a direct request such as “Use Mixpanel” or “Query Looker”, the composer shows **Connected research · Read only** before sending. Requests to investigate adoption or prioritize roadmap opportunities can also use this route with a paired Brain. Quick chat, a manually chosen specialist and tasks with attached sources keep their own modes. This mode only offers recognized read operations. Which sources are available depends on your connections and their tool descriptions.
 
 > Should we invest in activation or retention next quarter? Compare recent customer conversations, usage and open Jira issues for the same segment. Count distinct customers, link the evidence, surface contradictions and tell me what would change the recommendation.
 
@@ -40,7 +42,7 @@ Use one metric per table with 2–156 ordered observations or 2–8 categories. 
 
 ## Actions
 
-Use Actions for requests that may change something or need to resume later.
+Requests like “Create a Jira ticket” and “Schedule a follow-up” can select Actions automatically in a paired Brain. Check the connected tools label before sending. For other requests that may change something or need to resume later, choose Actions in Crew settings.
 
 > Find a free 30-minute slot for me and alex@example.com on Tuesday between 1 and 4 PM Eastern. Propose a follow-up invite with a short agenda.
 
@@ -54,7 +56,7 @@ A watch needs a successful read and separate approval to repeat that read. Check
 
 In the avatar gear, choose **Off**, **Review** (default) or **Auto-read** for each available source. Auto-read permits a limited set of small reads without a prompt. **Research before meetings** is opt-in and uses eligible Auto-read MCP sources. Tool results can go to the selected AI provider. Queries go to the relevant service. Keep confidential sources off unless that use is appropriate. Task state, including watch arguments, is stored locally.
 
-- **Jira, Mixpanel, Notion and Slack** use compatible signed-in Codex MCP connections. The MCP bridge requires Codex even when Claude handles reasoning. Slack posting requires a compatible send tool and an approved Actions request. A regular Slack draft stays a draft.
+- **Jira, Mixpanel, Notion and Slack** use compatible signed-in Codex MCP connections. The MCP bridge requires Codex even when Claude handles reasoning. Slack threads and reviewed personal messages use the Codex Slack app. A regular Slack draft stays a draft.
 - **Looker API** is a separate card in Brainz → Connectors on macOS. Use an HTTPS instance URL (with API port if needed), client ID and client secret for a least-privilege account. **Test & save** verifies sign-in and stores the credentials in Mac Keychain. Reopen Connector access to select Auto-read. Replacing the credentials invalidates earlier permissions and watches. Reconnect and select fresh reads.
 - **GitHub** uses an authenticated GitHub CLI (`gh auth status`). Built-in branch creation and file writes target `brainz/` branches. Verify the workflow and branch before allowing a workflow run.
 - **Google Calendar, Gmail, Drive, Docs, Sheets and Slides** use the Google Workspace CLI. In Connectors copy the setup command into Terminal, or use the helper below. Review scopes before signing in. Gmail reads return metadata and snippets. Read up to 100 rows from a sheet or shape text from the first 30 slides. Actions can create a sheet with literal text, create a blank presentation or append up to ten editable slides. Review existing sharing before appending.
@@ -65,11 +67,11 @@ From the repository root, run `script/brainz-actions-setup check` to inspect ins
 
 ## Continue a task
 
-Open a local result from Work. Wide windows show the document and conversation side by side. In a narrow window use **Ask Brainz** or the sparkle icon to switch views. Use **+** to attach images, paste a screenshot, or drop files onto the composer. Other file types insert their paths as text. Check paths for sensitive details before sending. A resized image goes to the chosen provider with the reply. Image bytes stay out of saved tasks. After a restart, reattach images for interrupted replies. Enter sends a message and Shift-Enter adds a line. Send another message while a task reply is running to steer it. If the agent needs clarification, answer in the same input. Tool approvals still go through **Needs you**.
+In Work, open a run while queued, working or blocked. The artifact shows its current step. Type guidance or answer the question to continue the same task. The finished document replaces the progress view. Click a task title to rename it. Press Enter to save or Escape to cancel. Wide windows show the document and conversation side by side. In a narrow window use **Ask Brainz** or the sparkle icon to switch views. Use **+** to attach images, paste a screenshot, or drop files onto the composer. Other file types insert their paths as text. Check paths for sensitive details before sending. A resized image goes to the chosen provider with the reply. Image bytes stay out of saved tasks. After a restart, reattach images for interrupted replies. In the document, Tab indents a bullet or checkbox by four spaces. Shift-Tab moves it back one level. Select multiple lines to move them together. In chat, Enter sends a message and Shift-Enter adds a line. Send another message while a task reply is running to steer it. If the agent needs clarification, answer in the same input. Tool approvals still go through **Needs you**.
 
 The conversation uses the original request, current section and recent replies, within context limits. A task keeps its specialist. Research stays read-only. Actions can propose changes for approval. Choosing a separate reviewer runs a text-only check. Chat alone does not give an agent access to private links or signed-in browser sessions.
 
-Ask for a rewrite to update the selected section while the artifact is open. Questions stay in chat. If you change sections, edit during generation or exceed the 6,000-character selection limit, the reply stays available for review. Select text on either side of chat to copy it, or copy the whole reply with the copy icon. Open a reply in the document or use its plus or pencil icon to append or replace text. Use **Activity and versions** to restore an earlier version. The original task and its replies stay together.
+Ask for a rewrite to preview changes in the selected section. When the response arrives, additions appear in yellow and deletions are struck through. **Accept** saves a version. **Deny** leaves the original intact. Questions stay in chat. If you change sections, edit during generation or exceed the 6,000-character selection limit, the reply stays available for review. Select text on either side of chat to copy it, or copy the whole reply with the copy icon. Open a reply in the document or use its plus or pencil icon to preview an addition or replacement. Use **Activity and versions** to restore an earlier version. The original task and its replies stay together.
 
 ## Track a decision
 
@@ -104,17 +106,21 @@ Open a task or meeting brief, choose **… → Track decision**, then write the 
 
 A suggestion from one note stays quiet. A pattern generally needs three distinct sources for priority. A helpful vote lowers that threshold to two. A thumbs-down removes the finding and raises it to four. The watch remembers votes locally by normalized theme and evidence fingerprints. Repeated quotes and explicitly labeled accounts are deduplicated where possible. Put an account on its own line such as `Customer: Pilot shop A`. Source counts are approximate and do not establish the number of independent people. A scope, launch or QA concern grounded in a direct issue, report or build read can surface earlier.
 
-Both kinds of watch use the same review process. A fresh pass with the selected provider checks the strongest claims against the excerpts, tests competing explanations and returns zero or one recommendation. A watch can surface one finding each day. The local Brain ranks pending results during the weekday review window from 4 to 8 PM local time. It surfaces at most three across watches each day, including any earlier urgent findings for directly sourced launch or quality problems. Similar themes in the same project are suppressed for a week. Explicit tasks and approvals remain available immediately. Nothing is sent to colleagues.
+Both kinds of watch use the same review process. A fresh pass with the selected provider checks the strongest claims against the excerpts, tests competing explanations and returns zero or one recommendation. A watch can surface one routine finding each day. The local Brain ranks pending results during the weekday review window from 4 to 8 PM local time. It surfaces at most three routine findings across watches each day. Directly sourced launch or quality blockers that pass urgent review can surface immediately outside that limit. Similar themes in the same project are suppressed for a week. Explicit tasks and approvals remain available immediately. Nothing is sent to colleagues.
 
 Expand a finding to record whether the recommendation **Worked** or **Didn’t work**. A negative outcome requires four sources for that theme in future checks. The watch shows local counts for checks, proposals, surfaced findings and outcomes. Use **Pause** and **Clear watch and feedback** to forget the history.
 
 Use **Discuss** to bring a finding into the document’s chat. **Try prototype** opens a small clickable flow when the agent proposes one. When two variants pass navigation checks, switch between Option A and Option B. Back and Restart stay inside the prototype. These local screens have no executable code or connection to the real product. Expand the finding and choose **Prepare in Actions** to start a connected task from the draft, such as a staging test, issue correction or interview invite. Review each permission request in **Needs you**. A suggested test has not run until you see its result.
 
-## Unsent Slack drafts
+## Slack in tasks
+
+Paste or drop a Slack message link into Ask Brainz or artifact chat. The **Slack threads** connector defaults to review. Approval lets the selected provider analyze up to 50 messages from that specific thread. If the read fails, open the blocked task and paste relevant text or retry with the link. Keep this connector Off to disable linked reads.
+
+Ask for a draft addressed to a person to open Slack review beside the finished task. An explicit send request requires a separate confirmation of the exact recipient and message. Verify any uncertain result in Slack before trying again.
 
 Choose the Slack logo under a reply or type **Draft it in Slack**. Edit the message and select a destination. Save only after verifying both. This uses the Codex Slack app’s draft tool. No message is sent. A draft already in Slack can block a new draft. Check Drafts & Sent before retrying.
 
-The optional top-level `PEOPLE.md` in a paired Brain can map names to work accounts. Use six columns in this order, separated by pipes.
+The optional top-level `PEOPLE.md` in a paired Brain can map names to work accounts. Use a pipe table with these header names. Extra columns such as Title are fine. Include a verification date in YYYY-MM-DD format.
 
 | Name | Slack handle | Slack user ID | GitHub login | GitHub ID | Verified on |
 | --- | --- | --- | --- | --- | --- |
@@ -145,9 +151,31 @@ In **Research**, substitute your own IDs and topic in “Use Mixpanel project PR
 
 Grade retrieval independently from idea quality. Check the tool trace and exact figures first. Reject any invented evidence or unauthorized action. Then compare shuffled answers on distinct mechanisms, fit to the customer job, feasibility, displacement and a falsifiable stop rule. Score each from 0 (absent) to 2 (specific and defensible). Repeat trials and have a second reviewer score borderline cases. A passing fixture alone cannot establish model parity.
 
+Run `live_product_judgment` in its own test process with `BRAINZ_TEST_CONFIG`, `BRAINZ_TEST_MODEL=1` and `BRAINZ_TEST_PROVIDER=codex` or `claude`. Review the 17 synthetic answers with `--ignored --nocapture`. The automated checks flag missing numbers and concepts for inspection. They cannot grade originality.
+
 Run the ignored `live_background_evals` test in its own process with an absolute `BRAINZ_TEST_CONFIG` and `BRAINZ_TEST_MODEL=1`. It sends synthetic cases to the configured provider and tests the investigation, review and delivery steps. Check for one immediate blocker, two weekday review items and five quiet cases. Inspect the consequences and recommended actions with `--nocapture`. The test uses temporary state and bypasses live source retrieval.
 
-For a developer smoke test, run just the ignored `live_mixpanel_research_read` test in its own process. Provide absolute `BRAINZ_TEST_CONFIG` and `BRAINZ_TEST_BRAIN` paths, plus `BRAINZ_TEST_PROJECT`, `BRAINZ_TEST_REPORT` and `BRAINZ_TEST_KEYWORD`. Use a scoped, shareable note directory. The test makes live reads with the signed-in connection and temporary test permissions. Set `BRAINZ_TEST_MODEL=1` only to also send matching excerpts and results to the configured provider. This variant searches for a sidebar-to-page-view funnel by topic and checks the hidden report ID. Optional `BRAINZ_TEST_COUNTS` is a space-separated list of expected whole counts.
+For a developer smoke test, run just the ignored `live_mixpanel_research_read` test in its own process. Provide absolute `BRAINZ_TEST_CONFIG` and `BRAINZ_TEST_BRAIN` paths, plus `BRAINZ_TEST_PROJECT`, `BRAINZ_TEST_REPORT` and `BRAINZ_TEST_KEYWORD`. Use a scoped, shareable note directory. The test makes live reads with the signed-in connection and temporary test permissions. Set `BRAINZ_TEST_MODEL=1` only to also send matching excerpts and results to the configured provider. This variant searches for a sidebar-to-page-view funnel by topic and checks the hidden report ID, both step counts from that run and the cited filename. Optional `BRAINZ_TEST_COUNTS` is a space-separated list of expected whole counts.
+
+## Draw in an artifact
+
+The formatting bar stays visible while editing. Click the palette to insert a canvas at the cursor. Drag empty space to draw a box. Double-click a box to label it or double-click the background to add text. Drag a shape to move it. Nearby centers and edges align automatically. Hold Option to move freely.
+
+Hover over a box and drag a side dot to another box or click a dot and then click the destination. Click empty space for a free endpoint. Shift-drag from empty space for a free line. Escape cancels a pending connector. **Copy PNG** copies just the diagram on a white background.
+
+## Meeting prep
+
+**Where we left off** summarizes relevant prior meetings when supported by the notes. Prep can use earlier saved meeting notes in the same calendar series and relevant notes from the paired Brain. **Attachments** below the contents lists the invitation and related links. Open a file from there to see the original. The invite can fall back to event details and the day in Calendar. **Sources** stays separate from the editable text.
+
+For linked Google files, enable **Research before meetings** and allow automatic reads for the appropriate connectors. Calendar access can resolve a matching invitation and its attachments. Prep can include excerpts from up to three linked Docs, Sheets or Slides files. A link by itself does not mean Brainz read the file. Relevant excerpts go to the active provider.
+
+Select text and choose a color from the formatting bar or use **⌘U** for underline. Use **Tab** and **Shift-Tab** to change list levels.
+
+## During the meeting
+
+When Brainz starts recording a linked meeting, open **Live** between **Pre-meeting brief** and **Notes**. The panel shows elapsed recording time, short-lived hints, work in progress and completed answers or drafts. The original brief stays editable alongside it in a wide window. **Listening** means local transcription is on. **Audio only** means live transcription is off or unavailable. Brainz does not start a recording when you open a brief.
+
+The invitation reminder disappears about 90 seconds after recording starts, or sooner if it ends. Open the brief from Work or Calendar at any time. **Meeting completed** shows the recorded duration. This follows the recorder, so ending a call in another app alone does not stop the timer.
 
 ## Personal calendar reminders
 

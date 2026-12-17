@@ -68,6 +68,7 @@ let list: [[String: Any]] = events.map { event in
         "attendees": participants.count,
         "has_other_attendees": hasGuest || invitedBySomeoneElse,
     ]
+    if let uid = event.calendarItemExternalIdentifier, !uid.isEmpty { item["external_uid"] = uid }
     if let location = event.location, !location.isEmpty { item["location"] = location }
     if let notes = event.notes, !notes.isEmpty { item["notes"] = String(notes.prefix(2000)) }
     let names = participants.compactMap { $0.name }.filter { !$0.isEmpty }

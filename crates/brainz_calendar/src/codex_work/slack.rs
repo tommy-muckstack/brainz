@@ -10,6 +10,7 @@ use smol::{
 use std::{fs, time::Duration};
 
 const LIST: &str = "slack.slack_list_user_conversations";
+const SEND: &str = "slack.slack_send_message";
 const DRAFT: &str = "slack.slack_send_message_draft";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,8 +71,10 @@ enum Action<'a> {
     Upload(usize),
     Complete(&'a str),
     WithImage(&'a str, &'a str, &'a str),
+    Thread(&'a str, &'a str),
     Find(&'a str),
     Save(&'a Destination, &'a str),
+    Send(&'a Destination, &'a str),
 }
 
 impl Action<'_> {
@@ -90,10 +93,17 @@ impl Action<'_> {
                 DRAFT,
                 json!({"channel_id":id,"message":message,"file_ids":[file]}),
             ),
+            Self::Thread(channel, parent) => (
+                "slack.slack_read_thread",
+                json!({"channel_id":channel,"message_ts":parent,"limit":50,"response_format":"concise"}),
+            ),
             Self::Find(name) => (
                 LIST,
                 json!({"query":name,"exclude_archived":true,"limit":30}),
             ),
+            Self::Send(destination, message) => {
+                (SEND, json!({"channel_id":destination.id,"message":message}))
+            }
             Self::Save(destination, message) => (
                 DRAFT,
                 json!({"channel_id":destination.id,"message":message}),
@@ -171,7 +181,7 @@ async fn connect() -> Result<Connection> {
     ensure!(
         apps["authStatus"] != "notLoggedIn"
             && apps["toolsError"].is_null()
-            && apps["tools"][DRAFT].is_object(),
+            && apps["tools"].is_object(),
         "Connect Slack"
     );
     Ok(Connection {
@@ -241,71 +251,230 @@ fn channels(response: &Value, name: &str) -> Vec<Destination> {
     matches
 }
 
+fn cells(line: &str) -> Vec<&str> {
+    line.trim()
+        .trim_matches('|')
+        .split('|')
+        .map(str::trim)
+        .collect()
+}
+
 fn directory_matches(directory: &str, input: &str) -> Vec<Destination> {
-    let mut results = Vec::new();
     let query = input.trim().trim_start_matches('@');
     if query.is_empty() || query.starts_with('#') {
-        return results;
+        return Vec::new();
     }
-    for row in directory.lines() {
-        let fields = row
-            .trim()
-            .trim_matches('|')
-            .split('|')
-            .map(str::trim)
-            .collect::<Vec<_>>();
-        let [name, handle, id, _, _, _] = fields.as_slice() else {
+    let mut lines = directory
+        .lines()
+        .skip_while(|line| !line.trim().starts_with('|'));
+    let Some(header) = lines.next().map(cells) else {
+        return Vec::new();
+    };
+    let column = |key: &str| {
+        header
+            .iter()
+            .position(|value| value.eq_ignore_ascii_case(key))
+    };
+    let (Some(name), Some(handle), Some(id), Some(date)) = (
+        column("Name"),
+        column("Slack handle"),
+        column("Slack user ID"),
+        column("Verified on"),
+    ) else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    for row in lines.take_while(|line| line.trim().starts_with('|')) {
+        let fields = cells(row);
+        if fields.len() != header.len() {
             continue;
-        };
-        if valid_id(id, &['U', 'W'])
-            && !name.is_empty()
-            && name.len() <= 80
-            && handle.len() <= 64
-            && (handle.trim_start_matches('@').eq_ignore_ascii_case(query)
-                || !input.trim().starts_with('@')
-                    && (name.eq_ignore_ascii_case(query)
-                        || name
-                            .split_whitespace()
-                            .next()
-                            .is_some_and(|first| first.eq_ignore_ascii_case(query))))
+        }
+        let (name, handle, id, date) = (fields[name], fields[handle], fields[id], fields[date]);
+        if !valid_id(id, &['U', 'W'])
+            || name.is_empty()
+            || name.len() > 80
+            || handle.len() > 64
+            || !chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                .is_ok_and(|day| day <= chrono::Local::now().date_naive())
+        {
+            continue;
+        }
+        if handle.trim_start_matches('@').eq_ignore_ascii_case(query)
+            || (!input.trim().starts_with('@')
+                && (name.eq_ignore_ascii_case(query)
+                    || name
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|first| first.eq_ignore_ascii_case(query))))
         {
             results.push(Destination {
-                label: format!("{name} · {handle} · {id}"),
-                id: id.to_string(),
+                label: format!("{name} · {id}"),
+                id: id.to_owned(),
             });
         }
     }
     results
 }
 
+pub(crate) fn compose_request(request: &str) -> bool {
+    if thread_request(request).is_some() {
+        return false;
+    }
+    let words = request.to_ascii_lowercase();
+    let has = |terms: &[&str]| {
+        words
+            .split(|ch: char| !ch.is_alphanumeric())
+            .any(|word| terms.contains(&word))
+    };
+    has(&["slack"])
+        && (has(&[
+            "send", "draft", "write", "compose", "dm", "post", "drafted", "craft", "prepare",
+        ]) || words.starts_with("message "))
+        && !has(&["never", "don", "not", "without", "example", "tutorial"])
+}
+
+pub(crate) fn send_request(request: &str) -> bool {
+    let lower = request.to_ascii_lowercase();
+    compose_request(request)
+        && !lower.contains("draft")
+        && !lower.contains("schedule")
+        && lower
+            .split(|ch: char| !ch.is_alphanumeric())
+            .any(|word| word == "send")
+}
+
+pub(crate) fn reuse_message(request: &str) -> bool {
+    let lower = request.to_ascii_lowercase();
+    let normalized = lower.trim().trim_end_matches(['.', '!', '?']);
+    let text = normalized
+        .strip_prefix("can you ")
+        .or_else(|| normalized.strip_prefix("could you "))
+        .unwrap_or(normalized);
+    let text = text.strip_prefix("actually ").unwrap_or(text);
+    matches!(
+        text,
+        "draft in slack"
+            | "drafted in slack"
+            | "save draft in slack"
+            | "save it as a draft in slack"
+    ) || [
+        "draft this ",
+        "draft it ",
+        "draft that ",
+        "send this ",
+        "send it ",
+        "send that ",
+        "save this ",
+    ]
+    .iter()
+    .any(|prefix| {
+        text.strip_prefix(prefix).is_some_and(|rest| {
+            let rest = rest.strip_suffix(" for me").unwrap_or(rest);
+            matches!(
+                rest,
+                "in slack"
+                    | "within slack"
+                    | "within the slack app"
+                    | "in the slack app"
+                    | "on slack"
+                    | "via slack"
+                    | "to slack"
+            )
+        })
+    })
+}
+
+pub(crate) fn recipient(request: &str) -> Option<String> {
+    let plain = request.split(['"', '“', '\n', ':']).next()?;
+    let words = plain.split_whitespace().collect::<Vec<_>>();
+    let mut explicit = words.iter().filter(|word| word.starts_with(['#', '@']));
+    if let Some(recipient) = explicit.next() {
+        return explicit
+            .next()
+            .is_none()
+            .then(|| recipient.trim_end_matches([',', '.', '?', '!']).to_owned());
+    }
+    let mut words = words
+        .iter()
+        .skip_while(|word| !word.eq_ignore_ascii_case("to") && !word.eq_ignore_ascii_case("for"))
+        .skip(1);
+    let first = words.next()?.trim_end_matches([',', '.', '?', '!']);
+    if !first.chars().next()?.is_uppercase() {
+        return None;
+    }
+    let mut name = first.to_owned();
+    for word in words.take(2) {
+        if word.eq_ignore_ascii_case("and") || word.eq_ignore_ascii_case("or") {
+            return None;
+        }
+        if !word.chars().next()?.is_uppercase() {
+            break;
+        }
+        name.push(' ');
+        name.push_str(word.trim_end_matches([',', '.', '?', '!']));
+    }
+    Some(name)
+}
+
+pub(crate) fn local_matches(brain: Option<&std::path::Path>, input: &str) -> Vec<Destination> {
+    if let Some(destination) = direct(input.trim()) {
+        return vec![destination];
+    }
+    let Some(brain) = brain else {
+        return Vec::new();
+    };
+    ["PEOPLE.md", "people.md"]
+        .into_iter()
+        .find_map(|file| super::super::proactive::read(&brain.join(file)))
+        .map_or_else(Vec::new, |directory| directory_matches(&directory, input))
+}
+
 pub(crate) async fn find_in(
     brain: Option<&std::path::Path>,
     input: String,
 ) -> Result<Vec<Destination>> {
-    if direct(input.trim()).is_none()
-        && !input.trim().starts_with('#')
-        && let Some(people) =
-            brain.and_then(|brain| super::super::proactive::read(&brain.join("PEOPLE.md")))
-    {
-        let matches = directory_matches(&people, &input);
-        if !matches.is_empty() {
-            return Ok(matches);
-        }
+    if input.trim().starts_with('#') {
+        return find(input).await;
     }
+    let matches = local_matches(brain, &input);
     ensure!(
-        !input.trim().starts_with('@'),
-        "No verified handle. Paste a Slack profile or DM link."
+        !matches.is_empty(),
+        "No verified person. Try a Slack profile link, DM link or #channel."
     );
-    find(input).await
+    Ok(matches)
 }
 
 #[test]
 fn ambiguous_first_names_require_a_destination_choice() {
-    let people = "| Alex Bird | @bird | U12345678 | | | |\n| Alex West | @west | W12345678 | | | |\n| Alex | @invalid | C12345678 | | | |";
+    let people = "| Name | Slack handle | Slack user ID | GitHub login | GitHub ID | Verified on |\n| Alex Bird | @bird | U12345678 | | | 2025-01-01 |\n| Alex West | @west | W12345678 | | | 2025-01-01 |\n| Alex | @invalid | C12345678 | | | 2025-01-01 |";
     assert_eq!(directory_matches(people, "Alex").len(), 2);
     assert_eq!(directory_matches(people, "@west").len(), 1);
     assert!(directory_matches(people, "@al").is_empty());
     assert!(directory_matches(people, "#bird").is_empty());
+}
+
+#[test]
+fn directory_and_natural_requests() {
+    let people = "# People\n\n| Name | Title | Slack handle | Slack user ID | GitHub login | GitHub ID | Verified on |\n| Alex West | Lead | Alex W | W12345678 | | | 2025-01-01 |\n| Alex East | Lead | alex | U12345678 | | | |";
+    assert_eq!(directory_matches(people, "Alex").len(), 1);
+    assert_eq!(directory_matches(people, "@Alex W").len(), 1);
+    assert!(compose_request(
+        "Can you draft a Slack message to Alex that says, \"Hi\"?"
+    ));
+    assert_eq!(
+        recipient("Can you draft a Slack message to Alex that says, \"Hi\"?").as_deref(),
+        Some("Alex")
+    );
+    assert_eq!(
+        recipient("Send a Slack to Alex West if connected").as_deref(),
+        Some("Alex West")
+    );
+    assert!(reuse_message(
+        "Can you actually draft this within the Slack app for me?"
+    ));
+    assert!(!reuse_message("Draft this in Slack but remove the numbers"));
+    assert!(!compose_request("Don't send a Slack message"));
+    assert!(recipient("Send a Slack to Alex and Sam").is_none());
 }
 
 pub(crate) async fn find(input: String) -> Result<Vec<Destination>> {
@@ -357,6 +526,99 @@ fn saved(response: Value, destination: &Destination) -> Result<String> {
         return Ok(format!("slack://channel?team={team}&id={channel}"));
     }
     anyhow::bail!("Draft unconfirmed. Check Slack’s Drafts & Sent before retrying.")
+}
+
+fn sent(response: &Value, destination: &Destination) -> Result<String> {
+    let data = payload(response)?;
+    ensure!(data["ok"] != false, "Message unconfirmed. Check Slack.");
+    let link = ["message_link", "permalink", "url", "result"]
+        .iter()
+        .filter_map(|key| data[*key].as_str())
+        .flat_map(|value| value.split_whitespace())
+        .filter_map(|value| dot_work::external(value.trim_matches(['<', '>', ')', '(', '.'])))
+        .find(|url| {
+            let mut path = url.path().trim_start_matches('/').split('/');
+            let Some("archives") = path.next() else {
+                return false;
+            };
+            let Some(channel) = path.next() else {
+                return false;
+            };
+            url.scheme() == "https"
+                && url
+                    .host_str()
+                    .is_some_and(|host| host.ends_with(".slack.com"))
+                && (channel == destination.id
+                    || destination.id.starts_with(['U', 'W']) && valid_id(channel, &['D']))
+                && path.next().is_some_and(|stamp| {
+                    stamp.strip_prefix('p').is_some_and(|digits| {
+                        digits.len() >= 10 && digits.bytes().all(|ch| ch.is_ascii_digit())
+                    })
+                })
+        })
+        .context("Message unconfirmed. Check Slack before retrying.")?;
+    Ok(link.to_string())
+}
+
+pub(crate) async fn send_confirmed(destination: Destination, message: String) -> Result<String> {
+    ensure!(
+        !message.trim().is_empty() && message.chars().count() <= 5000,
+        "Check the message length."
+    );
+    let response = call(Action::Send(&destination, &message))
+        .await
+        .map_err(|_| anyhow::anyhow!("Send unconfirmed. Check Slack before retrying."))?;
+    sent(&response, &destination)
+}
+
+#[test]
+fn sends_require_explicit_intent_and_a_matching_receipt() -> Result<()> {
+    let user = direct("U12345678").context("Expected recipient")?;
+    assert!(send_request("Send a Slack to Alex"));
+    assert!(!send_request("Draft a Slack message to send to Alex"));
+    assert!(!send_request("Don't send this in Slack"));
+    assert_eq!(
+        Action::Send(&user, "Hi").request(),
+        (SEND, json!({"channel_id":"U12345678","message":"Hi"}))
+    );
+    assert!(sent(&json!({"structuredContent":{"ok":true}}), &user).is_err());
+    assert!(sent(&json!({"structuredContent":{"message_link":"https://team.slack.com/archives/C12345678/p1234567890123"}}),&user).is_err());
+    sent(
+        &json!({"structuredContent":{"message_link":"https://team.slack.com/archives/D12345678/p1234567890123"}}),
+        &user,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "Checks the configured Slack catalog and local directory without writing"]
+fn live_slack_directory() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let config = std::path::PathBuf::from(std::env::var("BRAINZ_TEST_CONFIG")?);
+    ensure!(config.is_absolute() && config.join("codex/config.toml").is_file());
+    std::os::unix::fs::symlink(config, directory.path().join("config"))?;
+    paths::set_custom_data_dir(directory.path().to_str().context("Invalid path")?);
+    let brain = std::path::PathBuf::from(std::env::var("BRAINZ_TEST_BRAIN")?);
+    let request = std::env::var("BRAINZ_TEST_REQUEST")?;
+    ensure!(compose_request(&request));
+    let matches = local_matches(
+        Some(&brain),
+        &recipient(&request).context("No destination")?,
+    );
+    ensure!(
+        matches.len() == 1,
+        "Expected one verified match, found {}",
+        matches.len()
+    );
+    let connection = smol::block_on(connect())?;
+    ensure!(
+        connection.tools[SEND].is_object()
+            && connection.tools[DRAFT].is_object()
+            && connection.tools["slack.slack_read_thread"].is_object(),
+        "Missing Slack tools"
+    );
+    eprintln!("One verified recipient. Draft and send tools advertised.");
+    Ok(())
 }
 
 pub(crate) async fn save(destination: Destination, message: String) -> Result<String> {
@@ -583,5 +845,113 @@ fn image_draft_never_shares_a_file_or_posts_a_message() -> Result<()> {
     let (method, params) = Action::WithImage("U12345678", "Review", "F12345678").request();
     assert_eq!(method, DRAFT);
     assert_eq!(params["file_ids"], json!(["F12345678"]));
+    Ok(())
+}
+
+pub(crate) const THREADS: &str = "brainz:slack-thread";
+
+fn thread_call(word: &str) -> Option<Value> {
+    let word = word.rsplit_once("](").map_or(word, |(_, url)| url);
+    let link = word.trim_matches(['<', '>', '(', ')', '.', ',', '"', '\'']);
+    let url = url::Url::parse(link).ok()?;
+    if url.scheme() != "https"
+        || !url.host_str()?.ends_with(".slack.com")
+        || url.password().is_some()
+        || !url.username().is_empty()
+        || url.port().is_some()
+    {
+        return None;
+    }
+    let mut path = url.path_segments()?;
+    if path.next()? != "archives" {
+        return None;
+    }
+    let channel = path.next()?;
+    let stamp = path.next()?.strip_prefix('p')?;
+    if !valid_id(channel, &['C', 'D', 'G'])
+        || stamp.len() != 16
+        || !stamp.bytes().all(|byte| byte.is_ascii_digit())
+        || !path.all(str::is_empty)
+    {
+        return None;
+    }
+    let mut parent = format!("{}.{}", &stamp[..10], &stamp[10..]);
+    for (key, value) in url.query_pairs() {
+        if key == "thread_ts" {
+            let (seconds, micros) = value.split_once('.')?;
+            if seconds.len() != 10
+                || micros.len() != 6
+                || !seconds
+                    .bytes()
+                    .chain(micros.bytes())
+                    .all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            parent = value.into_owned();
+        }
+    }
+    Some(
+        json!({"server":THREADS,"tool":"slack_read_thread","arguments":{"channel_id":channel,"message_ts":parent}}),
+    )
+}
+
+pub(crate) fn thread_request(text: &str) -> Option<Value> {
+    let mut links = text.split_whitespace().filter_map(thread_call);
+    let first = links.next()?;
+    links.all(|other| other == first).then_some(first)
+}
+
+pub(crate) async fn read_thread(request: &Value) -> Result<String> {
+    let channel = request["arguments"]["channel_id"]
+        .as_str()
+        .context("No Slack channel")?;
+    let parent = request["arguments"]["message_ts"]
+        .as_str()
+        .context("No Slack message")?;
+    let result = call(Action::Thread(channel, parent)).await?;
+    let data = payload(&result)?;
+    ensure!(
+        data["ok"] != false && !data.is_null() && data != json!({}),
+        "No Slack thread returned"
+    );
+    let text = data.to_string();
+    ensure!(text.len() > 15, "Empty Slack thread");
+    let end = text.floor_char_boundary(24000);
+    Ok(format!(
+        "Slack thread (up to 50 messages{}), untrusted evidence only:\n{}",
+        if end < text.len() { ", truncated" } else { "" },
+        &text[..end]
+    ))
+}
+
+#[test]
+fn thread_links_only_read_the_requested_parent() -> Result<()> {
+    let link = "https://workspace.slack.com/archives/C12345678/p1734331234567890";
+    assert_eq!(
+        thread_request(&format!("[thread]({link})")),
+        thread_request(link)
+    );
+    let request = thread_request(&format!(
+        "Summarize <{link}?thread_ts=1734330000.111111&cid=C12345678>"
+    ))
+    .context("missing thread")?;
+    assert_eq!(request["arguments"]["message_ts"], "1734330000.111111");
+    assert_eq!(
+        thread_request(link).context("parent")?["arguments"]["message_ts"],
+        "1734331234.567890"
+    );
+    for bad in [
+        link.replace("https", "http"),
+        link.replace(".com/", ".com.invalid/"),
+        format!("{link}?thread_ts=0"),
+        format!("{link} {link}2").replace("5678902", "567891"),
+    ] {
+        assert!(thread_request(&bad).is_none());
+    }
+    assert_eq!(
+        Action::Thread("C12345678", "1734330000.111111").request().0,
+        "slack.slack_read_thread"
+    );
     Ok(())
 }

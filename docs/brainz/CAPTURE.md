@@ -1,7 +1,9 @@
 # Capture in Brainz
 
 Open the floating avatar. Hover over the capture icons for their names and shortcuts.
-Use the folder icon for Calendar, Sticky Notes and Captures.
+Click a section header to expand or collapse it. Work, Calendar, Sticky Notes
+and Captures each remember your choice on this Mac. Captures appears once
+you have a saved item.
 A meeting alert also has **Record** beside Join. Joining never records.
 The bundled Mac helper runs without MyMan, a web service or an API key.
 Only Brainz recordings and screenshots appear in Captures. MyMan is an optional, manually added connector.

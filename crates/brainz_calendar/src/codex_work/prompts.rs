@@ -267,6 +267,8 @@ fn matches(prompt: &Prompt, text: &str) -> bool {
     }
 }
 
+pub(crate) const RESUME: &str = "Skip the meeting title, date and calendar header. When prior notes clearly match this meeting or discussion, begin with ## Where we left off. In up to three short bullets give the last decision, any outstanding commitment and its owner, and what still needs confirmation. Identify the prior date if known. Never infer completion or carry over unrelated work. Omit this section entirely without evidence. Use short ## headings for today's topics, avoid repeating the recap, and collect all cited filenames or links under a single final ## Sources heading.";
+
 pub(crate) fn meeting_prep(brain: &Path, title: &str) -> Result<String> {
     let prompts = all(brain)?;
     let selected = prompts
@@ -283,7 +285,7 @@ pub(crate) fn meeting_prep(brain: &Path, title: &str) -> Result<String> {
             })
         })
         .context("No enabled meeting prompt")?;
-    Ok(selected.body.clone())
+    Ok(format!("{}\n\n{RESUME}", selected.body))
 }
 
 /// Return (prompt body, actual request), supporting explicit `/prompt-id request` calls.

@@ -1417,6 +1417,39 @@ mod tests {
             .collect::<HashSet<_>>();
         assert_eq!(surfaced.len(), 3);
         assert!(surfaced.contains("theme 49"));
+        let last = queue
+            .jobs
+            .last_mut()
+            .context("last job")?
+            .work
+            .sections
+            .first_mut()
+            .context("part")?
+            .watch
+            .as_mut()
+            .context("watch")?;
+        let mut blocker = last.findings.first().context("finding")?.clone();
+        blocker.category = Category::Launch;
+        blocker.urgent = true;
+        blocker.signature = "verified-blocker".into();
+        blocker.theme = "New release blocker".into();
+        last.checked(Some(("new".into(), 1, Some(blocker.clone()))), afternoon);
+        assert!(review::deliver(
+            &mut queue,
+            afternoon + Duration::minutes(2)
+        ));
+        let last = queue
+            .jobs
+            .last_mut()
+            .context("last job")?
+            .work
+            .sections
+            .first_mut()
+            .context("part")?
+            .watch
+            .as_mut()
+            .context("watch")?;
+        assert_eq!(last.findings.first(), Some(&blocker));
         assert_eq!(
             queue
                 .jobs

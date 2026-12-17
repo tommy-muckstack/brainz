@@ -3687,7 +3687,30 @@ extern "C" fn dragging_entered(this: &Object, _: Sel, dragging_info: id) -> NSDr
     let window_state = unsafe { get_window_state(this) };
     let position = drag_event_position(&window_state, dragging_info);
     let paths = external_paths_from_event(dragging_info);
-    if let Some(event) = paths.map(|paths| FileDropEvent::Entered { position, paths })
+    let event = paths
+        .map(|paths| FileDropEvent::Entered { position, paths })
+        .or_else(|| {
+            if is_source_window {
+                return None;
+            }
+            // Only opt-in windows register the additional pasteboard types.
+            let pasteboard: id = unsafe { msg_send![dragging_info, draggingPasteboard] };
+            ["public.url", "public.utf8-plain-text"]
+                .iter()
+                .find_map(|kind| unsafe {
+                    let value: id = msg_send![pasteboard,stringForType:ns_string(kind)];
+                    if value == nil {
+                        return None;
+                    }
+                    let bytes: NSUInteger = msg_send![value,lengthOfBytesUsingEncoding:4usize];
+                    if bytes == 0 || bytes > 8192 {
+                        return None;
+                    }
+                    let text = value.to_str().to_owned();
+                    Some(FileDropEvent::EnteredText { position, text })
+                })
+        });
+    if let Some(event) = event
         && send_file_drop_event(window_state, event)
     {
         if is_source_window {
@@ -3833,7 +3856,7 @@ fn send_file_drop_event(
     file_drop_event: FileDropEvent,
 ) -> bool {
     let external_files_dragged = match file_drop_event {
-        FileDropEvent::Entered { .. } => Some(true),
+        FileDropEvent::Entered { .. } | FileDropEvent::EnteredText { .. } => Some(true),
         FileDropEvent::Exited | FileDropEvent::Ended => Some(false),
         _ => None,
     };

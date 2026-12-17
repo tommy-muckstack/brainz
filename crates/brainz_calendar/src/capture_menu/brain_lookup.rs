@@ -161,7 +161,7 @@ impl AnswerNote {
                     .question
                     .split(|ch: char| !ch.is_alphanumeric())
                     .any(|word| {
-                        ["draft", "write", "compose", "craft", "prepare"]
+                        ["draft", "write", "compose", "craft", "prepare", "send"]
                             .iter()
                             .any(|verb| word.eq_ignore_ascii_case(verb))
                     })
@@ -197,23 +197,8 @@ impl AnswerNote {
     fn review_slack(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.draft.is_none() {
             let answer = self.session.read(cx).answer.clone();
-            let mut channels = self.question.split_whitespace().filter_map(|word| {
-                let channel = word
-                    .trim_end_matches([',', '.', ':', '?', '!'])
-                    .strip_prefix('#')?;
-                (channel.len() >= 2
-                    && channel
-                        .chars()
-                        .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.')))
-                .then_some(channel)
-            });
-            let channel = channels.next().filter(|_| channels.next().is_none());
-            let draft = cx.new(|cx| SlackDraft::new(self.brain.clone(), &answer, window, cx));
-            if let Some(channel) = channel {
-                draft.read(cx).target.clone().update(cx, |editor, cx| {
-                    editor.set_text(format!("#{channel}"), window, cx)
-                });
-            }
+            let draft = cx
+                .new(|cx| SlackDraft::new(self.brain.clone(), &answer, &self.question, window, cx));
             self.draft = Some(draft);
         }
         self.reviewing = true;
@@ -380,6 +365,8 @@ pub(super) struct SlackDraft {
     target: Entity<Editor>,
     message: Entity<Editor>,
     matches: Vec<slack::Destination>,
+    sending: bool,
+    confirmation: Option<(slack::Destination, String)>,
     query: String,
     busy: bool,
     saved: Option<String>,
@@ -390,23 +377,41 @@ impl SlackDraft {
     pub(super) fn new(
         brain: Option<PathBuf>,
         text: &str,
+        request: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let query = slack::recipient(request).unwrap_or_default();
+        let sending = slack::send_request(request);
+        let matches = if query.is_empty() || query.starts_with('#') {
+            Vec::new()
+        } else {
+            slack::local_matches(brain.as_deref(), &query)
+        };
+        let status = if matches.len() > 1 {
+            "Choose the correct Slack account."
+        } else if sending {
+            "Review recipient and message before sending."
+        } else {
+            "Review before saving. Nothing will be sent."
+        };
         let target = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
             editor.set_placeholder_text("Name, @handle, #channel or Slack link", window, cx);
+            editor.set_text(query.clone(), window, cx);
             editor
         });
         Self {
             brain,
             target,
             message: super::result_note::note_editor(text, false, window, cx),
-            query: String::new(),
-            matches: Vec::new(),
+            query,
+            matches,
+            sending,
+            confirmation: None,
             busy: false,
             saved: None,
-            status: "Review before saving. Only the message below goes into Slack.".into(),
+            status: status.into(),
         }
     }
 
@@ -416,6 +421,7 @@ impl SlackDraft {
         }
         let query = self.target.read(cx).text(cx);
         self.matches.clear();
+        self.confirmation = None;
         if paired_brain(cx) != self.brain {
             self.status = "Brain changed. Reopen Ask Brainz.".into();
             cx.notify();
@@ -436,7 +442,12 @@ impl SlackDraft {
                     match result {
                         Ok(matches) if this.target.read(cx).text(cx) == this.query => {
                             this.matches = matches;
-                            this.status = "Save an unsent draft and open Slack".into();
+                            this.status = if this.sending {
+                                "Review recipient and message before sending."
+                            } else {
+                                "Save an unsent draft and open Slack"
+                            }
+                            .into();
                         }
                         Ok(_) => this.status = "Destination changed. Search again.".into(),
                         Err(error) => this.status = error.to_string(),
@@ -459,24 +470,64 @@ impl SlackDraft {
             return;
         }
         let message = self.message.read(cx).text(cx);
+        let sending = self.sending;
+        if message.trim().is_empty() {
+            self.status = "Enter a message first.".into();
+            cx.notify();
+            return;
+        }
+        if !self.query.trim().starts_with('#')
+            && !slack::local_matches(self.brain.as_deref(), &self.query).contains(&destination)
+        {
+            self.matches.clear();
+            self.status = "Directory changed. Search again.".into();
+            cx.notify();
+            return;
+        }
+        if sending && self.confirmation.as_ref() != Some(&(destination.clone(), message.clone())) {
+            self.status = format!("Confirm send to {}", destination.label);
+            self.confirmation = Some((destination, message));
+            cx.notify();
+            return;
+        }
+        self.confirmation = None;
         self.message
             .update(cx, |editor, _| editor.set_read_only(true));
         self.target
             .update(cx, |editor, _| editor.set_read_only(true));
         self.busy = true;
-        self.status = format!("Saving draft for {}…", destination.label);
+        self.status = format!(
+            "{} {}…",
+            if sending {
+                "Sending to"
+            } else {
+                "Saving draft for"
+            },
+            destination.label
+        );
         self.matches.clear();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { slack::save(destination, message).await })
+                .background_spawn(async move {
+                    if sending {
+                        slack::send_confirmed(destination, message).await
+                    } else {
+                        slack::save(destination, message).await
+                    }
+                })
                 .await;
             if let Some(this) = this.upgrade() {
                 this.update(cx, |this, cx| {
                     this.busy = false;
                     match result {
                         Ok(url) => {
-                            this.status = "Saved to Slack Drafts & Sent. Nothing sent.".into();
+                            this.status = if sending {
+                                "Sent in Slack."
+                            } else {
+                                "Saved to Slack Drafts & Sent. Nothing sent."
+                            }
+                            .into();
                             this.saved = Some(url.clone());
                             cx.open_url(&url);
                         }
@@ -554,7 +605,21 @@ impl Render for SlackDraft {
                         let destination = destination.clone();
                         Button::new(
                             ("save-draft", index),
-                            format!("Save draft to {}", destination.label),
+                            format!(
+                                "{} {}",
+                                if self
+                                    .confirmation
+                                    .as_ref()
+                                    .is_some_and(|(person, _)| person == &destination)
+                                {
+                                    "Confirm send to"
+                                } else if self.sending {
+                                    "Send to"
+                                } else {
+                                    "Save draft to"
+                                },
+                                destination.label
+                            ),
                         )
                         .tab_index(0_isize)
                         .style(ButtonStyle::Filled)
@@ -625,7 +690,7 @@ impl Render for AnswerNote {
                                     .when(reviewing, |row| row.child(super::slack_logo()))
                                     .child(
                                         Label::new(if reviewing {
-                                            "Slack draft · Unsent"
+                                            "Slack review"
                                         } else {
                                             "Ask Brainz"
                                         })

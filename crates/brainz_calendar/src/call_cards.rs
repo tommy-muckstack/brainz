@@ -148,6 +148,13 @@ impl Stack {
         }
     }
 
+    pub(crate) fn current_for(&self, session: Uuid, now: Instant) -> Option<Card> {
+        if self.packet.session != session {
+            return None;
+        }
+        self.current(now).map(|(card, _, _)| card)
+    }
+
     pub fn current(&self, now: Instant) -> Option<(Card, usize, usize)> {
         if self.snooze.is_some_and(|until| until > now) {
             return None;
