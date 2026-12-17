@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.115 (2026-12-17)
+
 ### Added
 
 - Pick a role for each avatar task (Brainz, Meetings, Strategy or Coding), each with its own editable private instructions.
