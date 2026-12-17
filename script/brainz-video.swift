@@ -1,41 +1,73 @@
 import AppKit
 import AVFoundation
-import CoreImage
-import CoreImage.CIFilterBuiltins
 import ScreenCaptureKit
 import SwiftUI
 
-// Screen recording: pick an area (or click for the whole screen), a short
-// countdown, then native-resolution 60 fps capture with the camera, the
-// microphone, click ripples and drag trails drawn into the video. The saved
-// file is one H.264 track and one AAC track, which plays everywhere it is
-// pasted, optionally framed on a background color.
+// Screen recording. Setup shows a live camera bubble and microphone meter
+// while you choose an area, a window or a whole screen. After a short
+// countdown it records native-resolution 60 fps video with the camera,
+// clean narration, Mac audio, click ripples and drag trails. Pause, mute,
+// restart or discard at any time. The saved file is one H.264 track and one
+// AAC track, which plays everywhere it is pasted.
 
 private let honey = Color(red: 0.99, green: 0.84, blue: 0.46)
+private let honeyColor = NSColor(red: 0.99, green: 0.84, blue: 0.46, alpha: 1)
+/// The selection overlay sits above the menu bar and Dock but below menus,
+/// so the camera and microphone pickers can open over it.
+private let overlayLevel = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue - 2)
+private let chromeLevel = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue - 1)
 
-enum VideoBackdrop: String, CaseIterable, Identifiable {
-    case none, honey, ocean, sunset, mint, graphite, custom
+/// Host-clock seconds, the clock capture sample times are stamped with.
+func hostSeconds() -> Double { CMClockGetTime(CMClockGetHostTimeClock()).seconds }
+
+enum VideoSource: String, CaseIterable, Identifiable {
+    case area, window, screen
     var id: String { rawValue }
-
-    /// Gradient stops, top-left to bottom-right. Custom uses the chosen color.
-    var colors: [NSColor]? {
+    var label: String { rawValue.capitalized }
+    var symbol: String {
         switch self {
-        case .none, .custom: return nil
-        case .honey: return [NSColor(red: 1.0, green: 0.88, blue: 0.55, alpha: 1), NSColor(red: 0.96, green: 0.62, blue: 0.30, alpha: 1)]
-        case .ocean: return [NSColor(red: 0.36, green: 0.62, blue: 0.98, alpha: 1), NSColor(red: 0.29, green: 0.25, blue: 0.80, alpha: 1)]
-        case .sunset: return [NSColor(red: 1.0, green: 0.55, blue: 0.53, alpha: 1), NSColor(red: 0.69, green: 0.36, blue: 0.88, alpha: 1)]
-        case .mint: return [NSColor(red: 0.62, green: 0.93, blue: 0.78, alpha: 1), NSColor(red: 0.20, green: 0.66, blue: 0.62, alpha: 1)]
-        case .graphite: return [NSColor(white: 0.24, alpha: 1), NSColor(white: 0.09, alpha: 1)]
+        case .area: return "rectangle.dashed"
+        case .window: return "macwindow"
+        case .screen: return "display"
         }
     }
+    var hint: String {
+        switch self {
+        case .area: return "Drag to select an area · Click for the whole screen"
+        case .window: return "Click a window to record it"
+        case .screen: return "Click a screen to record it"
+        }
+    }
+}
+
+enum CameraSize: String, CaseIterable, Identifiable {
+    case small, medium, large
+    var id: String { rawValue }
+    var side: CGFloat {
+        switch self {
+        case .small: return 168
+        case .medium: return 232
+        case .large: return 312
+        }
+    }
+}
+
+enum CameraShape: String, CaseIterable, Identifiable {
+    case circle, rounded
+    var id: String { rawValue }
 }
 
 /// Choices carry over between recordings.
 @MainActor
 final class VideoOptions: ObservableObject {
     private let defaults = UserDefaults.standard
+    @Published var source: VideoSource { didSet { defaults.set(source.rawValue, forKey: "BrainzVideo.source") } }
     @Published var camera: Bool { didSet { defaults.set(camera, forKey: "BrainzVideo.camera") } }
     @Published var microphone: Bool { didSet { defaults.set(microphone, forKey: "BrainzVideo.microphone") } }
+    @Published var cameraID: String? { didSet { defaults.set(cameraID, forKey: "BrainzVideo.cameraID") } }
+    @Published var microphoneID: String? { didSet { defaults.set(microphoneID, forKey: "BrainzVideo.microphoneID") } }
+    @Published var cameraSize: CameraSize { didSet { defaults.set(cameraSize.rawValue, forKey: "BrainzVideo.cameraSize") } }
+    @Published var cameraShape: CameraShape { didSet { defaults.set(cameraShape.rawValue, forKey: "BrainzVideo.cameraShape") } }
     @Published var clicks: Bool { didSet { defaults.set(clicks, forKey: "BrainzVideo.clicks") } }
     @Published var zoom: Bool { didSet { defaults.set(zoom, forKey: "BrainzVideo.zoom") } }
     @Published var backdrop: VideoBackdrop { didSet { defaults.set(backdrop.rawValue, forKey: "BrainzVideo.backdrop") } }
@@ -48,8 +80,13 @@ final class VideoOptions: ObservableObject {
     }
 
     init() {
+        source = VideoSource(rawValue: defaults.string(forKey: "BrainzVideo.source") ?? "") ?? .area
         camera = defaults.bool(forKey: "BrainzVideo.camera")
         microphone = defaults.bool(forKey: "BrainzVideo.microphone")
+        cameraID = defaults.string(forKey: "BrainzVideo.cameraID")
+        microphoneID = defaults.string(forKey: "BrainzVideo.microphoneID")
+        cameraSize = CameraSize(rawValue: defaults.string(forKey: "BrainzVideo.cameraSize") ?? "") ?? .medium
+        cameraShape = CameraShape(rawValue: defaults.string(forKey: "BrainzVideo.cameraShape") ?? "") ?? .circle
         clicks = defaults.object(forKey: "BrainzVideo.clicks") as? Bool ?? true
         zoom = defaults.object(forKey: "BrainzVideo.zoom") as? Bool ?? false
         backdrop = VideoBackdrop(rawValue: defaults.string(forKey: "BrainzVideo.backdrop") ?? "") ?? .none
@@ -57,204 +94,749 @@ final class VideoOptions: ObservableObject {
         custom = stored.count == 3 ? Color(red: stored[0], green: stored[1], blue: stored[2]) : Color(red: 0.98, green: 0.95, blue: 0.89)
     }
 
+    var customComponents: [Double] {
+        guard let color = NSColor(custom).usingColorSpace(.sRGB) else { return [0.98, 0.95, 0.89] }
+        return [color.redComponent, color.greenComponent, color.blueComponent]
+    }
+
     var style: VideoStyle {
         VideoStyle(backdrop: backdrop, custom: NSColor(custom), zoom: zoom)
     }
 }
 
-struct VideoStyle {
-    var backdrop: VideoBackdrop
-    var custom: NSColor
-    var zoom: Bool
-    var restyles: Bool { backdrop != .none || zoom }
+// MARK: - Devices
+
+enum VideoDevices {
+    static func cameras() -> [AVCaptureDevice] {
+        AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .continuityCamera, .external],
+                                         mediaType: .video, position: .unspecified).devices
+    }
+
+    static func microphones() -> [AVCaptureDevice] {
+        AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified).devices
+    }
+
+    static func camera(_ id: String?) -> AVCaptureDevice? {
+        id.flatMap { AVCaptureDevice(uniqueID: $0) } ?? AVCaptureDevice.systemPreferredCamera ?? AVCaptureDevice.default(for: .video)
+    }
+
+    static func microphone(_ id: String?) -> AVCaptureDevice? {
+        id.flatMap { AVCaptureDevice(uniqueID: $0) } ?? AVCaptureDevice.default(for: .audio)
+    }
+
+    /// The sharpest smooth format: full HD where the camera has it (the
+    /// bubble is at most about 620 Retina pixels, so more only costs power),
+    /// preferring 60 fps, then the most detail.
+    static func bestFormat(_ device: AVCaptureDevice) -> (format: AVCaptureDevice.Format, rate: Double)? {
+        device.formats.compactMap { format -> (AVCaptureDevice.Format, Double, Int32)? in
+            let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            let rate = format.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0
+            guard rate >= 24, size.width <= 3840 else { return nil }
+            return (format, rate, size.height)
+        }
+        .max { left, right in
+            let leftKey = (min(left.2, 1080), left.1 >= 50 ? 1 : 0, left.2), rightKey = (min(right.2, 1080), right.1 >= 50 ? 1 : 0, right.2)
+            return leftKey < rightKey
+        }
+        .map { ($0.0, min(60, $0.1)) }
+    }
+
+    static func allowed(_ media: AVMediaType) async -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: media) {
+        case .authorized: return true
+        case .notDetermined: return await AVCaptureDevice.requestAccess(for: media)
+        default: return false
+        }
+    }
 }
 
-// MARK: - Picking the area
-
-/// Full-screen overlays on every display. Drag for an area, click for that
-/// whole screen, Esc to cancel. Returns the area in AppKit global points.
+/// Device lists and the live microphone level, shared by setup and the bar.
 @MainActor
-final class AreaPicker {
-    private var windows: [NSWindow] = []
-    private var toolbar: NSPanel?
-    private var continuation: CheckedContinuation<(NSScreen, CGRect)?, Never>?
+final class VideoLive: ObservableObject {
+    @Published var cameras: [AVCaptureDevice] = VideoDevices.cameras()
+    @Published var microphones: [AVCaptureDevice] = VideoDevices.microphones()
+    @Published var level: Float = 0
+}
 
-    func pick(_ options: VideoOptions) async -> (NSScreen, CGRect)? {
-        NSApp.activate(ignoringOtherApps: true)
-        for screen in NSScreen.screens {
-            let window = KeyWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-            window.level = .screenSaver
-            window.isOpaque = false
-            window.backgroundColor = .clear
-            window.ignoresMouseEvents = false
-            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-            window.setFrame(screen.frame, display: false)
-            let view = AreaView(frame: NSRect(origin: .zero, size: screen.frame.size))
-            view.finish = { [weak self, weak window] rect in
-                guard let self, let window else { return }
-                self.done(rect.map { (screen, $0.offsetBy(dx: window.frame.minX, dy: window.frame.minY)) })
-            }
-            window.contentView = view
-            window.makeKeyAndOrderFront(nil)
-            window.invalidateCursorRects(for: view)
-            windows.append(window)
+// MARK: - The camera
+
+/// The camera in a bubble you can drag anywhere. It is a real window, so the
+/// screen recording films it; mirrored, like looking in a mirror.
+@MainActor
+final class CameraBubble: NSObject {
+    private(set) var panel: NSPanel?
+    private var view: CameraView?
+    private var session: AVCaptureSession?
+    private var device: AVCaptureDevice?
+    private let sessionQueue = DispatchQueue(label: "app.brainz.capture.camera")
+    /// The bubble stays inside this rect (the recorded area, once chosen).
+    var bounds: CGRect?
+    var isOn: Bool { panel != nil }
+    var onMove: (() -> Void)?
+
+    func show(_ options: VideoOptions, near anchor: CGRect) async {
+        guard !isOn, await VideoDevices.allowed(.video), let device = VideoDevices.camera(options.cameraID),
+              let input = try? AVCaptureDeviceInput(device: device) else { return }
+        let session = AVCaptureSession()
+        session.beginConfiguration()
+        guard session.canAddInput(input) else { return }
+        session.addInput(input)
+        session.commitConfiguration()
+        // Set after the input is in, or the session's preset chooses for us.
+        if let (format, rate) = VideoDevices.bestFormat(device), (try? device.lockForConfiguration()) != nil {
+            device.activeFormat = format
+            device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(rate.rounded(.down)))
+            device.unlockForConfiguration()
         }
-        windows.first { $0.frame.contains(NSEvent.mouseLocation) }?.makeKey()
-        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
-        if let screen {
-            let size = NSSize(width: 640, height: 58)
-            let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size),
-                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-            panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
-            panel.isOpaque = false
-            panel.backgroundColor = .clear
-            panel.hasShadow = true
-            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-            panel.contentView = NSHostingView(rootView: VideoToolbar(options: options,
-                                                                     whole: { [weak self] in self?.done((screen, screen.frame)) },
-                                                                     cancel: { [weak self] in self?.done(nil) }))
-            panel.setFrameOrigin(NSPoint(x: screen.frame.midX - size.width / 2, y: screen.visibleFrame.maxY - size.height - 28))
-            panel.orderFrontRegardless()
-            toolbar = panel
-            // The color panel has to sit above the overlay to be usable.
-            NSColorPanel.shared.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 2)
-        }
-        return await withCheckedContinuation { self.continuation = $0 }
+        let side = Self.side(options.cameraSize, in: anchor)
+        let view = CameraView(side: side, session: session, shape: options.cameraShape)
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: side, height: side),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.level = chromeLevel
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.isMovableByWindowBackground = true
+        panel.contentView = view
+        panel.setFrame(NSRect(x: anchor.minX + 24, y: anchor.minY + 24, width: side, height: side), display: true)
+        panel.orderFrontRegardless()
+        NotificationCenter.default.addObserver(self, selector: #selector(moved), name: NSWindow.didMoveNotification, object: panel)
+        view.bloom()
+        self.panel = panel
+        self.view = view
+        self.session = session
+        self.device = device
+        sessionQueue.async { session.startRunning() }
     }
 
-    private func done(_ result: (NSScreen, CGRect)?) {
-        for window in windows { window.orderOut(nil) }
-        windows = []
-        toolbar?.orderOut(nil)
-        toolbar = nil
-        NSColorPanel.shared.orderOut(nil)
-        continuation?.resume(returning: result)
-        continuation = nil
+    func hide() {
+        guard let panel else { return }
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didMoveNotification, object: panel)
+        panel.orderOut(nil)
+        self.panel = nil
+        view = nil
+        if let session { sessionQueue.async { session.stopRunning() } }
+        session = nil
+        device = nil
+    }
+
+    /// Switches camera, keeping the bubble where it is.
+    func use(_ options: VideoOptions) async {
+        guard let frame = panel?.frame else { return }
+        hide()
+        await show(options, near: frame.offsetBy(dx: -24, dy: -24))
+        if let panel { panel.setFrameOrigin(frame.origin); keepInside() }
+    }
+
+    func restyle(_ options: VideoOptions) {
+        guard let panel, let session else { return }
+        let side = Self.side(options.cameraSize, in: bounds ?? panel.screen?.frame ?? panel.frame)
+        let view = CameraView(side: side, session: session, shape: options.cameraShape)
+        panel.contentView = view
+        let center = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
+        panel.setFrame(NSRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side), display: true, animate: true)
+        self.view = view
+        keepInside()
+    }
+
+    /// Moves the bubble into `rect` if it isn't already there.
+    func place(in rect: CGRect) {
+        bounds = rect
+        guard let panel else { return }
+        if panel.frame.width > rect.width * 0.6 || panel.frame.height > rect.height * 0.6 {
+            let side = max(96, min(rect.width, rect.height) * 0.4)
+            panel.setFrame(NSRect(x: panel.frame.minX, y: panel.frame.minY, width: side, height: side), display: true)
+            view?.resize(side)
+        }
+        if !rect.contains(panel.frame) {
+            panel.setFrame(NSRect(x: rect.minX + 20, y: rect.minY + 20, width: panel.frame.width, height: panel.frame.height),
+                           display: true, animate: true)
+        }
+    }
+
+    func showEffects() {
+        AVCaptureDevice.showSystemUserInterface(.videoEffects)
+    }
+
+    @objc private func moved() { keepInside() }
+
+    private func keepInside() {
+        guard let panel, let bounds else { return }
+        var frame = panel.frame
+        frame.origin.x = min(max(bounds.minX, frame.minX), bounds.maxX - frame.width)
+        frame.origin.y = min(max(bounds.minY, frame.minY), bounds.maxY - frame.height)
+        if frame != panel.frame { panel.setFrameOrigin(frame.origin) }
+        onMove?()
+    }
+
+    private static func side(_ size: CameraSize, in rect: CGRect) -> CGFloat {
+        min(size.side, max(96, min(rect.width, rect.height) * 0.4))
     }
 }
 
+private final class CameraView: NSView {
+    private let preview: AVCaptureVideoPreviewLayer
+    private let shape: CameraShape
+
+    init(side: CGFloat, session: AVCaptureSession, shape: CameraShape) {
+        preview = AVCaptureVideoPreviewLayer(session: session)
+        self.shape = shape
+        super.init(frame: NSRect(x: 0, y: 0, width: side, height: side))
+        wantsLayer = true
+        guard let layer else { return }
+        layer.masksToBounds = false
+        layer.shadowColor = NSColor.black.cgColor
+        layer.shadowOpacity = 0.35
+        layer.shadowRadius = 12
+        layer.shadowOffset = CGSize(width: 0, height: -4)
+        preview.videoGravity = .resizeAspectFill
+        preview.masksToBounds = true
+        preview.borderWidth = 2
+        preview.borderColor = NSColor.white.withAlphaComponent(0.85).cgColor
+        preview.backgroundColor = NSColor.black.cgColor
+        if let connection = preview.connection, connection.isVideoMirroringSupported {
+            connection.automaticallyAdjustsVideoMirroring = false
+            connection.isVideoMirrored = true
+        }
+        layer.addSublayer(preview)
+        resize(side)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func resize(_ side: CGFloat) {
+        setFrameSize(NSSize(width: side, height: side))
+        let inset = bounds.insetBy(dx: 8, dy: 8)
+        preview.frame = inset
+        preview.cornerRadius = shape == .circle ? inset.width / 2 : inset.width * 0.22
+        layer?.shadowPath = CGPath(roundedRect: inset, cornerWidth: preview.cornerRadius, cornerHeight: preview.cornerRadius, transform: nil)
+    }
+
+    // Added sublayers don't follow the backing scale; without this the
+    // camera is drawn at 1× and filmed soft.
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        let scale = window?.backingScaleFactor ?? 2
+        layer?.contentsScale = scale
+        preview.contentsScale = scale
+    }
+
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
+
+    func bloom() {
+        let scale = CAKeyframeAnimation(keyPath: "transform.scale")
+        scale.values = [0.72, 1.06, 0.98, 1.0]
+        scale.keyTimes = [0, 0.58, 0.82, 1]
+        scale.duration = 0.42
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0
+        fade.toValue = 1
+        fade.duration = 0.2
+        layer?.add(scale, forKey: "bloom")
+        layer?.add(fade, forKey: "fade")
+    }
+}
+
+// MARK: - Choosing what to record
+
+enum VideoTarget {
+    case area(NSScreen, CGRect)
+    case window(NSScreen, CGRect, SCWindow)
+    case screen(NSScreen)
+
+    var screen: NSScreen {
+        switch self {
+        case .area(let screen, _), .window(let screen, _, _), .screen(let screen): return screen
+        }
+    }
+
+    /// AppKit global points.
+    var frame: CGRect {
+        switch self {
+        case .area(_, let rect), .window(_, let rect, _): return rect
+        case .screen(let screen): return screen.frame
+        }
+    }
+}
+
+/// A window you could record, front to back, in AppKit global points.
+struct VideoWindowChoice {
+    let window: SCWindow
+    let frame: CGRect
+    let label: String
+}
+
+/// AppKit global (bottom-left origin) ↔ Core Graphics global (top-left).
+func flipped(_ rect: CGRect) -> CGRect {
+    let height = NSScreen.screens.first?.frame.height ?? 0
+    return CGRect(x: rect.minX, y: height - rect.maxY, width: rect.width, height: rect.height)
+}
+
+@MainActor
 private final class KeyWindow: NSWindow {
     override var canBecomeKey: Bool { true }
 }
 
-private final class AreaView: NSView {
-    var finish: ((CGRect?) -> Void)?
-    private var anchor: NSPoint?
-    private var current: NSRect?
+/// Setup: dimmed overlays on every display, the toolbar, and a live camera
+/// bubble and microphone meter. Returns what to record.
+@MainActor
+final class VideoSetup {
+    let options: VideoOptions
+    let live: VideoLive
+    let camera: CameraBubble
+    let narration: Narration
+    private var overlays: [OverlayView] = []
+    private var windows: [NSWindow] = []
+    private var toolbar: NSPanel?
+    private var continuation: CheckedContinuation<VideoTarget?, Never>?
+    private(set) var choices: [VideoWindowChoice] = []
+    /// What the pointer would pick right now, for every overlay to draw.
+    var highlight: (rect: CGRect, label: String)? { didSet { overlays.forEach { $0.needsDisplay = true } } }
+    var drag: CGRect? { didSet { overlays.forEach { $0.needsDisplay = true } } }
 
-    override var acceptsFirstResponder: Bool { true }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
-    override func viewDidMoveToWindow() { window?.makeFirstResponder(self) }
-
-    override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { finish?(nil) } else if event.keyCode == 36 { finish?(bounds) }
+    init(options: VideoOptions, live: VideoLive, camera: CameraBubble, narration: Narration) {
+        self.options = options
+        self.live = live
+        self.camera = camera
+        self.narration = narration
     }
 
-    override func mouseDown(with event: NSEvent) {
-        anchor = convert(event.locationInWindow, from: nil)
-        current = nil
+    func pick() async -> VideoTarget? {
+        NSApp.activate(ignoringOtherApps: true)
+        choices = await Self.windowChoices()
+        let pointer = NSEvent.mouseLocation
+        let home = NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main ?? NSScreen.screens[0]
+        for screen in NSScreen.screens {
+            let window = KeyWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.level = overlayLevel
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            window.acceptsMouseMovedEvents = true
+            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            window.setFrame(screen.frame, display: false)
+            let view = OverlayView(frame: NSRect(origin: .zero, size: screen.frame.size), screen: screen, setup: self)
+            window.contentView = view
+            window.makeKeyAndOrderFront(nil)
+            window.invalidateCursorRects(for: view)
+            windows.append(window)
+            overlays.append(view)
+        }
+        windows.first { $0.frame.contains(pointer) }?.makeKey()
+        showToolbar(on: home)
+        if options.microphone { await startMicrophone() }
+        if options.camera { await camera.show(options, near: home.visibleFrame) }
+        refreshHighlight(at: pointer)
+        return await withCheckedContinuation { continuation = $0 }
     }
 
-    override func mouseDragged(with event: NSEvent) {
-        guard let anchor else { return }
-        let point = convert(event.locationInWindow, from: nil)
-        current = NSRect(x: min(anchor.x, point.x), y: min(anchor.y, point.y),
-                         width: abs(point.x - anchor.x), height: abs(point.y - anchor.y)).intersection(bounds)
-        needsDisplay = true
+    private func showToolbar(on screen: NSScreen) {
+        let size = NSSize(width: 1000, height: 92)
+        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.level = chromeLevel
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.contentView = NSHostingView(rootView: SetupToolbar(options: options, live: live, setup: self))
+        panel.setFrameOrigin(NSPoint(x: screen.frame.midX - size.width / 2, y: screen.visibleFrame.maxY - size.height - 16))
+        panel.orderFrontRegardless()
+        toolbar = panel
+        // The color panel has to sit above the overlay to be usable.
+        NSColorPanel.shared.level = NSWindow.Level(rawValue: chromeLevel.rawValue + 1)
     }
 
-    override func mouseUp(with event: NSEvent) {
-        // A click, not a drag, records the whole screen.
-        guard let current, current.width >= 24, current.height >= 24 else { return finish?(bounds) ?? () }
-        finish?(current.integral)
+    // MARK: Toolbar actions
+
+    func choose(_ source: VideoSource) {
+        options.source = source
+        drag = nil
+        refreshHighlight(at: NSEvent.mouseLocation)
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor.black.withAlphaComponent(0.28).setFill()
-        bounds.fill()
-        guard let current else { return }
-        NSColor.clear.setFill()
-        current.fill(using: .copy)
-        let border = NSBezierPath(rect: current.insetBy(dx: -1, dy: -1))
-        border.lineWidth = 2
-        NSColor(honey).setStroke()
-        border.stroke()
-        let label = "\(Int(current.width)) × \(Int(current.height))" as NSString
-        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
-                                                         .foregroundColor: NSColor.white]
-        let size = label.size(withAttributes: attributes)
-        let box = NSRect(x: current.minX, y: max(4, current.minY - size.height - 10), width: size.width + 12, height: size.height + 6)
-        NSColor.black.withAlphaComponent(0.7).setFill()
-        NSBezierPath(roundedRect: box, xRadius: 5, yRadius: 5).fill()
-        label.draw(at: NSPoint(x: box.minX + 6, y: box.minY + 3), withAttributes: attributes)
+    func pickCamera(_ device: AVCaptureDevice?) async {
+        guard let device else {
+            options.camera = false
+            camera.hide()
+            return
+        }
+        options.cameraID = device.uniqueID
+        options.camera = true
+        if camera.isOn {
+            await camera.use(options)
+        } else {
+            let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.screens[0]
+            await camera.show(options, near: screen.visibleFrame)
+        }
+        if !camera.isOn { options.camera = false }
+    }
+
+    func pickMicrophone(_ device: AVCaptureDevice?) async {
+        guard let device else {
+            options.microphone = false
+            narration.stop()
+            live.level = 0
+            return
+        }
+        options.microphoneID = device.uniqueID
+        options.microphone = true
+        await startMicrophone()
+    }
+
+    private func startMicrophone() async {
+        guard await VideoDevices.allowed(.audio), let device = VideoDevices.microphone(options.microphoneID),
+              narration.listen(to: device) else {
+            options.microphone = false
+            return
+        }
+        narration.onLevel = { [weak live] level in live?.level = level }
+    }
+
+    func restyleCamera() { camera.restyle(options) }
+
+    func cancel() { done(nil) }
+
+    func wholeScreen() {
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.screens[0]
+        done(.screen(screen))
+    }
+
+    // MARK: Pointer
+
+    func refreshHighlight(at point: NSPoint) {
+        switch options.source {
+        case .area:
+            highlight = nil
+        case .screen:
+            highlight = NSScreen.screens.first { $0.frame.contains(point) }.map { screen in
+                (screen.frame, screen.localizedName)
+            }
+        case .window:
+            highlight = choices.first { $0.frame.contains(point) }.map { ($0.frame, $0.label) }
+        }
+    }
+
+    func choose(at point: NSPoint, on screen: NSScreen) {
+        switch options.source {
+        case .area:
+            if let drag, drag.width >= 24, drag.height >= 24 {
+                done(.area(screen, drag.integral))
+            } else {
+                done(.screen(screen))
+            }
+        case .screen:
+            done(.screen(NSScreen.screens.first { $0.frame.contains(point) } ?? screen))
+        case .window:
+            guard let choice = choices.first(where: { $0.frame.contains(point) }) else { return }
+            let home = NSScreen.screens.max { left, right in
+                left.frame.intersection(choice.frame).width * left.frame.intersection(choice.frame).height
+                    < right.frame.intersection(choice.frame).width * right.frame.intersection(choice.frame).height
+            } ?? screen
+            done(.window(home, choice.frame.intersection(home.frame).integral, choice.window))
+        }
+    }
+
+    private func done(_ target: VideoTarget?) {
+        for window in windows { window.orderOut(nil) }
+        windows = []
+        overlays = []
+        toolbar?.orderOut(nil)
+        toolbar = nil
+        NSColorPanel.shared.orderOut(nil)
+        continuation?.resume(returning: target)
+        continuation = nil
+    }
+
+    /// Ordinary app windows, front to back, never our own.
+    static func windowChoices() async -> [VideoWindowChoice] {
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true) else { return [] }
+        let order = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? [])
+            .compactMap { $0[kCGWindowNumber as String] as? CGWindowID }
+        let rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+        return content.windows
+            .filter { window in
+                window.windowLayer == 0 && window.isOnScreen && window.frame.width >= 80 && window.frame.height >= 60
+                    && window.owningApplication?.processID != getpid()
+            }
+            .sorted { (rank[$0.windowID] ?? .max) < (rank[$1.windowID] ?? .max) }
+            .map { window in
+                let app = window.owningApplication?.applicationName ?? "Window"
+                let title = window.title.flatMap { $0.isEmpty ? nil : $0 }
+                return VideoWindowChoice(window: window, frame: flipped(window.frame), label: title.map { "\(app) — \($0)" } ?? app)
+            }
     }
 }
 
-private struct VideoToolbar: View {
+private final class OverlayView: NSView {
+    let screen: NSScreen
+    private weak var setup: VideoSetup?
+    private var anchor: NSPoint?
+
+    init(frame: NSRect, screen: NSScreen, setup: VideoSetup) {
+        self.screen = screen
+        self.setup = setup
+        super.init(frame: frame)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func viewDidMoveToWindow() { window?.makeFirstResponder(self) }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: setup?.options.source == .area ? .crosshair : .pointingHand)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeAlways, .inVisibleRect, .cursorUpdate],
+                                       owner: self, userInfo: nil))
+    }
+
+    private func global(_ event: NSEvent) -> NSPoint {
+        let local = convert(event.locationInWindow, from: nil)
+        return NSPoint(x: local.x + screen.frame.minX, y: local.y + screen.frame.minY)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { setup?.cancel() } else if event.keyCode == 36 { setup?.wholeScreen() }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        window?.invalidateCursorRects(for: self)
+        setup?.refreshHighlight(at: global(event))
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        anchor = global(event)
+        setup?.drag = nil
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let anchor, setup?.options.source == .area else { return }
+        let point = global(event)
+        setup?.drag = NSRect(x: min(anchor.x, point.x), y: min(anchor.y, point.y),
+                             width: abs(point.x - anchor.x), height: abs(point.y - anchor.y)).intersection(screen.frame)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        setup?.choose(at: global(event), on: screen)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.black.withAlphaComponent(0.34).setFill()
+        bounds.fill()
+        guard let setup else { return }
+        let target: (CGRect, String)?
+        if let drag = setup.drag {
+            target = (drag, "\(Int(drag.width)) × \(Int(drag.height))")
+        } else {
+            target = setup.highlight.map { ($0.rect, $0.label) }
+        }
+        guard let (rect, label) = target else { return }
+        let local = rect.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
+        guard local.intersects(bounds) else { return }
+        let radius: CGFloat = setup.options.source == .window && setup.drag == nil ? 10 : 2
+        let cutout = NSBezierPath(roundedRect: local, xRadius: radius, yRadius: radius)
+        NSGraphicsContext.current?.compositingOperation = .copy
+        NSColor.clear.setFill()
+        cutout.fill()
+        NSGraphicsContext.current?.compositingOperation = .sourceOver
+        let border = NSBezierPath(roundedRect: local.insetBy(dx: -1.5, dy: -1.5), xRadius: radius + 1.5, yRadius: radius + 1.5)
+        border.lineWidth = 3
+        honeyColor.setStroke()
+        border.stroke()
+        let attributes: [NSAttributedString.Key: Any] = [.font: BrainzFont.family.flatMap { NSFont(name: $0, size: 12) }.map { NSFontManager.shared.convert($0, toHaveTrait: .boldFontMask) } ?? NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.black]
+        let text = label as NSString
+        let size = text.size(withAttributes: attributes)
+        let width = min(size.width + 20, max(80, local.width))
+        var box = NSRect(x: local.minX, y: local.minY - size.height - 14, width: width, height: size.height + 8)
+        if box.minY < 6 { box.origin.y = local.minY + 8; box.origin.x += 8 }
+        honeyColor.setFill()
+        NSBezierPath(roundedRect: box, xRadius: box.height / 2, yRadius: box.height / 2).fill()
+        text.draw(with: box.insetBy(dx: 10, dy: 4), options: [.truncatesLastVisibleLine, .usesLineFragmentOrigin], attributes: attributes)
+    }
+}
+
+private struct SetupToolbar: View {
     @ObservedObject var options: VideoOptions
-    let whole: () -> Void
-    let cancel: () -> Void
+    @ObservedObject var live: VideoLive
+    let setup: VideoSetup
 
     var body: some View {
-        HStack(spacing: 6) {
-            toggle("video.fill", "video.slash.fill", "Camera", $options.camera)
-            toggle("mic.fill", "mic.slash.fill", "Mic", $options.microphone)
-            toggle("cursorarrow.click.2", "cursorarrow", "Clicks", $options.clicks)
-            toggle("plus.magnifyingglass", "plus.magnifyingglass", "Zoom", $options.zoom)
-            Divider().frame(height: 22).padding(.horizontal, 2)
-            HStack(spacing: 5) {
-                ForEach(VideoBackdrop.allCases.filter { $0 != .custom }) { backdrop in
-                    Button { options.backdrop = backdrop } label: { swatch(backdrop) }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(backdrop == .none ? "No background" : "\(backdrop.rawValue) background")
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                sourcePicker
+                divider
+                cameraMenu
+                microphoneMenu
+                divider
+                toggle("cursorarrow.click.2", "Clicks", $options.clicks)
+                toggle("plus.magnifyingglass", "Zoom", $options.zoom)
+                backgroundMenu
+                Spacer(minLength: 0)
+                Button(action: setup.cancel) {
+                    Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).frame(width: 28, height: 28)
+                        .background(.white.opacity(0.08), in: Circle())
                 }
-                ColorPicker("", selection: Binding(get: { options.custom },
-                                                   set: { options.custom = $0; options.backdrop = .custom }),
-                            supportsOpacity: false)
-                    .labelsHidden()
-                    .frame(width: 26)
-                    .overlay(Circle().strokeBorder(options.backdrop == .custom ? honey : .clear, lineWidth: 2).allowsHitTesting(false))
-                    .accessibilityLabel("Custom background color")
+                .buttonStyle(.plain)
+                .accessibilityLabel("Cancel")
             }
-            Spacer(minLength: 6)
-            Button(action: whole) {
-                Text("Whole screen").font(BrainzFont.font(12, .semibold))
-                    .padding(.horizontal, 12).padding(.vertical, 7)
-                    .background(honey, in: Capsule()).foregroundStyle(.black)
-            }.buttonStyle(.plain)
-            Button(action: cancel) {
-                Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).frame(width: 26, height: 26)
-                    .background(.white.opacity(0.08), in: Circle())
-            }.buttonStyle(.plain).accessibilityLabel("Cancel")
+            .padding(.horizontal, 12)
+            .frame(height: 56)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.12)))
+            .shadow(color: .black.opacity(0.35), radius: 18, y: 8)
+            Text(options.source.hint + " · Esc to cancel")
+                .font(BrainzFont.font(12, .medium))
+                .padding(.horizontal, 12).padding(.vertical, 5)
+                .background(Capsule().fill(Color.black.opacity(0.6)))
+                .foregroundStyle(.white.opacity(0.85))
+                .animation(.easeOut(duration: 0.15), value: options.source)
         }
-        .padding(.horizontal, 12)
-        .frame(width: 640, height: 58)
-        .background(RoundedRectangle(cornerRadius: 16).fill(Color(white: 0.11)))
-        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.1)))
+        .frame(width: 1000, height: 92, alignment: .top)
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
     }
 
-    private func toggle(_ on: String, _ off: String, _ label: String, _ value: Binding<Bool>) -> some View {
-        Button { withAnimation(.spring(response: 0.25, dampingFraction: 0.7)) { value.wrappedValue.toggle() } } label: {
-            VStack(spacing: 2) {
-                Image(systemName: value.wrappedValue ? on : off).font(.system(size: 13, weight: .semibold))
-                Text(label).font(BrainzFont.font(10, .medium))
+    private var divider: some View { Rectangle().fill(.white.opacity(0.12)).frame(width: 1, height: 26) }
+
+    private var sourcePicker: some View {
+        HStack(spacing: 2) {
+            ForEach(VideoSource.allCases) { source in
+                let selected = options.source == source
+                Button { withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) { setup.choose(source) } } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: source.symbol).font(.system(size: 12, weight: .semibold))
+                        Text(source.label).font(BrainzFont.font(12, .semibold))
+                    }
+                    .fixedSize()
+                    .padding(.horizontal, 10).frame(height: 30)
+                    .foregroundStyle(selected ? Color.black : .white.opacity(0.75))
+                    .background(selected ? honey : .clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Record \(source.label.lowercased())")
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
-            .frame(width: 48, height: 42)
-            .foregroundStyle(value.wrappedValue ? honey : .white.opacity(0.45))
-            .background(value.wrappedValue ? honey.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 9))
-            .scaleEffect(value.wrappedValue ? 1 : 0.96)
+        }
+        .padding(3)
+        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func name(_ device: AVCaptureDevice?, off: String) -> String {
+        device?.localizedName ?? off
+    }
+
+    private var cameraMenu: some View {
+        Menu {
+            ForEach(live.cameras, id: \.uniqueID) { device in
+                Button { Task { await setup.pickCamera(device) } } label: {
+                    if options.camera && VideoDevices.camera(options.cameraID)?.uniqueID == device.uniqueID {
+                        Label(device.localizedName, systemImage: "checkmark")
+                    } else {
+                        Text(device.localizedName)
+                    }
+                }
+            }
+            Button("No camera") { Task { await setup.pickCamera(nil) } }
+            Divider()
+            Picker("Size", selection: Binding(get: { options.cameraSize }, set: { options.cameraSize = $0; setup.restyleCamera() })) {
+                ForEach(CameraSize.allCases) { Text($0.rawValue.capitalized).tag($0) }
+            }
+            Picker("Shape", selection: Binding(get: { options.cameraShape }, set: { options.cameraShape = $0; setup.restyleCamera() })) {
+                Text("Circle").tag(CameraShape.circle)
+                Text("Rounded square").tag(CameraShape.rounded)
+            }
+            Divider()
+            Button("Video effects…") { setup.camera.showEffects() }
+        } label: {
+            chip(symbol: options.camera ? "video.fill" : "video.slash.fill", on: options.camera,
+                 title: options.camera ? name(VideoDevices.camera(options.cameraID), off: "Camera") : "No camera")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("Camera")
+    }
+
+    private var microphoneMenu: some View {
+        Menu {
+            ForEach(live.microphones, id: \.uniqueID) { device in
+                Button { Task { await setup.pickMicrophone(device) } } label: {
+                    if options.microphone && VideoDevices.microphone(options.microphoneID)?.uniqueID == device.uniqueID {
+                        Label(device.localizedName, systemImage: "checkmark")
+                    } else {
+                        Text(device.localizedName)
+                    }
+                }
+            }
+            Button("No microphone") { Task { await setup.pickMicrophone(nil) } }
+        } label: {
+            chip(symbol: options.microphone ? "mic.fill" : "mic.slash.fill", on: options.microphone,
+                 title: options.microphone ? name(VideoDevices.microphone(options.microphoneID), off: "Microphone") : "No microphone",
+                 level: options.microphone ? live.level : nil)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("Microphone")
+    }
+
+    private func chip(symbol: String, on: Bool, title: String, level: Float? = nil) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: symbol).font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(on ? honey : .white.opacity(0.5))
+            Text(title).font(BrainzFont.font(12, .medium)).lineLimit(1).truncationMode(.tail).frame(maxWidth: 112, alignment: .leading)
+            if let level { LevelMeter(level: level).frame(width: 18, height: 14) }
+            Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold)).foregroundStyle(.white.opacity(0.45))
+        }
+        .padding(.horizontal, 10).frame(height: 34)
+        .background(.white.opacity(on ? 0.1 : 0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(Rectangle())
+    }
+
+    private func toggle(_ symbol: String, _ label: String, _ value: Binding<Bool>) -> some View {
+        Button { withAnimation(.spring(response: 0.25, dampingFraction: 0.7)) { value.wrappedValue.toggle() } } label: {
+            Image(systemName: symbol).font(.system(size: 13, weight: .semibold))
+                .frame(width: 34, height: 34)
+                .foregroundStyle(value.wrappedValue ? honey : .white.opacity(0.45))
+                .background(value.wrappedValue ? honey.opacity(0.14) : .white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
+        .help(label)
         .accessibilityLabel(label)
         .accessibilityValue(value.wrappedValue ? "On" : "Off")
     }
 
-    private func swatch(_ backdrop: VideoBackdrop) -> some View {
-        let selected = options.backdrop == backdrop
-        return ZStack {
+    private var backgroundMenu: some View {
+        HStack(spacing: 4) {
+            ForEach(VideoBackdrop.allCases.filter { $0 != .custom }) { backdrop in
+                Button { options.backdrop = backdrop } label: { BackdropSwatch(backdrop: backdrop, selected: options.backdrop == backdrop) }
+                    .buttonStyle(.plain)
+                    .help(backdrop.label)
+                    .accessibilityLabel(backdrop.label)
+            }
+            ColorPicker("", selection: Binding(get: { options.custom }, set: { options.custom = $0; options.backdrop = .custom }),
+                        supportsOpacity: false)
+                .labelsHidden()
+                .frame(width: 24)
+                .overlay(Circle().strokeBorder(options.backdrop == .custom ? honey : .clear, lineWidth: 2).allowsHitTesting(false))
+                .accessibilityLabel("Custom background color")
+        }
+    }
+}
+
+struct BackdropSwatch: View {
+    let backdrop: VideoBackdrop
+    let selected: Bool
+
+    var body: some View {
+        ZStack {
             if let colors = backdrop.colors {
                 Circle().fill(LinearGradient(colors: colors.map(Color.init), startPoint: .topLeading, endPoint: .bottomTrailing))
             } else {
@@ -262,11 +844,31 @@ private struct VideoToolbar: View {
                 Image(systemName: "nosign").font(.system(size: 9)).foregroundStyle(.white.opacity(0.5))
             }
         }
-        .frame(width: 20, height: 20)
+        .frame(width: 18, height: 18)
         .padding(2)
         .overlay(Circle().strokeBorder(selected ? honey : .clear, lineWidth: 2))
         .scaleEffect(selected ? 1.08 : 1)
         .animation(.spring(response: 0.25, dampingFraction: 0.7), value: selected)
+    }
+}
+
+/// Five bars that light up with the voice.
+struct LevelMeter: View {
+    let level: Float
+
+    var body: some View {
+        // Speech peaks sit low on a linear scale; a square root reads naturally.
+        let loudness = Double(min(1, sqrt(max(0, level)) * 1.25))
+        HStack(alignment: .bottom, spacing: 1.5) {
+            ForEach(0..<5) { index in
+                let lit = loudness > Double(index) / 5
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(lit ? honey : .white.opacity(0.22))
+                    .frame(width: 2, height: 4 + CGFloat(index) * 2.5)
+            }
+        }
+        .animation(.easeOut(duration: 0.08), value: loudness)
+        .accessibilityHidden(true)
     }
 }
 
@@ -276,12 +878,14 @@ private struct VideoToolbar: View {
 /// the recorded area, so they land in the video and never outside it.
 @MainActor
 final class PointerEffects {
-    private var panel: NSPanel?
+    private(set) var panel: NSPanel?
     private let model = PointerModel()
     private var monitors: [Any] = []
     private var timer: Timer?
+    private var area = CGRect.zero
 
     func show(_ area: CGRect) {
+        self.area = area
         let panel = NSPanel(contentRect: area, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -289,7 +893,9 @@ final class PointerEffects {
         panel.ignoresMouseEvents = true
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        panel.contentView = NSHostingView(rootView: PointerView(model: model, area: area))
+        panel.contentView = NSHostingView(rootView: PointerView(model: model))
+        model.origin = area.origin
+        model.height = area.height
         panel.setFrame(area, display: true)
         panel.orderFrontRegardless()
         self.panel = panel
@@ -308,6 +914,13 @@ final class PointerEffects {
         self.timer = timer
     }
 
+    func move(to area: CGRect) {
+        self.area = area
+        model.origin = area.origin
+        model.height = area.height
+        panel?.setFrame(area, display: true)
+    }
+
     func hide() {
         timer?.invalidate()
         timer = nil
@@ -324,6 +937,8 @@ final class PointerModel: ObservableObject {
     @Published var ripples: [Mark] = []
     @Published var drag: [Mark] = []
     @Published var fading: [[Mark]] = []
+    var origin = CGPoint.zero
+    var height: CGFloat = 0
     private var dragging = false
     static let rippleLife = 0.55
     static let dragLife = 0.7
@@ -348,16 +963,19 @@ final class PointerModel: ObservableObject {
         ripples.removeAll { now.timeIntervalSince($0.time) > Self.rippleLife }
         fading.removeAll { ($0.first.map { now.timeIntervalSince($0.time) } ?? 1) > Self.dragLife }
     }
+
 }
 
 private struct PointerView: View {
     @ObservedObject var model: PointerModel
-    let area: CGRect
 
     var body: some View {
-        TimelineView(.animation) { context in
+        let origin = model.origin, height = model.height
+        let drag = model.drag, fading = model.fading, ripples = model.ripples
+        return TimelineView(.animation) { context in
             Canvas { canvas, _ in
                 let now = context.date
+                func local(_ point: CGPoint) -> CGPoint { CGPoint(x: point.x - origin.x, y: origin.y + height - point.y) }
                 func path(_ marks: [PointerModel.Mark]) -> Path {
                     var path = Path()
                     for (index, mark) in marks.enumerated() {
@@ -367,14 +985,14 @@ private struct PointerView: View {
                     return path
                 }
                 let stroke = StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round)
-                if model.drag.count > 1 {
-                    canvas.stroke(path(model.drag), with: .color(honey.opacity(0.75)), style: stroke)
+                if drag.count > 1 {
+                    canvas.stroke(path(drag), with: .color(honey.opacity(0.75)), style: stroke)
                 }
-                for marks in model.fading {
+                for marks in fading {
                     let age = marks.first.map { now.timeIntervalSince($0.time) } ?? 1
                     canvas.stroke(path(marks), with: .color(honey.opacity(0.75 * max(0, 1 - age / PointerModel.dragLife))), style: stroke)
                 }
-                for ripple in model.ripples {
+                for ripple in ripples {
                     let progress = min(1, max(0, now.timeIntervalSince(ripple.time) / PointerModel.rippleLife))
                     let radius = 8 + 30 * progress
                     let center = local(ripple.point)
@@ -387,165 +1005,89 @@ private struct PointerView: View {
         .allowsHitTesting(false)
         .ignoresSafeArea()
     }
-
-    private func local(_ point: CGPoint) -> CGPoint {
-        CGPoint(x: point.x - area.minX, y: area.maxY - point.y)
-    }
-}
-
-/// The camera in a soft square inside the recorded area. Drag it anywhere.
-@MainActor
-final class CameraBubble {
-    private var panel: NSPanel?
-    private var session: AVCaptureSession?
-    private let sessionQueue = DispatchQueue(label: "app.brainz.capture.camera")
-    private var lastFrame: NSRect?
-    private(set) var isOn = false
-
-    func show(in area: CGRect) async {
-        guard !isOn else { return }
-        let allowed: Bool
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
-        case .authorized: allowed = true
-        case .notDetermined: allowed = await AVCaptureDevice.requestAccess(for: .video)
-        default: allowed = false
-        }
-        guard allowed, let device = AVCaptureDevice.default(for: .video),
-              let input = try? AVCaptureDeviceInput(device: device) else { return }
-        let session = AVCaptureSession()
-        // Filmed off the screen at Retina scale, so the feed needs real pixels.
-        for preset in [AVCaptureSession.Preset.hd1920x1080, .hd1280x720, .high] where session.canSetSessionPreset(preset) {
-            session.sessionPreset = preset
-            break
-        }
-        guard session.canAddInput(input) else { return }
-        session.addInput(input)
-        let side = max(110, min(240, min(area.width, area.height) * 0.32))
-        let view = CameraView(side: side, session: session)
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: side, height: side),
-                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.level = .popUpMenu
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.isMovableByWindowBackground = true
-        panel.contentView = view
-        panel.setFrame(lastFrame ?? NSRect(x: area.minX + 20, y: area.minY + 20, width: side, height: side), display: true)
-        panel.orderFrontRegardless()
-        view.bloom()
-        self.panel = panel
-        self.session = session
-        isOn = true
-        sessionQueue.async { session.startRunning() }
-    }
-
-    func hide() {
-        guard isOn else { return }
-        isOn = false
-        lastFrame = panel?.frame
-        panel?.orderOut(nil)
-        panel = nil
-        if let session { sessionQueue.async { session.stopRunning() } }
-        session = nil
-    }
-}
-
-private final class CameraView: NSView {
-    private let preview: AVCaptureVideoPreviewLayer
-
-    init(side: CGFloat, session: AVCaptureSession) {
-        preview = AVCaptureVideoPreviewLayer(session: session)
-        super.init(frame: NSRect(x: 0, y: 0, width: side, height: side))
-        wantsLayer = true
-        guard let layer else { return }
-        let radius = side * 0.27
-        layer.cornerRadius = radius
-        layer.masksToBounds = true
-        layer.backgroundColor = NSColor.black.cgColor
-        layer.borderWidth = 2.5
-        layer.borderColor = NSColor.white.withAlphaComponent(0.9).cgColor
-        preview.videoGravity = .resizeAspectFill
-        preview.frame = bounds.insetBy(dx: 3, dy: 3)
-        preview.cornerRadius = max(0, radius - 3)
-        preview.masksToBounds = true
-        layer.addSublayer(preview)
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    // Added sublayers don't follow the backing scale; without this the
-    // camera is drawn at 1× and filmed soft.
-    override func viewDidChangeBackingProperties() {
-        super.viewDidChangeBackingProperties()
-        let scale = window?.backingScaleFactor ?? 2
-        layer?.contentsScale = scale
-        preview.contentsScale = scale
-    }
-
-    func bloom() {
-        let scale = CAKeyframeAnimation(keyPath: "transform.scale")
-        scale.values = [0.72, 1.06, 0.98, 1.0]
-        scale.keyTimes = [0, 0.58, 0.82, 1]
-        scale.duration = 0.42
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0
-        fade.toValue = 1
-        fade.duration = 0.2
-        layer?.add(scale, forKey: "bloom")
-        layer?.add(fade, forKey: "fade")
-    }
 }
 
 @MainActor
 final class RecordingBar: ObservableObject {
     @Published var started: Date?
+    @Published var pausedAt: Date?
+    @Published var pausedFor: TimeInterval = 0
     @Published var saving = false
     @Published var camera = false
-    @Published var cameraAvailable = true
+    @Published var microphone = false
     var onStop: () -> Void = {}
     var onDiscard: () -> Void = {}
+    var onRestart: () -> Void = {}
+    var onPause: () -> Void = {}
     var onCamera: () -> Void = {}
+    var onMicrophone: () -> Void = {}
+    let live: VideoLive
     private(set) var panel: NSPanel?
     private var border: NSPanel?
+    /// Room for the pill with its hover controls; it grows leftward.
+    static let size = NSSize(width: 340, height: 44)
 
+    init(live: VideoLive) {
+        self.live = live
+    }
+
+    /// The pill starts where the countdown was and is drawn up into the
+    /// top-right corner, out of the way.
     func show(on screen: NSScreen, area: CGRect) {
-        let size = NSSize(width: 268, height: 46)
+        let size = Self.size
         let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
+        panel.level = chromeLevel
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.isMovableByWindowBackground = true
+        panel.hasShadow = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.contentView = NSHostingView(rootView: RecordingBarView(bar: self))
-        // Below the area when there's room, else along the bottom of the screen.
+        panel.contentView = NSHostingView(rootView: RecordingBarView(bar: self, live: live))
         let visible = screen.visibleFrame
-        let below = area.minY - size.height - 14
-        let y = below >= visible.minY + 8 ? below : visible.minY + 22
-        let x = min(max(visible.minX + 8, area.midX - size.width / 2), visible.maxX - size.width - 8)
-        panel.setFrameOrigin(NSPoint(x: x, y: y))
+        let corner = NSRect(x: visible.maxX - size.width - 12, y: visible.maxY - size.height - 10, width: size.width, height: size.height)
+        panel.setFrame(NSRect(x: area.midX - size.width / 2, y: area.midY - size.height / 2, width: size.width, height: size.height),
+                       display: false)
+        panel.alphaValue = 0
         panel.orderFrontRegardless()
-        self.panel = panel
-        if area != screen.frame {
-            let frame = area.insetBy(dx: -4, dy: -4)
-            let border = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-            border.level = .statusBar
-            border.isOpaque = false
-            border.backgroundColor = .clear
-            border.hasShadow = false
-            border.ignoresMouseEvents = true
-            border.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-            border.contentView = AreaBorder(frame: NSRect(origin: .zero, size: frame.size))
-            border.setFrame(frame, display: true)
-            border.orderFrontRegardless()
-            self.border = border
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.5
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.6, 0, 0.2, 1)
+            panel.animator().setFrame(corner, display: true)
+            panel.animator().alphaValue = 1
         }
+        self.panel = panel
+        if area != screen.frame { showBorder(around: area) }
+    }
+
+    func showBorder(around area: CGRect) {
+        let frame = area.insetBy(dx: -4, dy: -4)
+        if let border {
+            border.setFrame(frame, display: true)
+            return
+        }
+        let border = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        border.level = .statusBar
+        border.isOpaque = false
+        border.backgroundColor = .clear
+        border.hasShadow = false
+        border.ignoresMouseEvents = true
+        border.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        border.contentView = AreaBorder(frame: NSRect(origin: .zero, size: frame.size))
+        border.contentView?.autoresizingMask = [.width, .height]
+        border.setFrame(frame, display: true)
+        border.orderFrontRegardless()
+        self.border = border
     }
 
     /// Windows that must never appear in the video.
     var privateWindows: [NSWindow] { [panel, border].compactMap { $0 } }
+
+    var paused: Bool { pausedAt != nil }
+
+    func elapsed(_ now: Date) -> TimeInterval {
+        guard let started else { return 0 }
+        return max(0, (pausedAt ?? now).timeIntervalSince(started) - pausedFor)
+    }
 
     func close() {
         panel?.orderOut(nil)
@@ -561,74 +1103,107 @@ private final class AreaBorder: NSView {
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), xRadius: 5, yRadius: 5)
         path.lineWidth = 2
         path.setLineDash([6, 4], count: 2, phase: 0)
-        NSColor(honey).withAlphaComponent(0.9).setStroke()
+        honeyColor.withAlphaComponent(0.9).setStroke()
         path.stroke()
     }
 }
 
 private struct RecordingBarView: View {
     @ObservedObject var bar: RecordingBar
+    @ObservedObject var live: VideoLive
+    @State private var hovering = false
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 4) {
             if bar.saving {
-                ProgressView().controlSize(.small)
-                Text("Saving video…").font(BrainzFont.font(13, .medium))
-                Spacer()
+                ProgressView().controlSize(.small).padding(.leading, 4)
+                Text("Saving…").font(BrainzFont.font(12, .medium))
             } else {
-                Circle().fill(Color.red).frame(width: 9, height: 9)
-                    .shadow(color: .red.opacity(0.6), radius: 4)
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    Text(elapsed(context.date)).font(BrainzFont.font(13, .semibold)).monospacedDigit()
-                }
-                .frame(width: 44, alignment: .leading)
-                Spacer(minLength: 0)
-                if bar.cameraAvailable {
-                    icon(bar.camera ? "video.fill" : "video.slash.fill", bar.camera ? "Hide camera" : "Show camera", action: bar.onCamera)
-                }
-                icon("trash", "Discard recording", action: bar.onDiscard)
-                Button(action: bar.onStop) {
-                    HStack(spacing: 5) {
-                        RoundedRectangle(cornerRadius: 2).frame(width: 9, height: 9)
-                        Text("Stop").font(BrainzFont.font(13, .semibold))
+                if hovering {
+                    Group {
+                        icon(bar.microphone ? "mic.fill" : "mic.slash.fill", bar.microphone ? "Mute microphone" : "Unmute microphone",
+                             tint: bar.microphone ? honey : .white.opacity(0.6), action: bar.onMicrophone)
+                        icon(bar.camera ? "video.fill" : "video.slash.fill", bar.camera ? "Hide camera" : "Show camera",
+                             tint: bar.camera ? honey : .white.opacity(0.6), action: bar.onCamera)
+                        Rectangle().fill(.white.opacity(0.14)).frame(width: 1, height: 18).padding(.horizontal, 2)
                     }
-                    .padding(.horizontal, 12).padding(.vertical, 7)
-                    .background(honey, in: Capsule()).foregroundStyle(.black)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+                status
+                icon(bar.paused ? "play.fill" : "pause.fill", bar.paused ? "Resume" : "Pause", action: bar.onPause)
+                icon("arrow.counterclockwise", "Restart", action: bar.onRestart)
+                Button(action: bar.onStop) {
+                    RoundedRectangle(cornerRadius: 2.5).fill(Color.black).frame(width: 10, height: 10)
+                        .frame(width: 28, height: 28)
+                        .background(honey, in: Circle())
                 }
                 .buttonStyle(.plain)
+                .help("Stop and save")
                 .accessibilityLabel("Stop and save")
+                icon("xmark", "Discard recording", action: bar.onDiscard)
             }
         }
-        .padding(.horizontal, 12)
-        .frame(width: 268, height: 46)
-        .background(Capsule().fill(Color(white: 0.11)))
-        .overlay(Capsule().strokeBorder(.white.opacity(0.1)))
+        .padding(.horizontal, 6)
+        .frame(height: 38)
+        .background(.ultraThinMaterial, in: Capsule())
+        .background(Color.black.opacity(0.62), in: Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.12)))
+        .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
+        .onHover { inside in withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) { hovering = inside } }
+        .frame(width: RecordingBar.size.width, height: RecordingBar.size.height, alignment: .trailing)
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
     }
 
-    private func icon(_ name: String, _ label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: name).font(.system(size: 13, weight: .semibold)).frame(width: 30, height: 30)
-                .background(.white.opacity(0.08), in: Circle())
+    private var status: some View {
+        HStack(spacing: 6) {
+            if bar.paused {
+                Image(systemName: "pause.circle.fill").font(.system(size: 12)).foregroundStyle(honey)
+            } else {
+                PulsingDot()
+            }
+            TimelineView(.periodic(from: .now, by: 0.5)) { context in
+                let seconds = Int(bar.elapsed(context.date))
+                Text(String(format: "%d:%02d", seconds / 60, seconds % 60))
+                    .font(BrainzFont.font(12, .semibold)).monospacedDigit()
+                    .foregroundStyle(bar.paused ? .white.opacity(0.55) : .white)
+            }
+            .frame(minWidth: 34, alignment: .leading)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
+        .padding(.leading, 6).padding(.trailing, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(bar.paused ? "Paused" : "Recording")
     }
 
-    private func elapsed(_ now: Date) -> String {
-        let seconds = max(0, Int(now.timeIntervalSince(bar.started ?? now)))
-        return String(format: "%d:%02d", seconds / 60, seconds % 60)
+    private func icon(_ name: String, _ label: String, tint: Color = .white.opacity(0.85), action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: name).font(.system(size: 11, weight: .semibold)).frame(width: 28, height: 28)
+                .foregroundStyle(tint)
+                .background(.white.opacity(0.07), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel(label)
     }
 }
 
-/// 3, 2, 1 in the middle of the chosen area. Esc or ✕ cancels.
+private struct PulsingDot: View {
+    @State private var glow = false
+
+    var body: some View {
+        Circle().fill(Color.red).frame(width: 9, height: 9)
+            .shadow(color: .red.opacity(glow ? 0.8 : 0.2), radius: glow ? 5 : 1)
+            .onAppear { withAnimation(.easeInOut(duration: 0.9).repeatForever()) { glow = true } }
+    }
+}
+
+/// 3, 2, 1 in the middle of the chosen area. Esc cancels.
 @MainActor
 func countdown(in area: CGRect) async -> Bool {
-    let size = NSSize(width: 120, height: 120)
+    let size = NSSize(width: 132, height: 132)
     let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-    panel.level = .screenSaver
+    panel.level = chromeLevel
     panel.isOpaque = false
     panel.backgroundColor = .clear
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -664,73 +1239,130 @@ private final class CountdownModel: ObservableObject {
     @Published var count = 3
 }
 
+@MainActor
 private struct CountdownView: View {
     @ObservedObject var model: CountdownModel
 
     var body: some View {
         Text("\(model.count)")
-            .font(BrainzFont.font(56, .bold))
+            .font(BrainzFont.font(60, .bold))
             .contentTransition(.numericText(countsDown: true))
             .foregroundStyle(.white)
-            .frame(width: 120, height: 120)
-            .background(Circle().fill(Color(white: 0.08).opacity(0.85)))
-            .overlay(Circle().strokeBorder(honey.opacity(0.8), lineWidth: 3))
+            .frame(width: 132, height: 132)
+            .background(.ultraThinMaterial, in: Circle())
+            .background(Circle().fill(Color.black.opacity(0.55)))
+            .overlay(Circle().strokeBorder(honey.opacity(0.85), lineWidth: 3))
             .environment(\.colorScheme, .dark)
     }
 }
 
-/// Clicks inside the area, as fractions (top-left origin) and seconds.
-struct VideoClick: Equatable {
-    var time: Double
-    var x: Double
-    var y: Double
-}
-
 // MARK: - Recording
+
+enum TakeEnd { case saved, discarded, restart }
 
 @available(macOS 15.0, *)
 extension Recorder {
-    @MainActor func recordVideo(_ entry: Entry, root: URL, managed: Bool) async throws -> Bool {
+    @MainActor func recordVideo(_ entry: Entry, root: URL, managed: Bool, workspace: URL?) async throws -> Bool {
         let options = VideoOptions()
-        guard let (screen, area) = await AreaPicker().pick(options) else { return false }
-        if options.microphone, !(await AVCaptureDevice.requestAccess(for: .audio)) { options.microphone = false }
-        guard await countdown(in: area) else { return false }
+        let live = VideoLive()
+        let camera = CameraBubble()
+        let narration = Narration(url: folder.appendingPathComponent("Microphone.caf"))
+        defer {
+            camera.hide()
+            narration.stop()
+        }
+        let setup = VideoSetup(options: options, live: live, camera: camera, narration: narration)
+        guard let target = await setup.pick() else { return false }
+        camera.place(in: target.frame)
 
+        while true {
+            guard await countdown(in: target.frame) else { return false }
+            let (end, take) = try await recordTake(target, entry: entry, root: root, options: options, live: live, camera: camera,
+                                                   narration: narration, managed: managed)
+            switch end {
+            case .discarded:
+                return false
+            case .restart:
+                for leftover in ["Capture.mov", "Microphone.caf"] { try? files.removeItem(at: folder.appendingPathComponent(leftover)) }
+                narration.reset()
+                queue.sync {
+                    videoDone = false
+                    videoStarted = nil
+                    failure = nil
+                }
+                stop = false
+                continue
+            case .saved:
+                let output = folder.appendingPathComponent(entry.kind.file)
+                let capture = folder.appendingPathComponent("Capture.mov")
+                try await VideoFinish.finish(capture: capture, narration: take.narration, pauses: take.pauses, style: options.style,
+                                             clicks: take.clicks, to: output)
+                for leftover in [capture, narration.url] { try? files.removeItem(at: leftover) }
+                let edit = VideoEdit(backdrop: options.backdrop.rawValue, custom: options.customComponents, zoom: options.zoom,
+                                     trim: nil, clicks: take.clicks)
+                try? edit.save(beside: output)
+                VideoFinish.poster(for: output, to: folder.appendingPathComponent("Poster.png"))
+                let item = NSPasteboardItem()
+                item.setString(output.absoluteString, forType: .fileURL)
+                item.setString(output.path, forType: .string)
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.writeObjects([item])
+                TranscriptJob.spawn((workspace.map { ["--workspace", $0.path] } ?? []) + ["transcribe-video", entry.id.uuidString])
+                return true
+            }
+        }
+    }
+
+    struct Take {
+        var narration: VideoNarration?
+        var pauses: [VideoSpan] = []
+        var clicks: [VideoClick] = []
+    }
+
+    @MainActor func recordTake(_ target: VideoTarget, entry: Entry, root: URL, options: VideoOptions, live: VideoLive,
+                                       camera: CameraBubble, narration: Narration, managed: Bool) async throws -> (TakeEnd, Take) {
+        let screen = target.screen
+        var area = target.frame
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let screenID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
         guard let display = content.displays.first(where: { $0.displayID == screenID }) else { throw CaptureError.noDisplay }
 
-        let bar = RecordingBar()
-        let camera = CameraBubble()
+        let bar = RecordingBar(live: live)
         let pointer = PointerEffects()
-        var discarded = false
-        bar.onStop = { [weak self] in self?.stopRecording() }
-        bar.onDiscard = { [weak self] in discarded = true; self?.stopRecording() }
-        bar.onCamera = {
-            Task { @MainActor in
-                if camera.isOn { camera.hide() } else { await camera.show(in: area) }
-                bar.camera = camera.isOn
-                options.camera = camera.isOn
-            }
-        }
-        bar.show(on: screen, area: area)
-        if options.camera { await camera.show(in: area) }
+        var end = TakeEnd.saved
+        var videoStart: Double?
+        var pausedSince: Double?
+        var mutedSince: Double?
+        var mutes = [VideoSpan]()
+        var take = Take()
+        func videoTime() -> Double { videoStart.map { hostSeconds() - $0 } ?? 0 }
+
         bar.camera = camera.isOn
+        bar.microphone = options.microphone
+        bar.show(on: screen, area: area)
         if options.clicks { pointer.show(area) }
         defer {
             pointer.hide()
-            camera.hide()
             bar.close()
         }
 
         // The controls stay out of the video; the camera and pointer stay in.
-        let windows = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true).windows
-        let hidden = Set(bar.privateWindows.map { CGWindowID($0.windowNumber) })
-        let filter = SCContentFilter(display: display, excludingWindows: windows.filter { hidden.contains($0.windowID) })
+        // A window recording films only that window, the camera and the pointer.
+        func filter() async throws -> SCContentFilter {
+            let windows = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true).windows
+            if case .window(_, _, let chosen) = target {
+                let ours = Set([camera.panel, pointer.panel].compactMap { $0 }.map { CGWindowID($0.windowNumber) })
+                return SCContentFilter(display: display, including: [chosen] + windows.filter { ours.contains($0.windowID) })
+            }
+            let hidden = Set(bar.privateWindows.map { CGWindowID($0.windowNumber) })
+            return SCContentFilter(display: display, excludingWindows: windows.filter { hidden.contains($0.windowID) })
+        }
         let config = SCStreamConfiguration()
-        let whole = area == screen.frame
-        let local = CGRect(x: area.minX - screen.frame.minX, y: screen.frame.maxY - area.maxY, width: area.width, height: area.height)
-        if !whole { config.sourceRect = local }
+        func frame(for area: CGRect) {
+            config.sourceRect = area == screen.frame ? .zero
+                : CGRect(x: area.minX - screen.frame.minX, y: screen.frame.maxY - area.maxY, width: area.width, height: area.height)
+        }
+        frame(for: area)
         let pixels = Self.pixelSize(points: area.size, scale: screen.backingScaleFactor)
         config.width = Int(pixels.width)
         config.height = Int(pixels.height)
@@ -738,10 +1370,12 @@ extension Recorder {
         config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
         config.queueDepth = 8
         config.showsCursor = true
+        config.preservesAspectRatio = true
         config.capturesAudio = true
-        config.captureMicrophone = options.microphone
+        // The microphone is ours (see Narration): SCK echo-cancels it.
+        config.captureMicrophone = false
         config.excludesCurrentProcessAudio = true
-        let stream = SCStream(filter: filter, configuration: config, delegate: self)
+        let stream = SCStream(filter: try await filter(), configuration: config, delegate: self)
         let capture = folder.appendingPathComponent("Capture.mov")
         let settings = SCRecordingOutputConfiguration()
         settings.outputURL = capture
@@ -750,7 +1384,54 @@ extension Recorder {
         let recording = SCRecordingOutput(configuration: settings, delegate: self)
         video = recording
         try stream.addRecordingOutput(recording)
-        if options.microphone { try stream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue) }
+
+        bar.onStop = { [weak self] in end = .saved; self?.stopRecording() }
+        bar.onDiscard = { [weak self] in end = .discarded; self?.stopRecording() }
+        bar.onRestart = { [weak self] in end = .restart; self?.stopRecording() }
+        bar.onPause = {
+            if let since = pausedSince {
+                take.pauses.append(VideoSpan(start: since, end: videoTime()))
+                pausedSince = nil
+                if let pausedAt = bar.pausedAt { bar.pausedFor += Date().timeIntervalSince(pausedAt) }
+                bar.pausedAt = nil
+            } else {
+                pausedSince = videoTime()
+                bar.pausedAt = Date()
+            }
+        }
+        bar.onMicrophone = {
+            if bar.microphone {
+                mutedSince = videoTime()
+                bar.microphone = false
+            } else if let since = mutedSince {
+                mutes.append(VideoSpan(start: since, end: videoTime()))
+                mutedSince = nil
+                bar.microphone = true
+            } else {
+                // Off from the start: begin narrating now.
+                Task { @MainActor in
+                    guard await VideoDevices.allowed(.audio), let device = VideoDevices.microphone(options.microphoneID),
+                          narration.listen(to: device) else { return }
+                    narration.onLevel = { [weak live] level in live?.level = level }
+                    narration.beginWriting()
+                    // A restart keeps narrating.
+                    options.microphone = true
+                    bar.microphone = true
+                }
+            }
+        }
+        bar.onCamera = {
+            Task { @MainActor in
+                if camera.isOn {
+                    camera.hide()
+                } else {
+                    await camera.show(options, near: area)
+                    camera.place(in: area)
+                }
+                bar.camera = camera.isOn
+                if case .window = target { try? await stream.updateContentFilter(try await filter()) }
+            }
+        }
 
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         status.button?.title = "● Brainz · Stop"
@@ -758,57 +1439,79 @@ extension Recorder {
         status.button?.action = #selector(stopRecording)
         defer { NSStatusBar.system.removeStatusItem(status) }
 
-        var clicks = [VideoClick]()
         let began = Date()
         let watcher = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { _ in
             let point = NSEvent.mouseLocation
-            guard area.contains(point) else { return }
-            clicks.append(VideoClick(time: Date().timeIntervalSince(began),
-                                     x: (point.x - area.minX) / area.width, y: 1 - (point.y - area.minY) / area.height))
+            guard pausedSince == nil, area.contains(point) else { return }
+            take.clicks.append(VideoClick(time: videoStart.map { hostSeconds() - $0 } ?? Date().timeIntervalSince(began),
+                                          x: (point.x - area.minX) / area.width, y: 1 - (point.y - area.minY) / area.height))
         }
         defer { if let watcher { NSEvent.removeMonitor(watcher) } }
 
-        let live = root.appendingPathComponent("active.json")
+        let active = root.appendingPathComponent("active.json")
         let signal = folder.appendingPathComponent("stop")
+        if options.microphone { narration.beginWriting() }
         try await stream.startCapture()
-        let startedUptime = ProcessInfo.processInfo.systemUptime
+        videoStart = queue.sync(execute: { videoStarted }) ?? hostSeconds()
         bar.started = Date()
-        defer { try? files.removeItem(at: live) }
+        defer { try? files.removeItem(at: active) }
+        var followed = Date()
         do {
-            try JSONEncoder().encode(entry).write(to: live, options: .atomic)
+            try JSONEncoder().encode(entry).write(to: active, options: .atomic)
             while !stop && !files.fileExists(atPath: signal.path) && !(managed && getppid() == 1) {
                 if queue.sync(execute: { failure != nil || videoDone }) { break }
-                try await Task.sleep(for: .milliseconds(200))
+                // The first frame's own time, once the encoder reports it.
+                if let started = queue.sync(execute: { videoStarted }) { videoStart = started }
+                // A recorded window can move; the recording follows it.
+                if case .window(_, _, let chosen) = target, Date().timeIntervalSince(followed) > 0.25 {
+                    followed = Date()
+                    if let moved = Self.windowFrame(chosen.windowID)?.intersection(screen.frame), !moved.isEmpty,
+                       moved.integral != area.integral {
+                        let delta = CGPoint(x: moved.minX - area.minX, y: moved.minY - area.minY)
+                        area = moved.integral
+                        frame(for: area)
+                        try? await stream.updateConfiguration(config)
+                        bar.showBorder(around: area)
+                        pointer.move(to: area)
+                        camera.bounds = area
+                        if let panel = camera.panel { panel.setFrameOrigin(NSPoint(x: panel.frame.minX + delta.x, y: panel.frame.minY + delta.y)) }
+                    }
+                }
+                try await Task.sleep(for: .milliseconds(100))
             }
         } catch {
             try? await stream.stopCapture()
             throw error
         }
-        bar.saving = true
+        if end == .saved { bar.saving = true }
         pointer.hide()
         try await stream.stopCapture()
-        camera.hide()
         for _ in 0..<150 {
             if queue.sync(execute: { videoDone || failure != nil }) { break }
             try await Task.sleep(for: .milliseconds(100))
         }
-        queue.sync { microphone.close() }
-        if let error = queue.sync(execute: { failure }) { throw error }
+        let stoppedAt = videoTime()
+        if let since = pausedSince { take.pauses.append(VideoSpan(start: since, end: stoppedAt)) }
+        if let since = mutedSince { mutes.append(VideoSpan(start: since, end: stoppedAt)) }
+        if let error = queue.sync(execute: { failure }), end == .saved { throw error }
+        guard end == .saved else { return (end, take) }
         guard queue.sync(execute: { videoDone }) else { throw CaptureError.recordingFailed }
-        if discarded { return false }
+        if let voice = narration.finish(), let start = videoStart {
+            take.narration = VideoNarration(url: voice.url, offset: voice.start - start, gain: voice.gain, mutes: mutes)
+        }
+        let cuts = take.pauses
+        take.clicks = take.clicks.compactMap { click in
+            VideoSpan.shifted(click.time, removing: cuts).map { VideoClick(time: $0, x: click.x, y: click.y) }
+        }
+        return (end, take)
+    }
 
-        let output = folder.appendingPathComponent(entry.kind.file)
-        let narration = microphone.start.map { (url: microphone.url, offset: max(0, $0 - startedUptime)) }
-        try await VideoFinish.finish(capture: capture, narration: narration, style: options.style,
-                                     clicks: clicks, to: output)
-        for leftover in [capture, microphone.url] { try? files.removeItem(at: leftover) }
-        VideoFinish.poster(for: output, to: folder.appendingPathComponent("Poster.png"))
-        let item = NSPasteboardItem()
-        item.setString(output.absoluteString, forType: .fileURL)
-        item.setString(output.path, forType: .string)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.writeObjects([item])
-        return true
+    /// A window's current frame in AppKit global points.
+    static func windowFrame(_ id: CGWindowID) -> CGRect? {
+        guard let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]])?.first,
+              let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+              let rect = CGRect(dictionaryRepresentation: bounds) else { return nil }
+        return flipped(rect)
     }
 
     /// Native pixels, kept within what the H.264 hardware encoder accepts.
@@ -820,266 +1523,86 @@ extension Recorder {
     }
 }
 
-// MARK: - Finishing the file
-
-enum VideoFinish {
-    /// Capture.mov (+ microphone when the capture lacks it) → one H.264 and
-    /// one AAC track; then, if styled, framed on the background with zooms.
-    static func finish(capture: URL, narration: (url: URL, offset: Double)?, style: VideoStyle,
-                       clicks: [VideoClick], to output: URL) async throws {
-        let folder = output.deletingLastPathComponent()
-        let shared = style.restyles ? folder.appendingPathComponent(".shared-\(UUID().uuidString).mp4") : output
-        defer { if shared != output { try? files.removeItem(at: shared) } }
-        try await shareReady(capture, narration: narration, to: shared)
-        if style.restyles { try await restyle(shared, style: style, clicks: clicks, to: output) }
-    }
-
-    static func shareReady(_ movieURL: URL, narration: (url: URL, offset: Double)?, to output: URL) async throws {
-        let movie = AVURLAsset(url: movieURL)
-        let duration = try await movie.load(.duration)
-        guard duration.seconds.isFinite, duration.seconds > 0,
-              let video = try await movie.loadTracks(withMediaType: .video).first else { throw CaptureError.recordingFailed }
-        let folder = output.deletingLastPathComponent()
-        let audioTracks = try await movie.loadTracks(withMediaType: .audio)
-        // ScreenCaptureKit writes the microphone into the movie on its own
-        // track; only fall back to the separate file when it didn't.
-        let extra = audioTracks.count >= 2 ? nil : narration.flatMap { regular($0.url) ? $0 : nil }
-        var mixed: URL?
-        defer { if let mixed { try? files.removeItem(at: mixed) } }
-        if !audioTracks.isEmpty || extra != nil {
-            let url = folder.appendingPathComponent(".mix-\(UUID().uuidString).m4a")
-            try await mixAudio(movie, duration: duration, extra: extra, to: url)
-            mixed = url
-        }
-        let composition = AVMutableComposition()
-        guard let videoTarget = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
-        else { throw CaptureError.recordingFailed }
-        let range = try await video.load(.timeRange)
-        try videoTarget.insertTimeRange(CMTimeRangeGetIntersection(range, otherRange: CMTimeRange(start: .zero, duration: duration)),
-                                        of: video, at: range.start)
-        videoTarget.preferredTransform = try await video.load(.preferredTransform)
-        let audio = mixed.map { AVURLAsset(url: $0) }
-        if let audio, let source = try await audio.loadTracks(withMediaType: .audio).first,
-           let target = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-            let length = CMTimeMinimum(try await audio.load(.duration), duration)
-            try target.insertTimeRange(CMTimeRange(start: .zero, duration: length), of: source, at: .zero)
-        }
-        guard let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
-            throw CaptureError.recordingFailed
-        }
-        try? files.removeItem(at: output)
-        export.shouldOptimizeForNetworkUse = true
-        try await export.export(to: output, as: .mp4)
-        // The composition's audio track references this asset weakly.
-        withExtendedLifetime(audio) {}
-    }
-
-    /// Every audio source summed into stereo 48 kHz AAC.
-    private static func mixAudio(_ movie: AVURLAsset, duration: CMTime, extra: (url: URL, offset: Double)?, to url: URL) async throws {
-        let composition = AVMutableComposition()
-        var parameters = [AVMutableAudioMixInputParameters]()
-        for track in try await movie.loadTracks(withMediaType: .audio) {
-            let range = CMTimeRangeGetIntersection(try await track.load(.timeRange), otherRange: CMTimeRange(start: .zero, duration: duration))
-            guard range.duration.seconds > 0,
-                  let target = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else { continue }
-            try target.insertTimeRange(range, of: track, at: range.start)
-            parameters.append(AVMutableAudioMixInputParameters(track: target))
-        }
-        // A track holds its asset weakly; keep the file's asset alive until the insert is done.
-        let extraAsset = extra.map { AVURLAsset(url: $0.url) }
-        if let extra, let extraAsset, let source = try await extraAsset.loadTracks(withMediaType: .audio).first,
-           let target = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-            let start = CMTime(seconds: extra.offset, preferredTimescale: 600)
-            let available = CMTimeSubtract(duration, start)
-            if available.seconds > 0 {
-                let length = CMTimeMinimum(try await extraAsset.load(.duration), available)
-                try target.insertTimeRange(CMTimeRange(start: .zero, duration: length), of: source, at: start)
-                parameters.append(AVMutableAudioMixInputParameters(track: target))
+#if CAPTURE_TEST
+/// Off-screen renders of the recording chrome, for checking the design.
+@MainActor
+enum VideoChromeImages {
+    static func write(to folder: URL) {
+        let options = VideoOptions()
+        options.microphone = true
+        options.camera = true
+        let live = VideoLive()
+        live.level = 0.3
+        let setup = VideoSetup(options: options, live: live, camera: CameraBubble(), narration: Narration(url: folder.appendingPathComponent("n.caf")))
+        let bar = RecordingBar(live: live)
+        bar.started = Date().addingTimeInterval(-83)
+        bar.camera = true
+        bar.microphone = true
+        let paused = RecordingBar(live: live)
+        paused.started = Date().addingTimeInterval(-200)
+        paused.pausedAt = Date().addingTimeInterval(-20)
+        let views: [(String, AnyView)] = [
+            ("toolbar", AnyView(SetupToolbar(options: options, live: live, setup: setup))),
+            ("bar", AnyView(RecordingBarView(bar: bar, live: live))),
+            ("bar-paused", AnyView(RecordingBarView(bar: paused, live: live))),
+            ("countdown", AnyView(CountdownView(model: CountdownModel()))),
+        ]
+        for (name, view) in views {
+            let renderer = ImageRenderer(content: view.padding(20).background(LinearGradient(colors: [.blue, .purple], startPoint: .top, endPoint: .bottom)))
+            renderer.scale = 2
+            if let image = renderer.cgImage, let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) {
+                try? data.write(to: folder.appendingPathComponent("\(name).png"))
             }
         }
-        guard !parameters.isEmpty else { throw CaptureError.noAudio }
-        let mix = AVMutableAudioMix()
-        mix.inputParameters = parameters
-        let tracks = try await composition.loadTracks(withMediaType: .audio)
-        let reader = try AVAssetReader(asset: composition)
-        let readerOutput = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: [
-            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 2,
-            AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true, AVLinearPCMIsNonInterleaved: false,
-        ])
-        readerOutput.audioMix = mix
-        guard reader.canAdd(readerOutput) else { throw CaptureError.badAudio }
-        reader.add(readerOutput)
-        try? files.removeItem(at: url)
-        let writer = try AVAssetWriter(url: url, fileType: .m4a)
-        let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
-            AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 2, AVEncoderBitRateKey: 192_000,
-        ])
-        input.expectsMediaDataInRealTime = false
-        guard writer.canAdd(input) else { throw CaptureError.badAudio }
-        writer.add(input)
-        guard reader.startReading(), writer.startWriting() else { throw CaptureError.badAudio }
-        writer.startSession(atSourceTime: .zero)
-        let pump = DispatchQueue(label: "app.brainz.capture.mix")
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            input.requestMediaDataWhenReady(on: pump) {
-                while input.isReadyForMoreMediaData {
-                    if let sample = readerOutput.copyNextSampleBuffer() {
-                        input.append(sample)
-                    } else {
-                        input.markAsFinished()
-                        continuation.resume()
-                        return
-                    }
-                }
+    }
+}
+#endif
+
+#if CAPTURE_TEST
+/// A real two-second capture of the main screen (or the frontmost window),
+/// stopped by the same signal file the app uses. Checks only the file's
+/// shape; the frames are never looked at, and the folder is deleted.
+@available(macOS 15.0, *)
+@MainActor
+enum VideoLiveCheck {
+    static func run(_ mode: String, in root: URL) async throws {
+        let folder = root.appendingPathComponent(UUID().uuidString)
+        try privateFolder(folder)
+        defer { try? files.removeItem(at: folder) }
+        let recorder = Recorder(folder: folder)
+        let options = VideoOptions()
+        options.microphone = false
+        options.camera = false
+        options.clicks = true
+        guard let screen = NSScreen.main else { throw CaptureError.noDisplay }
+        var target = VideoTarget.screen(screen)
+        if mode == "window" {
+            guard let choice = await VideoSetup.windowChoices().first(where: { screen.frame.intersects($0.frame) }) else {
+                throw CaptureError.noDisplay
             }
+            target = .window(screen, choice.frame.intersection(screen.frame).integral, choice.window)
         }
-        await writer.finishWriting()
-        withExtendedLifetime(extraAsset) {}
-        guard reader.status != .failed, writer.status == .completed else { throw CaptureError.badAudio }
-    }
-
-    /// Re-renders the video on the background with rounded corners and a
-    /// soft shadow, zooming toward clicks when asked. Same pixel size out.
-    static func restyle(_ source: URL, style: VideoStyle, clicks: [VideoClick], to output: URL) async throws {
-        let asset = AVURLAsset(url: source)
-        guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw CaptureError.recordingFailed }
-        let natural = try await track.load(.naturalSize)
-        let styler = VideoStyler(size: natural, style: style, clicks: clicks)
-        let composition = AVMutableVideoComposition(asset: asset) { request in
-            request.finish(with: styler.render(request.sourceImage, at: request.compositionTime.seconds), context: nil)
+        let entry = Entry(id: UUID(), kind: .video, captured: formatter.string(from: Date()))
+        Task {
+            try await Task.sleep(for: .seconds(2.5))
+            try Data().write(to: folder.appendingPathComponent("stop"))
         }
-        composition.renderSize = natural
-        composition.frameDuration = CMTime(value: 1, timescale: 60)
-        guard let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality) else {
-            throw CaptureError.recordingFailed
-        }
-        export.videoComposition = composition
-        export.shouldOptimizeForNetworkUse = true
-        try? files.removeItem(at: output)
-        try await export.export(to: output, as: .mp4)
-    }
-
-    static func poster(for movie: URL, to url: URL) {
-        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: movie))
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 720, height: 720)
-        let semaphore = DispatchSemaphore(value: 0)
-        generator.generateCGImageAsynchronously(for: CMTime(seconds: 0.5, preferredTimescale: 600)) { image, _, _ in
-            if let image, let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) {
-                try? data.write(to: url, options: .atomic)
-            }
-            semaphore.signal()
-        }
-        _ = semaphore.wait(timeout: .now() + 10)
+        let (end, take) = try await recorder.recordTake(target, entry: entry, root: root, options: options, live: VideoLive(),
+                                                        camera: CameraBubble(), narration: Narration(url: folder.appendingPathComponent("Microphone.caf")),
+                                                        managed: false)
+        precondition(end == .saved)
+        let output = folder.appendingPathComponent("Screen.mp4")
+        try await VideoFinish.finish(capture: folder.appendingPathComponent("Capture.mov"), narration: take.narration,
+                                     pauses: take.pauses, style: options.style, clicks: take.clicks, to: output)
+        let asset = AVURLAsset(url: output)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let length = try await asset.load(.duration).seconds
+        guard let track = tracks.first else { throw CaptureError.recordingFailed }
+        let size = try await track.load(.naturalSize)
+        let rate = try await track.load(.nominalFrameRate)
+        let expected = Recorder.pixelSize(points: target.frame.size, scale: screen.backingScaleFactor)
+        print("live \(mode): \(Int(size.width))×\(Int(size.height)) (expected \(Int(expected.width))×\(Int(expected.height))), \(String(format: "%.2f", length)) s, \(rate) fps")
+        precondition(tracks.count == 1 && length > 1.5 && length < 4 && size == expected, "live \(mode)")
     }
 }
-
-/// Zoom windows from clicks: clicks close together share one window.
-enum VideoZoom {
-    struct Window: Equatable { var start: Double; var end: Double; var x: Double; var y: Double }
-
-    static func windows(_ clicks: [VideoClick], hold: Double = 1.8, gap: Double = 1.2, lead: Double = 0.35) -> [Window] {
-        var result = [Window]()
-        var cluster = [VideoClick]()
-        func flush() {
-            guard let first = cluster.first, let last = cluster.last else { return }
-            result.append(Window(start: max(0, first.time - lead), end: last.time + hold,
-                                 x: cluster.map(\.x).reduce(0, +) / Double(cluster.count),
-                                 y: cluster.map(\.y).reduce(0, +) / Double(cluster.count)))
-            cluster = []
-        }
-        for click in clicks.sorted(by: { $0.time < $1.time }) {
-            if let last = cluster.last, click.time - last.time > gap { flush() }
-            cluster.append(click)
-        }
-        flush()
-        return result
-    }
-
-    /// Scale and centre (top-left fractions) at a moment; 1 means no zoom.
-    static func zoom(at time: Double, _ windows: [Window], scale: Double = 1.7, ease: Double = 0.4) -> (Double, Double, Double) {
-        func smooth(_ value: Double) -> Double { let clamped = min(1, max(0, value)); return clamped * clamped * (3 - 2 * clamped) }
-        var best = (1.0, 0.5, 0.5)
-        for window in windows {
-            let amount = min(smooth((time - window.start) / ease), smooth((window.end - time) / ease))
-            let current = 1 + (scale - 1) * amount
-            if amount > 0, current > best.0 { best = (current, window.x, window.y) }
-        }
-        return best
-    }
-}
-
-final class VideoStyler: @unchecked Sendable {
-    let size: CGSize
-    private let windows: [VideoZoom.Window]
-    private let backdrop: CIImage?
-    private let mask: CIImage?
-    private let shadow: CIImage?
-    private let card: CGRect
-
-    init(size: CGSize, style: VideoStyle, clicks: [VideoClick]) {
-        self.size = size
-        windows = style.zoom ? VideoZoom.windows(clicks) : []
-        let canvas = CGRect(origin: .zero, size: size)
-        guard style.backdrop != .none else {
-            backdrop = nil; mask = nil; shadow = nil; card = canvas
-            return
-        }
-        let pad = max(24, (min(size.width, size.height) * 0.07).rounded())
-        let fit = min((size.width - pad * 2) / size.width, (size.height - pad * 2) / size.height)
-        card = CGRect(x: (size.width - size.width * fit) / 2, y: (size.height - size.height * fit) / 2,
-                      width: size.width * fit, height: size.height * fit)
-        if let colors = style.backdrop.colors {
-            let gradient = CIFilter.linearGradient()
-            gradient.color0 = CIColor(color: colors[0]) ?? .white
-            gradient.color1 = CIColor(color: colors[1]) ?? .black
-            gradient.point0 = CGPoint(x: 0, y: size.height)
-            gradient.point1 = CGPoint(x: size.width, y: 0)
-            backdrop = gradient.outputImage?.cropped(to: canvas)
-        } else {
-            backdrop = CIImage(color: CIColor(color: style.custom.usingColorSpace(.sRGB) ?? style.custom) ?? .white).cropped(to: canvas)
-        }
-        let radius = max(10, min(size.width, size.height) * 0.018)
-        mask = Self.rounded(card, radius: radius, canvas: canvas)
-        shadow = Self.rounded(card.offsetBy(dx: 0, dy: -size.height * 0.006), radius: radius, canvas: canvas)
-            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: max(12, size.width * 0.008)])
-            .applyingFilter("CIColorMatrix", parameters: [
-                "inputRVector": CIVector(x: 0, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: 0, z: 0, w: 0),
-                "inputBVector": CIVector(x: 0, y: 0, z: 0, w: 0), "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0.4),
-            ])
-            .cropped(to: canvas)
-    }
-
-    func render(_ image: CIImage, at time: Double) -> CIImage {
-        let bounds = CGRect(origin: .zero, size: size)
-        var frame = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
-        let (scale, x, y) = VideoZoom.zoom(at: time, windows)
-        if scale > 1.001 {
-            let width = size.width / scale, height = size.height / scale
-            // Fractions are top-left; Core Image is bottom-left.
-            let crop = CGRect(x: min(max(0, size.width * x - width / 2), size.width - width),
-                              y: min(max(0, size.height * (1 - y) - height / 2), size.height - height),
-                              width: width, height: height)
-            frame = frame.cropped(to: crop)
-                .transformed(by: CGAffineTransform(translationX: -crop.minX, y: -crop.minY))
-                .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                .cropped(to: bounds)
-        }
-        guard let backdrop, let mask, let shadow else { return frame }
-        let placed = frame
-            .transformed(by: CGAffineTransform(scaleX: card.width / size.width, y: card.height / size.height))
-            .transformed(by: CGAffineTransform(translationX: card.minX, y: card.minY))
-            .applyingFilter("CIBlendWithAlphaMask", parameters: [kCIInputBackgroundImageKey: CIImage.empty(), kCIInputMaskImageKey: mask])
-        return placed.composited(over: shadow.composited(over: backdrop)).cropped(to: bounds)
-    }
-
-    private static func rounded(_ rect: CGRect, radius: CGFloat, canvas: CGRect) -> CIImage {
-        let image = NSImage(size: canvas.size, flipped: false) { _ in
-            NSColor.white.setFill()
-            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
-            return true
-        }
-        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return CIImage.empty() }
-        return CIImage(cgImage: cgImage)
-    }
-}
+#endif

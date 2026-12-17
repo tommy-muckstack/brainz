@@ -2786,10 +2786,29 @@ impl MenuView {
                                 .size(ButtonSize::Compact)
                                 .label_size(LabelSize::XSmall)
                                 .aria_label(format!("Play {}", capture.title))
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    cx.open_with_system(&path);
+                                .on_click({
+                                    let path = path.clone();
+                                    move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.open_with_system(&path);
+                                    }
                                 }),
+                        )
+                        .when(
+                            path.file_name().is_some_and(|name| name == "Screen.mp4"),
+                            |tile| {
+                                tile.child(
+                                    Button::new(("edit-video", index), "Edit")
+                                        .tab_index(0_isize)
+                                        .size(ButtonSize::Compact)
+                                        .label_size(LabelSize::XSmall)
+                                        .aria_label(format!("Edit {}", capture.title))
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            preview::edit_video(&path, cx);
+                                        }),
+                                )
+                            },
                         )
                     })
                     .when(

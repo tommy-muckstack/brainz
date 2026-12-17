@@ -255,8 +255,11 @@ struct CaptureChecks {
         for style in [VideoStyle(backdrop: .none, custom: .white, zoom: false),
                       VideoStyle(backdrop: .ocean, custom: .white, zoom: true)] {
             let output = root.appendingPathComponent("Screen-\(style.backdrop.rawValue).mp4")
-            try await VideoFinish.finish(capture: movie, narration: (url: narration, offset: 0.2), style: style,
-                                         clicks: [VideoClick(time: 0.5, x: 0.5, y: 0.5)], to: output)
+            try await VideoFinish.finish(capture: movie, narration: VideoNarration(url: narration, offset: 0.2, gain: 2,
+                                                                                    mutes: [VideoSpan(start: 1, end: 1.4)]),
+                                         style: style, clicks: [VideoClick(time: 0.5, x: 0.5, y: 0.5)], to: output)
+            // A styled video keeps its clean master beside it for the editor.
+            precondition(regular(root.appendingPathComponent(VideoEdit.master)) == style.restyles, "\(style.backdrop): master")
             let asset = AVURLAsset(url: output)
             let videoTracks = try await asset.loadTracks(withMediaType: .video)
             let audioTracks = try await asset.loadTracks(withMediaType: .audio)
@@ -271,10 +274,48 @@ struct CaptureChecks {
             VideoFinish.poster(for: output, to: root.appendingPathComponent("Poster.png"))
             precondition(regular(root.appendingPathComponent("Poster.png")))
         }
-        print("PASS video finish: single H.264 + AAC, narration mixed, background frame, click zoom, poster, pixel sizing")
+
+        // Paused stretches are cut out of the picture and the sound, frame-exact.
+        precondition(VideoSpan.shifted(0.4, removing: [VideoSpan(start: 0.5, end: 1)]) == 0.4)
+        precondition(VideoSpan.shifted(0.7, removing: [VideoSpan(start: 0.5, end: 1)]) == nil)
+        precondition(VideoSpan.shifted(1.5, removing: [VideoSpan(start: 0.5, end: 1)]) == 1)
+        let paused = root.appendingPathComponent("Paused.mp4")
+        try await VideoFinish.finish(capture: movie, narration: VideoNarration(url: narration, offset: 0), pauses: [VideoSpan(start: 0.5, end: 1)],
+                                     style: VideoStyle(backdrop: .none, custom: .white, zoom: false), clicks: [], to: paused)
+        let pausedLength = try await AVURLAsset(url: paused).load(.duration).seconds
+        precondition(abs(pausedLength - 1.5) < 0.1, "paused length \(pausedLength)")
+
+        // The editor renders a trim from the master without touching it.
+        let master = root.appendingPathComponent(VideoEdit.master)
+        let trimmed = root.appendingPathComponent("Trimmed.mp4")
+        try files.copyItem(at: paused, to: trimmed)
+        try await VideoFinish.render(master, style: VideoStyle(backdrop: .mint, custom: .white, zoom: false), clicks: [],
+                                     trim: VideoSpan(start: 0.25, end: 1.25), to: trimmed)
+        let trimmedLength = try await AVURLAsset(url: trimmed).load(.duration).seconds
+        precondition(abs(trimmedLength - 1) < 0.1 && regular(master), "trimmed length \(trimmedLength)")
+        let edit = VideoEdit(backdrop: "mint", zoom: true, trim: VideoSpan(start: 0.25, end: 1.25), clicks: [VideoClick(time: 0.5, x: 0.1, y: 0.9)])
+        try edit.save(beside: trimmed)
+        precondition(VideoEdit.load(beside: trimmed) == edit)
+
+        // Captions: numbered SRT cues with millisecond stamps.
+        let cues = [VideoTranscript.Cue(start: 1.2, end: 3.456, text: "Checkout"), VideoTranscript.Cue(start: 3661, end: 3661, text: "Done")]
+        precondition(VideoTranscript.srt(cues) == "1\n00:00:01,200 --> 00:00:03,456\nCheckout\n\n2\n01:01:01,000 --> 01:01:01,500\nDone\n")
+        precondition(VideoTranscript.text(cues).contains("**00:01** Checkout"))
+        print("PASS video finish: single H.264 + AAC, narration levelled and muted, pauses cut, master kept, trim, edits, captions, poster, pixel sizing")
     }
 
     @MainActor static func main() async throws {
+        if let folder = ProcessInfo.processInfo.environment["BRAINZ_CHROME_IMAGES"] {
+            VideoChromeImages.write(to: URL(fileURLWithPath: folder))
+            return
+        }
+        if let mode = ProcessInfo.processInfo.environment["BRAINZ_LIVE_VIDEO"], #available(macOS 15.0, *) {
+            let root = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+            try privateFolder(root)
+            defer { try? files.removeItem(at: root) }
+            for part in mode.split(separator: ",") { try await VideoLiveCheck.run(String(part), in: root) }
+            return
+        }
         let root = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
         try privateFolder(root)
         defer { try? files.removeItem(at: root) }

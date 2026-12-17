@@ -15,26 +15,38 @@ const LINGER: Duration = Duration::from_secs(4);
 /// counters, pen, hide, crop, copy text and backdrops. Falls back to Preview
 /// if the editor can't start.
 pub(crate) fn edit_screenshot(path: &Path, cx: &mut App) {
+    open_editor("edit", path, cx);
+}
+
+/// Opens a screen recording in Brainz's video editor: trim, background and
+/// click zooms. Falls back to the default player if the editor can't start.
+pub(crate) fn edit_video(path: &Path, cx: &mut App) {
+    open_editor("edit-video", path, cx);
+}
+
+fn open_editor(command: &'static str, path: &Path, cx: &mut App) {
     let path = path.to_path_buf();
     cx.background_spawn(async move {
         let helper = std::env::current_exe().map(|exe| exe.with_file_name("brainz-capture"));
         #[allow(clippy::disallowed_methods, reason = "runs on the background executor")]
         let started = helper.and_then(|helper| {
             std::process::Command::new(helper)
-                .arg("edit")
+                .arg(command)
                 .arg(&path)
                 .stdin(std::process::Stdio::null())
                 .spawn()
         });
         if let Err(error) = started {
-            log::error!("Couldn't start the screenshot editor: {error}");
+            log::error!("Couldn't start the {command} editor: {error}");
             #[allow(clippy::disallowed_methods, reason = "runs on the background executor")]
-            let opened = std::process::Command::new("/usr/bin/open")
-                .args(["-a", "Preview"])
-                .arg(&path)
-                .status();
+            let mut fallback = std::process::Command::new("/usr/bin/open");
+            if command == "edit" {
+                fallback.args(["-a", "Preview"]);
+            }
+            #[allow(clippy::disallowed_methods, reason = "runs on the background executor")]
+            let opened = fallback.arg(&path).status();
             if !opened.is_ok_and(|status| status.success()) {
-                log::error!("Couldn't open {} in Preview", path.display());
+                log::error!("Couldn't open {}", path.display());
             }
         }
     })
@@ -252,7 +264,7 @@ impl Render for ScreenshotPreview {
                     })
                     .on_click(cx.listener(move |_, _, window, cx| {
                         match &movie {
-                            Some(movie) => cx.open_with_system(movie),
+                            Some(movie) => edit_video(movie, cx),
                             None => edit_screenshot(&file, cx),
                         }
                         window.remove_window();
@@ -266,7 +278,7 @@ impl Render for ScreenshotPreview {
                     .child(
                         Label::new(match (self.copied, self.movie.is_some()) {
                             (true, _) => "Copied",
-                            (false, true) => "Click to play",
+                            (false, true) => "Click to edit",
                             (false, false) => "Click to edit",
                         })
                         .size(LabelSize::XSmall)

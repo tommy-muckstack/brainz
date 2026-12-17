@@ -292,6 +292,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
     let system: AudioTrack
     var video: SCRecordingOutput?
     var videoDone = false
+    /// Host-clock time of the first recorded frame.
+    var videoStarted: Double?
     var failure: Error?
     var stop = false
 
@@ -307,6 +309,11 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
 
     func recordingOutput(_ output: SCRecordingOutput, didFailWithError error: Error) {
         queue.async { self.failure = error }
+    }
+
+    func recordingOutputDidStartRecording(_ output: SCRecordingOutput) {
+        let now = hostSeconds()
+        queue.async { if self.videoStarted == nil { self.videoStarted = now } }
     }
 
     func recordingOutputDidFinishRecording(_ output: SCRecordingOutput) {
@@ -328,7 +335,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         app.activate(ignoringOtherApps: true)
-        if !meeting { return try await recordVideo(entry, root: root, managed: managed) }
+        if !meeting { return try await recordVideo(entry, root: root, managed: managed, workspace: workspace) }
         // Asked once. Later recordings reuse the answers so the button just records.
         let defaults = UserDefaults.standard
         if !defaults.bool(forKey: "BrainzMeeting.agreed") {
@@ -516,6 +523,10 @@ struct BrainzCapture {
             openEditor(URL(fileURLWithPath: arguments[1]))
             return
         }
+        if arguments.count == 2, arguments[0] == "edit-video" {
+            if #available(macOS 15.0, *) { VideoEditor.open(URL(fileURLWithPath: arguments[1])) }
+            return
+        }
         #endif
         let recording = CommandLine.arguments.dropFirst().filter { $0 != "--managed" }.last
         let hasMenu = recording == "screenshot" || recording == "demo" || recording == "evidence" || recording == "video" || recording == "meeting"
@@ -603,6 +614,11 @@ struct BrainzCapture {
         case "transcribe":
             guard args.count == 2, let id = UUID(uuidString: args[1]) else { throw CaptureError.invalidCommand }
             try await TranscriptJob.run(root.appendingPathComponent(id.uuidString), workspace: workspace)
+        case "transcribe-video":
+            guard args.count == 2, let id = UUID(uuidString: args[1]) else { throw CaptureError.invalidCommand }
+            let movie = root.appendingPathComponent(id.uuidString).appendingPathComponent(Kind.video.file)
+            guard regular(movie) else { throw CaptureError.missingCapture }
+            try await VideoTranscript.write(for: movie)
         case "evidence-tools":
             try emit(Evidence.tools)
         case "evidence":
@@ -806,8 +822,13 @@ enum TranscriptJob {
     /// A new session, so quitting Brainz or the recorder doesn't stop it, and
     /// no inherited descriptors, so the caller's pipes and recording lock close.
     static func launch(_ id: UUID, workspace: URL?) {
+        spawn((workspace.map { ["--workspace", $0.path] } ?? []) + ["transcribe", id.uuidString])
+    }
+
+    /// Runs this helper again in its own session, so the work outlives us.
+    static func spawn(_ command: [String]) {
         let executable = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
-        let arguments = [executable] + (workspace.map { ["--workspace", $0.path] } ?? []) + ["transcribe", id.uuidString]
+        let arguments = [executable] + command
         var attributes: posix_spawnattr_t?
         posix_spawnattr_init(&attributes)
         defer { posix_spawnattr_destroy(&attributes) }
