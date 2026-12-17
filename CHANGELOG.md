@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.122 (2026-12-17)
+
 ### Added
 
 - Generate growth updates with a private metrics prompt, interactive trends and comparison bars. Inspect the editable data in the same artifact.
