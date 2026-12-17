@@ -145,8 +145,7 @@ struct CaptureChecks {
             precondition(heard.contains("checkouts"), "live captions heard: \(heard) warning: \(String(describing: live.warning))")
             precondition(regular(root.appendingPathComponent("Question.txt")), "a spoken question becomes a live hint")
         }
-        let log = MeetingLog()
-        let lines = await CallTranscript.lines([(speaker: "Call", url: saved, start: ProcessInfo.processInfo.systemUptime)], log: log)
+        let lines = try await CallTranscript.lines([CallTranscript.Source(speaker: "Call", file: saved.lastPathComponent, offset: 0)], in: root)
         precondition(lines.contains { $0.speaker == "Call" && $0.text.lowercased().contains("checkouts") }, "\(lines)")
         let text = root.appendingPathComponent("Text.md")
         try CallTranscript.write(lines, to: text)
@@ -312,6 +311,23 @@ struct CaptureChecks {
         precondition(!words.contains("\n- [ ] @me") && !page.contains("\n- [ ] @me"))
         let overwrite = try? destination.save(entry: recording, title: "Project / ../team", notes: "Replacement", lines: lines)
         precondition(overwrite == nil)
+        // The background pass replaces live captions, but never a file the user edited since Stop.
+        let later = Entry(id: UUID(), kind: .meeting, captured: formatter.string(from: now))
+        let live = [MeetingLine(speaker: "Call", time: "00:01", text: "live words")]
+        let full = [MeetingLine(speaker: "Call", time: "00:01", text: "full call words")]
+        guard let first = try destination.saveRendered(entry: later, title: "Upgrade", notes: "Mine", lines: live)
+        else { throw CaptureError.invalidWorkspace }
+        let upgradeNote = repo.appendingPathComponent("meetings/\(first.name)")
+        let upgradeWords = repo.appendingPathComponent("meetings/transcripts/\(first.name)")
+        try Data("Edited by hand".utf8).write(to: upgradeNote)
+        let second = try destination.upgrade(entry: later, title: "Upgrade", notes: "Mine", lines: full, previous: first)
+        precondition(second?.name == first.name)
+        let upgradedWords = try String(contentsOf: upgradeWords, encoding: .utf8)
+        let keptNote = try String(contentsOf: upgradeNote, encoding: .utf8)
+        precondition(upgradedWords.contains("full call words") && keptNote == "Edited by hand")
+        let fresh = try destination.upgrade(entry: Entry(id: UUID(), kind: .meeting, captured: later.captured),
+                                            title: "Silent until now", notes: "", lines: full, previous: nil)
+        precondition(fresh?.transcript?.contains("full call words") == true, "no captions at Stop still gets a transcript")
         guard let audioOnly = try destination.save(entry: recording, title: "Audio only", notes: "My note", lines: [])
         else { throw CaptureError.invalidWorkspace }
         let silent = Entry(id: UUID(), kind: .meeting, captured: formatter.string(from: now))

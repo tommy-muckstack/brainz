@@ -265,7 +265,7 @@ final class AudioTrack {
 }
 
 @available(macOS 15.0, *)
-func mix(_ tracks: [AudioTrack], into output: URL) async throws {
+func mix(_ tracks: [AudioTrack], into output: URL, keepTracks: Bool = false) async throws {
     let composition = AVMutableComposition()
     guard let first = tracks.compactMap(\.start).min() else { throw CaptureError.noAudio }
     for track in tracks {
@@ -280,6 +280,7 @@ func mix(_ tracks: [AudioTrack], into output: URL) async throws {
     guard let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetAppleM4A)
     else { throw CaptureError.badAudio }
     try await export.export(to: output, as: .m4a)
+    if keepTracks { return }
     for track in tracks where track.start != nil { try files.removeItem(at: track.url) }
 }
 
@@ -322,7 +323,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
 
     @MainActor @objc func stopRecording() { stop = true }
 
-    @MainActor func record(_ entry: Entry, root: URL, managed: Bool, brain: URL?) async throws -> Bool {
+    @MainActor func record(_ entry: Entry, root: URL, managed: Bool, brain: URL?, workspace: URL?) async throws -> Bool {
         let meeting = entry.kind == .meeting
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
@@ -444,28 +445,27 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         try await stream.stopCapture()
         if meeting {
             queue.sync { microphone.close(); system.close() }
-            if transcribe {
-                let sources = [("Me", microphone), ("Call", system)].compactMap { speaker, track in
-                    track.start.map { (speaker: speaker, url: track.url, start: $0) }
+            // The full-call pass takes about as long as the call on slow Macs, so it
+            // never holds up Stop. Notes and live captions are saved now; a
+            // detached job swaps in the full transcript later (as My Man does).
+            let now = ProcessInfo.processInfo.systemUptime
+            let sources: [CallTranscript.Source] = !(transcribe && CallTranscript.available) ? [] :
+                [("Me", microphone), ("Call", system)].compactMap { speaker, track in
+                    guard let start = track.start, regular(track.url) else { return nil }
+                    let began = Date(timeIntervalSinceNow: start - now)
+                    return CallTranscript.Source(speaker: speaker, file: track.url.lastPathComponent,
+                                                 offset: began.timeIntervalSince(log.started))
                 }
-                let lines = await CallTranscript.lines(sources, log: log)
-                if !lines.isEmpty {
-                    queue.sync { log.lines = lines }
-                    do {
-                        try CallTranscript.write(lines, to: folder.appendingPathComponent("Text.md"))
-                    } catch {
-                        FileHandle.standardError.write(Data("Could not save the transcript.\n".utf8))
-                    }
-                }
-            }
-            widget?.snapshot = MeetingSnapshot(lines: log.lines)
-            async let mixed: Void = mix([microphone, system], into: output)
+            widget?.snapshot = MeetingSnapshot(lines: queue.sync { log.lines })
+            async let mixed: Void = mix([microphone, system], into: output, keepTracks: !sources.isEmpty)
             try await widget?.finish()
             try await mixed
+            var saved: BrainDestination.Rendered?
             if let widget, let destination {
                 do {
-                    if let name = try destination.save(entry: entry, title: widget.title,
-                                                       notes: widget.note, lines: widget.snapshot.lines) {
+                    saved = try destination.saveRendered(entry: entry, title: widget.title,
+                                                         notes: widget.note, lines: widget.snapshot.lines)
+                    if let name = saved?.name {
                         try Data(name.utf8).write(to: folder.appendingPathComponent("BrainNote.txt"), options: .atomic)
                     }
                 } catch {
@@ -475,6 +475,16 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
                     warning.addButton(withTitle: "OK")
                     warning.addButton(withTitle: "Show files")
                     if warning.runModal() == .alertSecondButtonReturn { NSWorkspace.shared.open(folder) }
+                }
+            }
+            if let widget, !sources.isEmpty {
+                let job = PendingTranscript(entry: entry, sources: sources, title: widget.title, notes: widget.note,
+                                            preamble: widget.preamble, saveToBrain: destination != nil, saved: saved)
+                do {
+                    try job.store(in: folder)
+                    TranscriptJob.launch(entry.id, workspace: workspace)
+                } catch {
+                    FileHandle.standardError.write(Data("Could not queue the transcript.\n".utf8))
                 }
             }
         } else {
@@ -557,14 +567,16 @@ struct BrainzCapture {
         let managed = args.last == "--managed"
         if managed { args.removeLast() }
         var brain: URL?
+        var workspace: URL?
         let scope: String
         if args.first == "--workspace", args.count >= 3 {
-            let workspace = URL(fileURLWithPath: args[1]).standardizedFileURL.resolvingSymlinksInPath()
-            guard try workspace.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
+            let resolved = URL(fileURLWithPath: args[1]).standardizedFileURL.resolvingSymlinksInPath()
+            guard try resolved.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
                 throw CaptureError.invalidWorkspace
             }
-            if managed { brain = workspace }
-            scope = SHA256.hash(data: Data(workspace.path.utf8)).map { String(format: "%02x", $0) }.joined()
+            if managed { brain = resolved }
+            workspace = resolved
+            scope = SHA256.hash(data: Data(resolved.path.utf8)).map { String(format: "%02x", $0) }.joined()
             args.removeFirst(2)
         } else {
             scope = "local"
@@ -583,6 +595,9 @@ struct BrainzCapture {
         case "stop":
             guard args.count == 2, let id = UUID(uuidString: args[1]) else { throw CaptureError.invalidCommand }
             try emit(try recordingStatus(root, stop: id))
+        case "transcribe":
+            guard args.count == 2, let id = UUID(uuidString: args[1]) else { throw CaptureError.invalidCommand }
+            try await TranscriptJob.run(root.appendingPathComponent(id.uuidString), workspace: workspace)
         case "evidence-tools":
             try emit(Evidence.tools)
         case "evidence":
@@ -601,6 +616,8 @@ struct BrainzCapture {
             guard lock >= 0 else { throw CaptureError.recordingBusy }
             defer { close(lock) }
             if kind != .screenshot && flock(lock, LOCK_EX | LOCK_NB) != 0 { throw CaptureError.recordingBusy }
+            // Finish transcripts an earlier run left behind (quit, crash or sleep).
+            if kind == .meeting { TranscriptJob.resume(root, workspace: workspace) }
             let entry = Entry(id: UUID(), kind: kind, captured: formatter.string(from: Date()))
             let folder = root.appendingPathComponent(entry.id.uuidString)
             try privateFolder(folder)
@@ -614,7 +631,8 @@ struct BrainzCapture {
                     throw error
                 }
             } else if #available(macOS 15.0, *) {
-                saved = try await Recorder(folder: folder).record(entry, root: root, managed: managed, brain: brain)
+                saved = try await Recorder(folder: folder).record(entry, root: root, managed: managed,
+                                                                  brain: brain, workspace: workspace)
             } else { throw CaptureError.unsupportedMac }
             if saved {
                 try JSONEncoder().encode(entry).write(to: folder.appendingPathComponent("capture.json"), options: .atomic)
@@ -749,4 +767,96 @@ func recordingStatus(_ root: URL, stop: UUID?) throws -> [String:String] {
         try Data().write(to: folder.appendingPathComponent("stop"), options: .atomic)
     }
     return ["status": stop == nil ? "recording" : "stopping", "id": entry.id.uuidString, "kind": entry.kind.rawValue]
+}
+
+/// Waiting full-call transcription for one meeting, stored beside its audio
+/// so it survives a quit or crash.
+struct PendingTranscript: Codable {
+    static let file = "Transcribe.json"
+    let entry: Entry
+    let sources: [CallTranscript.Source]
+    let title: String
+    let notes: String
+    let preamble: String
+    let saveToBrain: Bool
+    var saved: BrainDestination.Rendered?
+    var attempts = 0
+
+    func store(in folder: URL) throws {
+        try JSONEncoder().encode(self).write(to: folder.appendingPathComponent(Self.file), options: .atomic)
+    }
+}
+
+/// Runs in its own session after the recorder exits, one job per meeting.
+enum TranscriptJob {
+    static let maxAttempts = 3
+
+    static func resume(_ root: URL, workspace: URL?) {
+        let folders = (try? files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        for folder in folders where regular(folder.appendingPathComponent(PendingTranscript.file)) {
+            if let id = UUID(uuidString: folder.lastPathComponent) { launch(id, workspace: workspace) }
+        }
+    }
+
+    /// A new session, so quitting Brainz or the recorder doesn't stop it, and
+    /// no inherited descriptors, so the caller's pipes and recording lock close.
+    static func launch(_ id: UUID, workspace: URL?) {
+        let executable = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
+        let arguments = [executable] + (workspace.map { ["--workspace", $0.path] } ?? []) + ["transcribe", id.uuidString]
+        var attributes: posix_spawnattr_t?
+        posix_spawnattr_init(&attributes)
+        defer { posix_spawnattr_destroy(&attributes) }
+        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
+        var actions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0)
+        posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0)
+        let argv = arguments.map { strdup($0) } + [nil]
+        defer { argv.forEach { free($0) } }
+        var pid = pid_t()
+        if posix_spawn(&pid, executable, &actions, &attributes, argv, environ) != 0 {
+            FileHandle.standardError.write(Data("Could not start the transcript job.\n".utf8))
+        }
+    }
+
+    static func run(_ folder: URL, workspace: URL?) async throws {
+        let marker = folder.appendingPathComponent(PendingTranscript.file)
+        guard regular(marker) else { return }
+        let lock = open(folder.appendingPathComponent("transcribe.lock").path,
+                        O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard lock >= 0 else { return }
+        defer { close(lock) }
+        // Another job already has this meeting.
+        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { return }
+        var job = try JSONDecoder().decode(PendingTranscript.self, from: Data(contentsOf: marker))
+        var lines: [MeetingLine]?
+        while lines == nil {
+            guard job.attempts < maxAttempts else {
+                // Keep the audio and the live captions; stop retrying.
+                try? files.moveItem(at: marker, to: folder.appendingPathComponent("Transcribe.failed.json"))
+                return
+            }
+            job.attempts += 1
+            try job.store(in: folder)
+            if job.attempts > 1 { try await Task.sleep(for: .seconds(2 * (job.attempts - 1))) }
+            lines = try? await CallTranscript.lines(job.sources, in: folder)
+        }
+        guard let lines else { return }
+        if !lines.isEmpty {
+            try Data((job.preamble + CallTranscript.document(lines)).utf8)
+                .write(to: folder.appendingPathComponent("Text.md"), options: .atomic)
+            if job.saveToBrain, let workspace, let destination = BrainDestination(workspace),
+               let saved = try destination.upgrade(entry: job.entry, title: job.title, notes: job.notes,
+                                                   lines: lines, previous: job.saved) {
+                try Data(saved.name.utf8).write(to: folder.appendingPathComponent("BrainNote.txt"), options: .atomic)
+            }
+        }
+        for source in job.sources where !source.file.contains("/") {
+            try? files.removeItem(at: folder.appendingPathComponent(source.file))
+        }
+        try files.removeItem(at: marker)
+        try? files.removeItem(at: folder.appendingPathComponent("transcribe.lock"))
+    }
 }
