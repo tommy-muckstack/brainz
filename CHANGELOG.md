@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.125 (2026-12-17)
+
 ### Improved
 
 - Type across the full width of Ask Brainz and use the + menu below to add images or notes.
