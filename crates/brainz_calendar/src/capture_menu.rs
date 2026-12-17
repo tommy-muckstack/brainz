@@ -2805,7 +2805,7 @@ impl MenuView {
                                         .aria_label(format!("Edit {}", capture.title))
                                         .on_click(move |_, _, cx| {
                                             cx.stop_propagation();
-                                            preview::edit_video(&path, cx);
+                                            native_capture::edit_video(&path, cx);
                                         }),
                                 )
                             },

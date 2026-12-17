@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 #[path = "preview.rs"]
 mod preview;
-pub(crate) use preview::edit_screenshot;
+pub(crate) use preview::{edit_screenshot, edit_video};
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
