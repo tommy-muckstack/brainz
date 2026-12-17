@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- Monitor product decisions or start discovery from recent notes and selected reports. Review a short list of findings, try interactive alternatives and record outcomes.
+- Inspect active workers from the avatar, review approvals in the full document and connect Mobbin for design research.
+
+### Fixed
+
+- Fixed a macOS camera permission crash when starting screen recordings. Video camera and narration start off until selected.
+
 ## 0.1.118 (2026-12-17)
 
 ### Added

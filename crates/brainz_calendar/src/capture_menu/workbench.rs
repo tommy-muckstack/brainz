@@ -933,6 +933,62 @@ impl MenuView {
     fn background_controls(&self, cx: &Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors();
         let mut panel = v_flex().gap_1().child(small("Background work"));
+        if self.brain.is_some()
+            && self
+                .dot_inbox
+                .as_ref()
+                .is_some_and(|inbox| inbox.mode == DotMode::Codex)
+        {
+            panel = panel.child(
+                action("open-discovery", "Product discovery")
+                    .end_icon(Icon::new(IconName::ChevronRight).size(IconSize::XSmall))
+                    .tooltip(ui::Tooltip::text(
+                        "Choose sources and priorities for this project",
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let Some(brain) = this.brain.as_deref() else {
+                            return;
+                        };
+                        if !this.same_brain(cx) {
+                            return;
+                        }
+                        let opened = codex_work::meeting::discovery(
+                            &this.dot_root,
+                            brain,
+                            this.projects.selected.clone(),
+                        )
+                        .and_then(|work| {
+                            let key = work
+                                .sections
+                                .iter()
+                                .find(|part| part.kind() == "Discovery")
+                                .context("Missing focus")?
+                                .key
+                                .clone();
+                            let id = work.id;
+                            let face = cx
+                                .default_global::<MenuState>()
+                                .worker_faces
+                                .result_face(id);
+                            result_note::show_result(
+                                this.dot_root.clone(),
+                                work,
+                                "Discovery".into(),
+                                face,
+                                true,
+                                window.display(cx).map(|display| display.id()),
+                                cx,
+                            )?;
+                            result_note::jump_to_section(&this.dot_root, id, &key, cx);
+                            Ok(())
+                        });
+                        if let Err(error) = opened {
+                            this.error = Some(error.to_string());
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
         let group = || {
             v_flex()
                 .w_full()
@@ -1923,6 +1979,14 @@ impl MenuView {
             .filter(|work| worker_faces::running(work))
             .count()
             >= worker_faces::FACES.len();
+        let activities = if compact_list {
+            codex_work::activities(&self.dot_root)
+                .into_iter()
+                .filter(|stage| self.projects.includes(stage.project.as_deref()))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         if compact_list {
             let watches = tasks
                 .iter()
@@ -2020,7 +2084,26 @@ impl MenuView {
                             cx.notify();
                         })),
                     )
-                    .child(crew)
+                    .child(
+                        div()
+                            .id("inspect-crew")
+                            .flex_1()
+                            .min_w_0()
+                            .child(crew)
+                            .when(!activities.is_empty(), |row| {
+                                let first = activities.first().map(|stage| stage.id);
+                                row.cursor_pointer()
+                                    .tooltip(ui::Tooltip::text("See what’s running"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.observing = if this.observing.is_some() {
+                                            None
+                                        } else {
+                                            first
+                                        };
+                                        cx.notify();
+                                    }))
+                            }),
+                    )
                     .when(codex, |row| {
                         row.child(
                             div().debug_selector(|| "work-view".into()).child(
@@ -2063,6 +2146,76 @@ impl MenuView {
                         |row| row.child(self.background_button(cx)),
                     ),
             )
+            .when_some(self.observing.filter(|_| compact_list), |panel, id| {
+                let colors = cx.theme().colors();
+                let mut bar = h_flex().gap_1().px_2().py_1();
+                for (index, stage) in activities.iter().enumerate() {
+                    let target = stage.id;
+                    let face = cx
+                        .try_global::<MenuState>()
+                        .and_then(|state| state.worker_faces.get(target));
+                    bar = bar.child(
+                        ui::ButtonLike::new(("inspect-agent", index))
+                            .aria_label(format!("Inspect {} worker {}", stage.agent, index + 1))
+                            .toggle_state(target == id)
+                            .child(
+                                face.unwrap_or(
+                                    worker_faces::FACES
+                                        .get(stage.slot.unwrap_or(index))
+                                        .copied()
+                                        .unwrap_or(worker_faces::FACES[0]),
+                                )
+                                .portrait(None)
+                                .render(18.),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.observing = Some(target);
+                                cx.notify();
+                            })),
+                    );
+                }
+                bar = bar.child(div().flex_1()).child(
+                    IconButton::new("close-monitor", IconName::Close)
+                        .aria_label("Close monitor")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.observing = None;
+                            cx.notify();
+                        })),
+                );
+                let mut screen = v_flex()
+                    .w_full()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(colors.border_variant)
+                    .bg(colors.element_background)
+                    .child(bar);
+                if let Some(stage) = activities.iter().find(|stage| stage.id == id) {
+                    let mut content = h_flex().gap_2().p_3().justify_center();
+                    if let Some(source) = stage.source
+                        && let Some(path) = crate::mcp::logo_for(source)
+                    {
+                        content = content.child(
+                            gpui::img(path.to_owned())
+                                .size(px(28.))
+                                .object_fit(gpui::ObjectFit::Contain),
+                        );
+                    }
+                    screen = screen.child(
+                        content.child(
+                            v_flex()
+                                .child(Label::new(stage.source.unwrap_or(stage.step)))
+                                .child(small(if stage.source.is_some() {
+                                    format!("{} · {}", stage.agent, stage.step)
+                                } else {
+                                    stage.agent.into()
+                                })),
+                        ),
+                    );
+                } else {
+                    screen = screen.child(div().p_2().child(small("Worker finished")));
+                }
+                panel.child(screen)
+            })
             .when(!self.dot_online, |panel| {
                 panel.child(small(if codex {
                     "Offline · Sign in via Chat"

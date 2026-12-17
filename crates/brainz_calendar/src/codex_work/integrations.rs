@@ -28,6 +28,9 @@ const SERVICES: [&str; 7] = [DECISIONS, NOTES, CALENDAR, MAIL, DRIVE, GITHUB, BR
 
 pub(crate) fn label(server: &str) -> &str {
     match server {
+        "mobbin" => "Mobbin",
+        "mixpanel" => "Mixpanel",
+        "looker" => "Looker",
         NOTES => "Brain notes",
         DECISIONS => "Decision history",
         CALENDAR => "Google Calendar",
@@ -100,6 +103,32 @@ pub(super) fn allowed_remote(entry: &Value) -> bool {
         || name == "Get_Project_Token"
     {
         return false;
+    }
+    if entry["server"]
+        .as_str()
+        .is_some_and(|server| server.to_lowercase().contains("mobbin"))
+    {
+        return matches!(name, "search_screens" | "search_flows" | "search_sections")
+            && entry["annotations"]["readOnlyHint"] != false
+            && entry["annotations"]["destructiveHint"] != true;
+    }
+    if entry["server"]
+        .as_str()
+        .is_some_and(|server| server.to_lowercase().contains("looker"))
+    {
+        return matches!(
+            name,
+            "get_looks"
+                | "get_dashboards"
+                | "run_look"
+                | "run_dashboard"
+                | "get_models"
+                | "get_explores"
+                | "get_dimensions"
+                | "get_measures"
+                | "query"
+        ) && entry["annotations"]["readOnlyHint"] == true
+            && entry["annotations"]["destructiveHint"] != true;
     }
     if entry["server"]
         .as_str()
@@ -903,6 +932,7 @@ pub(super) async fn discover(root: &Path, job: &mut Job, entries: &mut Vec<Value
         "Unknown arguments"
     );
     crate::activity::record(root, job.provider.name(), "Action", Some(job.work.id), tool);
+    super::stage(root, job, "Using tool", Some(server))?;
     let response = if matches!(server, NOTES | DECISIONS) {
         let brain = job.brain.as_deref().context("Brain unavailable")?;
         ensure!(
@@ -925,6 +955,7 @@ pub(super) async fn discover(root: &Path, job: &mut Job, entries: &mut Vec<Value
     } else {
         Invocation { job, root, server }.run(tool, input).await?
     };
+    super::stage(root, job, "Reading result", None)?;
     ensure!(response.to_string().len() <= 64000, "Result too large");
     job.tools
         .history
@@ -1081,6 +1112,33 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn design_and_analytics_reads_require_safe_tools_and_annotations() {
+        for (server, tool, allowed) in [
+            ("mobbin", "search_screens", true),
+            ("mobbin", "search_sections", true),
+            ("mobbin", "search_flows", true),
+            ("mobbin", "add_comment", false),
+            ("mobbin", "save_content", false),
+            ("mobbin", "create_collection", false),
+            ("looker", "run_look", true),
+            ("looker", "query", true),
+            ("looker", "make_look", false),
+            ("looker", "query_sql", false),
+        ] {
+            let call = json!({"server":server,"tool":tool,"arguments":{"query":"onboarding"}});
+            let mut entry =
+                json!({"server":server,"tool":tool,"annotations":{"readOnlyHint":true}});
+            assert_eq!(allowed_remote(&entry), allowed);
+            assert_eq!(
+                grants::recognized_read(&call, std::slice::from_ref(&entry)),
+                allowed
+            );
+            entry["annotations"]["destructiveHint"] = json!(true);
+            assert!(!grants::recognized_read(&call, &[entry]));
+        }
     }
 
     #[test]
