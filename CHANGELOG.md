@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Improved
+
+- The recording countdown ticks, shakes and pulses on each number, and pops when recording starts.
+
 ## 0.1.120 (2026-12-17)
 
 ### Added

@@ -1200,7 +1200,8 @@ private struct PulsingDot: View {
 /// 3, 2, 1 in the middle of the chosen area. Esc cancels.
 @MainActor
 func countdown(in area: CGRect) async -> Bool {
-    let size = NSSize(width: 132, height: 132)
+    // Room for the ring's pulse and the shake.
+    let size = NSSize(width: 220, height: 220)
     let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     panel.level = chromeLevel
@@ -1224,35 +1225,90 @@ func countdown(in area: CGRect) async -> Bool {
         if let monitor { NSEvent.removeMonitor(monitor) }
         if let global { NSEvent.removeMonitor(global) }
     }
+    let tick = NSSound(named: "Tink")
     for next in [3, 2, 1] {
         withAnimation(.spring(response: 0.3, dampingFraction: 0.6)) { model.count = next }
-        for _ in 0..<7 {
+        model.beat += 1
+        tick?.stop()
+        tick?.volume = 0.6
+        tick?.play()
+        for _ in 0..<9 {
             try? await Task.sleep(for: .milliseconds(100))
             if cancelled { return false }
         }
     }
+    if cancelled { return false }
+    // Played before capture starts, so it never lands in the recording.
+    let go = NSSound(named: "Pop")
+    go?.volume = 0.7
+    go?.play()
+    model.beat += 1
+    try? await Task.sleep(for: .milliseconds(180))
     return !cancelled
 }
 
 @MainActor
 private final class CountdownModel: ObservableObject {
     @Published var count = 3
+    /// Bumped on every tick to replay the shake and pulse.
+    @Published var beat = 0
 }
 
 @MainActor
 private struct CountdownView: View {
     @ObservedObject var model: CountdownModel
 
+    private struct Kick {
+        var scale = 1.0
+        var angle = 0.0
+        var offset = 0.0
+    }
+
     var body: some View {
-        Text("\(model.count)")
-            .font(BrainzFont.font(60, .bold))
-            .contentTransition(.numericText(countsDown: true))
-            .foregroundStyle(.white)
-            .frame(width: 132, height: 132)
-            .background(.ultraThinMaterial, in: Circle())
-            .background(Circle().fill(Color.black.opacity(0.55)))
-            .overlay(Circle().strokeBorder(honey.opacity(0.85), lineWidth: 3))
-            .environment(\.colorScheme, .dark)
+        ZStack {
+            // A ring that bursts outward on each tick.
+            Circle().strokeBorder(honey, lineWidth: 3)
+                .frame(width: 132, height: 132)
+                .keyframeAnimator(initialValue: Kick(), trigger: model.beat) { ring, kick in
+                    ring.scaleEffect(kick.scale).opacity(max(0, 1.6 - kick.scale))
+                } keyframes: { _ in
+                    KeyframeTrack(\.scale) {
+                        LinearKeyframe(1, duration: 0.01)
+                        CubicKeyframe(1.55, duration: 0.55)
+                    }
+                }
+            Text("\(model.count)")
+                .font(BrainzFont.font(60, .bold))
+                .contentTransition(.numericText(countsDown: true))
+                .foregroundStyle(.white)
+                .frame(width: 132, height: 132)
+                .background(.ultraThinMaterial, in: Circle())
+                .background(Circle().fill(Color.black.opacity(0.55)))
+                .overlay(Circle().strokeBorder(honey.opacity(0.85), lineWidth: 3))
+                .keyframeAnimator(initialValue: Kick(), trigger: model.beat) { badge, kick in
+                    badge.scaleEffect(kick.scale).rotationEffect(.degrees(kick.angle)).offset(x: kick.offset)
+                } keyframes: { _ in
+                    KeyframeTrack(\.scale) {
+                        SpringKeyframe(1.14, duration: 0.09, spring: .snappy)
+                        SpringKeyframe(1, duration: 0.45, spring: .bouncy)
+                    }
+                    KeyframeTrack(\.angle) {
+                        LinearKeyframe(-7, duration: 0.05)
+                        LinearKeyframe(6, duration: 0.07)
+                        LinearKeyframe(-4, duration: 0.07)
+                        LinearKeyframe(2, duration: 0.06)
+                        SpringKeyframe(0, duration: 0.2)
+                    }
+                    KeyframeTrack(\.offset) {
+                        LinearKeyframe(-6, duration: 0.05)
+                        LinearKeyframe(5, duration: 0.07)
+                        LinearKeyframe(-3, duration: 0.07)
+                        SpringKeyframe(0, duration: 0.2)
+                    }
+                }
+        }
+        .frame(width: 220, height: 220)
+        .environment(\.colorScheme, .dark)
     }
 }
 
