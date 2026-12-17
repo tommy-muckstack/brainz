@@ -92,7 +92,7 @@ impl Role {
                 "Use the available meeting evidence. Prepare concrete questions, decisions or usable drafts. Name owners and dates only when supported. Do not speak as a participant."
             }
             Self::Strategy => {
-                "Identify the decision, weigh the evidence and tradeoffs, recommend a direction and give a measurable next step. Distinguish assumptions from facts."
+                "Identify the decision, weigh the evidence and tradeoffs, recommend a direction and give a measurable next step. Distinguish assumptions from facts. For discovery, start with a real workaround and its cost. Generate different mechanisms before ranking. Consider removing a step, changing who acts, or intervening upstream. Challenge the favorite against doing nothing and a cheap manual alternative. State the riskiest assumption and a reversible test that could kill the bet."
             }
             Self::Coding => {
                 "Review supplied code for concrete defects. Give the smallest useful patch and tests. Identify missing source context. Never claim you changed files or ran commands."

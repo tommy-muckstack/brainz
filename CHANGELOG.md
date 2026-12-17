@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added
+
+- Generate growth updates with a private metrics prompt, interactive trends and comparison bars. Inspect the editable data in the same artifact.
+- Review unsent Slack drafts from artifact chat and choose verified recipients from an optional PEOPLE.md.
+- Set up Google Sheets, Slides and read-only Salesforce summaries in Connectors.
+- Connect Looker API from Connectors and use saved reports for Research and Product discovery.
+- Attach screenshots in task and meeting chat. Drop other files to insert their paths.
+
+### Improved
+
+- Select and copy chat messages. Requested rewrites can update the open document with a restorable version.
+- Auto recognizes direct analytics requests. Research can find Mixpanel reports with the current connector tool names. GitHub and Jira approval guidance is clearer.
+- Reports use clearer headings and editable tables, including consistently spaced rows without a Markdown divider.
+- The avatar stays open while selecting a screenshot. Brainz removes local screenshots older than 90 days, preserving recent edits, recordings and unknown files.
+
 ## 0.1.121 (2026-12-17)
 
 ### Added

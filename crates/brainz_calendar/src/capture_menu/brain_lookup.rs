@@ -375,7 +375,7 @@ impl AnswerNote {
     }
 }
 
-struct SlackDraft {
+pub(super) struct SlackDraft {
     brain: Option<PathBuf>,
     target: Entity<Editor>,
     message: Entity<Editor>,
@@ -387,7 +387,7 @@ struct SlackDraft {
 }
 
 impl SlackDraft {
-    fn new(
+    pub(super) fn new(
         brain: Option<PathBuf>,
         text: &str,
         window: &mut Window,
@@ -395,7 +395,7 @@ impl SlackDraft {
     ) -> Self {
         let target = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("#channel or Slack channel / DM link", window, cx);
+            editor.set_placeholder_text("Name, @handle, #channel or Slack link", window, cx);
             editor
         });
         Self {
@@ -424,10 +424,11 @@ impl SlackDraft {
         self.query = query.clone();
         self.busy = true;
         self.status = "Looking up Slack destinations…".into();
+        let brain = self.brain.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { slack::find(query).await })
+                .background_spawn(async move { slack::find_in(brain.as_deref(), query).await })
                 .await;
             if let Some(this) = this.upgrade() {
                 this.update(cx, |this, cx| {

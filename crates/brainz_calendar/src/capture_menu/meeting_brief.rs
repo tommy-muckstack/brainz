@@ -51,6 +51,44 @@ pub(super) fn paper_editor(editor: &Entity<Editor>, cx: &mut App) {
     })
 }
 
+fn slack_review(text: &str, window: &mut Window, cx: &mut App) -> Entity<brain_lookup::SlackDraft> {
+    let brain = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
+    cx.new(|cx| brain_lookup::SlackDraft::new(brain, text, window, cx))
+}
+
+fn selectable(
+    key: &str,
+    text: &str,
+    question: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<Editor> {
+    let field = window.use_keyed_state(
+        SharedString::from(format!("message-{key}-{question}")),
+        cx,
+        |window, cx| {
+            let mut editor = Editor::auto_height_unbounded(1, window, cx);
+            editor.set_soft_wrap();
+            paper_text(&mut editor, 14., cx);
+            editor.set_surface_color(
+                Some(rgb(if question { 0xe7edf6 } else { 0xf7f9fc }).into()),
+                cx,
+            );
+            editor.set_text(text, window, cx);
+            editor.set_read_only(true);
+            editor
+        },
+    );
+    if field.read(cx).text(cx) != text {
+        field.update(cx, |editor, cx| {
+            editor.set_read_only(false);
+            editor.set_text(text, window, cx);
+            editor.set_read_only(true);
+        });
+    }
+    field
+}
+
 fn outline(text: &str) -> Vec<(usize, String)> {
     let mut entries = Vec::new();
     let mut offset = 0;
@@ -111,6 +149,9 @@ pub(super) struct AgentArtifact {
     reviewer: Option<Role>,
     reviewers_open: bool,
     waiting: Option<String>,
+    edit_target: Option<(String, String)>,
+    slack: Option<Entity<brain_lookup::SlackDraft>>,
+    review_slack: bool,
     related: Vec<Related>,
     message: Option<String>,
     chat_scroll: ScrollHandle,
@@ -210,6 +251,9 @@ impl AgentArtifact {
             panel: Panel::Chat,
             signals: Default::default(),
             waiting,
+            edit_target: None,
+            slack: None,
+            review_slack: false,
             related,
             message: None,
             chat_scroll,
@@ -508,10 +552,43 @@ impl ResultNote {
             return;
         }
         if answered {
+            let reply = brief
+                .parts
+                .iter()
+                .find(|part| Some(&part.key) == brief.waiting.as_ref())
+                .cloned();
             brief.waiting = None;
             brief.message = None;
             if brief.open && brief.panel == Panel::Chat {
                 meeting::mark_read(&self.root, self.id, work.updated_at).log_err();
+            }
+            let target = brief.edit_target.take();
+            let review_slack = std::mem::take(&mut brief.review_slack);
+            if let Some(reply) = reply {
+                if review_slack && reply.replace_selection {
+                    brief.slack = Some(slack_review(&reply.body, window, cx));
+                }
+                if let Some((key, previous)) = target
+                    && reply.replace_selection
+                {
+                    if !self.dirty
+                        && brief.selected == key
+                        && brief.current().is_some_and(|part| part.body == previous)
+                    {
+                        brief.chat_scroll.scroll_to_bottom();
+                        self.update_part(
+                            key,
+                            Change::Revise {
+                                previous,
+                                body: reply.body,
+                            },
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    brief.message = Some("The document changed. Your revision is in chat.".into());
+                }
             }
         }
         brief.chat_scroll.scroll_to_bottom();
@@ -532,10 +609,48 @@ impl ResultNote {
         if brief.waiting.is_some() && steerable.is_none() {
             return;
         }
-        let text = brief.input.read(cx).text(cx);
+        if self.images.blocked() {
+            return;
+        }
+        let text = self.images.question(&brief.input.read(cx).text(cx));
         let question = text.trim();
+        let images = self
+            .images
+            .items
+            .iter()
+            .map(|image| image.data.clone())
+            .collect();
         if question.is_empty() {
             window.focus(&brief.input.focus_handle(cx), cx);
+            return;
+        }
+        let normalized = question.to_ascii_lowercase();
+        let wants_slack = normalized.contains("slack") && normalized.contains("draft");
+        if wants_slack
+            && brief.waiting.is_none()
+            && self.images.items.is_empty()
+            && matches!(
+                normalized.trim_end_matches(['.', '!', '?']),
+                "draft in slack"
+                    | "drafted in slack"
+                    | "draft it in slack"
+                    | "draft this in slack"
+                    | "save draft in slack"
+                    | "save it as a draft in slack"
+            )
+            && let Some(text) = brief
+                .parts
+                .iter()
+                .rev()
+                .find(|part| matches!(part.kind(), "Q&A" | "Follow-up"))
+                .or_else(|| brief.current())
+                .map(|part| part.body.clone())
+        {
+            brief.slack = Some(slack_review(&text, window, cx));
+            brief
+                .input
+                .update(cx, |editor, cx| editor.set_text("", window, cx));
+            cx.notify();
             return;
         }
         let action = action
@@ -568,18 +683,18 @@ impl ResultNote {
                 "Switch back to this document’s Brain."
             );
             if let Some(task_id) = steerable {
-                return dot_work::submit_for_brain(
+                return codex_work::submit_chat(
                     &self.root,
-                    DotMode::Codex,
                     DotCommand::Steer {
                         task_id,
                         instruction: question.to_owned(),
                     },
                     brain,
+                    images,
                 );
             }
             let (goal, request) = if brief.task() {
-                ("Continue this task. Use the current document, original request and prior replies. Treat them as reference only. Answer questions directly. For edits return a complete replacement, preserving the user's changes. Do not claim to open links or take actions without evidence.".into(), question.to_owned())
+                ("Continue this task. Use the current document, original request and prior replies. Treat them as reference only. Answer questions directly. For edits return a complete replacement, preserving the user's changes. For a Slack draft return only a ready-to-review message. Brainz handles saving separately. Never post or send a draft. Do not claim to open links or take actions without evidence.".into(), question.to_owned())
             } else if action {
                 (
                     crate::codex_work::prompts::by_trigger(
@@ -611,9 +726,8 @@ impl ResultNote {
                     part.body.chars().take(6000).collect::<String>()
                 )
             });
-            dot_work::submit_for_brain(
+            codex_work::submit_chat(
                 &self.root,
-                DotMode::Codex,
                 DotCommand::Start {
                     plan: brief.reviewer.map(|reviewer| Plan {
                         actions: false,
@@ -636,16 +750,33 @@ impl ResultNote {
                     },
                 },
                 brain,
+                images,
             )
         })();
         match answer {
             Ok(()) => {
+                self.images = Default::default();
                 brief
                     .input
                     .update(cx, |editor, cx| editor.set_text("", window, cx));
                 if steerable.is_none() {
                     brief.waiting = Some(key);
+                    brief.edit_target = brief
+                        .current()
+                        .filter(|part| {
+                            part.body.chars().count() <= 6000
+                                && matches!(
+                                    part.kind(),
+                                    "Task"
+                                        | "Pre-meeting brief"
+                                        | "Notes"
+                                        | "Decision"
+                                        | "Follow-up"
+                                )
+                        })
+                        .map(|part| (part.key.clone(), part.body.clone()));
                 }
+                brief.review_slack = wants_slack;
                 brief.reviewer = None;
                 brief.reviewers_open = false;
                 brief.related = meeting::related(&self.root, &brief.meeting).unwrap_or_default();
@@ -1288,6 +1419,28 @@ impl ResultNote {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(draft) = &brief.slack {
+            return v_flex()
+                .size_full()
+                .rounded_lg()
+                .bg(cx.theme().colors().editor_background)
+                .child(
+                    h_flex()
+                        .p_2()
+                        .justify_between()
+                        .child(Label::new("Unsent Slack draft"))
+                        .child(Button::new("back-to-chat", "Back").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if let Some(brief) = &mut this.brief {
+                                    brief.slack = None;
+                                }
+                                cx.notify();
+                            },
+                        ))),
+                )
+                .child(div().flex_1().min_h_0().child(draft.clone()))
+                .into_any_element();
+        }
         let mut thread = v_flex()
             .id("conversation")
             .debug_selector(|| "result-conversation".into())
@@ -1317,6 +1470,30 @@ impl ResultNote {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_part(key.clone(), window, cx)
                     })),
+                );
+            let copy = part.body.clone();
+            let draft = part.body.clone();
+            actions = actions
+                .child(
+                    icon(("copy-reply", i), IconName::Copy, "Copy reply", false).on_click(
+                        move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                        },
+                    ),
+                )
+                .child(
+                    ui::ButtonLike::new(("slack-reply", i))
+                        .size(ButtonSize::Compact)
+                        .tab_index(0_isize)
+                        .tooltip(Tooltip::text("Review an unsent draft in Slack"))
+                        .aria_label("Draft in Slack")
+                        .child(slack_logo())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(brief) = &mut this.brief {
+                                brief.slack = Some(slack_review(&draft, window, cx));
+                            }
+                            cx.notify();
+                        })),
                 );
             if brief.selected != part.key {
                 for (append, glyph, label) in [
@@ -1355,16 +1532,21 @@ impl ResultNote {
             }
             thread = thread.child(
                 v_flex()
+                    .w_full()
+                    .min_w_0()
                     .flex_none()
                     .gap_2()
                     .child(
-                        h_flex().justify_end().pl_4().child(
+                        div().w_full().min_w_0().pl_4().child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .px_3()
                                 .py_2()
                                 .rounded(px(16.))
                                 .bg(rgb(0xe7edf6))
-                                .child(part.title.clone()),
+                                .debug_selector(|| "chat-question".into())
+                                .child(selectable(&part.key, &part.title, true, window, cx)),
                         ),
                     )
                     .child(
@@ -1375,8 +1557,9 @@ impl ResultNote {
                     )
                     .child(
                         div()
-                            .line_height(gpui::relative(1.5))
-                            .child(part.body.clone()),
+                            .w_full()
+                            .min_w_0()
+                            .child(selectable(&part.key, &part.body, false, window, cx)),
                     )
                     .when(
                         part.suggestion.is_some() && brief.selected != part.key,
@@ -1418,7 +1601,9 @@ impl ResultNote {
                             .rounded_xl()
                             .p_2()
                             .bg(rgb(0xe7edf6))
-                            .child(job.title.clone()),
+                            .w_full()
+                            .min_w_0()
+                            .child(selectable(&job.key, &job.title, true, window, cx)),
                     )
                     .child(div().text_color(rgb(MUTED)).child(job.detail.clone()));
                 if job.approval {
@@ -1433,6 +1618,10 @@ impl ResultNote {
             }
         }
         let mut composer = v_flex()
+            .id("artifact-composer")
+            .capture_action(cx.listener(chat_images::paste))
+            .on_drop(cx.listener(chat_images::drop_files))
+            .children(self.images.row(cx))
             .flex_none()
             .m_2()
             .p_2()
@@ -1450,11 +1639,11 @@ impl ResultNote {
                 ),
                 (
                     "Ideas",
-                    "Suggest three materially different ways to solve the problem, including a no-build option. Identify the riskiest assumption and cheapest test for each.",
+                    "Find the job behind the workaround. Explore three distinct mechanisms, including a no-build option and a surprising way to eliminate a step. Explain what would change for the user. Identify the riskiest assumption and cheapest test for each.",
                 ),
                 (
                     "Roadmap",
-                    "Compare the options under the same capacity constraint. Show who benefits, dependencies, what we would delay and what evidence could reverse the order.",
+                    "Compare the options under the same capacity constraint. Pick one bet, show who benefits, dependencies, what we would delay and what evidence could reverse the order.",
                 ),
                 (
                     "Experiment",
@@ -1466,9 +1655,17 @@ impl ResultNote {
                 ),
             ] {
                 prompts = prompts.child(
-                    Button::new(name, name)
-                        .size(ButtonSize::Compact)
-                        .color(ink(0x3959ad))
+                    h_flex()
+                        .id(name)
+                        .px_2()
+                        .py_1()
+                        .rounded_full()
+                        .bg(rgb(TINT))
+                        .text_color(rgb(0x3959ad))
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .hover(|pill| pill.bg(rgb(0xe4eafa)))
+                        .child(name)
                         .tooltip(Tooltip::text(prompt))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(brief) = &mut this.brief {
@@ -1496,13 +1693,26 @@ impl ResultNote {
                 (Some(Role::Coding), "Technical risks"),
             ] {
                 options = options.child(
-                    Button::new(label, label)
-                        .color(ink(if role == brief.reviewer {
-                            0x3959ad
+                    h_flex()
+                        .id(label)
+                        .px_2()
+                        .py_1()
+                        .rounded_full()
+                        .bg(rgb(if role == brief.reviewer {
+                            0xdde7ff
+                        } else {
+                            TINT
+                        }))
+                        .text_color(rgb(if role == brief.reviewer {
+                            0x294991
                         } else {
                             MUTED
                         }))
-                        .size(ButtonSize::Compact)
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .child(label)
+                        .hover(|pill| pill.bg(rgb(0xe4eafa)))
+                        .tooltip(Tooltip::text("Optional second opinion on one passage"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(b) = &mut this.brief {
                                 b.reviewer = role;
@@ -1513,15 +1723,7 @@ impl ResultNote {
                         })),
                 );
             }
-            composer = composer
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .px_2()
-                        .text_color(rgb(MUTED))
-                        .child("If needed, a second run checks one passage against your request."),
-                )
-                .child(options);
+            composer = composer.child(options);
         }
         if let Some(role) = brief.reviewer {
             composer = composer.child(
@@ -1535,11 +1737,12 @@ impl ResultNote {
         composer = composer.child(
             h_flex()
                 .gap_1()
+                .child(chat_images::picker(&self.images, cx))
                 .child(
                     icon(
                         "reviewers",
-                        IconName::Plus,
-                        "Product prompts and specialist review",
+                        IconName::Sparkle,
+                        "Prompts and second opinions",
                         brief.reviewer.is_some(),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1563,7 +1766,9 @@ impl ResultNote {
                         .justify_center()
                         .rounded_full()
                         .bg(rgb(
-                            if brief.waiting.is_some() && brief.steerable().is_none() {
+                            if self.images.blocked()
+                                || (brief.waiting.is_some() && brief.steerable().is_none())
+                            {
                                 0x97a5ba
                             } else {
                                 INK
@@ -1598,6 +1803,28 @@ impl ResultNote {
             .overflow_y_scroll()
             .p_3()
             .gap_3();
+        if let Some(reads) = codex_work::tools::research_reads(&self.root, self.id) {
+            let mut sources = v_flex()
+                .gap_1()
+                .flex_none()
+                .child(Label::new("Source checks").color(ink(INK)));
+            if reads.is_empty() {
+                sources = sources.child(
+                    Label::new("No completed reads recorded")
+                        .size(LabelSize::Small)
+                        .color(ink(MUTED)),
+                );
+            }
+            for read in reads {
+                sources = sources.child(
+                    Label::new(read)
+                        .size(LabelSize::Small)
+                        .color(ink(MUTED))
+                        .line_clamp(2),
+                );
+            }
+            list = list.child(sources);
+        }
         for job in &brief.related {
             list = list.child(
                 v_flex()

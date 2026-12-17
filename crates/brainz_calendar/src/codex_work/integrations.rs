@@ -19,22 +19,34 @@ use std::{
 
 const CALENDAR: &str = "brainz:calendar";
 const MAIL: &str = "brainz:gmail";
-const DRIVE: &str = "brainz:drive";
+pub(crate) const DRIVE: &str = "brainz:drive";
+const SLIDES: &str = "brainz:slides";
+const SHEETS: &str = "brainz:sheets";
+pub(crate) const SALESFORCE: &str = "brainz:salesforce";
+#[path = "product_tools.rs"]
+mod product_tools;
 const GITHUB: &str = "brainz:github";
 const BROWSER: &str = "brainz:browser";
 const NOTES: &str = "brainz:notes";
 const DECISIONS: &str = "brainz:decisions";
-const SERVICES: [&str; 7] = [DECISIONS, NOTES, CALENDAR, MAIL, DRIVE, GITHUB, BROWSER];
+pub(super) const LOOKER: &str = "brainz:looker";
+const SERVICES: [&str; 11] = [
+    DECISIONS, NOTES, CALENDAR, MAIL, DRIVE, SLIDES, SHEETS, SALESFORCE, GITHUB, BROWSER, LOOKER,
+];
 
 pub(crate) fn label(server: &str) -> &str {
     match server {
         "mobbin" => "Mobbin",
         "mixpanel" => "Mixpanel",
         "looker" => "Looker",
+        LOOKER => "Looker API",
         NOTES => "Brain notes",
         DECISIONS => "Decision history",
         CALENDAR => "Google Calendar",
         DRIVE => "Drive & Docs",
+        SLIDES => "Google Slides",
+        SHEETS => "Google Sheets",
+        SALESFORCE => "Salesforce",
         MAIL => "Gmail",
         GITHUB => "GitHub CLI",
         BROWSER => "Browser tests",
@@ -47,8 +59,8 @@ fn playwright() -> PathBuf {
     paths::home_dir().join(".config/brainz/actions/node_modules/playwright")
 }
 
-fn executable(server: &str) -> Option<PathBuf> {
-    if matches!(server, CALENDAR | MAIL | DRIVE) {
+pub(crate) fn executable(server: &str) -> Option<PathBuf> {
+    if matches!(server, CALENDAR | MAIL | DRIVE | SLIDES | SHEETS) {
         let local = paths::home_dir()
             .join(".config/brainz/actions/node_modules/@googleworkspace/cli/bin/gws");
         if local.is_file() {
@@ -56,7 +68,8 @@ fn executable(server: &str) -> Option<PathBuf> {
         }
     }
     let name = match server {
-        CALENDAR | MAIL | DRIVE => "gws",
+        CALENDAR | MAIL | DRIVE | SLIDES | SHEETS => "gws",
+        SALESFORCE => "sf",
         GITHUB => "gh",
         BROWSER if playwright().join("package.json").is_file() => "node",
         _ => return None,
@@ -74,11 +87,18 @@ fn executable(server: &str) -> Option<PathBuf> {
 pub(super) fn installed() -> Vec<&'static str> {
     SERVICES
         .into_iter()
-        .filter(|name| matches!(*name, NOTES | DECISIONS) || executable(name).is_some())
+        .filter(|name| {
+            matches!(*name, NOTES | DECISIONS)
+                || (*name == LOOKER && crate::looker::revision().is_some())
+                || executable(name).is_some()
+        })
         .collect()
 }
 
 pub(super) fn fingerprint(server: &str) -> Option<String> {
+    if server == LOOKER {
+        return crate::looker::revision();
+    }
     if server == DECISIONS {
         return Some("project-decisions-v1".into());
     }
@@ -100,9 +120,16 @@ pub(super) fn allowed_remote(entry: &Value) -> bool {
     let name = entry["tool"].as_str().unwrap_or_default();
     if name.starts_with("browser_")
         || name.contains("uploadAttachment")
-        || name == "Get_Project_Token"
+        || matches!(name, "Get_Project_Token" | "Get-Project-Token")
     {
         return false;
+    }
+    if entry["server"] == LOOKER {
+        return matches!(
+            name,
+            "get_looks" | "get_dashboards" | "get_dashboard" | "run_look" | "query"
+        ) && entry["annotations"]["readOnlyHint"] == true
+            && entry["annotations"]["destructiveHint"] != true;
     }
     if entry["server"]
         .as_str()
@@ -135,8 +162,11 @@ pub(super) fn allowed_remote(entry: &Value) -> bool {
         .is_some_and(|server| server.to_lowercase().contains("mixpanel"))
     {
         return matches!(
-            name,
-            "Get_Projects"
+            name.replace('-', "_").as_str(),
+            "Get_Business_Context"
+                | "Search_Entities"
+                | "List_Dashboards"
+                | "Get_Projects"
                 | "Get_Metric"
                 | "Get_Report"
                 | "Get_Experiment"
@@ -195,6 +225,12 @@ fn catalog(server: &str) -> Vec<Value> {
             }
             let spec = match key {
                 "attendees" | "to" => json!({"type":"array","items":{"type":"string"}}),
+                "slides" => {
+                    json!({"type":"array","minItems":1,"maxItems":10,"items":{"type":"object","additionalProperties":false,"properties":{"title":{"type":"string"},"body":{"type":"string"}},"required":["title","body"]}})
+                }
+                "rows" => {
+                    json!({"type":"array","items":{"type":"array","items":{"type":"string"}}})
+                }
                 "minutes" | "number" => json!({"type":"integer"}),
                 "steps" => {
                     json!({"type":"array","items":{"type":"object","properties":{"click":{"type":"string"},"expect":{"type":"string"}}}})
@@ -207,6 +243,38 @@ fn catalog(server: &str) -> Vec<Value> {
             "input":{"type":"object","required":required,"additionalProperties":false,"properties":properties}}));
     };
     match server {
+        LOOKER => {
+            add(
+                "get_looks",
+                true,
+                "Find up to 20 saved Looks by part of a title.",
+                "title",
+            );
+            add(
+                "get_dashboards",
+                true,
+                "Find up to 20 Looker dashboards by part of a title.",
+                "title",
+            );
+            add(
+                "get_dashboard",
+                true,
+                "List tiles and saved look_id or query_id for a dashboard. Dashboard filters do not carry into standalone results.",
+                "dashboard_id",
+            );
+            add(
+                "run_look",
+                true,
+                "Run an existing Look by ID. At most 100 rows. Cite its ID and flag possible truncation.",
+                "look_id",
+            );
+            add(
+                "query",
+                true,
+                "Run an existing Looker query by ID, up to 100 rows. No SQL or dashboard filters. Cite its ID and flag possible truncation.",
+                "query_id",
+            );
+        }
         DECISIONS => add(
             "search_decisions",
             true,
@@ -272,6 +340,54 @@ fn catalog(server: &str) -> Vec<Value> {
                 false,
                 "Append text to this Google document.",
                 "id body",
+            );
+        }
+        SLIDES => {
+            add(
+                "read_presentation",
+                true,
+                "Read text from up to 30 slides by Google presentation ID.",
+                "id",
+            );
+            add(
+                "create_presentation",
+                false,
+                "Create a blank Google Slides presentation. Then propose append_slides separately.",
+                "title",
+            );
+            add(
+                "append_slides",
+                false,
+                "Append 1–10 editable title and body slides by Google presentation ID. One claim per slide, evidence and source in the body. Anyone with access can see them.",
+                "id slides",
+            );
+        }
+        SHEETS => {
+            add(
+                "read_sheet",
+                true,
+                "Read formatted values from an A1 rectangle up to 100 rows by 26 columns. Optional tab name.",
+                "id range tab?",
+            );
+            add(
+                "create_spreadsheet",
+                false,
+                "Create a Google Sheet with up to 100 rows of literal text, including a header. No formulas.",
+                "title rows",
+            );
+        }
+        SALESFORCE => {
+            add(
+                "opportunity_summary",
+                true,
+                "Salesforce opportunity counts by stage and won status, filtered by opportunity name and close date. Period is LAST_N_DAYS:30, LAST_N_DAYS:90, THIS_QUARTER or LAST_QUARTER. Do not infer subscriptions or customer counts.",
+                "keyword period",
+            );
+            add(
+                "case_summary",
+                true,
+                "Salesforce case counts by reason and status matching a subject and creation date. Period is LAST_N_DAYS:30, LAST_N_DAYS:90, THIS_QUARTER or LAST_QUARTER.",
+                "keyword period",
             );
         }
         GITHUB => {
@@ -766,6 +882,7 @@ impl Invocation<'_> {
             CALENDAR => self.calendar(args, tool == "schedule_meeting").await,
             MAIL => self.mail(tool, args).await,
             DRIVE => self.docs(tool, args).await,
+            SLIDES | SHEETS | SALESFORCE => self.product_tool(tool, args).await,
             GITHUB => {
                 let (method, path, body) = github(tool, args)?;
                 let mut command = vec![
@@ -933,7 +1050,19 @@ pub(super) async fn discover(root: &Path, job: &mut Job, entries: &mut Vec<Value
     );
     crate::activity::record(root, job.provider.name(), "Action", Some(job.work.id), tool);
     super::stage(root, job, "Using tool", Some(server))?;
-    let response = if matches!(server, NOTES | DECISIONS) {
+    let mut history = json!({"call":call});
+    let response = if server == LOOKER {
+        let account = fingerprint(server).context("Reconnect Looker")?;
+        ensure!(
+            grants.current_native(server)
+                && (job.tools.research
+                    || job.tools.polling
+                    || job.tools.native_fingerprint.as_ref() == Some(&account)),
+            "Looker connection changed"
+        );
+        history["connection"] = json!(account);
+        crate::looker::run(account, tool, input).await?
+    } else if matches!(server, NOTES | DECISIONS) {
         let brain = job.brain.as_deref().context("Brain unavailable")?;
         ensure!(
             super::proactive::route(brain)?.as_deref() == Some(root),
@@ -957,9 +1086,8 @@ pub(super) async fn discover(root: &Path, job: &mut Job, entries: &mut Vec<Value
     };
     super::stage(root, job, "Reading result", None)?;
     ensure!(response.to_string().len() <= 64000, "Result too large");
-    job.tools
-        .history
-        .push(json!({"call":call,"response":response}));
+    history["response"] = response;
+    job.tools.history.push(history);
     if !job.tools.polling {
         with_job(root, job.work.id, |current| {
             if current.revision == job.revision && current.work.status == Status::Working {
@@ -1123,6 +1251,14 @@ mod tests {
             ("mobbin", "add_comment", false),
             ("mobbin", "save_content", false),
             ("mobbin", "create_collection", false),
+            ("mixpanel", "Get-Business-Context", true),
+            ("mixpanel", "Get-Projects", true),
+            ("mixpanel", "Search-Entities", true),
+            ("mixpanel", "Get-Report", true),
+            ("mixpanel", "Get_Report", true),
+            ("mixpanel", "Run-Query", true),
+            ("mixpanel", "Get-Project-Token", false),
+            ("mixpanel", "Create-Dashboard", false),
             ("looker", "run_look", true),
             ("looker", "query", true),
             ("looker", "make_look", false),
@@ -1138,6 +1274,18 @@ mod tests {
             );
             entry["annotations"]["destructiveHint"] = json!(true);
             assert!(!grants::recognized_read(&call, &[entry]));
+        }
+    }
+
+    #[test]
+    fn native_looker_only_exposes_bounded_report_reads() {
+        let tools = catalog(LOOKER);
+        assert_eq!(tools.len(), 5);
+        for tool in &tools {
+            let request =
+                json!({"server":LOOKER,"tool":tool["tool"],"arguments":{"title":"activation"}});
+            assert!(grants::recognized_read(&request, &tools));
+            assert!(!grants::Grants::default().automatic(&request, &tools));
         }
     }
 

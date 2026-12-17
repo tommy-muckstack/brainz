@@ -105,8 +105,88 @@ impl Role {
     }
 }
 
+fn requests_research(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    if [
+        "no tools",
+        "without tools",
+        "no external",
+        "offline only",
+        "do not use",
+        "don't use",
+        "don’t use",
+        "never use",
+        "only the supplied",
+        "only the provided",
+    ]
+    .iter()
+    .any(|limit| text.contains(limit))
+    {
+        return false;
+    }
+    text.split(['.', '!', '?', '\n', ';']).any(|sentence| {
+        let words = sentence
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .filter(|word| !matches!(*word, "" | "available" | "the" | "our" | "my" | "paired"))
+            .collect::<Vec<_>>();
+        if words.iter().any(|word| {
+            matches!(
+                *word,
+                "no" | "never"
+                    | "without"
+                    | "avoid"
+                    | "not"
+                    | "don"
+                    | "exclude"
+                    | "tutorial"
+                    | "example"
+                    | "hypothetical"
+            )
+        }) {
+            return false;
+        }
+        if codex_work::prompts::growth_update(sentence) {
+            return true;
+        }
+        words.iter().enumerate().any(|(index, verb)| {
+            let source = &words[index + 1..];
+            let named = matches!(
+                source,
+                ["mixpanel" | "looker" | "salesforce", ..]
+                    | ["google", "docs" | "sheets" | "slides" | "drive", ..]
+                    | ["brain", "notes", ..]
+            );
+            named
+                && (matches!(
+                    *verb,
+                    "use" | "using" | "search" | "query" | "check" | "read"
+                ) || matches!(*verb, "from" | "in" | "with" | "via")
+                    && words[..index].iter().any(|word| {
+                        matches!(
+                            *word,
+                            "compare" | "pull" | "find" | "get" | "measure" | "analyze" | "look"
+                        )
+                    }))
+        })
+    })
+}
+
 impl Composer {
     pub(super) fn plan(&self, text: &str) -> Plan {
+        if !self.quick_chat
+            && !self.actions
+            && self.lead.is_none()
+            && self.reviewer.is_none()
+            && !self.sources.auto
+            && self.sources.selected.is_empty()
+            && requests_research(text)
+        {
+            return Plan {
+                actions: true,
+                lead: Role::Strategy,
+                reviewer: None,
+            };
+        }
         let lead = self.lead.unwrap_or_else(|| Role::infer(text));
         Plan {
             actions: self.actions,
@@ -429,7 +509,7 @@ impl MenuView {
         let quick = attached || !local || self.command.quick_chat;
         let label = if quick {
             "Quick chat".into()
-        } else if self.command.actions {
+        } else if plan.actions {
             plan.label()
         } else if self.command.lead.is_none() {
             if text.is_empty() {
@@ -524,7 +604,7 @@ impl MenuView {
                             ),
                         ),
                 );
-        if self.command.actions && !quick {
+        if plan.actions && !quick {
             panel = panel.child(
                 Label::new(if plan.lead == Role::Strategy {
                     "Connected research · Read only"
@@ -551,7 +631,7 @@ impl MenuView {
                 .pt_1()
                 .child(
                     Button::new("auto", "Auto")
-                        .toggle_state(!quick && !self.command.actions && self.command.lead.is_none())
+                        .toggle_state(!quick && !plan.actions && self.command.lead.is_none())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.command.lead = None;
                             this.command.reviewer = None;
@@ -575,7 +655,7 @@ impl MenuView {
                 )
                 .child(
                     Button::new("research", "Research")
-                        .toggle_state(self.command.actions && self.command.lead==Some(Role::Strategy))
+                        .toggle_state(plan.actions && plan.lead==Role::Strategy)
                         .tooltip(Tooltip::text("Compare customer feedback, usage and backlog evidence. Read only."))
                         .on_click(cx.listener(|this,_,window,cx|{
                             this.command=Composer {actions:true,lead:Some(Role::Strategy),..Default::default()};
@@ -600,7 +680,7 @@ impl MenuView {
         );
         let mut roles = v_flex().gap_1();
         for role in Role::ALL {
-            let selected = plan.lead == role && !quick && !self.command.actions;
+            let selected = plan.lead == role && !quick && !plan.actions;
             roles = roles.child(
                 h_flex()
                     .gap_1()
@@ -637,6 +717,7 @@ impl MenuView {
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.command.lead = Some(role);
+                                this.command.actions = false;
                                 this.command.quick_chat = false;
                                 this.command.sources.auto = false;
                                 this.command.reviewer = None;
@@ -646,7 +727,7 @@ impl MenuView {
                             })),
                     )
                     .when(
-                        !selected && !quick && !self.command.actions && role.check().is_some(),
+                        !selected && !quick && !plan.actions && role.check().is_some(),
                         |row| {
                             row.child(
                                 IconButton::new(
@@ -698,7 +779,7 @@ impl MenuView {
                     .child(roles),
             )
             .child(
-                Label::new(if self.command.actions {
+                Label::new(if plan.actions {
                     "Manage connected sources in Crew settings."
                 } else if quick {
                     "Choose sources or enable Auto search for this chat."
@@ -717,6 +798,39 @@ impl MenuView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_source_requests_route_to_read_only_research() {
+        for prompt in [
+            "Give me my growth metrics update",
+            "Use Mixpanel Get_Projects",
+            "Find expansion opportunities. Use available Mixpanel reports.",
+            "Compare trials in Looker.",
+            "Use Mixpanel. Don’t guess.",
+            "Read my Google Sheets file.",
+            "Search Salesforce for the product",
+            "Search my paired Brain notes",
+        ] {
+            assert_eq!(Composer::default().plan(prompt).label(), "Research");
+        }
+        for prompt in [
+            "Define growth metrics",
+            "Explain Mixpanel",
+            "Do not use Looker",
+            "Write a Mixpanel tutorial",
+            "Write a tutorial in Mixpanel",
+            "Don't use Mixpanel. Query Looker",
+            "Use Salesforce. No external tools.",
+            "Explain Google Sheets",
+        ] {
+            assert!(!Composer::default().plan(prompt).actions);
+        }
+        let manual = Composer {
+            lead: Some(Role::Brainz),
+            ..Default::default()
+        };
+        assert!(!manual.plan("Use Mixpanel").actions);
+    }
+
     #[test]
     fn context_is_opt_in_bounded_and_removable() {
         let mut sources = Sources {

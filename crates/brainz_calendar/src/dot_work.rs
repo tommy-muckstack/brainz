@@ -96,6 +96,8 @@ pub struct Suggestion {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Section {
+    #[serde(skip)]
+    pub(crate) replace_selection: bool,
     #[cfg(target_os = "macos")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) watch: Option<Box<crate::codex_work::ownership::Watch>>,
@@ -413,7 +415,7 @@ pub fn submit_for_brain(
     Ok(())
 }
 
-fn validate_instruction(instruction: &str) -> Result<()> {
+pub(crate) fn validate_instruction(instruction: &str) -> Result<()> {
     ensure!(!instruction.trim().is_empty(), "Enter an instruction first");
     ensure!(
         instruction.chars().count() <= MAX_INSTRUCTION_CHARS,

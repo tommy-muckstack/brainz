@@ -364,10 +364,7 @@ mod native {
         cx.spawn(async move |cx| {
             while let Ok(index) = receiver.recv().await {
                 cx.update(|cx| match SHORTCUTS.get(index as usize) {
-                    Some((_, Some(kind))) => {
-                        crate::capture_menu::close_menu(cx);
-                        native_capture::trigger(*kind, cx)
-                    }
+                    Some((_, Some(kind))) => native_capture::trigger(*kind, cx),
                     Some((_, None)) => open(cx),
                     None => {}
                 });

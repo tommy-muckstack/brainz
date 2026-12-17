@@ -136,7 +136,10 @@ pub(super) fn recognized_read(call: &Value, catalog: &[Value]) -> bool {
     {
         return false;
     }
-    if name.to_lowercase().contains("looker") || name.to_lowercase().contains("mobbin") {
+    if ["looker", "mobbin", "mixpanel"]
+        .iter()
+        .any(|source| name.to_lowercase().contains(source))
+    {
         return super::integrations::allowed_remote(entry)
             && call["arguments"]
                 .as_object()
@@ -158,6 +161,11 @@ pub(super) fn recognized_read(call: &Value, catalog: &[Value]) -> bool {
                 | "search_email"
                 | "search_drive"
                 | "read_document"
+                | "read_presentation"
+                | "read_sheet"
+                | "opportunity_summary"
+                | "case_summary"
+                | "getAccessibleAtlassianResources"
                 | "slack_search_messages"
                 | "Get_Projects"
                 | "Get_Metric"
@@ -241,6 +249,143 @@ pub(super) fn attach(job: &mut Job, root: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    #[ignore = "Uses a signed-in Mixpanel connector and an explicitly selected saved report"]
+    fn live_mixpanel_research_read() -> Result<()> {
+        use crate::codex_work::{Plan, Queue, Status, queues, specialists::Role, tools};
+        use anyhow::{Context as _, ensure};
+        let project = std::env::var("BRAINZ_TEST_PROJECT")?.parse::<u64>()?;
+        let report = std::env::var("BRAINZ_TEST_REPORT")?.parse::<u64>()?;
+        let directory = tempfile::tempdir()?;
+        let config = std::path::PathBuf::from(std::env::var("BRAINZ_TEST_CONFIG")?);
+        ensure!(config.is_absolute() && config.join("codex/config.toml").is_file());
+        std::os::unix::fs::symlink(config, directory.path().join("config"))?;
+        paths::set_custom_data_dir(
+            directory
+                .path()
+                .to_str()
+                .context("Invalid temporary path")?,
+        );
+        let brain = std::path::PathBuf::from(std::env::var("BRAINZ_TEST_BRAIN")?);
+        let keyword = std::env::var("BRAINZ_TEST_KEYWORD")?;
+        ensure!(brain.is_absolute() && !keyword.trim().is_empty());
+        let root = &crate::codex_work::proactive::route(&brain)?.context("Missing pairing")?;
+        std::fs::create_dir_all(root)?;
+        for (name, _) in Grants::default().sources(root) {
+            if name != "mixpanel" && name != "brainz:notes" {
+                Grants::set(root, &name, None)?;
+            }
+        }
+        Grants::set(root, "brainz:notes", Some(Access::Research))?;
+        let grants = Grants::set(root, "mixpanel", Some(Access::Research))?;
+        let mut job = Job::new("Read the supplied Mixpanel report".into(), None, None);
+        job.plan = Some(Plan {
+            actions: true,
+            lead: Role::Strategy,
+            reviewer: None,
+        });
+        job.brain = Some(brain);
+        job.tools = grants.session(root)?;
+        ensure!(job.tools.servers == ["mixpanel"]);
+        job.update(Status::Working, "Testing");
+        let mut queue = Queue::load(root)?;
+        queue.jobs.push(job.clone());
+        queues()?.insert(root.clone(), queue);
+        if std::env::var("BRAINZ_TEST_MODEL").as_deref() == Ok("1") {
+            job.instructions = vec![format!(
+                "Use Mixpanel project {project} and search my Brain notes for {keyword}. Find the saved {keyword} sidebar to page view funnel yourself. Read its results. What can it establish about paid conversion? Propose one contrarian bet for one engineer in six weeks, a rival explanation, a reversible test with a stop rule and what gets deferred. Cite counts and the note filename. No other sources."
+            )];
+            for _ in 0..7 {
+                let answer = smol::block_on(crate::codex_work::execute(root, &mut job))?;
+                if let Some(call) = answer.call {
+                    ensure!(answer.research, "Additional approval required");
+                    job.tools.research = true;
+                    job.tools.approved = Some(call);
+                } else {
+                    ensure!(
+                        job.tools
+                            .history
+                            .iter()
+                            .any(|item| item["call"]["tool"] == "search_notes"
+                                && item["response"]["excerpts"].is_string()),
+                        "Missing Brain evidence"
+                    );
+                    ensure!(
+                        job.tools
+                            .history
+                            .iter()
+                            .any(|item| item["call"]["tool"] == "Search-Entities"),
+                        "Missing report discovery"
+                    );
+                    ensure!(
+                        answer.result.contains(".md")
+                            && answer.result.chars().any(|ch| ch.is_ascii_digit()),
+                        "Missing source details"
+                    );
+                    let result = job
+                        .tools
+                        .history
+                        .iter()
+                        .find(|item| {
+                            item["call"]["tool"] == "Get-Report"
+                                && item["call"]["arguments"]["bookmark_id"] == report
+                        })
+                        .context("Missing report")?;
+                    let report_data: Value = serde_json::from_str(
+                        result["response"]
+                            .as_str()
+                            .context("No saved report response")?,
+                    )?;
+                    ensure!(!report_data["results"].is_null(), "Report metadata only");
+                    if let Ok(expected) = std::env::var("BRAINZ_TEST_COUNTS") {
+                        let digits = answer.result.replace(',', "");
+                        for count in expected.split_whitespace() {
+                            ensure!(
+                                digits
+                                    .split(|ch: char| !ch.is_ascii_digit())
+                                    .any(|value| value == count),
+                                "Missing expected count"
+                            );
+                        }
+                    }
+                    queues()?.remove(root);
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("Did not finish within the automatic read budget");
+        }
+        let mut catalog = smol::block_on(tools::discover(root, &mut job))?;
+        for (server, name, arguments) in [
+            ("brainz:notes", "search_notes", json!({"query":keyword})),
+            ("mixpanel", "Get-Business-Context", json!({})),
+            (
+                "mixpanel",
+                "Get-Report",
+                json!({"project_id":project,"bookmark_id":report,"skip_results":false}),
+            ),
+        ] {
+            let call = json!({"server":server,"tool":name,"arguments":arguments});
+            ensure!(grants.automatic(&call, &catalog), "Read unavailable");
+            job.tools.research = true;
+            job.tools.approved = Some(call);
+            catalog = smol::block_on(tools::discover(root, &mut job))?;
+        }
+        queues()?.remove(root);
+        let notes =
+            job.tools.history.first().context("Missing note search")?["response"]["excerpts"]
+                .as_str()
+                .context("No matching notes")?;
+        ensure!(
+            notes.to_lowercase().contains(&keyword.to_lowercase()),
+            "No matching note excerpt"
+        );
+        let item = job.tools.history.last().context("Missing read")?;
+        let result: Value =
+            serde_json::from_str(item["response"].as_str().context("Missing report")?)?;
+        ensure!(!result["results"].is_null(), "No data in report");
+        Ok(())
+    }
+
     #[test]
     fn inherit_enabled_connectors_and_respect_overrides() -> Result<()> {
         let servers: toml::Table = toml::from_str(

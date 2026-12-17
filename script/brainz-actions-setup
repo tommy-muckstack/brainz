@@ -15,7 +15,7 @@ case "${1:-check}" in
     npm install --prefix "$directory" --save-exact --no-audit --no-fund "${packages[@]}"
     if [[ "$1" != browser ]]; then
       "$google" --version
-      printf 'Set up Google separately with\n%q auth setup\n%q auth login --services calendar,gmail,drive,docs\n' "$google" "$google"
+      printf 'Set up Google separately with\n%q auth setup\n%q auth login --services calendar,gmail,drive,docs,slides,sheets\n' "$google" "$google"
     fi
     ;;
   check) ;;
@@ -32,6 +32,7 @@ find_tool() {
 }
 if [[ ! -x "$google" ]]; then google="$(find_tool gws)"; fi
 status 'Google Workspace CLI' "$google"
+status 'Salesforce CLI' "$(find_tool sf)"
 status 'GitHub CLI' "$(find_tool gh)"
 status 'Node.js' "$(find_tool node)"
 status 'Chrome' '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'

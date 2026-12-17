@@ -1129,7 +1129,7 @@ impl MenuView {
     fn research_controls(&self, cx: &Context<Self>) -> impl IntoElement {
         use codex_work::grants::{Access, Grants};
         let mut panel = v_flex().gap_1().child(small(
-            "Auto-read allows limited research for Actions and meeting work. Changes always ask.",
+            "Auto-read covers limited reads. To write to GitHub or Jira, use Actions and approve each change in Needs you.",
         ));
         panel = panel.child(
             action("connected-prep", "Research before meetings")

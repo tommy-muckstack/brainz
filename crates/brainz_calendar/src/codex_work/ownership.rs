@@ -517,7 +517,50 @@ fn design_reference(call: &Value) -> bool {
         .is_some_and(|name| name.to_lowercase().contains("mobbin"))
 }
 
+#[test]
+fn watch_only_targeted_note_searches() {
+    let mut call =
+        json!({"server":"brainz:notes","tool":"search_notes","arguments":{"query":"onboarding"}});
+    assert!(eligible(&call));
+    call["arguments"]["query"] = json!(" ");
+    assert!(!eligible(&call));
+    call["arguments"]["query"] = json!("x".repeat(121));
+    assert!(!eligible(&call));
+}
+
 fn eligible(call: &Value) -> bool {
+    if call["server"] == "brainz:notes" {
+        return call["tool"] == "search_notes"
+            && call["arguments"]["query"]
+                .as_str()
+                .is_some_and(|query| !query.trim().is_empty() && query.chars().count() <= 120)
+            && call["arguments"]
+                .as_object()
+                .is_some_and(|fields| fields.len() == 1);
+    }
+    if call["server"]
+        .as_str()
+        .is_some_and(|server| server.to_lowercase().contains("mixpanel"))
+    {
+        return matches!(
+            call["tool"].as_str(),
+            Some(
+                "Get-Report"
+                    | "Get_Report"
+                    | "Get-Experiment"
+                    | "Get_Experiment"
+                    | "Get-Metric"
+                    | "Get_Metric"
+                    | "Run-Query"
+                    | "Run_Query"
+                    | "get_report"
+                    | "query_segmentation"
+            )
+        ) && call["arguments"]
+            .as_object()
+            .is_some_and(|args| !args.is_empty() && args.len() <= 10)
+            && call["arguments"].to_string().len() <= 512;
+    }
     if design_reference(call) {
         return matches!(
             call["tool"].as_str(),
@@ -554,6 +597,9 @@ fn eligible(call: &Value) -> bool {
                 | "Get_Metric"
                 | "Run_Query"
                 | "read_document"
+                | "read_sheet"
+                | "opportunity_summary"
+                | "case_summary"
                 | "notion-fetch"
                 | "search_decisions"
         )
@@ -641,6 +687,7 @@ pub(crate) fn choices(root: &Path, id: Uuid, part: &Section) -> Result<Vec<Read>
             continue;
         };
         if !eligible(call)
+            || (server == "brainz:notes" && !item["response"]["excerpts"].is_string())
             || item["response"].is_null()
             || item["response"] == "Not executed. User requested a revision."
             || grants.access(server) != Some(super::grants::Access::Research)
@@ -648,7 +695,9 @@ pub(crate) fn choices(root: &Path, id: Uuid, part: &Section) -> Result<Vec<Read>
             continue;
         }
         let config = if let Some(hash) = integrations::fingerprint(server) {
-            if !grants.current_native(server) {
+            if !grants.current_native(server)
+                || (server == integrations::LOOKER && item["connection"] != hash)
+            {
                 continue;
             }
             hash
