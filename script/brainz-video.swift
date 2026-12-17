@@ -1584,8 +1584,12 @@ enum VideoLiveCheck {
         }
         let entry = Entry(id: UUID(), kind: .video, captured: formatter.string(from: Date()))
         Task {
-            try await Task.sleep(for: .seconds(2.5))
-            try Data().write(to: folder.appendingPathComponent("stop"))
+            do {
+                try await Task.sleep(for: .seconds(2.5))
+                try Data().write(to: folder.appendingPathComponent("stop"))
+            } catch {
+                FileHandle.standardError.write(Data("Couldn't stop the live check: \(error)\n".utf8))
+            }
         }
         let (end, take) = try await recorder.recordTake(target, entry: entry, root: root, options: options, live: VideoLive(),
                                                         camera: CameraBubble(), narration: Narration(url: folder.appendingPathComponent("Microphone.caf")),
