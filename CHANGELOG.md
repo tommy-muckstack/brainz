@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.119 (2026-12-17)
+
 ### Added
 
 - Brainz can check a tracked decision every six hours for 30 days and suggest grounded product work: scope fixes, launch checks, follow-ups, discovery tests, QA plans and roadmap tradeoffs, with small clickable prototypes.
