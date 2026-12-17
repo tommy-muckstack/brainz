@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.120 (2026-12-17)
+
 ### Added
 
 - Start product discovery from recent notes and selected reports. Review a short list of findings, try interactive alternatives and record outcomes.
