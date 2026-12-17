@@ -536,9 +536,14 @@ pub(super) fn ready_result(root: &Path, id: Uuid) -> Result<Work> {
 }
 
 pub(super) fn artifact(root: &Path, id: Uuid) -> Result<Work> {
+    #[cfg(not(test))]
     let queues = QUEUES
         .try_lock()
         .map_err(|_| anyhow::anyhow!("Tasks are updating. Try opening the result again."))?;
+    // Parallel tests share this process-wide map, so a brief hold elsewhere
+    // must wait rather than fail the read.
+    #[cfg(test)]
+    let queues = queues()?;
     let queue = queues.get(root).context("Missing task queue")?;
     let job = queue
         .jobs
