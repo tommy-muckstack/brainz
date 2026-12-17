@@ -2447,10 +2447,16 @@ mod tests {
         let start = jelly + 1. - length;
         let wound = trick_for(start + length * 0.22, true);
         let snapped = trick_for(start + length * 0.28, true);
-        assert!(wound.spin && wound.side < -0.5 && snapped.side.abs() < 0.05, "{wound:?} {snapped:?}");
+        assert!(
+            wound.spin && wound.side < -0.5 && snapped.side.abs() < 0.05,
+            "{wound:?} {snapped:?}"
+        );
         for step in 0..(10 * 400) {
             let pose = trick_for(step as f32 * 0.7, true);
-            assert!((-1e-3..=AVATAR_HOP_FOR_TESTS + 1e-3).contains(&pose.hop), "{pose:?}");
+            assert!(
+                (-1e-3..=AVATAR_HOP_FOR_TESTS + 1e-3).contains(&pose.hop),
+                "{pose:?}"
+            );
             assert!((-1. ..=1.).contains(&pose.squash), "{pose:?}");
         }
     }
