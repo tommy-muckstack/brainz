@@ -8,7 +8,7 @@ Only Brainz recordings and screenshots appear in Captures. MyMan is an optional,
 | Action | Global shortcut | Result |
 | --- | --- | --- |
 | Screenshot | Shift Command S | Select a region or press Space to pick a window. Escape cancels. Vision extracts text locally. |
-| Screen video | Control Option V | Confirm the entire main display and all Mac audio. The microphone stays off. |
+| Screen video | Control Option V | Select an area to capture with Mac audio. Camera and microphone start off and remember your choices. |
 | Meeting | Control Option M | Confirm microphone and all Mac audio. No video is saved. |
 | Save recording | Repeat the recording shortcut | Or press Stop in the avatar or the Mac menu bar. |
 
