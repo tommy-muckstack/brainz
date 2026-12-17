@@ -615,11 +615,9 @@ impl Render for AnswerNote {
                     )
                     .when_some(self.brain.clone(), |row, brain| {
                         row.child(
-                            Button::new("answer-agent-prompts", "Prompts")
+                            Button::new("answer-agent-prompts", "My prompts")
                                 .tab_index(0_isize)
-                                .tooltip(Tooltip::text(
-                                    "Edit this Brain’s agent prompt Markdown files",
-                                ))
+                                .tooltip(Tooltip::text("Edit prompts for this Brain on this Mac"))
                                 .on_click(move |_, _, cx| {
                                     if let Ok(directory) =
                                         crate::codex_work::prompts::directory(&brain)

@@ -640,12 +640,10 @@ impl ResultNote {
                 );
             }
             extras = extras.child(
-                Button::new("brief-agent-prompts", "Brain prompts")
+                Button::new("brief-agent-prompts", "My prompts")
                     .label_size(LabelSize::Small)
                     .color(ink(MUTED))
-                    .tooltip(Tooltip::text(
-                        "Edit prompt files in the paired Brain. These may sync.",
-                    ))
+                    .tooltip(Tooltip::text("Edit prompts for this Brain on this Mac"))
                     .on_click(move |_, _, cx| {
                         if let Some(brain) = crate::github_sync::state(cx)
                             .and_then(|state| state.read(cx).repo().cloned())
