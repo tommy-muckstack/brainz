@@ -78,7 +78,7 @@ enum MeetingPage: String, CaseIterable {
     case transcript = "Live", notes = "Notes", highlights = "Highlights", shots = "Shots"
 }
 
-struct MeetingLine: Equatable {
+struct MeetingLine: Equatable, Codable {
     let speaker: String
     let time: String
     let text: String
@@ -122,6 +122,8 @@ final class MeetingWidget: NSObject, ObservableObject {
     private var hovering = false
     private var collapseTask: Task<Void, Never>?
     @Published var saving = false
+    /// Notes, highlights and screenshots written above the transcript in Text.md.
+    private(set) var preamble = ""
     let folder: URL
     let started: Date
     let status: String
@@ -251,7 +253,8 @@ final class MeetingWidget: NSObject, ObservableObject {
         if !highlights.isEmpty { sections.append("## Highlights\n\n" + highlights.map { "- " + $0 }.joined(separator: "\n")) }
         if !shots.isEmpty { sections.append("## Screenshots\n\n" + shots.map { "![Meeting screenshot](\($0.lastPathComponent))" }.joined(separator: "\n")) }
         if !sections.isEmpty {
-            document = "# Meeting\n\n" + sections.joined(separator: "\n\n") + "\n\n" + document
+            preamble = "# Meeting\n\n" + sections.joined(separator: "\n\n") + "\n\n"
+            document = preamble + document
             try Data(document.utf8).write(to: url, options: .atomic)
         }
     }
@@ -454,17 +457,88 @@ final class BrainDestination {
         guard linkat(parent, temp, parent, name, 0) == 0 else { throw CaptureError.invalidWorkspace }
     }
 
-    /// Nil when there is nothing to keep: no notes typed and no captions.
-    func save(entry: Entry, title: String, notes: String, lines: [MeetingLine]) throws -> String? {
-        let notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
-        if notes.isEmpty && lines.isEmpty { return nil }
+    /// The exact files written to the Brain, kept so a later transcript pass
+    /// can tell whether the user has edited them since.
+    struct Rendered: Codable, Equatable {
+        let name: String
+        let note: String
+        let transcript: String?
+    }
+
+    /// Replaces an existing file atomically: the old version stays until the new one is complete.
+    private func replace(_ text: String, in parent: Int32, name: String) throws {
+        let temp = ".brainz-\(UUID().uuidString).tmp"
+        let fd = openat(parent, temp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw CaptureError.invalidWorkspace }
+        defer { unlinkat(parent, temp, 0) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try file.write(contentsOf: Data(text.utf8))
+        try file.synchronize()
+        try file.close()
+        guard renameat(parent, temp, parent, name) == 0 else { throw CaptureError.invalidWorkspace }
+    }
+
+    private func read(_ name: String, in parent: Int32) -> String? {
+        let fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        return (try? file.readToEnd()).map { String(decoding: $0, as: UTF8.self) } ?? ""
+    }
+
+    private func verify() throws {
         var original = stat(), current = stat()
         guard fstat(directory, &original) == 0, lstat(root.path, &current) == 0,
               original.st_dev == current.st_dev, original.st_ino == current.st_ino else {
             throw CaptureError.invalidWorkspace
         }
+    }
+
+    /// Nil when there is nothing to keep: no notes typed and no captions.
+    func save(entry: Entry, title: String, notes: String, lines: [MeetingLine]) throws -> String? {
+        try saveRendered(entry: entry, title: title, notes: notes, lines: lines)?.name
+    }
+
+    func saveRendered(entry: Entry, title: String, notes: String, lines: [MeetingLine]) throws -> Rendered? {
+        guard let rendered = render(entry: entry, title: title, notes: notes, lines: lines) else { return nil }
+        try verify()
         let meetings = try subfolder("meetings", parent: directory)
         defer { close(meetings) }
+        if let transcript = rendered.transcript {
+            let transcripts = try subfolder("transcripts", parent: meetings)
+            defer { close(transcripts) }
+            try publish(transcript, in: transcripts, name: rendered.name)
+        }
+        try publish(rendered.note, in: meetings, name: rendered.name)
+        return rendered
+    }
+
+    /// Swaps the live captions saved at Stop for the full transcript. A file
+    /// the user has changed since is left alone, as My Man does.
+    func upgrade(entry: Entry, title: String, notes: String, lines: [MeetingLine],
+                 previous: Rendered?) throws -> Rendered? {
+        guard let previous else { return try saveRendered(entry: entry, title: title, notes: notes, lines: lines) }
+        guard let next = render(entry: entry, title: title, notes: notes, lines: lines),
+              next.name == previous.name else { return previous }
+        try verify()
+        let meetings = try subfolder("meetings", parent: directory)
+        defer { close(meetings) }
+        if let transcript = next.transcript {
+            let transcripts = try subfolder("transcripts", parent: meetings)
+            defer { close(transcripts) }
+            let current = read(next.name, in: transcripts)
+            if current == nil || current == previous.transcript {
+                try replace(transcript, in: transcripts, name: next.name)
+            }
+        }
+        if read(next.name, in: meetings) == previous.note {
+            try replace(next.note, in: meetings, name: next.name)
+        }
+        return next
+    }
+
+    private func render(entry: Entry, title: String, notes: String, lines: [MeetingLine]) -> Rendered? {
+        let notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        if notes.isEmpty && lines.isEmpty { return nil }
         let safeTitle = title.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(120)
         let heading = safeTitle.isEmpty ? "Meeting" : String(safeTitle)
         let slug = heading.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber })
@@ -482,20 +556,13 @@ final class BrainDestination {
         if !highlights.isEmpty {
             note += "## Highlights from captions\n\n" + highlights.map { "> " + $0 }.joined(separator: "\n\n") + "\n"
         }
-        if lines.isEmpty {
-            try publish(note, in: meetings, name: name)
-        } else {
-            let transcripts = try subfolder("transcripts", parent: meetings)
-            defer { close(transcripts) }
-            var transcript = metadata + "# \(heading) · Transcript\n\n[Meeting notes](../\(name))\n\n"
-            for line in lines {
-                let quote = line.text.split(whereSeparator: \.isNewline).joined(separator: " ")
-                transcript += "> **\(line.time) · \(line.speaker)**  \(quote)\n\n"
-            }
-            try publish(transcript, in: transcripts, name: name)
-            try publish(note, in: meetings, name: name)
+        guard !lines.isEmpty else { return Rendered(name: name, note: note, transcript: nil) }
+        var transcript = metadata + "# \(heading) · Transcript\n\n[Meeting notes](../\(name))\n\n"
+        for line in lines {
+            let quote = line.text.split(whereSeparator: \.isNewline).joined(separator: " ")
+            transcript += "> **\(line.time) · \(line.speaker)**  \(quote)\n\n"
         }
-        return name
+        return Rendered(name: name, note: note, transcript: transcript)
     }
 }
 
@@ -508,23 +575,37 @@ enum CallTranscript {
         return false
     }
 
-    static func lines(_ tracks: [(speaker: String, url: URL, start: Double)], log: MeetingLog) async -> [MeetingLine] {
+    /// One saved track: its file in the capture folder and where it starts,
+    /// in seconds from the start of the meeting.
+    struct Source: Codable, Equatable {
+        let speaker: String
+        let file: String
+        let offset: Double
+    }
+
+    /// Throws when a track could not be transcribed, so the caller can retry.
+    static func lines(_ sources: [Source], in folder: URL) async throws -> [MeetingLine] {
         guard #available(macOS 26.0, *) else { return [] }
         var lines = [(Double, MeetingLine)]()
-        let now = ProcessInfo.processInfo.systemUptime
-        for track in tracks where regular(track.url) {
-            let began = Date(timeIntervalSinceNow: track.start - now)
+        for source in sources {
+            let url = folder.appendingPathComponent(source.file)
+            guard !source.file.contains("/"), regular(url) else { continue }
             do {
-                for (offset, text) in try await transcribe(track.url) {
-                    let at = began.addingTimeInterval(offset)
-                    lines.append((at.timeIntervalSince(log.started),
-                                  MeetingLine(speaker: track.speaker, time: log.time(at), text: text)))
+                for (offset, text) in try await transcribe(url) {
+                    let at = source.offset + offset
+                    lines.append((at, MeetingLine(speaker: source.speaker, time: clock(at), text: text)))
                 }
             } catch {
-                FileHandle.standardError.write(Data("Transcription failed for \(track.speaker).\n".utf8))
+                FileHandle.standardError.write(Data("Transcription failed for \(source.speaker).\n".utf8))
+                throw error
             }
         }
         return lines.sorted { $0.0 < $1.0 }.map(\.1)
+    }
+
+    static func clock(_ seconds: Double) -> String {
+        let seconds = max(0, Int(seconds))
+        return String(format: "%02d:%02d", seconds / 60, seconds % 60)
     }
 
     @available(macOS 26.0, *)
@@ -555,9 +636,12 @@ enum CallTranscript {
         return try await collected.value
     }
 
+    static func document(_ lines: [MeetingLine]) -> String {
+        "# Meeting transcript\n\n" + lines.map { "**\($0.speaker) · \($0.time)**  \($0.text)\n\n" }.joined()
+    }
+
     static func write(_ lines: [MeetingLine], to url: URL) throws {
-        let body = lines.map { "**\($0.speaker) · \($0.time)**  \($0.text)\n\n" }.joined()
-        try Data(("# Meeting transcript\n\n" + body).utf8).write(to: url, options: .atomic)
+        try Data(document(lines).utf8).write(to: url, options: .atomic)
     }
 }
 

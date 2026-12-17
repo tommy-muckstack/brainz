@@ -64,6 +64,15 @@ file under `meetings/transcripts/`. Both carry the capture ID and link to
 each other. The main note starts with your own writing. Generated highlights
 and transcript speech are quoted to keep them separate from to-do bullets.
 Your own task bullets are eligible for your normal meeting follow-up settings.
+
+Stop saves right away with your notes and the live captions. With
+transcription on, a background job then transcribes the whole call from the
+saved audio and replaces the live captions in `Text.md` and in the Brain
+files. It skips any Brain file you have edited since Stop. The job runs in its
+own session, so quitting Brainz doesn't stop it. It retries up to three times.
+A job that was interrupted resumes when the next meeting starts. After three
+failed attempts the audio is kept and the marker becomes
+`Transcribe.failed.json`.
 The files can sync to GitHub and be found by Brain search and agents.
 Uncheck this option for a local-only recording. Direct CLI and MCP recordings
 use the local library. An unavailable destination leaves the local copy intact.
