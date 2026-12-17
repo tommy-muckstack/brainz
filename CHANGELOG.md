@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.118 (2026-12-17)
+
 ### Added
 
 - Chat with any task result in the same document and chat layout as meeting briefs. Replies stay with the task, and you can restore earlier versions.
