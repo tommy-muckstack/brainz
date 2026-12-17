@@ -12,9 +12,6 @@
 
 ### Changed
 
-- The avatar keeps decisions above your work, with a fixed composer and a folder for Calendar, Sticky Notes and Captures. Try a local sample note without connecting an account.
-- Preview and remove sources for a task or Quick chat. Scheduled reviews now rank matching decisions and commitments and skip runs without useful context.
-- Quick Ask, Notion backup and pasted MyMan credentials use macOS Keychain. Reconnect existing MyMan connectors to replace old settings that may contain tokens.
 - Personal agent prompts and schedules now live on this Mac for each workspace. Review and copy any custom instructions from old repository templates using **My prompts**.
 - Meeting notes and transcripts now stay local by default. Use the recording widget to share individual meetings, even if you previously enabled automatic export.
 
