@@ -398,7 +398,7 @@ pub fn decisions(cx: &mut App) -> usize {
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct Presence {
-    pub working: [bool; 5],
+    pub working: [Option<codex_work::specialists::Role>; 5],
 }
 
 pub(super) fn presence(cx: &App) -> Presence {
@@ -410,10 +410,8 @@ pub(super) fn presence(cx: &App) -> Presence {
     }
 }
 
-pub(super) fn portrait(slot: usize, phase: f32) -> Option<gpui::Div> {
-    worker_faces::FACES
-        .get(slot)
-        .map(|face| face.miniature(phase))
+pub(super) fn portrait(role: codex_work::specialists::Role, phase: f32) -> gpui::Div {
+    role.face().miniature(phase)
 }
 
 pub(super) fn show_crew(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) {

@@ -280,7 +280,7 @@ fn notes(brain: &Path, config: &BrainConfig) -> Vec<(SystemTime, PathBuf)> {
     files
 }
 
-fn terms(text: &str) -> HashSet<String> {
+pub(super) fn terms(text: &str) -> HashSet<String> {
     text.to_lowercase()
         .split(|ch: char| !ch.is_alphanumeric())
         .filter(|word| {

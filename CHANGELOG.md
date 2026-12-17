@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Improved
+
+- Recognize each specialist by the same avatar in Ask Brainz, active work, and chat replies.
+- Follow live captions alongside your meeting brief. Ask a worker to search Brain notes after a call and approve a specific local meeting for context.
+
 ## 0.1.123 (2026-12-17)
 
 ### Improved

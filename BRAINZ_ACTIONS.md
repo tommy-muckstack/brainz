@@ -1,6 +1,6 @@
 # Research and Actions in the avatar
 
-Pair a Brain and sign in to your chosen AI provider. Open the avatar and type directly into **Ask Brainz**. Brainz routes the request automatically. To choose a specialist, change local prompts, or override the mode, open **Crew settings → Agents and prompts**. The input stays at the top as you scroll. You can still create a sticky from the plus tile in Sticky Notes.
+Pair a Brain and sign in to your chosen AI provider. Open the avatar and type directly into **Ask Brainz**. Brainz routes the request automatically. The avatar previews the lead as you type. Hover to see its name and specialty. Meetings uses a blue cloud, Strategy a coral cat, Coding a green bunny, and Brainz a yellow gumdrop. To choose a specialist, change local prompts, or override the mode, open **Crew settings → Agents and prompts**. The input stays at the top as you scroll. You can still create a sticky from the plus tile in Sticky Notes.
 
 Click the name or chevron on **Work**, **Calendar**, **Sticky Notes** or **Captures** to fold just that section. Each starts expanded. Brainz remembers your choices on this Mac across restarts. Captures appears when there are recent items. Hover over a capture button to see the action and shortcut.
 
@@ -173,7 +173,9 @@ Select text and choose a color from the formatting bar or use **⌘U** for under
 
 ## During the meeting
 
-When Brainz starts recording a linked meeting, open **Live** between **Pre-meeting brief** and **Notes**. The panel shows elapsed recording time, short-lived hints, work in progress and completed answers or drafts. The original brief stays editable alongside it in a wide window. **Listening** means local transcription is on. **Audio only** means live transcription is off or unavailable. Brainz does not start a recording when you open a brief.
+When Brainz starts recording a linked meeting, open **Live** between **Pre-meeting brief** and **Notes**. The panel shows elapsed recording time, a rolling transcript, short-lived hints, work in progress and completed answers or drafts. When transcription is on, interim words appear in blue above Highlights. The panel keeps the most recent 24 finalized speech segments and current speech in memory. Scroll up to pause following the latest words. The full recording transcript remains available through Captures. The original brief stays editable alongside it in a wide window. **Listening** means local transcription is on. **Audio only** means live transcription is off or unavailable. Brainz does not start a recording when you open a brief.
+
+After a call, try **Summarize the meeting notes from my pilot call with Ira** or **Use the transcript from this meeting to list decisions and owners** in the brief. A text-only worker can search the paired Brain with your existing Brain notes permission. It can also propose a specific meeting from this workspace. Check the title and time before approving. The approval allows excerpts from the local brief notes and saved transcript to go to your selected provider for this request. A transcript may still be incomplete while the recorder finishes processing. No separate meeting processor run is required. This does not publish recordings to the Brain.
 
 The invitation reminder disappears about 90 seconds after recording starts, or sooner if it ends. Open the brief from Work or Calendar at any time. **Meeting completed** shows the recorded duration. This follows the recorder, so ending a call in another app alone does not stop the timer.
 

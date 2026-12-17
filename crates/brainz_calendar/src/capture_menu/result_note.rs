@@ -468,6 +468,11 @@ impl ResultNote {
         if local {
             codex_work::meeting::prepare_document(&mut work);
         }
+        let face = if local {
+            worker_faces::lead(&work).map_or(face, |role| role.face())
+        } else {
+            face
+        };
         let brief = local
             .then(|| AgentArtifact::new(&root, &work, window, cx))
             .flatten();
@@ -2164,13 +2169,14 @@ mod tests {
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             editor::init(cx);
         });
-        let work=serde_json::from_value(serde_json::json!({
+        let work: dot_work::Work=serde_json::from_value(serde_json::json!({
             "id":Uuid::new_v4(),"title":"Weekly","status":"ready","result":"Agenda",
             "meeting":{"key":"one","calendar":"Work","start":Local::now(),"duration_seconds":123,"title":"Weekly"},
             "sections":[{"key":"live:prep:a","title":"Weekly","body":"Agenda","done":false},
             {"key":"live:research:b","title":"When?","body":"On Thursday.","done":false}],
             "milestone":"Finished","updated_at":chrono::Utc::now()
         })).expect("meeting");
+        let meeting = work.meeting.clone().expect("linked meeting");
         let (note, cx) = cx.add_window_view(|window, cx| {
             let mut note = ResultNote::new(
                 PathBuf::new(),
@@ -2191,6 +2197,15 @@ mod tests {
         cx.simulate_click(tab.center(), Default::default());
         cx.run_until_parked();
         assert!(cx.debug_bounds("live-highlights").is_some());
+        assert!(cx.debug_bounds("live-transcript").is_none());
+        cx.update(|_, cx| {
+            native_capture::simulate_captions(Path::new(""), meeting, cx);
+            cx.refresh_windows();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("live-transcript").is_some());
+        assert!(cx.debug_bounds("interim-caption").is_some());
+        assert!(cx.debug_bounds("live-highlights").is_some());
         assert!(cx.debug_bounds("document-formatting").is_some());
         note.read_with(cx, |note, cx| {
             assert_eq!(note.editor.read(cx).text(cx), "Agenda")
@@ -2210,7 +2225,7 @@ mod tests {
         let question = "Please revise the summary to add a sentence about what changed during the first quarter and what we should do next.";
         let work = serde_json::from_value(serde_json::json!({
             "id":Uuid::new_v4(),"title":"Growth","status":"ready","result":report,
-            "sections":[{"key":"live:task:one","title":"Growth","body":report,"done":false},{"key":"live:question:two","title":question,"body":"A response.","done":false}],
+            "sections":[{"key":"live:task:one","title":"Growth","body":report,"done":false},{"key":"live:question:two","title":question,"body":"A response.","author":"Strategy + Coding","done":false}],
             "milestone":"Finished","updated_at":chrono::Utc::now()
         })).expect("fixture");
         let (note, cx) = cx.add_window_view(|window, cx| {
@@ -2228,6 +2243,7 @@ mod tests {
         });
         cx.simulate_resize(gpui::size(px(960.), px(720.)));
         cx.run_until_parked();
+        assert!(cx.debug_bounds("specialist-Strategy").is_some());
         let bounds = cx.debug_bounds("chat-question").expect("visible question");
         let panel = cx
             .debug_bounds("result-conversation")
@@ -2473,7 +2489,7 @@ mod tests {
             editor::init(cx);
         });
         let work = serde_json::from_value(serde_json::json!({
-            "id":Uuid::new_v4(),"title":"Evaluate activation","status":"ready","result":"Try a pilot",
+            "id":Uuid::new_v4(),"title":"Evaluate activation","status":"ready","worker":"Research","result":"Try a pilot",
             "milestone":"Finished","updated_at":chrono::Utc::now()
         })).expect("fixture");
         let (note, cx) = cx.add_window_view(|window, cx| {
@@ -2489,6 +2505,7 @@ mod tests {
         });
         cx.simulate_resize(gpui::size(px(1000.), px(680.)));
         cx.run_until_parked();
+        assert!(cx.debug_bounds("specialist-Strategy").is_some());
         note.update_in(cx, |note, window, cx| {
             let section = note
                 .brief

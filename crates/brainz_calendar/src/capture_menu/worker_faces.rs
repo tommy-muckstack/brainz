@@ -1,5 +1,6 @@
 use super::*;
 use crate::dot_work::{Status, Work};
+use codex_work::specialists::Role;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy)]
@@ -52,6 +53,21 @@ pub(super) const FACES: [Face; 5] = [
     },
 ];
 
+pub(super) fn named_role(label: &str) -> Option<Role> {
+    let lead = label.split(" + ").next()?;
+    match lead {
+        "Research" => Some(Role::Strategy),
+        "Actions" => Some(Role::Brainz),
+        _ => Role::ALL.into_iter().find(|role| role.name() == lead),
+    }
+}
+
+pub(super) fn lead(work: &Work) -> Option<Role> {
+    work.lead
+        .or_else(|| work.worker.as_deref().and_then(named_role))
+        .or_else(|| work.meeting.as_ref().map(|_| Role::Meetings))
+}
+
 pub(super) fn running(work: &Work) -> bool {
     matches!(work.status, Status::Working | Status::Stopping)
 }
@@ -76,17 +92,10 @@ impl Faces {
             self.completed.clear();
         }
 
-        use codex_work::specialists::Role;
         self.roles.clear();
         if inbox.mode == DotMode::Codex {
             for work in &inbox.items {
-                let lead = work.worker.as_deref().and_then(|s| s.split(" + ").next());
-                let role = if work.meeting.is_some() {
-                    Some(Role::Meetings)
-                } else {
-                    Role::ALL.into_iter().find(|r| Some(r.name()) == lead)
-                };
-                if let Some(role) = role {
+                if let Some(role) = lead(work) {
                     self.roles.insert(work.id, role.face());
                 }
             }
@@ -178,7 +187,6 @@ impl Faces {
     pub(super) fn get(&self, id: Uuid) -> Option<Face> {
         self.roles
             .get(&id)
-            .filter(|_| self.position(id) < FACES.len())
             .or_else(|| FACES.get(self.position(id)))
             .copied()
     }
@@ -515,6 +523,42 @@ mod tests {
             assert!(!poses.contains(&gesture));
             poses.push(gesture);
         }
+    }
+
+    #[test]
+    fn the_same_specialist_keeps_its_portrait_across_slots_and_connector_prompts() {
+        let mut inbox = snapshot(&[(1, Queued)]);
+        let mut faces = Faces::default();
+        let root = Path::new("brain");
+        let id = Uuid::from_u128(1);
+        let mut shapes = HashSet::new();
+        let mut colors = HashSet::new();
+        for role in Role::ALL {
+            let face = role.face();
+            assert!(shapes.insert(face.body));
+            assert!(colors.insert(face.color));
+            for (status, slot) in [
+                (Queued, None),
+                (Working, Some(1)),
+                (NeedsYou, Some(1)),
+                (Working, Some(2)),
+                (Ready, Some(2)),
+            ] {
+                let work = inbox.items.first_mut().expect("worker");
+                work.lead = Some(role);
+                work.worker = Some("Codex · example".into());
+                work.status = status;
+                work.worker_slot = slot;
+                work.meeting = Some(codex_work::meeting::task_ref(work));
+                faces.update(root, &inbox);
+                assert_eq!(faces.get(id).map(|face| face.body), Some(face.body));
+                assert_eq!(faces.result_face(id).color, face.color);
+            }
+        }
+        assert_eq!(named_role("Strategy + Coding"), Some(Role::Strategy));
+        assert_eq!(named_role("Research"), Some(Role::Strategy));
+        assert_eq!(named_role("Actions"), Some(Role::Brainz));
+        assert_eq!(named_role("You"), None);
     }
 
     #[test]
@@ -885,6 +929,19 @@ mod tests {
         assert!(avatar.right() <= prompt.left());
         cx.simulate_click(prompt.center(), Default::default());
         cx.simulate_keystrokes("p l a n");
+        for (prompt, selector) in [
+            ("meeting agenda", "specialist-Meetings"),
+            ("debug code", "specialist-Coding"),
+            ("roadmap", "specialist-Strategy"),
+            ("plan", "specialist-Brainz"),
+        ] {
+            menu.update_in(cx, |menu, window, cx| {
+                menu.editor
+                    .update(cx, |editor, cx| editor.set_text(prompt, window, cx));
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds(selector).is_some(), "{prompt}");
+        }
         menu.update(cx, |menu, cx| {
             assert_eq!(menu.requested_slot, None);
             assert_eq!(menu.editor.read(cx).text(cx), "plan");

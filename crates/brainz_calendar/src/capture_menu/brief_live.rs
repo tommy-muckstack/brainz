@@ -70,10 +70,11 @@ impl CallStatus {
             .tab_stop(true)
             .cursor_pointer()
             .aria_label(format!("Live · {} {}", self.label(), self.time()))
-            .tooltip(Tooltip::text(format!(
-                "{} · Open live highlights",
-                self.label()
-            )))
+            .tooltip(Tooltip::text(if matches!(self, Self::Recording(_, true)) {
+                "Open transcript and highlights"
+            } else {
+                "Open meeting highlights"
+            }))
             .gap_1p5()
             .px_2()
             .py_1p5()
@@ -90,6 +91,66 @@ impl CallStatus {
             .child(div().text_size(px(12.)).child(self.time()))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_panel(Panel::Live, window, cx)))
     }
+}
+
+fn transcript(
+    frame: Option<native_capture::CaptionFrame>,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    let scroll = window.use_keyed_state("caption-scroll", cx, |_, _| ScrollHandle::new());
+    let scroll = scroll.read(cx).clone();
+    if scroll.max_offset().y + scroll.offset().y <= px(12.) {
+        scroll.scroll_to_bottom();
+    }
+    let mut lines = v_flex()
+        .id("live-transcript")
+        .debug_selector(|| "live-transcript".into())
+        .track_scroll(&scroll)
+        .overflow_y_scroll()
+        .flex_1()
+        .min_h_0()
+        .px_3()
+        .pb_3()
+        .gap_3();
+    let Some(frame) = frame.filter(|frame| !frame.lines.is_empty() || !frame.partials.is_empty())
+    else {
+        return lines.child(div().text_color(rgb(MUTED)).child("Waiting for speech…"));
+    };
+    let count = frame.lines.len();
+    for (index, caption) in frame.lines.into_iter().chain(frame.partials).enumerate() {
+        let interim = index >= count;
+        let mut row = v_flex().min_w_0().flex_none().gap_1().child(
+            h_flex()
+                .gap_2()
+                .text_size(px(12.))
+                .text_color(rgb(MUTED))
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(caption.speaker),
+                )
+                .child(caption.time)
+                .when(interim, |label| {
+                    label.child(div().size(px(6.)).rounded_full().bg(rgb(0x637dcc)))
+                }),
+        );
+        if interim {
+            row = row.child(
+                div()
+                    .debug_selector(|| "interim-caption".into())
+                    .text_size(px(14.))
+                    .line_height(px(23.))
+                    .text_color(rgb(0x3855ad))
+                    .child(caption.text),
+            );
+        } else {
+            let key = format!("caption-{}", frame.start + index);
+            row = row.child(selectable(&key, &caption.text, false, window, cx));
+        }
+        lines = lines.child(row);
+    }
+    lines
 }
 
 impl ResultNote {
@@ -238,11 +299,9 @@ impl ResultNote {
                     )),
             );
         }
-        if empty {
+        let listening = matches!(status, CallStatus::Recording(_, true));
+        if empty && !listening {
             feed = feed.child(div().pt_3().text_color(rgb(MUTED)).child(match status {
-                CallStatus::Recording(_, true) => {
-                    "Answers and drafts will appear here when there’s enough context."
-                }
                 CallStatus::Recording(_, false) => {
                     "Live transcription is unavailable. Audio is still recording."
                 }
@@ -268,18 +327,34 @@ impl ResultNote {
                     )
                     .child(div().text_color(rgb(MUTED)).child(status.time()))
                     .child(
-                        icon(
-                            "close-live",
-                            IconName::Close,
-                            "Close live highlights",
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_panel(Panel::Live, window, cx)
-                        })),
+                        icon("close-live", IconName::Close, "Close live panel", false).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_panel(Panel::Live, window, cx)
+                            }),
+                        ),
                     ),
             )
-            .child(feed)
+            .when(listening, |panel| {
+                let frame = cx
+                    .try_global::<MenuState>()
+                    .and_then(|state| state.recorder.captions_for(&self.root, &brief.meeting, cx))
+                    .cloned();
+                panel
+                    .child(transcript(frame, window, cx))
+                    .when(!empty, |panel| {
+                        panel.child(
+                            div()
+                                .border_t_1()
+                                .border_color(rgb(RULE))
+                                .pt_2()
+                                .px_3()
+                                .text_size(px(12.))
+                                .text_color(rgb(MUTED))
+                                .child("Highlights"),
+                        )
+                    })
+            })
+            .when(!listening || !empty, |panel| panel.child(feed))
             .into_any_element()
     }
 }

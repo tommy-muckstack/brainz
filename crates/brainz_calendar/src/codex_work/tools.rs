@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 #[derive(Default, Clone)]
 pub(super) struct Session {
+    pub meeting_context: Option<String>,
     pub servers: Vec<String>,
     pub config: String,
     pub research: bool,
@@ -704,7 +705,7 @@ pub(super) fn permitted(catalog: &[Value], call: &Value) -> bool {
 }
 
 pub(super) fn review(job: &mut Job, call: Value) -> Result<()> {
-    let arguments = if job.actions() {
+    let arguments = if job.actions() || call["server"] == super::meeting_source::SERVER {
         super::actions::preview(&call)?
     } else {
         serde_json::to_string_pretty(&call["arguments"])?
@@ -716,7 +717,13 @@ pub(super) fn review(job: &mut Job, call: Value) -> Result<()> {
         arguments.len() <= if job.actions() { 16000 } else { 4000 },
         "Argument preview too large"
     );
-    if call["server"] == slack::THREADS {
+    if call["server"] == super::meeting_source::SERVER {
+        job.work.decision = Some("Use these meeting sources?".into());
+        job.work.reason = Some(format!(
+            "Share excerpts from the sources below with {} for this request only.",
+            job.provider.name()
+        ));
+    } else if call["server"] == slack::THREADS {
         job.work.decision = Some("Read this Slack thread?".into());
         job.work.reason=Some("Share up to 50 messages from the linked thread with your selected AI provider for this task.".into());
     } else if job.actions()

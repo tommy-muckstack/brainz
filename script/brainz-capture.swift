@@ -32,6 +32,17 @@ enum Kind: String, Codable {
     }
 }
 
+// Only the desktop recorder opts into this pipe. Interim speech stays out of
+// capture metadata, MCP replies, and the saved transcript.
+private func streamCaptions(_ snapshot: MeetingSnapshot, session: UUID) throws {
+    func fields(_ line: MeetingLine) -> [String: String] {
+        ["speaker": line.speaker, "time": line.time, "text": String(line.text.suffix(1024))]
+    }
+    let recent = snapshot.lines.suffix(24)
+    try emit(["session": session.uuidString, "start": recent.startIndex,
+              "lines": recent.map(fields), "partials": snapshot.partials.map(fields)])
+}
+
 struct Entry: Codable {
     let id: UUID
     let kind: Kind
@@ -422,6 +433,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         do {
             let began = Date()
             var status = Entry(id: entry.id, kind: entry.kind, captured: formatter.string(from: began))
+            let streamToBrief = managed && ProcessInfo.processInfo.environment["BRAINZ_BRIEF_CAPTIONS"] == "1"
             status.liveCaptions = meeting && captionStatus.isEmpty
             try JSONEncoder().encode(status).write(to: live, options: .atomic)
             while !stop && !files.fileExists(atPath: signal.path) && !(managed && getppid() == 1) {
@@ -435,8 +447,13 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
                                         partials: [microphone.captions?.partial, system.captions?.partial].compactMap { $0 },
                                         warning: log.warning)
                     }
-                    if widget.snapshot != snapshot { widget.snapshot = snapshot }
                     let listening = captionStatus.isEmpty && snapshot.warning == nil
+                    if widget.snapshot != snapshot {
+                        widget.snapshot = snapshot
+                        if streamToBrief && (listening || status.liveCaptions == true) {
+                            try? streamCaptions(listening ? snapshot : MeetingSnapshot(), session: entry.id)
+                        }
+                    }
                     if status.liveCaptions != listening {
                         status.liveCaptions = listening
                         try? JSONEncoder().encode(status).write(to: live, options: .atomic)

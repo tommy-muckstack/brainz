@@ -783,7 +783,7 @@ mod native {
         status: crate::capture_menu::Presence,
         reduce_motion: bool,
     ) -> impl IntoElement {
-        let working = status.working.iter().filter(|slot| **slot).count();
+        let working = status.working.iter().flatten().count();
         let pill = |width: f32, label: String| {
             h_flex()
                 .id("open-working-crew")
@@ -813,11 +813,11 @@ mod native {
                 presence_width(working),
                 format!("Show Crew · {working} working"),
             );
-            for (slot, _) in status
+            for (slot, role) in status
                 .working
-                .iter()
+                .into_iter()
                 .enumerate()
-                .filter(|(_, active)| **active)
+                .filter_map(|(slot, role)| Some((slot, role?)))
             {
                 let frame = move |face: gpui::Div, time: f32| {
                     // Each face hops twice a cycle, a beat after its neighbor,
@@ -825,9 +825,7 @@ mod native {
                     let wave = (time * 2. - slot as f32 * 0.12).rem_euclid(1.);
                     let lift = (std::f32::consts::PI * (wave * 2.).min(1.)).sin().powi(2);
                     face.relative()
-                        .when_some(crate::capture_menu::portrait(slot, lift), |face, icon| {
-                            face.child(icon)
-                        })
+                        .child(crate::capture_menu::portrait(role, lift))
                         .child(
                             div()
                                 .absolute()
@@ -923,11 +921,7 @@ mod native {
                         && !pointer.is_some_and(|(x, y)| {
                             let status = crate::capture_menu::presence(cx);
                             over_avatar(x, y, crate::capture_menu::decisions(cx) > 0)
-                                || over_presence(
-                                    x,
-                                    y,
-                                    status.working.iter().filter(|slot| **slot).count(),
-                                )
+                                || over_presence(x, y, status.working.iter().flatten().count())
                         });
                     let changed = avatar.click_through != Some(through);
                     avatar.click_through = Some(through);

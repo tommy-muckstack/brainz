@@ -146,6 +146,7 @@ struct SignalPanel {
 }
 
 pub(super) struct AgentArtifact {
+    lead: Role,
     pub(super) running: Option<Work>,
     review: Option<(String, String, bool)>,
     meeting: MeetingRef,
@@ -269,6 +270,7 @@ impl AgentArtifact {
         let chat_scroll = ScrollHandle::new();
         chat_scroll.scroll_to_bottom();
         Some(Self {
+            lead: worker_faces::lead(work).unwrap_or(Role::Brainz),
             running: (work.status != Status::Ready && review.is_none()).then(|| work.clone()),
             review,
             meeting,
@@ -1995,10 +1997,20 @@ impl ResultNote {
                         ),
                     )
                     .child(
-                        div()
+                        h_flex()
+                            .gap_1p5()
                             .text_size(px(12.))
                             .text_color(rgb(MUTED))
-                            .child(author(&part.author).to_owned()),
+                            .when(part.author != "You", |row| {
+                                let role =
+                                    worker_faces::named_role(&part.author).unwrap_or(brief.lead);
+                                row.child(role.badge(("reply-author", i), 20.))
+                            })
+                            .child(if part.author.is_empty() {
+                                brief.lead.name().to_owned()
+                            } else {
+                                part.author.clone()
+                            }),
                     )
                     .child(
                         div()
@@ -2031,7 +2043,7 @@ impl ResultNote {
             thread = thread
                 .justify_center()
                 .items_center()
-                .child(worker_faces::FACES[4].portrait(None).render(48.))
+                .child(brief.lead.badge("chat-lead", 48.))
                 .child(div().text_size(px(17.)).child(if brief.task() {
                     "What would you change?"
                 } else {
@@ -2050,7 +2062,18 @@ impl ResultNote {
                             .min_w_0()
                             .child(selectable(&job.key, &job.title, true, window, cx)),
                     )
-                    .child(div().text_color(rgb(MUTED)).child(job.detail.clone()));
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(brief.lead.badge("waiting-lead", 20.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(rgb(MUTED))
+                                    .child(job.detail.clone()),
+                            ),
+                    );
                 if job.approval {
                     thread = thread.child(
                         div()

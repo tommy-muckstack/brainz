@@ -95,6 +95,24 @@ impl Role {
             Self::Coding => 3,
         }]
     }
+    pub(super) fn badge(self, id: impl Into<gpui::ElementId>, width: f32) -> Stateful<Div> {
+        div()
+            .id(id)
+            .flex_none()
+            .aria_label(self.name())
+            .tooltip(Tooltip::text(format!(
+                "{} · {}",
+                self.name(),
+                self.detail()
+            )))
+            .child(
+                self.face()
+                    .portrait(None)
+                    .render(width)
+                    .debug_selector(move || format!("specialist-{}", self.name())),
+            )
+    }
+
     fn detail(self) -> &'static str {
         match self {
             Self::Brainz => "Questions and drafts",
@@ -606,6 +624,7 @@ impl MenuView {
         let colors = cx.theme().colors();
         let attached = !self.images.items.is_empty();
         let quick = attached || !local || self.command.quick_chat;
+        let lead = if quick { Role::Brainz } else { plan.lead };
         let mut panel =
             v_flex()
                 .gap_2()
@@ -626,9 +645,8 @@ impl MenuView {
                         .px_1()
                         .pt_1()
                         .child(
-                            div()
-                                .debug_selector(|| "ask-avatar".into())
-                                .child(Role::Brainz.face().portrait(None).render(24.)),
+                            lead.badge("ask-avatar", 24.)
+                                .debug_selector(|| "ask-avatar".into()),
                         )
                         .child(
                             div()
