@@ -468,6 +468,11 @@ impl ResultNote {
         if local {
             codex_work::meeting::prepare_document(&mut work);
         }
+        let face = if local {
+            worker_faces::lead(&work).map_or(face, |role| role.face())
+        } else {
+            face
+        };
         let brief = local
             .then(|| AgentArtifact::new(&root, &work, window, cx))
             .flatten();
@@ -2220,7 +2225,7 @@ mod tests {
         let question = "Please revise the summary to add a sentence about what changed during the first quarter and what we should do next.";
         let work = serde_json::from_value(serde_json::json!({
             "id":Uuid::new_v4(),"title":"Growth","status":"ready","result":report,
-            "sections":[{"key":"live:task:one","title":"Growth","body":report,"done":false},{"key":"live:question:two","title":question,"body":"A response.","done":false}],
+            "sections":[{"key":"live:task:one","title":"Growth","body":report,"done":false},{"key":"live:question:two","title":question,"body":"A response.","author":"Strategy + Coding","done":false}],
             "milestone":"Finished","updated_at":chrono::Utc::now()
         })).expect("fixture");
         let (note, cx) = cx.add_window_view(|window, cx| {
@@ -2238,6 +2243,7 @@ mod tests {
         });
         cx.simulate_resize(gpui::size(px(960.), px(720.)));
         cx.run_until_parked();
+        assert!(cx.debug_bounds("specialist-Strategy").is_some());
         let bounds = cx.debug_bounds("chat-question").expect("visible question");
         let panel = cx
             .debug_bounds("result-conversation")
@@ -2483,7 +2489,7 @@ mod tests {
             editor::init(cx);
         });
         let work = serde_json::from_value(serde_json::json!({
-            "id":Uuid::new_v4(),"title":"Evaluate activation","status":"ready","result":"Try a pilot",
+            "id":Uuid::new_v4(),"title":"Evaluate activation","status":"ready","worker":"Research","result":"Try a pilot",
             "milestone":"Finished","updated_at":chrono::Utc::now()
         })).expect("fixture");
         let (note, cx) = cx.add_window_view(|window, cx| {
@@ -2499,6 +2505,7 @@ mod tests {
         });
         cx.simulate_resize(gpui::size(px(1000.), px(680.)));
         cx.run_until_parked();
+        assert!(cx.debug_bounds("specialist-Strategy").is_some());
         note.update_in(cx, |note, window, cx| {
             let section = note
                 .brief

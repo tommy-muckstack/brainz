@@ -145,6 +145,11 @@ impl Section {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Work {
+    // Derived from the queue's plan. Scheduling slots and connector labels can
+    // both change during a run without changing who owns the conversation.
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    pub(crate) lead: Option<crate::codex_work::specialists::Role>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<Suggestion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

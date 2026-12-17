@@ -218,6 +218,7 @@ impl Queue {
 
     fn display_work(&self, job: &Job) -> Work {
         let mut work = job.display_work();
+        work.lead = Some(job.lead());
         work.project_id = project_for(&work, &self.series_projects).map(str::to_owned);
         work
     }
@@ -287,6 +288,7 @@ impl Job {
             tools: Default::default(),
             brain: None,
             work: Work {
+                lead: None,
                 suggestion: None,
                 sections: Vec::new(),
                 meeting: None,
@@ -410,7 +412,7 @@ impl Job {
 #[derive(Default, Debug, PartialEq)]
 pub(crate) struct Attention {
     pub decisions: usize,
-    pub working: [bool; MAX_CONCURRENT_TASKS],
+    pub working: [Option<specialists::Role>; MAX_CONCURRENT_TASKS],
     pub ready: Vec<(Uuid, chrono::DateTime<Utc>)>,
 }
 
@@ -428,7 +430,7 @@ fn summarize(jobs: &[Job], now: chrono::DateTime<Utc>) -> Attention {
                     .worker_slot
                     .and_then(|slot| attention.working.get_mut(slot))
                 {
-                    *slot = true;
+                    *slot = Some(job.lead());
                 }
             }
             Status::Ready
@@ -2643,7 +2645,16 @@ mod tests {
         })
         .collect();
         let summary = summarize(&jobs, now);
-        assert_eq!(summary.working, [true, true, false, false, false]);
+        assert_eq!(
+            summary.working,
+            [
+                Some(specialists::Role::Brainz),
+                Some(specialists::Role::Brainz),
+                None,
+                None,
+                None
+            ]
+        );
         assert_eq!(summary.decisions, 1);
         assert_eq!(summary.ready.len(), 1);
         for job in &mut jobs {

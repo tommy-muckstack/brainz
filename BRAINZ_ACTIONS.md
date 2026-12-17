@@ -1,6 +1,6 @@
 # Research and Actions in the avatar
 
-Pair a Brain and sign in to your chosen AI provider. Open the avatar and type directly into **Ask Brainz**. Brainz routes the request automatically. To choose a specialist, change local prompts, or override the mode, open **Crew settings → Agents and prompts**. The input stays at the top as you scroll. You can still create a sticky from the plus tile in Sticky Notes.
+Pair a Brain and sign in to your chosen AI provider. Open the avatar and type directly into **Ask Brainz**. Brainz routes the request automatically. The avatar previews the lead as you type. Hover to see its name and specialty. Meetings uses a blue cloud, Strategy a coral cat, Coding a green bunny, and Brainz a yellow gumdrop. To choose a specialist, change local prompts, or override the mode, open **Crew settings → Agents and prompts**. The input stays at the top as you scroll. You can still create a sticky from the plus tile in Sticky Notes.
 
 Click the name or chevron on **Work**, **Calendar**, **Sticky Notes** or **Captures** to fold just that section. Each starts expanded. Brainz remembers your choices on this Mac across restarts. Captures appears when there are recent items. Hover over a capture button to see the action and shortcut.
 
