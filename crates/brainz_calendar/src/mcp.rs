@@ -869,6 +869,8 @@ fn logo_for(name: &str) -> Option<&'static str> {
     let lower = name.to_lowercase();
     if lower.contains("amplitude") {
         Some("icons/brainz/logos/amplitude.png")
+    } else if lower.contains("mixpanel") {
+        Some("icons/brainz/logos/mixpanel.svg")
     } else if lower.contains("posthog") {
         Some("icons/brainz/logos/posthog.png")
     } else if lower.contains("slack") {
@@ -954,6 +956,14 @@ pub const HOSTED_CONNECTORS: &[HostedConnector] = &[
             url: "https://mcp.atlassian.com/v2/mcp",
         },
         blurb: "Search and update Jira issues through Atlassian Rovo",
+    },
+    HostedConnector {
+        name: "mixpanel",
+        label: "Mixpanel",
+        transport: HostedTransport::Http {
+            url: "https://mcp.mixpanel.com/mcp",
+        },
+        blurb: "Research adoption, funnels and experiments",
     },
     HostedConnector {
         name: "miro",
@@ -2144,7 +2154,7 @@ impl McpView {
                         cx.theme().colors().text_accent,
                     ))
                     .into_any_element()
-            } else if hosted.name == "atlassian" {
+            } else if matches!(hosted.name, "atlassian" | "mixpanel") {
                 h_flex()
                     .gap_2()
                     .children(
@@ -2152,13 +2162,14 @@ impl McpView {
                             .into_iter()
                             .map(|client| {
                                 Button::new(
-                                    format!("brainz-add-jira-{}", client.name()),
+                                    format!("brainz-add-{}-{}", hosted.name, client.name()),
                                     client.name(),
                                 )
                                 .style(ButtonStyle::Filled)
                                 .label_size(LabelSize::Small)
                                 .tooltip(Tooltip::text(format!(
-                                    "Connect Jira to {}",
+                                    "Connect {} to {}",
+                                    hosted.label,
                                     client.name()
                                 )))
                                 .on_click(cx.listener(

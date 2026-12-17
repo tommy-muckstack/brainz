@@ -29,6 +29,8 @@ pub(crate) struct Settings {
     #[serde(default)]
     pub preferences: preferences::Preferences,
     pub prep: bool,
+    #[serde(default)]
+    pub connected_prep: bool,
     pub followups: bool,
     #[serde(default)]
     since: i64,
@@ -53,6 +55,7 @@ fn digest(text: &str) -> String {
 }
 
 pub(crate) enum Choice {
+    ConnectedPrep,
     Limit,
     Hours,
     Reset,
@@ -158,6 +161,7 @@ impl Settings {
         let queue = queues.get_mut(root).context("Open the avatar first.")?;
         let mut settings = Settings::load(root)?;
         match choice {
+            Choice::ConnectedPrep => settings.connected_prep = !settings.connected_prep,
             Choice::Limit => {
                 settings.preferences.budget = Some((settings.preferences.limit() + 1) % 6)
             }
@@ -886,7 +890,7 @@ pub fn tick(
             .chain(excerpts)
             .collect::<Vec<_>>()
             .join("\n\n");
-        if sources.is_empty() {
+        if sources.is_empty() && !settings.connected_prep {
             continue;
         }
         let sources = sources.chars().take(7200).collect::<String>();
@@ -911,6 +915,20 @@ pub fn tick(
         job.work.meeting = Some(event.into());
         job.work.meeting_id = Some(event.id.clone());
         job.work.prep_key = Some(key(event));
+        if settings.connected_prep {
+            let grants = super::grants::Grants::load_for(root, job.provider)?;
+            let session = grants.session(root)?;
+            if session
+                .servers
+                .iter()
+                .any(|name| grants.access(name) == Some(super::grants::Access::Research))
+            {
+                job.tools = session;
+                job.instructions.push("Check only directly relevant changes since the last meeting with the available read-only sources. Use minimal topic keywords or ticket IDs. Cite dated records and flag changed decisions, blocked commitments and dependencies. Do not post, send, or make changes.".into());
+            } else if sources.is_empty() {
+                continue;
+            }
+        }
         job.automatic = Some(Origin::Meeting(key(event)));
         enqueue(root, job, true)?;
     }

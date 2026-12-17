@@ -1,5 +1,7 @@
 //! Local Codex work lives beyond the lifetime of the avatar window.
+pub(crate) mod actions;
 pub(crate) mod grants;
+pub(crate) mod integrations;
 pub(crate) mod specialists;
 use specialists::Plan;
 pub(crate) mod journal;
@@ -40,6 +42,10 @@ const MAX_CONCURRENT_TASKS: usize = 5;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Job {
+    #[serde(default)]
+    wait: Option<actions::Wait>,
+    #[serde(default)]
+    receipts: Vec<String>,
     #[serde(default)]
     plan: Option<Plan>,
     #[serde(default)]
@@ -216,10 +222,20 @@ pub(super) fn mentions_slack(text: &str) -> bool {
 }
 
 impl Job {
+    fn actions(&self) -> bool {
+        self.plan.is_some_and(|plan| plan.actions)
+    }
+
+    fn product_research(&self) -> bool {
+        self.actions() && self.lead() == specialists::Role::Strategy
+    }
+
     fn slack_draft(&self) -> bool {
-        self.instructions
-            .iter()
-            .any(|instruction| mentions_slack(instruction))
+        !self.actions()
+            && self
+                .instructions
+                .iter()
+                .any(|instruction| mentions_slack(instruction))
     }
 
     fn new(instruction: String, note: Option<String>, project_id: Option<String>) -> Self {
@@ -235,6 +251,8 @@ impl Job {
         Self {
             provider,
             plan: None,
+            wait: None,
+            receipts: Vec::new(),
             resume: false,
             read_version: None,
             recovered: false,
@@ -320,12 +338,15 @@ impl Job {
             self.work.status != Status::Stopping,
             "Stop already requested."
         );
+        self.wait = None;
         self.work.approval = None;
         self.tools.pending = None;
+        self.tools.research = false;
+        self.tools.native_fingerprint = None;
         self.tools.approved = None;
         if let Some(instruction) = instruction {
             ensure!(
-                !self.connector_task || !self.tools.servers.is_empty(),
+                self.actions() || !self.connector_task || !self.tools.servers.is_empty(),
                 "Start a new task to reconnect tools after restarting Brainz."
             );
             ensure!(
@@ -646,6 +667,13 @@ pub fn approve(root: &Path, id: Uuid, token: Uuid) -> Result<()> {
                 .is_none_or(|until| until > Utc::now()),
         "Request expired"
     );
+    ensure!(
+        job.provider == queue.provider && job.provider == AvatarProvider::current(),
+        "Switch back to the original provider to approve."
+    );
+    if actions::approve_wait(job, root)? {
+        return commit(root, queue, jobs, id, false);
+    }
     if job.tools.pending.is_some() {
         job.tools.approve()?;
     } else if let Some(proactive::Origin::FollowUp(_, category)) = &job.automatic {
@@ -835,6 +863,16 @@ pub fn submit(root: &Path, command: Command, brain: Option<PathBuf>) -> Result<(
                 job.work.title = format!("Brief · {title}");
             }
             job.plan = plan;
+            if job.actions() {
+                ensure!(
+                    brain.is_some()
+                        && job.note.is_none()
+                        && meeting.is_none()
+                        && prep_key.is_none()
+                        && plan.is_some_and(|p| p.reviewer.is_none()),
+                    "Actions needs a paired Brain and a direct request."
+                );
+            }
             if let Some(plan) = plan {
                 ensure!(
                     plan.reviewer != Some(plan.lead),
@@ -866,7 +904,7 @@ pub fn submit(root: &Path, command: Command, brain: Option<PathBuf>) -> Result<(
                 if plan.is_none() {
                     meeting::add_context(&mut job, &jobs);
                 }
-            } else if plan.is_none()
+            } else if (plan.is_none() || job.actions())
                 && job.brain.is_some()
                 && job.work.prep_key.is_none()
                 && job.note.is_none()
@@ -891,6 +929,16 @@ pub fn submit(root: &Path, command: Command, brain: Option<PathBuf>) -> Result<(
                 .find(|job| job.work.id == task_id)
                 .context("Task unavailable")?;
             job.brain = brain;
+            if job.actions() {
+                let mut session = grants::Grants::load_for(root, job.provider)?.session(root)?;
+                if session.config == job.tools.config {
+                    session.history = std::mem::take(&mut job.tools.history);
+                    if let Some(call) = job.tools.pending.take() {
+                        session.history.push(json!({"call":call,"response":"Not executed. User requested a revision."}));
+                    }
+                }
+                job.tools = session;
+            }
             (task_id, job.edit(Some(instruction))?)
         }
         Command::Stop { task_id } => {
@@ -1043,7 +1091,9 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
             if !available {
                 None
             } else {
-                if let Err(error) = Usage::reserve(root, job) {
+                if job.wait.is_none()
+                    && let Err(error) = Usage::reserve(root, job)
+                {
                     job.update(Status::Failed, &error.to_string());
                     job.record(root, "Failed");
                     queue.save(root)?;
@@ -1080,7 +1130,24 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
             thread::sleep(Duration::from_millis(300));
             continue;
         };
-        let output = smol::block_on(execute(root, &mut job));
+        let output = smol::block_on(async {
+            if job.wait.is_some() {
+                match actions::poll(root, &mut job).await? {
+                    actions::Poll::Waiting => return Ok(None),
+                    actions::Poll::Expired(label) => {
+                        return Ok(Some(Answer {
+                            summary: "Watch expired".into(),
+                            result: format!(
+                                "{label}\n\nThe deadline passed without a confirmed match. I stopped checking."
+                            ),
+                            ..Default::default()
+                        }));
+                    }
+                    actions::Poll::Resume => {}
+                }
+            }
+            execute(root, &mut job).await.map(Some)
+        });
         let startup_timeout = output
             .as_ref()
             .is_err_and(|error| error.is::<StartupTimeout>());
@@ -1097,6 +1164,12 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
                 current.update(Status::Queued, "Applying your new direction.");
                 return true;
             } else if let Ok(answer) = output {
+                current.wait = job.wait.clone();
+                current.receipts = job.receipts.clone();
+                let Some(answer) = answer else {
+                    actions::park(current);
+                    return false;
+                };
                 if let Some(call) = answer.call {
                     // Merely discovering a connector must not disable safe retries.
                     if current.automatic.is_none() {
@@ -1151,6 +1224,9 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
                         journal::record(root, current).log_err();
                     }
                 }
+            } else if job.actions() {
+                current.wait = None;
+                current.update(Status::Failed, "Check tool access, sign-in and usage limits. Verify any external changes before restarting.");
             } else if lookup_failed {
                 current.update(
                     Status::Failed,
@@ -1188,7 +1264,7 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Answer {
     #[serde(default)]
     review_target: String,
@@ -1342,11 +1418,15 @@ async fn execute_pass(
 ) -> Result<Answer> {
     let role = review.map_or_else(|| job.lead(), |(role, _)| role);
     let guidance = role.load(root)?;
-    let (reference, catalog) = if job.plan.is_some() || review.is_some() {
+    let (reference, catalog) = if (job.plan.is_some() && !job.actions()) || review.is_some() {
         (None, Vec::new())
     } else {
         (
-            local_reference(root, job).map_err(|_| BrainUnavailable)?,
+            if job.actions() {
+                None
+            } else {
+                local_reference(root, job).map_err(|_| BrainUnavailable)?
+            },
             tools::discover(root, job).await?,
         )
     };
@@ -1394,6 +1474,20 @@ async fn execute_pass(
             serde_json::to_string(&catalog)?,
             serde_json::to_string(&job.tools.history)?
         )
+    };
+    let scope = if job.actions() {
+        format!(
+            "{scope} {} Local time {}. Completed operations (do not repeat): {:?}.",
+            if job.product_research() {
+                actions::PRODUCT
+            } else {
+                actions::GUIDANCE
+            },
+            chrono::Local::now().to_rfc3339(),
+            job.receipts
+        )
+    } else {
+        scope
     };
     let evidence = if catalog
         .iter()
@@ -1575,10 +1669,12 @@ async fn execute_pass(
         if !answer.request.is_empty() {
             let call: Value = serde_json::from_str(&answer.request)?;
             ensure!(
-                tools::permitted(&catalog, &call) && job.tools.history.len() < 8,
+                tools::permitted(&catalog, &call)
+                    && job.tools.history.len() < if job.actions() { 24 } else { 8 },
                 "Unsupported MCP tool"
             );
-            answer.research = (job.automatic.is_some() || job.work.is_live())
+            actions::validate_request(job, &catalog, &call)?;
+            answer.research = (job.actions() || job.automatic.is_some() || job.work.is_live())
                 && job.tools.history.len() < 3
                 && grants::Grants::load_for(root, job.provider)?.automatic(&call, &catalog);
             answer.call = Some(call);

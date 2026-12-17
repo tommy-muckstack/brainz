@@ -128,12 +128,22 @@ impl Role {
 /// or a document as permission to add another participant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Plan {
+    #[serde(default)]
+    pub actions: bool,
     pub lead: Role,
     pub reviewer: Option<Role>,
 }
 
 impl Plan {
     pub fn label(self) -> String {
+        if self.actions {
+            return if self.lead == Role::Strategy {
+                "Research"
+            } else {
+                "Actions"
+            }
+            .into();
+        }
         match self.reviewer {
             None => self.lead.name().into(),
             Some(peer) => format!("{} + {}", self.lead.name(), peer.name()),

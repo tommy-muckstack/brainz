@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+directory="$HOME/.config/brainz/actions"
+google="$directory/node_modules/@googleworkspace/cli/bin/gws"
+
+case "${1:-check}" in
+  google|browser|both)
+    command -v npm >/dev/null || { echo 'Install Node.js and npm first.' >&2; exit 1; }
+    mkdir -p "$directory"
+    packages=()
+    if [[ "$1" != browser ]]; then packages+=('@googleworkspace/cli@0.22.5'); fi
+    if [[ "$1" != google ]]; then packages+=('playwright@1.56.1'); fi
+    npm install --prefix "$directory" --save-exact --no-audit --no-fund "${packages[@]}"
+    if [[ "$1" != browser ]]; then
+      "$google" --version
+      printf 'Set up Google separately with\n%q auth setup\n%q auth login --services calendar,gmail,drive,docs\n' "$google" "$google"
+    fi
+    ;;
+  check) ;;
+  *) echo 'Usage: script/brainz-actions-setup [check|google|browser|both]' >&2; exit 2 ;;
+esac
+
+status() {
+  if [[ -x "$2" ]]; then printf '%s installed\n' "$1"; else printf '%s missing\n' "$1"; fi
+}
+find_tool() {
+  for path in "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin; do
+    if [[ -x "$path/$1" ]]; then echo "$path/$1"; return; fi
+  done
+}
+if [[ ! -x "$google" ]]; then google="$(find_tool gws)"; fi
+status 'Google Workspace CLI' "$google"
+status 'GitHub CLI' "$(find_tool gh)"
+status 'Node.js' "$(find_tool node)"
+status 'Chrome' '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+status 'Playwright' "$directory/node_modules/playwright"
+echo 'Check sign-in separately. No accounts were connected.'

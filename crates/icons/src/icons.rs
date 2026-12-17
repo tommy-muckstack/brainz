@@ -205,6 +205,8 @@ pub enum IconName {
     BrainzQuickTools,
     /// Brainz: avatar menu Sticky Notes section.
     BrainzStickyNotes,
+    BrainzSettings,
+    BrainzWork,
     BrainzTheme,
     BrainzWhiteboard,
     Save,
@@ -359,6 +361,8 @@ impl IconName {
             Self::Copy => return "icons/brainz/copy.svg".into(),
             Self::Launch => return "icons/brainz/launch.svg".into(),
             Self::BrainzCanvas => return "icons/brainz/brief-canvas.svg".into(),
+            Self::BrainzSettings => return "icons/brainz/settings.svg".into(),
+            Self::BrainzWork => return "icons/brainz/work.svg".into(),
             Self::BrainzCalendar => return "icons/brainz/calendar.svg".into(),
             Self::BrainzMcp => return "icons/brainz/mcp.svg".into(),
             Self::BrainzScreenshot => return "icons/brainz/screenshot.svg".into(),

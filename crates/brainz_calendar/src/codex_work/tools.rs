@@ -19,6 +19,8 @@ pub(super) struct Session {
     pub servers: Vec<String>,
     pub config: String,
     pub research: bool,
+    pub polling: bool,
+    pub native_fingerprint: Option<String>,
     pub pending: Option<Value>,
     pub approved: Option<Value>,
     pub history: Vec<Value>,
@@ -167,7 +169,10 @@ fn local_tools(schemas: &Value, draft: bool) -> Result<Vec<Value>> {
 
 pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
     ensure!(
-        !job.tools.servers.iter().any(|server| server == EVIDENCE),
+        !job.tools
+            .servers
+            .iter()
+            .any(|server| server.starts_with("brainz:")),
         "Reserved server name"
     );
     let local = job
@@ -176,7 +181,9 @@ pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
         .as_ref()
         .is_some_and(|call| call["server"] == EVIDENCE);
     let mut catalog = Vec::new();
-    if wants_evidence(job)
+    if !job.tools.polling
+        && !job.product_research()
+        && wants_evidence(job)
         && let Some(brain) = job.brain.as_deref()
         && super::proactive::route(brain)?.as_deref() == Some(root)
         && std::env::current_exe()?
@@ -213,7 +220,41 @@ pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
         !local || job.tools.approved.is_none(),
         "Capture workspace changed"
     );
-    catalog.extend(discover_remote(root, job).await?);
+    if job.actions() {
+        if !job.product_research() {
+            catalog.extend(super::actions::catalog());
+        }
+        super::integrations::discover(root, job, &mut catalog).await?;
+    }
+    if !job.tools.polling || job.tools.approved.is_some() {
+        catalog.extend(discover_remote(root, job).await?);
+    }
+    ensure!(
+        job.tools.approved.is_none(),
+        "Requested connector unavailable"
+    );
+    if job.product_research() {
+        catalog.retain(|entry| {
+            super::grants::recognized_read(
+                &json!({"server":entry["server"],"tool":entry["tool"],"arguments":{}}),
+                std::slice::from_ref(entry),
+            )
+        });
+    }
+    if job.actions()
+        && !job.tools.polling
+        && let Some(entry) = job.tools.history.last()
+    {
+        let call = &entry["call"];
+        let receipt = format!(
+            "{} · {}",
+            call["server"].as_str().unwrap_or_default(),
+            call["tool"].as_str().unwrap_or_default()
+        );
+        if job.receipts.last() != Some(&receipt) {
+            job.receipts.push(receipt);
+        }
+    }
     Ok(catalog)
 }
 
@@ -389,7 +430,33 @@ async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
             .await?;
         if let Some(config) = servers.get(name) {
             append_available_tools(&mut catalog, name, config, &response);
+            if job.actions() && name.to_lowercase().contains("slack") {
+                append_slack_actions(&mut catalog, name, config, &response);
+            }
         }
+    }
+    if job.actions() {
+        catalog.retain(super::integrations::allowed_remote);
+    }
+    if matches!(job.automatic, Some(super::proactive::Origin::Meeting(_))) || job.product_research()
+    {
+        let grants = super::grants::Grants::load_for(root, job.provider)?;
+        let prep = job.automatic.is_some();
+        if prep
+            && (!super::proactive::Settings::load(root)?.connected_prep
+                || job.tools.history.len() >= 3 && job.tools.approved.is_none())
+        {
+            catalog.clear();
+        }
+        catalog.retain(|entry| {
+            let probe = json!({"server":entry["server"],"tool":entry["tool"],"arguments":{}});
+            let one = std::slice::from_ref(entry);
+            if prep {
+                grants.automatic(&probe, one)
+            } else {
+                super::grants::recognized_read(&probe, one)
+            }
+        });
     }
     if job.work.is_live() {
         catalog.retain(|entry| {
@@ -404,6 +471,10 @@ async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
             ensure!(
                 grants.session(root)?.config == job.tools.config,
                 "MCP permission changed"
+            );
+            ensure!(
+                !job.tools.polling || super::grants::recognized_read(&call, &catalog),
+                "Watch permissions changed"
             );
             ensure!(
                 !job.tools.research || grants.automatic(&call, &catalog),
@@ -431,19 +502,47 @@ async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
             .filter_map(|item| item["text"].as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let excerpt = if text.is_empty() {
-            result["structuredContent"].to_string()
-        } else {
-            text
-        };
+        let excerpt =
+            if (job.actions() && !result["structuredContent"].is_null()) || text.is_empty() {
+                result["structuredContent"].to_string()
+            } else {
+                text
+            };
         job.tools
             .history
             .push(json!({"call":call,"response":excerpt.chars().take(20000).collect::<String>()}));
-        with_job(root, job.work.id, |current| {
-            current.tools.history = job.tools.history.clone()
-        })?;
+        if !job.tools.polling {
+            with_job(root, job.work.id, |current| {
+                if current.revision == job.revision && current.work.status == Status::Working {
+                    current.tools.history = job.tools.history.clone()
+                }
+            })?;
+        }
     }
     Ok(catalog)
+}
+
+fn append_slack_actions(
+    catalog: &mut Vec<Value>,
+    name: &str,
+    config: &toml::Value,
+    response: &Value,
+) {
+    let Some(tools) = response["data"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["name"] == name))
+        .filter(|status| status["authStatus"] != "notLoggedIn" && status["toolsError"].is_null())
+        .and_then(|status| status["tools"].as_object())
+    else {
+        return;
+    };
+    for tool in ["slack_send_message", "slack_post_message"] {
+        if let Some(schema) = tools.get(tool)
+            && enabled(config, tool)
+        {
+            catalog.push(json!({"server":name,"tool":tool,"description":schema["description"],"input":schema["inputSchema"]}));
+        }
+    }
 }
 
 fn append_available_tools(
@@ -486,7 +585,7 @@ fn enabled(config: &toml::Value, tool: &str) -> bool {
             != Some(false)
 }
 
-// No Slack delivery surface, even for a different task with an MCP grant.
+// Delivery is registered separately for explicit Actions tasks only.
 fn allowed_for_slack(server: &str, tool: &str, schema: &Value) -> bool {
     let slack = server.to_ascii_lowercase().contains("slack")
         || tool.to_ascii_lowercase().contains("slack");
@@ -509,9 +608,25 @@ pub(super) fn permitted(catalog: &[Value], call: &Value) -> bool {
 }
 
 pub(super) fn review(job: &mut Job, call: Value) -> Result<()> {
-    let arguments = serde_json::to_string_pretty(&call["arguments"])?;
-    ensure!(arguments.len() <= 4000, "Argument preview too large");
-    if call["server"] == EVIDENCE && call["tool"] == "evidence_attach" {
+    let arguments = if job.actions() {
+        super::actions::preview(&call)?
+    } else {
+        serde_json::to_string_pretty(&call["arguments"])?
+    };
+    job.tools.native_fingerprint = call["server"]
+        .as_str()
+        .and_then(super::integrations::fingerprint);
+    ensure!(
+        arguments.len() <= if job.actions() { 16000 } else { 4000 },
+        "Argument preview too large"
+    );
+    if job.actions()
+        && let Some((title, reason)) = super::actions::decision(&call)
+    {
+        job.work.decision = Some(title.into());
+        let server = call["server"].as_str().unwrap_or_default();
+        job.work.reason = Some(format!("{} · {reason}", super::integrations::label(server)));
+    } else if call["server"] == EVIDENCE && call["tool"] == "evidence_attach" {
         job.work.decision = Some("Review screenshot attachment?".into());
         job.work.reason =
             Some("Next, check the image and ticket. Only Upload PNG shares the screenshot.".into());
@@ -522,7 +637,7 @@ pub(super) fn review(job: &mut Job, call: Value) -> Result<()> {
     }
     job.work.approval = Some((Uuid::new_v4(), arguments));
     job.tools.pending = Some(call);
-    job.update(Status::NeedsYou, "Waiting for MCP permission.");
+    job.update(Status::NeedsYou, "Waiting for approval.");
     Ok(())
 }
 
