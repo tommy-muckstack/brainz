@@ -1258,7 +1258,7 @@ impl MenuView {
         #[cfg(target_os = "macos")]
         chat_images::accept_text(window);
         let editor = cx.new(|cx| {
-            let mut editor = Editor::auto_height(1, 4, window, cx);
+            let mut editor = Editor::auto_height(2, 4, window, cx);
             editor.set_placeholder_text("Ask Brainz…", window, cx);
             editor
         });
@@ -3558,7 +3558,9 @@ impl Render for MenuView {
                 match key.key.as_str() {
                     "escape" => {
                         cx.stop_propagation();
-                        this.close(window, cx);
+                        if !this.dismiss_add_menu(window, cx) {
+                            this.close(window, cx);
+                        }
                     }
                     "tab" => {
                         cx.stop_propagation();

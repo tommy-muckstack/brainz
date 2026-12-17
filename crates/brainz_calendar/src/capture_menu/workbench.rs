@@ -17,7 +17,7 @@ fn action(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> But
         .label_size(LabelSize::Small)
 }
 
-fn small(text: impl Into<SharedString>) -> Label {
+pub(super) fn small(text: impl Into<SharedString>) -> Label {
     Label::new(text).size(LabelSize::Small).color(Color::Muted)
 }
 
