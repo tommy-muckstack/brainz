@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.116 (2026-12-17)
+
 ### Improved
 
 - Stopping a meeting recording now saves right away. Your notes and live captions go to the Brain at once, and the full call transcript replaces them in the background a little later. Files you edit in the meantime are left alone.
