@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Improved
+
+- Reworked meeting briefs with a left-hand contents list and a right-hand chat for revising the selected section.
+
 ## 0.1.113 (2026-12-16)
 
 ### Added

@@ -22,7 +22,6 @@ pub(super) struct Brief {
     message: Option<String>,
     chat_scroll: ScrollHandle,
     preview: Option<(String, usize)>,
-    replacing: Option<String>,
     project: Option<String>,
 }
 
@@ -49,7 +48,7 @@ impl Brief {
             .clone();
         let input = cx.new(|cx| {
             let mut editor = Editor::auto_height(1, 4, window, cx);
-            editor.set_placeholder_text("Ask about this brief…", window, cx);
+            editor.set_placeholder_text("Ask to revise this section…", window, cx);
             editor
         });
         let related = meeting::related(root, &meeting).unwrap_or_default();
@@ -75,7 +74,6 @@ impl Brief {
             message: None,
             chat_scroll,
             preview: None,
-            replacing: None,
             project: work.project_id.clone(),
         })
     }
@@ -85,6 +83,9 @@ impl Brief {
         } else {
             0.
         }
+    }
+    fn contents_width(&self, window: &Window) -> f32 {
+        (f32::from(window.bounds().size.width) * 0.205).clamp(176., 220.)
     }
     pub(super) fn current(&self) -> Option<&Section> {
         self.parts.iter().find(|part| part.key == self.selected)
@@ -97,7 +98,6 @@ impl Brief {
             self.parts.push(saved);
         }
         self.preview = None;
-        self.replacing = None;
         Ok(())
     }
     pub(super) fn save(&mut self, root: &Path, id: Uuid, text: String) -> Result<()> {
@@ -172,7 +172,6 @@ impl ResultNote {
         }
         brief.selected = key;
         brief.preview = None;
-        brief.replacing = None;
         if compact(window) {
             brief.open = false;
         }
@@ -312,7 +311,7 @@ impl ResultNote {
                     note: context,
                     project_id: brief.project.clone(),
                     instruction: format!(
-                        "{goal}\n\nUse the meeting and preceding conversation as reference. Answer the question or return the complete revised version of the selected item, preserving the user's edits. Never send or post anything.\nRequest: {}",
+                        "{goal}\n\nUse the meeting and preceding conversation as reference. Answer questions directly. For a request to revise, rewrite, shorten, expand, or reorganize the selected item, return the complete revised section so it can be applied. Preserve relevant user edits. Never send or post anything.\nRequest: {}",
                         serde_json::to_string(&request)?
                     ),
                 },
@@ -407,6 +406,9 @@ impl ResultNote {
                 }),
         );
         let mut body = h_flex().flex_1().min_h_0().items_start();
+        if brief.open && !compact(window) {
+            body = body.child(self.contents(brief, window, cx));
+        }
         if !brief.open || !compact(window) {
             body = body.child(self.document(brief, window, cx));
         }
@@ -462,6 +464,51 @@ impl ResultNote {
             })
             .child(body)
             .into_any_element()
+    }
+
+    fn contents(&self, brief: &Brief, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let mut contents = v_flex()
+            .id("brief-contents")
+            .h_full()
+            .min_h_0()
+            .flex_none()
+            .w(px(brief.contents_width(window)))
+            .gap_2()
+            .overflow_y_scroll()
+            .px_3()
+            .py_3()
+            .border_r_1()
+            .border_color(cx.theme().colors().border_variant)
+            .bg(cx.theme().colors().surface_background)
+            .child(
+                Label::new("CONTENTS")
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+            );
+        let mut previous = "";
+        for (index, part) in brief.parts.iter().enumerate() {
+            if part.kind() != previous {
+                contents = contents.child(
+                    Label::new(part.kind().to_uppercase())
+                        .mt_2()
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                );
+                previous = part.kind();
+            }
+            let key = part.key.clone();
+            contents = contents.child(
+                Button::new(("brief-content", index), part.title.clone())
+                    .size(ButtonSize::Compact)
+                    .label_size(LabelSize::Small)
+                    .toggle_state(part.key == brief.selected)
+                    .tooltip(Tooltip::text(part.title.clone()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_part(key.clone(), window, cx)
+                    })),
+            );
+        }
+        contents.into_any_element()
     }
 
     fn document(&self, brief: &Brief, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -613,13 +660,31 @@ impl ResultNote {
             if brief.selected != part.key {
                 let selected = brief.selected.clone();
                 let text = part.body.clone();
-                let confirm = brief.replacing.as_ref() == Some(&part.key);
-                let key = part.key.clone();
                 actions = actions.child(
-                    Button::new(("append", i), "Append")
+                    Button::new(("apply", i), "Apply to selected section")
                         .size(ButtonSize::Compact)
                         .label_size(LabelSize::Small)
-                        .tooltip(Tooltip::text("Add to the end of the open section"))
+                        .tooltip(Tooltip::text(
+                            "Replace the selected section with this chat revision and keep its previous version",
+                        ))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.update_part(
+                                selected.clone(),
+                                Change::Replace(text.clone()),
+                                window,
+                                cx,
+                            )
+                        })),
+                );
+                let selected = brief.selected.clone();
+                let text = part.body.clone();
+                actions = actions.child(
+                    Button::new(("append", i), "Append to selected section")
+                        .size(ButtonSize::Compact)
+                        .label_size(LabelSize::Small)
+                        .tooltip(Tooltip::text(
+                            "Add this chat reply to the end of the selected section",
+                        ))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.update_part(
                                 selected.clone(),
@@ -629,48 +694,6 @@ impl ResultNote {
                             )
                         })),
                 );
-                let selected = brief.selected.clone();
-                let text = part.body.clone();
-                actions = actions.child(
-                    Button::new(
-                        ("revise", i),
-                        if confirm {
-                            "Confirm replace"
-                        } else {
-                            "Replace…"
-                        },
-                    )
-                    .size(ButtonSize::Compact)
-                    .label_size(LabelSize::Small)
-                    .tooltip(Tooltip::text(
-                        "Replace the open section and keep a version in Activity",
-                    ))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if confirm {
-                            this.update_part(
-                                selected.clone(),
-                                Change::Replace(text.clone()),
-                                window,
-                                cx,
-                            );
-                        } else if let Some(brief) = &mut this.brief {
-                            brief.replacing = Some(key.clone());
-                            cx.notify();
-                        }
-                    })),
-                );
-                if confirm {
-                    actions = actions.child(
-                        Button::new(("cancel", i), "Cancel")
-                            .size(ButtonSize::Compact)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(brief) = &mut this.brief {
-                                    brief.replacing = None;
-                                    cx.notify();
-                                }
-                            })),
-                    );
-                }
             }
             thread = thread.child(
                 v_flex()
@@ -751,7 +774,10 @@ impl ResultNote {
                 thread = thread.child(Label::new("Working…").color(Color::Muted));
             }
         }
-        let target = brief.current().map(Section::kind).unwrap_or("Meeting");
+        let target = brief
+            .current()
+            .map(|part| part.title.as_str())
+            .unwrap_or("Meeting");
         let composer =
             v_flex()
                 .flex_none()
@@ -763,7 +789,7 @@ impl ResultNote {
                 .border_color(border)
                 .bg(background)
                 .child(
-                    Label::new(format!("Using this meeting · {target}"))
+                    Label::new(format!("Chat edits · {target}"))
                         .size(LabelSize::XSmall)
                         .color(Color::Muted),
                 )

@@ -1640,8 +1640,8 @@ impl Render for ResultNote {
                         row.child(
                             IconButton::new("toggle-brief-chat", IconName::Chat)
                                 .toggle_state(self.brief.as_ref().is_some_and(|brief| brief.open))
-                                .aria_label("Toggle chat and activity")
-                                .tooltip(ui::Tooltip::text("Toggle chat and activity"))
+                                .aria_label("Toggle contents and chat")
+                                .tooltip(ui::Tooltip::text("Toggle contents and chat"))
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.toggle_chat(window, cx)),
                                 ),
