@@ -461,6 +461,7 @@ impl ResultNote {
                 DotMode::Codex,
                 DotCommand::Start {
                     plan: brief.reviewer.map(|reviewer| Plan {
+                        actions: false,
                         lead: Role::Meetings,
                         reviewer: Some(reviewer),
                     }),

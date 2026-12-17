@@ -86,6 +86,13 @@ impl Usage {
 }
 
 pub(super) fn restore(job: &mut Job, now: DateTime<Utc>) {
+    if job.actions()
+        && job.wait.is_some()
+        && matches!(job.work.status, Status::Queued | Status::Working)
+    {
+        super::actions::park(job);
+        return;
+    }
     match job.work.status {
         Status::Stopping => job.update(Status::Stopped, "Stopped before Brainz closed."),
         Status::NeedsYou | Status::Working | Status::Queued if job.connector_task => {

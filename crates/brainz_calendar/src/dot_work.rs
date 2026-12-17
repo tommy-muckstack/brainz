@@ -24,6 +24,7 @@ pub enum Mode {
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Stopping,
+    Waiting,
     Queued,
     Working,
     NeedsYou,
@@ -37,6 +38,7 @@ impl Status {
         match self {
             Self::Stopping => "Stop requested",
             Self::Queued => "Queued",
+            Self::Waiting => "Waiting",
             Self::Working => "Working",
             Self::NeedsYou => "Needs you",
             Self::Ready => "Ready",
@@ -48,7 +50,7 @@ impl Status {
     pub fn active(self) -> bool {
         matches!(
             self,
-            Self::Queued | Self::Working | Self::NeedsYou | Self::Stopping
+            Self::Waiting | Self::Queued | Self::Working | Self::NeedsYou | Self::Stopping
         )
     }
 }
@@ -472,6 +474,7 @@ mod tests {
             use crate::codex_work::specialists::{Plan, Role};
             let private = Command::Start {
                 plan: Some(Plan {
+                    actions: false,
                     lead: Role::Strategy,
                     reviewer: Some(Role::Coding),
                 }),

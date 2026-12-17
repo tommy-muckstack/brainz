@@ -8,6 +8,7 @@ pub(super) struct Composer {
     lead: Option<Role>,
     reviewer: Option<Role>,
     quick_chat: bool,
+    actions: bool,
     expanded: bool,
     editing: Option<(Role, Entity<Editor>)>,
 }
@@ -35,7 +36,12 @@ impl Composer {
     pub(super) fn plan(&self, text: &str) -> Plan {
         let lead = self.lead.unwrap_or_else(|| Role::infer(text));
         Plan {
-            lead,
+            actions: self.actions,
+            lead: if self.actions {
+                self.lead.unwrap_or(Role::Brainz)
+            } else {
+                lead
+            },
             reviewer: self.reviewer.filter(|r| *r != lead),
         }
     }
@@ -178,6 +184,8 @@ impl MenuView {
         let quick = !local || self.command.quick_chat;
         let label = if quick {
             "Quick chat".into()
+        } else if self.command.actions {
+            plan.label()
         } else if self.command.lead.is_none() {
             format!("Auto · {}", plan.label())
         } else {
@@ -246,6 +254,17 @@ impl MenuView {
                             ),
                         ),
                 );
+        if self.command.actions {
+            panel = panel.child(
+                Label::new(if plan.lead == Role::Strategy {
+                    "Connected research · Read only"
+                } else {
+                    "Connected tools · Review before sharing"
+                })
+                .size(LabelSize::Small)
+                .color(Color::Muted),
+            );
+        }
         if !local || !self.command.expanded {
             return panel.into_any_element();
         }
@@ -257,10 +276,30 @@ impl MenuView {
                 .pt_1()
                 .child(
                     Button::new("auto", "Auto")
-                        .toggle_state(!quick && self.command.lead.is_none())
+                        .toggle_state(!quick && !self.command.actions && self.command.lead.is_none())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.command = Default::default();
                             window.focus(&this.editor.focus_handle(cx), cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("connected-actions", "Actions")
+                        .toggle_state(self.command.actions && self.command.lead.is_none())
+                        .tooltip(Tooltip::text("Use connected tools, watch for changes or schedule follow-ups. Review before sharing."))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.command = Composer { actions: true, ..Default::default() };
+                            window.focus(&this.editor.focus_handle(cx), cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("research", "Research")
+                        .toggle_state(self.command.actions && self.command.lead==Some(Role::Strategy))
+                        .tooltip(Tooltip::text("Compare customer feedback, usage and backlog evidence. Read only."))
+                        .on_click(cx.listener(|this,_,window,cx|{
+                            this.command=Composer {actions:true,lead:Some(Role::Strategy),..Default::default()};
+                            window.focus(&this.editor.focus_handle(cx),cx);
                             cx.notify();
                         })),
                 )
@@ -280,9 +319,10 @@ impl MenuView {
                         })),
                 ),
         );
+        let mut roles = v_flex().gap_1();
         for role in Role::ALL {
-            let selected = plan.lead == role && !quick;
-            panel = panel.child(
+            let selected = plan.lead == role && !quick && !self.command.actions;
+            roles = roles.child(
                 h_flex()
                     .gap_1()
                     .child(
@@ -325,32 +365,35 @@ impl MenuView {
                                 cx.notify();
                             })),
                     )
-                    .when(!selected && !quick && role.check().is_some(), |row| {
-                        row.child(
-                            IconButton::new(
-                                SharedString::from(format!("review-{}", role.name())),
-                                if plan.reviewer == Some(role) {
-                                    IconName::Check
-                                } else {
-                                    IconName::Plus
-                                },
+                    .when(
+                        !selected && !quick && !self.command.actions && role.check().is_some(),
+                        |row| {
+                            row.child(
+                                IconButton::new(
+                                    SharedString::from(format!("review-{}", role.name())),
+                                    if plan.reviewer == Some(role) {
+                                        IconName::Check
+                                    } else {
+                                        IconName::Plus
+                                    },
+                                )
+                                .aria_label(format!("Toggle {} review", role.name()))
+                                .tooltip(Tooltip::text(format!(
+                                    "{} · one extra run if needed",
+                                    role.check().unwrap_or_default()
+                                )))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.command.lead = Some(plan.lead);
+                                        this.command.reviewer =
+                                            (plan.reviewer != Some(role)).then_some(role);
+                                        window.focus(&this.editor.focus_handle(cx), cx);
+                                        cx.notify();
+                                    },
+                                )),
                             )
-                            .aria_label(format!("Toggle {} review", role.name()))
-                            .tooltip(Tooltip::text(format!(
-                                "{} · one extra run if needed",
-                                role.check().unwrap_or_default()
-                            )))
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.command.lead = Some(plan.lead);
-                                    this.command.reviewer =
-                                        (plan.reviewer != Some(role)).then_some(role);
-                                    window.focus(&this.editor.focus_handle(cx), cx);
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                    })
+                        },
+                    )
                     .child(
                         IconButton::new(
                             SharedString::from(format!("edit-{}", role.name())),
@@ -368,7 +411,16 @@ impl MenuView {
         }
         panel
             .child(
-                Label::new(if quick {
+                div()
+                    .id("avatar-roles")
+                    .max_h(px(200.))
+                    .overflow_y_scroll()
+                    .child(roles),
+            )
+            .child(
+                Label::new(if self.command.actions {
+                    "Manage connected sources in Crew settings."
+                } else if quick {
                     "Quick chat can use matching Brain notes."
                 } else if plan.reviewer.is_some() {
                     "If needed, a second run checks one passage against your request."

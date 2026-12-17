@@ -34,7 +34,13 @@ impl Grants {
 
     pub fn sources(&self, root: &Path) -> Vec<(String, bool)> {
         let servers = crate::mcp::read_codex_servers();
-        self.resolve(root, &servers)
+        let mut sources = self.resolve(root, &servers);
+        sources.extend(
+            super::integrations::installed()
+                .into_iter()
+                .map(|name| (name.to_owned(), self.current_native(name))),
+        );
+        sources
     }
 
     fn resolve(&self, root: &Path, servers: &toml::Table) -> Vec<(String, bool)> {
@@ -50,6 +56,12 @@ impl Grants {
             .collect()
     }
 
+    pub(super) fn current_native(&self, name: &str) -> bool {
+        self.0.get(name).is_none_or(|(hash, access)| {
+            *access == Access::Off || super::integrations::fingerprint(name).as_ref() == Some(hash)
+        })
+    }
+
     pub fn access(&self, name: &str) -> Option<Access> {
         match self.0.get(name).map(|(_, access)| *access) {
             Some(Access::Off) => None,
@@ -63,8 +75,12 @@ impl Grants {
         let provider = brainz_ai::AvatarProvider::current();
         let mut grants = Self::load_for(root, provider)?;
         if let Some(access) = access {
-            let session = Session::select(vec![name.to_owned()], root)?;
-            grants.0.insert(name.to_owned(), (session.config, access));
+            let hash = if let Some(hash) = super::integrations::fingerprint(name) {
+                hash
+            } else {
+                Session::select(vec![name.to_owned()], root)?.config
+            };
+            grants.0.insert(name.to_owned(), (hash, access));
         } else {
             grants
                 .0
@@ -94,37 +110,77 @@ impl Grants {
         if self.access(name) != Some(Access::Research) {
             return false;
         }
-        let Some(entry) = catalog
-            .iter()
-            .find(|entry| entry["server"] == name && entry["tool"] == call["tool"])
-        else {
-            return false;
-        };
-        let hints = &entry["annotations"];
-        if hints["readOnlyHint"] != true || hints["destructiveHint"] == true {
-            return false;
-        }
-        matches!(
-            entry["tool"].as_str(),
-            Some(
-                "canvas_list_boards"
-                    | "canvas_read"
-                    | "getJiraIssue"
-                    | "searchJiraIssuesUsingJql"
-                    | "get_meeting_transcript"
-                    | "get_meetings"
-                    | "list_meetings"
-                    | "query_granola_meetings"
-                    | "notion-search"
-                    | "notion-fetch"
-                    | "search"
-                    | "fetch"
-            )
-        ) && call["arguments"]
-            .as_object()
-            .is_some_and(|args| args.len() <= 10)
-            && call["arguments"].to_string().len() <= 512
+        recognized_read(call, catalog)
     }
+}
+
+pub(super) fn recognized_read(call: &Value, catalog: &[Value]) -> bool {
+    let Some(name) = call["server"].as_str() else {
+        return false;
+    };
+    let Some(entry) = catalog
+        .iter()
+        .find(|entry| entry["server"] == name && entry["tool"] == call["tool"])
+    else {
+        return false;
+    };
+    let hints = &entry["annotations"];
+    if hints["readOnlyHint"] != true || hints["destructiveHint"] == true {
+        return false;
+    }
+    if entry["tool"] == "pull_request_read"
+        && !matches!(
+            call["arguments"]["method"].as_str(),
+            Some("get" | "get_status" | "get_check_runs")
+        )
+    {
+        return false;
+    }
+    matches!(
+        entry["tool"].as_str(),
+        Some(
+            "canvas_list_boards"
+                | "canvas_read"
+                | "search_notes"
+                | "check_availability"
+                | "get_pull_request"
+                | "pull_request_read"
+                | "get_issue"
+                | "get_ci"
+                | "search_email"
+                | "search_drive"
+                | "read_document"
+                | "slack_search_messages"
+                | "Get_Projects"
+                | "Get_Metric"
+                | "Get_Report"
+                | "Get_Experiment"
+                | "List_Experiments"
+                | "Run_Query"
+                | "Get_Events"
+                | "Get_Query_Schema"
+                | "Get_Dashboard"
+                | "Search_Prior_Experiments"
+                | "read_email"
+                | "get_file"
+                | "get_file_contents"
+                | "get_report"
+                | "query_segmentation"
+                | "getJiraIssue"
+                | "searchJiraIssuesUsingJql"
+                | "get_meeting_transcript"
+                | "get_meetings"
+                | "list_meetings"
+                | "query_granola_meetings"
+                | "notion-search"
+                | "notion-fetch"
+                | "search"
+                | "fetch"
+        )
+    ) && call["arguments"]
+        .as_object()
+        .is_some_and(|args| args.len() <= 10)
+        && call["arguments"].to_string().len() <= 512
 }
 
 pub(super) fn lookup_session(root: &Path, phrase: &str) -> Result<Session> {

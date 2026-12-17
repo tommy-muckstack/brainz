@@ -46,12 +46,90 @@ impl MenuView {
         self.open_brain_file(relative, cx)
     }
 
-    fn ask_panel(&self, cx: &Context<Self>) -> impl IntoElement {
-        let state = self.ask.read(cx);
-        let mut panel = v_flex()
+    pub(super) fn pinned_composer(&self, cx: &Context<Self>) -> AnyElement {
+        if !self.composing {
+            return self.command_center(cx);
+        }
+        let inbox = self.dot_inbox.as_ref();
+        let full = inbox.is_some_and(|inbox| {
+            inbox
+                .items
+                .iter()
+                .filter(|work| worker_faces::running(work))
+                .count()
+                >= worker_faces::FACES.len()
+        });
+        let busy =
+            self.dot_submitting || self.dot_error.is_some() || !self.dot_online || inbox.is_none();
+        let slack = inbox.is_some_and(|inbox| inbox.mode == DotMode::Codex)
+            && codex_work::mentions_slack(&self.dot_editor.read(cx).text(cx));
+        let target = self.steering.and_then(|id| {
+            inbox
+                .into_iter()
+                .flat_map(|inbox| &inbox.items)
+                .find(|work| work.id == id)
+        });
+        v_flex()
             .gap_1()
             .w_full()
-            .when(!self.composing, |row| row.child(self.command_center(cx)));
+            .child(small(
+                target
+                    .map(|work| format!("Steer · {}", work.title))
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{} · {}",
+                            self.requested_slot
+                                .and_then(|slot| worker_faces::FACES.get(slot))
+                                .map(|face| face.name())
+                                .unwrap_or_else(|| if full {
+                                    "Queue task".into()
+                                } else {
+                                    "Next available".into()
+                                }),
+                            self.projects
+                                .selected_pin()
+                                .map_or("Unassigned", |pin| pin.name.as_str())
+                        )
+                    }),
+            ))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(div().flex_1().min_w_0().child(self.dot_editor.clone()))
+                    .child(
+                        action(
+                            "task-send",
+                            if full && self.steering.is_none() {
+                                "Queue"
+                            } else if slack {
+                                "Draft"
+                            } else if self.steering.is_some() {
+                                "Update"
+                            } else {
+                                "Start"
+                            },
+                        )
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.queue_dot_command(this.steering, false, window, cx)
+                        })),
+                    )
+                    .child(action("task-cancel", "Cancel").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.composing = false;
+                            this.task_note = None;
+                            this.task_meeting = None;
+                            this.steering = None;
+                            cx.notify();
+                        },
+                    ))),
+            )
+            .into_any_element()
+    }
+
+    fn ask_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let state = self.ask.read(cx);
+        let mut panel = v_flex().gap_1().w_full();
         if state.account.is_none() && !state.connecting {
             panel = panel.child(
                 h_flex()
@@ -812,9 +890,10 @@ impl MenuView {
     }
 
     fn background_button(&self, cx: &Context<Self>) -> impl IntoElement {
-        IconButton::new("background-settings", IconName::Settings)
+        IconButton::new("background-settings", IconName::BrainzSettings)
             .tab_index(0_isize)
             .aria_label("Crew settings")
+            .tooltip(ui::Tooltip::text("Crew settings"))
             .toggle_state(self.background_edit)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.background_edit = !this.background_edit;
@@ -966,12 +1045,26 @@ impl MenuView {
     fn research_controls(&self, cx: &Context<Self>) -> impl IntoElement {
         use codex_work::grants::{Access, Grants};
         let mut panel = v_flex().gap_1().child(small(
-            "Crew asks before using Brainz tools. Auto-read allows limited searches for meeting follow-ups. Changes always ask.",
+            "Auto-read allows limited research for Actions and meeting work. Changes always ask.",
         ));
-        if self.research_sources.is_empty() {
-            panel = panel.child(small(
-                "Add a compatible server in Brainz → Connectors for Codex.",
-            ));
+        panel = panel.child(
+            action("connected-prep", "Research before meetings")
+                .toggle_state(self.background.connected_prep)
+                .tooltip(ui::Tooltip::text(
+                    "Allow up to three searches of Auto-read MCP sources using the meeting topic.",
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.same_brain(cx) {
+                        this.apply_preference(proactive::Choice::ConnectedPrep, cx);
+                    }
+                })),
+        );
+        if !self
+            .research_sources
+            .iter()
+            .any(|(name, _)| !name.starts_with("brainz:"))
+        {
+            panel = panel.child(small("Add sources in Brainz → Connectors for Codex."));
         }
         for (name, available) in &self.research_sources {
             let current = if *available {
@@ -980,17 +1073,18 @@ impl MenuView {
                 None
             };
             let mut row = h_flex().gap_0p5().child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Label::new(name.clone()).size(LabelSize::Small).truncate()),
+                div().flex_1().min_w_0().child(
+                    Label::new(codex_work::integrations::label(name).to_owned())
+                        .size(LabelSize::Small)
+                        .truncate(),
+                ),
             );
             for (label, access) in [
                 ("Off", None),
                 ("Review", Some(Access::Review)),
                 ("Auto-read", Some(Access::Research)),
             ] {
-                if !available && access == Some(Access::Research) {
+                if (!available || name == "brainz:browser") && access == Some(Access::Research) {
                     continue;
                 }
                 let label = if !available && access == Some(Access::Review) {
@@ -1092,7 +1186,7 @@ impl MenuView {
             Ok(settings) => {
                 self.background = settings;
                 self.error = None;
-                self.dot_feedback = Some("Follow-up settings saved for this Brain.");
+                self.dot_feedback = Some("Background settings saved for this Brain.");
             }
             Err(error) => self.error = Some(error.to_string()),
         }
@@ -1189,6 +1283,15 @@ impl MenuView {
                                 cx.notify();
                             })),
                     )
+                    .when(!suggestion, |row| {
+                        row.child(
+                            action(SharedString::from(format!("adjust-{id}-{token}")), "Revise")
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.compose(Some(id), window, cx)
+                                })),
+                        )
+                    })
                     .child(
                         action(SharedString::from(format!("deny-{id}-{token}")), reject)
                             .aria_label(format!("{reject} {}", work.title))
@@ -1337,6 +1440,7 @@ impl MenuView {
             .running_workers(cx)
             .into_iter()
             .chain(group(Status::Queued))
+            .chain(group(Status::Waiting))
             .chain(
                 tasks
                     .iter()
@@ -1674,7 +1778,8 @@ impl MenuView {
                                 "Crew"
                             },
                         )
-                        .start_icon(disclosure(self.dot_expanded))
+                        .start_icon(Icon::new(IconName::BrainzWork).size(IconSize::Small))
+                        .end_icon(disclosure(self.dot_expanded))
                         .aria_label("Toggle task list")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.dot_expanded = !this.dot_expanded;
@@ -1729,21 +1834,25 @@ impl MenuView {
                     "Bridge offline · Last update"
                 }))
             })
-            .when(count(Status::Queued) > 0 || !self.dot_expanded, |panel| {
-                let counts = [
-                    (Status::Working, "working"),
-                    (Status::NeedsYou, "needs you"),
-                    (Status::Ready, "ready"),
-                    (Status::Queued, "queued"),
-                ]
-                .into_iter()
-                .filter(|(status, _)| count(*status) > 0)
-                .map(|(status, label)| format!("{} {label}", count(status)))
-                .collect::<Vec<_>>();
-                panel.when(!counts.is_empty(), |panel| {
-                    panel.child(small(counts.join(" · ")))
-                })
-            });
+            .when(
+                count(Status::Queued) + count(Status::Waiting) > 0 || !self.dot_expanded,
+                |panel| {
+                    let counts = [
+                        (Status::Working, "working"),
+                        (Status::NeedsYou, "needs you"),
+                        (Status::Ready, "ready"),
+                        (Status::Queued, "queued"),
+                        (Status::Waiting, "waiting"),
+                    ]
+                    .into_iter()
+                    .filter(|(status, _)| count(*status) > 0)
+                    .map(|(status, label)| format!("{} {label}", count(status)))
+                    .collect::<Vec<_>>();
+                    panel.when(!counts.is_empty(), |panel| {
+                        panel.child(small(counts.join(" · ")))
+                    })
+                },
+            );
         if self.background_edit {
             panel = panel.child(self.project_row(cx));
             if codex {
@@ -1768,64 +1877,6 @@ impl MenuView {
         let instruction = self.dot_editor.read(cx).text(cx);
         let slack = codex && self.composing && codex_work::mentions_slack(&instruction);
         if self.composing {
-            let target = self
-                .steering
-                .and_then(|id| tasks.iter().find(|work| work.id == id));
-            panel = panel
-                .child(small(
-                    target
-                        .map(|work| format!("Steer · {}", work.title))
-                        .unwrap_or_else(|| {
-                            format!(
-                                "{} · {}",
-                                self.requested_slot
-                                    .and_then(|slot| worker_faces::FACES.get(slot))
-                                    .map(|face| face.name())
-                                    .unwrap_or_else(|| if full {
-                                        "Queue task".into()
-                                    } else {
-                                        "Next available".into()
-                                    }),
-                                self.projects
-                                    .selected_pin()
-                                    .map_or("Unassigned", |pin| pin.name.as_str())
-                            )
-                        }),
-                ))
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(div().flex_1().min_w_0().child(self.dot_editor.clone()))
-                        .child(
-                            action(
-                                "task-send",
-                                if full && self.steering.is_none() {
-                                    "Queue"
-                                } else if slack {
-                                    "Draft"
-                                } else if self.steering.is_some() {
-                                    "Update"
-                                } else {
-                                    "Start"
-                                },
-                            )
-                            .disabled(busy)
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.queue_dot_command(this.steering, false, window, cx)
-                                },
-                            )),
-                        )
-                        .child(action("task-cancel", "Cancel").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.composing = false;
-                                this.task_note = None;
-                                this.task_meeting = None;
-                                this.steering = None;
-                                cx.notify();
-                            },
-                        ))),
-                );
             if codex && self.steering.is_none() && self.task_note.is_none() && self.brain.is_some()
             {
                 panel = panel.child(
@@ -2060,7 +2111,7 @@ impl MenuView {
         let queued = tasks
             .iter()
             .copied()
-            .filter(|work| work.status == Status::Queued);
+            .filter(|work| matches!(work.status, Status::Queued | Status::Waiting));
         let last_finished = tasks
             .iter()
             .copied()
@@ -2379,7 +2430,7 @@ impl MenuView {
                                                 row.child(
                                                     IconButton::new(
                                                         SharedString::from(format!("options-{id}")),
-                                                        IconName::Settings,
+                                                        IconName::BrainzSettings,
                                                     )
                                                     .aria_label(format!(
                                                         "Follow-up rules for {}",

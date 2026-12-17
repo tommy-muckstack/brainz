@@ -1,0 +1,973 @@
+use super::{Job, Status, grants, prepare_child_signals, tools, with_job};
+use anyhow::{Context as _, Result, ensure};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use chrono::{DateTime, Duration, Utc};
+use futures::FutureExt as _;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use smol::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    process::{Command, Stdio},
+};
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+const CALENDAR: &str = "brainz:calendar";
+const MAIL: &str = "brainz:gmail";
+const DRIVE: &str = "brainz:drive";
+const GITHUB: &str = "brainz:github";
+const BROWSER: &str = "brainz:browser";
+const NOTES: &str = "brainz:notes";
+const SERVICES: [&str; 6] = [NOTES, CALENDAR, MAIL, DRIVE, GITHUB, BROWSER];
+
+pub(crate) fn label(server: &str) -> &str {
+    match server {
+        NOTES => "Brain notes",
+        CALENDAR => "Google Calendar",
+        DRIVE => "Drive & Docs",
+        MAIL => "Gmail",
+        GITHUB => "GitHub CLI",
+        BROWSER => "Browser tests",
+        "brainz:workflow" => "Brainz",
+        _ => server,
+    }
+}
+
+fn playwright() -> PathBuf {
+    paths::home_dir().join(".config/brainz/actions/node_modules/playwright")
+}
+
+fn executable(server: &str) -> Option<PathBuf> {
+    if matches!(server, CALENDAR | MAIL | DRIVE) {
+        let local = paths::home_dir()
+            .join(".config/brainz/actions/node_modules/@googleworkspace/cli/bin/gws");
+        if local.is_file() {
+            return Some(local);
+        }
+    }
+    let name = match server {
+        CALENDAR | MAIL | DRIVE => "gws",
+        GITHUB => "gh",
+        BROWSER if playwright().join("package.json").is_file() => "node",
+        _ => return None,
+    };
+    [
+        paths::home_dir().join(".local/bin"),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ]
+    .into_iter()
+    .map(|dir| dir.join(name))
+    .find(|file| file.is_file())
+}
+
+pub(super) fn installed() -> Vec<&'static str> {
+    SERVICES
+        .into_iter()
+        .filter(|name| *name == NOTES || executable(name).is_some())
+        .collect()
+}
+
+pub(super) fn fingerprint(server: &str) -> Option<String> {
+    if server == NOTES {
+        return Some("local-note-search-v1".into());
+    }
+    let path = executable(server)?.canonicalize().ok()?;
+    let mut hash = Sha256::new();
+    hash.update(server);
+    hash.update(path.as_os_str().as_encoded_bytes());
+    hash.update(format!("{:?}", path.metadata().ok()?.modified().ok()?));
+    if server == BROWSER {
+        hash.update(std::fs::read(playwright().join("package.json")).ok()?);
+    }
+    Some(format!("{:x}", hash.finalize()))
+}
+
+pub(super) fn allowed_remote(entry: &Value) -> bool {
+    let name = entry["tool"].as_str().unwrap_or_default();
+    if name.starts_with("browser_")
+        || name.contains("uploadAttachment")
+        || name == "Get_Project_Token"
+    {
+        return false;
+    }
+    if entry["server"]
+        .as_str()
+        .is_some_and(|server| server.to_lowercase().contains("mixpanel"))
+    {
+        return matches!(
+            name,
+            "Get_Projects"
+                | "Get_Metric"
+                | "Get_Report"
+                | "Get_Experiment"
+                | "List_Experiments"
+                | "Run_Query"
+                | "Get_Events"
+                | "Get_Query_Schema"
+                | "Get_Dashboard"
+                | "Search_Prior_Experiments"
+        );
+    }
+    if entry["annotations"]["readOnlyHint"] == true
+        && entry["annotations"]["destructiveHint"] != true
+    {
+        return true;
+    }
+    matches!(
+        name,
+        "createJiraIssue"
+            | "editJiraIssue"
+            | "transitionJiraIssue"
+            | "addOrEditJiraIssueComment"
+            | "slack_send_message"
+            | "slack_post_message"
+            | "create_pull_request"
+            | "create_branch"
+            | "push_files"
+            | "create_or_update_file"
+            | "add_issue_comment"
+            | "notion-create-pages"
+            | "notion-update-page"
+            | "notion-create-comment"
+            | "notion-update-data-source"
+            | "notion-search"
+            | "notion-fetch"
+            | "getJiraIssue"
+            | "searchJiraIssuesUsingJql"
+            | "getAccessibleAtlassianResources"
+            | "pull_request_read"
+            | "get_file_contents"
+            | "search_code"
+            | "search"
+            | "fetch"
+    )
+}
+
+fn catalog(server: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut add = |tool: &str, read: bool, desc: &str, params: &str| {
+        let mut properties = serde_json::Map::new();
+        let mut required = Vec::new();
+        for field in params.split_whitespace() {
+            let key = field.trim_end_matches('?');
+            if field == key {
+                required.push(key)
+            }
+            let spec = match key {
+                "attendees" | "to" => json!({"type":"array","items":{"type":"string"}}),
+                "minutes" | "number" => json!({"type":"integer"}),
+                "steps" => {
+                    json!({"type":"array","items":{"type":"object","properties":{"click":{"type":"string"},"expect":{"type":"string"}}}})
+                }
+                _ => json!({"type":"string"}),
+            };
+            properties.insert(key.to_owned(), spec);
+        }
+        out.push(json!({"server":server,"tool":tool,"annotations":{"readOnlyHint":read,"destructiveHint":false},"description":desc,
+            "input":{"type":"object","required":required,"additionalProperties":false,"properties":properties}}));
+    };
+    match server {
+        NOTES => add(
+            "search_notes",
+            true,
+            "Find up to three relevant note excerpts from the paired Brain. Sends excerpts only to the selected model.",
+            "query",
+        ),
+        CALENDAR => {
+            add(
+                "check_availability",
+                true,
+                "Find shared free slots in one workday. RFC3339 start and end with offsets, duration in minutes, all guest emails. Always includes primary calendar.",
+                "attendees start end minutes",
+            );
+            add(
+                "schedule_meeting",
+                false,
+                "Recheck primary and every guest, then invite only if all are free. Exact RFC3339 times with offsets, guest emails and agenda.",
+                "attendees start end title agenda",
+            );
+        }
+        MAIL => {
+            add(
+                "search_email",
+                true,
+                "Search Gmail and return up to 10 message IDs.",
+                "query",
+            );
+            add(
+                "read_email",
+                true,
+                "Get the subject, sender, date and snippet of a Gmail message.",
+                "id",
+            );
+            add(
+                "send_email",
+                false,
+                "Send a plain text email to the exact email addresses shown.",
+                "to subject body",
+            );
+        }
+        DRIVE => {
+            add(
+                "search_drive",
+                true,
+                "Find Drive documents by title.",
+                "query",
+            );
+            add("read_document", true, "Read a Google document by ID.", "id");
+            add(
+                "create_document",
+                false,
+                "Create a blank private Google document. Then propose text separately.",
+                "title",
+            );
+            add(
+                "append_document",
+                false,
+                "Append text to this Google document.",
+                "id body",
+            );
+        }
+        GITHUB => {
+            add(
+                "get_pull_request",
+                true,
+                "Read a GitHub PR by owner/repo and number. Watch /merged for true.",
+                "repo number",
+            );
+            add(
+                "get_ci",
+                true,
+                "Check the exact commit SHA. Watch /passed for true when all checks passed.",
+                "repo sha",
+            );
+            add(
+                "get_file",
+                true,
+                "Read a small UTF-8 source file at a Git ref.",
+                "repo path branch",
+            );
+            add(
+                "create_branch",
+                false,
+                "Create a branch under brainz/ from a full commit SHA.",
+                "repo branch sha",
+            );
+            add(
+                "commit_file",
+                false,
+                "Write one source file to a brainz/ branch. Supply current blob SHA for an update.",
+                "repo path branch message body sha?",
+            );
+            add(
+                "run_tests",
+                false,
+                "Dispatch a named existing GitHub Actions test workflow on a brainz/ branch.",
+                "repo workflow branch",
+            );
+            add(
+                "create_pull_request",
+                false,
+                "Open a draft PR from a brainz/ branch.",
+                "repo branch base title body",
+            );
+        }
+        BROWSER => add(
+            "browser_test",
+            false,
+            "Run up to 12 same-origin steps in a fresh isolated browser. Use click or expect with visible text. No credentials. Use a test URL.",
+            "url steps",
+        ),
+        _ => {}
+    }
+    out
+}
+
+fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
+    v[key]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+        .context("Missing text")
+}
+
+fn plain<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
+    let value = text(v, key)?;
+    ensure!(!value.chars().any(char::is_control), "Invalid characters");
+    Ok(value)
+}
+
+fn addresses(v: &Value, key: &str) -> Result<Vec<String>> {
+    let values = v[key].as_array().context("Missing addresses")?;
+    ensure!((1..=25).contains(&values.len()), "Check recipients");
+    let mut addresses = Vec::new();
+    for value in values {
+        let email = value
+            .as_str()
+            .context("Invalid address")?
+            .to_ascii_lowercase();
+        let (name, domain) = email.split_once('@').context("Check email")?;
+        ensure!(
+            !name.is_empty()
+                && domain.contains('.')
+                && email.len() <= 254
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+                && domain
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+                && !addresses.contains(&email),
+            "Check email address"
+        );
+        addresses.push(email);
+    }
+    Ok(addresses)
+}
+
+fn time(v: &Value, key: &str) -> Result<DateTime<Utc>> {
+    Ok(DateTime::parse_from_rfc3339(plain(v, key)?)?.to_utc())
+}
+
+struct Meeting {
+    calendars: Vec<String>,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    minutes: i64,
+}
+impl Meeting {
+    fn new(args: &Value, invite: bool, now: DateTime<Utc>) -> Result<Self> {
+        let mut calendars = addresses(args, "attendees")?;
+        calendars.push("primary".into());
+        let start = time(args, "start")?;
+        let end = time(args, "end")?;
+        ensure!(
+            start > now && end > start && end - start <= Duration::days(1),
+            "Select a future time within one day"
+        );
+        let minutes = if invite {
+            (end - start).num_minutes()
+        } else {
+            args["minutes"].as_i64().context("Missing duration")?
+        };
+        ensure!(
+            (5..=480).contains(&minutes) && end - start >= Duration::minutes(minutes),
+            "Invalid duration"
+        );
+        Ok(Self {
+            calendars,
+            start,
+            end,
+            minutes,
+        })
+    }
+    fn request(&self) -> Value {
+        json!({"timeMin":self.start,"timeMax":self.end,"items":self.calendars.iter().map(|id|json!({"id":id})).collect::<Vec<_>>()})
+    }
+    fn slots(&self, result: &Value, invite: bool) -> Result<Vec<Value>> {
+        let mut busy = Vec::new();
+        for id in &self.calendars {
+            let item = &result["calendars"][id];
+            ensure!(
+                item["errors"].is_null() || item["errors"] == json!([]),
+                "Unknown availability"
+            );
+            for interval in item["busy"].as_array().context("Missing availability")? {
+                let start = time(interval, "start")?;
+                let end = time(interval, "end")?;
+                ensure!(end > start, "Invalid busy interval");
+                busy.push((start, end));
+            }
+        }
+        let mut slots = Vec::new();
+        let mut start = self.start;
+        while start + Duration::minutes(self.minutes) <= self.end && slots.len() < 5 {
+            let end = if invite {
+                self.end
+            } else {
+                start + Duration::minutes(self.minutes)
+            };
+            if busy.iter().all(|(a, b)| *a >= end || *b <= start) {
+                slots.push(json!({"start":start,"end":end}));
+            }
+            if invite {
+                break;
+            }
+            start += Duration::minutes(15);
+        }
+        Ok(slots)
+    }
+}
+
+fn segment(value: &str) -> Result<&str> {
+    ensure!(
+        value.len() <= 160
+            && !value.is_empty()
+            && !value.starts_with(['.', '-'])
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte)),
+        "Invalid identifier"
+    );
+    Ok(value)
+}
+
+fn sha(value: &str) -> Result<&str> {
+    ensure!(
+        value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "Expected a full commit or blob SHA"
+    );
+    Ok(value)
+}
+
+fn github(tool: &str, args: &Value) -> Result<(String, String, Option<Value>)> {
+    let (owner, repo) = plain(args, "repo")?
+        .split_once('/')
+        .context("Missing repository")?;
+    let base = format!("repos/{}/{}", segment(owner)?, segment(repo)?);
+    let mut method = "GET";
+    let mut body = None;
+    let branch = || -> Result<&str> {
+        let branch = plain(args, "branch")?;
+        segment(
+            branch
+                .strip_prefix("brainz/")
+                .context("Use a brainz/ branch")?,
+        )?;
+        Ok(branch)
+    };
+    let path = match tool {
+        "get_pull_request" => format!(
+            "pulls/{}",
+            args["number"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .context("Invalid PR")?
+        ),
+        "get_ci" => format!(
+            "commits/{}/check-runs?per_page=100",
+            sha(plain(args, "sha")?)?
+        ),
+        "get_file" | "commit_file" => {
+            let path = plain(args, "path")?;
+            for part in path.split('/') {
+                segment(part)?;
+            }
+            if tool == "get_file" {
+                let reference = plain(args, "branch")?;
+                for part in reference.split('/') {
+                    segment(part)?;
+                }
+                format!("contents/{path}?ref={reference}")
+            } else {
+                method = "PUT";
+                let mut data = json!({"message":plain(args,"message")?,"branch":branch()?,"content":STANDARD.encode(text(args,"body")?)});
+                if let Some(raw) = args.get("sha") {
+                    data["sha"] = json!(sha(raw.as_str().context("Invalid SHA")?)?)
+                }
+                body = Some(data);
+                format!("contents/{path}")
+            }
+        }
+        "create_branch" => {
+            method = "POST";
+            body = Some(
+                json!({"ref":format!("refs/heads/{}",branch()?),"sha":sha(plain(args,"sha")?)?}),
+            );
+            "git/refs".into()
+        }
+        "run_tests" => {
+            method = "POST";
+            body = Some(json!({"ref":branch()?}));
+            format!(
+                "actions/workflows/{}/dispatches",
+                segment(plain(args, "workflow")?)?
+            )
+        }
+        "create_pull_request" => {
+            method = "POST";
+            body = Some(
+                json!({"head":branch()?,"base":segment(plain(args,"base")?)?,"title":plain(args,"title")?,"body":text(args,"body")?,"draft":true}),
+            );
+            "pulls".into()
+        }
+        _ => anyhow::bail!("Unsupported GitHub request"),
+    };
+    Ok((method.into(), format!("{base}/{path}"), body))
+}
+
+fn github_result(tool: &str, result: Value) -> Result<Value> {
+    match tool {
+        "get_ci" => {
+            let checks = result["check_runs"].as_array().context("Missing checks")?;
+            let complete = result["total_count"].as_u64() == Some(checks.len() as u64);
+            Ok(
+                json!({"passed":complete && !checks.is_empty() && checks.iter().all(|c|c["conclusion"]=="success"),"checks":checks.iter().map(|c|json!({"name":c["name"],"status":c["status"],"conclusion":c["conclusion"]})).collect::<Vec<_>>()}),
+            )
+        }
+        "get_pull_request" => Ok(
+            json!({"merged":result["merged"],"state":result["state"],"title":result["title"],"head":result["head"]["sha"],"base":result["base"]["sha"],"merge_commit":result["merge_commit_sha"],"url":result["html_url"]}),
+        ),
+        "get_file" => {
+            let bytes = STANDARD.decode(text(&result, "content")?.replace('\n', ""))?;
+            ensure!(bytes.len() <= 16000, "File too large");
+            Ok(json!({"sha":result["sha"],"body":String::from_utf8(bytes)?}))
+        }
+        _ => {
+            Ok(json!({"status":"accepted","url":result["html_url"],"sha":result["commit"]["sha"]}))
+        }
+    }
+}
+
+struct Invocation<'a> {
+    root: &'a Path,
+    job: &'a Job,
+    server: &'a str,
+}
+impl Invocation<'_> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "check task cancellation and bound external CLI runtime off the UI thread"
+    )]
+    async fn invoke(&self, args: &[String], input: Option<Value>) -> Result<Value> {
+        let directory = tempfile::tempdir()?;
+        let mut process =
+            std::process::Command::new(executable(self.server).context("Missing connector")?);
+        prepare_child_signals(&mut process);
+        process
+            .current_dir(directory.path())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_HOST", "github.com")
+            .env_remove("NODE_OPTIONS");
+        let check = || -> Result<()> {
+            ensure!(
+                with_job(self.root, self.job.work.id, |j| j.revision
+                    == self.job.revision
+                    && j.work.status == Status::Working
+                    && !j.dismissed)?,
+                "Request cancelled"
+            );
+            Ok(())
+        };
+        check()?;
+        let mut child = Command::from(process).kill_on_drop(true).spawn()?;
+        let mut stdin = child.stdin.take().context("Missing stdin")?;
+        if let Some(value) = input {
+            stdin.write_all(&serde_json::to_vec(&value)?).await?;
+        }
+        drop(stdin);
+        let mut bytes = Vec::new();
+        let mut output = child
+            .stdout
+            .take()
+            .context("Missing output")?
+            .take(2_000_001);
+        let mut done = Box::pin(async {
+            output.read_to_end(&mut bytes).await?;
+            ensure!(
+                bytes.len() <= 2_000_000 && child.status().await?.success(),
+                "Connector reported an error"
+            );
+            if bytes.is_empty() {
+                return Ok(Value::Null);
+            }
+            Ok::<Value, anyhow::Error>(serde_json::from_slice(&bytes)?)
+        });
+        let started = Instant::now();
+        loop {
+            if let Some(result) = done.as_mut().now_or_never() {
+                return result;
+            }
+            check()?;
+            ensure!(started.elapsed().as_secs() < 90, "Connector timed out");
+            smol::Timer::after(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn google(&self, endpoint: &str, params: Value, body: Value) -> Result<Value> {
+        let mut args = endpoint
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if !params.is_null() {
+            args.extend(["--params".into(), params.to_string()]);
+        }
+        if !body.is_null() {
+            args.extend(["--json".into(), body.to_string()]);
+        }
+        self.invoke(&args, None).await
+    }
+
+    async fn calendar(&self, args: &Value, invite: bool) -> Result<Value> {
+        let meeting = Meeting::new(args, invite, Utc::now())?;
+        let response = self
+            .google("calendar freebusy query", Value::Null, meeting.request())
+            .await?;
+        let Ok(slots) = meeting.slots(&response, invite) else {
+            return Ok(json!({"status":"availability_unknown","sent":false}));
+        };
+        if !invite || slots.is_empty() || meeting.start <= Utc::now() {
+            return Ok(json!({"sent":false,"available":slots}));
+        }
+        let guests = addresses(args, "attendees")?
+            .iter()
+            .map(|email| json!({"email":email}))
+            .collect::<Vec<_>>();
+        let event = json!({
+            "summary":plain(args,"title")?,
+            "description":text(args,"agenda")?,
+            "start":{"dateTime":meeting.start},
+            "end":{"dateTime":meeting.end},
+            "attendees":guests
+        });
+        let result = self
+            .google(
+                "calendar events insert",
+                json!({"calendarId":"primary","sendUpdates":"all"}),
+                event,
+            )
+            .await?;
+        Ok(json!({"event":text(&result,"id")?,"url":result["htmlLink"],"sent":true}))
+    }
+
+    async fn mail(&self, tool: &str, args: &Value) -> Result<Value> {
+        match tool {
+            "search_email" => {
+                let query = json!({"userId":"me","q":plain(args,"query")?,"maxResults":10});
+                self.google("gmail users messages list", query, Value::Null)
+                    .await
+            }
+            "read_email" => {
+                let query = json!({"userId":"me","id":segment(plain(args,"id")?)?,
+                    "format":"metadata","metadataHeaders":["Subject","From","Date"]});
+                let result = self
+                    .google("gmail users messages get", query, Value::Null)
+                    .await?;
+                Ok(json!({"headers":result["payload"]["headers"],"snippet":result["snippet"]}))
+            }
+            "send_email" => {
+                let raw = email(args)?;
+                let response = self
+                    .google(
+                        "gmail users messages send",
+                        json!({"userId":"me"}),
+                        json!({"raw":raw}),
+                    )
+                    .await?;
+                Ok(json!({"sent":true,"id":text(&response,"id")?}))
+            }
+            _ => anyhow::bail!("Unknown mail action"),
+        }
+    }
+
+    async fn docs(&self, tool: &str, args: &Value) -> Result<Value> {
+        match tool {
+            "search_drive" => {
+                let search = plain(args, "query")?
+                    .replace('\\', "\\\\")
+                    .replace('\'', "\\'");
+                let query = json!({
+                    "q":format!("trashed = false and name contains '{search}'"),
+                    "pageSize":10,"fields":"files(id,name,webViewLink,modifiedTime)"
+                });
+                self.google("drive files list", query, Value::Null).await
+            }
+            "create_document" => {
+                self.google(
+                    "docs documents create",
+                    Value::Null,
+                    json!({"title":plain(args,"title")?}),
+                )
+                .await
+            }
+            "read_document" => {
+                let query = json!({"documentId":segment(plain(args,"id")?)?});
+                let result = self
+                    .google("docs documents get", query, Value::Null)
+                    .await?;
+                let mut body = String::new();
+                for block in result["body"]["content"]
+                    .as_array()
+                    .context("Document unavailable")?
+                {
+                    if let Some(items) = block["paragraph"]["elements"].as_array() {
+                        for item in items {
+                            if let Some(part) = item["textRun"]["content"].as_str() {
+                                body.push_str(part)
+                            }
+                        }
+                    }
+                }
+                Ok(
+                    json!({"title":result["title"],"body":body.chars().take(14000).collect::<String>(),"partial":true}),
+                )
+            }
+            "append_document" => {
+                let query = json!({"documentId":segment(plain(args,"id")?)?});
+                let body = json!({"requests":[{"insertText":{"endOfSegmentLocation":{},"text":text(args,"body")?}}]});
+                self.google("docs documents batchUpdate", query, body).await
+            }
+            _ => anyhow::bail!("Unknown document action"),
+        }
+    }
+
+    async fn run(&self, tool: &str, args: &Value) -> Result<Value> {
+        match self.server {
+            CALENDAR => self.calendar(args, tool == "schedule_meeting").await,
+            MAIL => self.mail(tool, args).await,
+            DRIVE => self.docs(tool, args).await,
+            GITHUB => {
+                let (method, path, body) = github(tool, args)?;
+                let mut command = vec![
+                    "api".into(),
+                    "--hostname".into(),
+                    "github.com".into(),
+                    "--method".into(),
+                    method,
+                    path,
+                ];
+                if body.is_some() {
+                    command.extend(["--input".into(), "-".into()]);
+                }
+                github_result(tool, self.invoke(&command, body).await?)
+            }
+            BROWSER => {
+                validate_browser(args)?;
+                let program = include_str!("browser.cjs");
+                let module = playwright().to_string_lossy().into_owned();
+                self.invoke(&["-e".into(), program.into(), module], Some(args.clone()))
+                    .await
+            }
+            _ => anyhow::bail!("Unknown connector"),
+        }
+    }
+}
+
+fn validate_browser(args: &Value) -> Result<()> {
+    let url = url::Url::parse(plain(args, "url")?)?;
+    let local = url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
+    ensure!(
+        (url.scheme() == "https" || local) && url.username().is_empty() && url.password().is_none(),
+        "Use an HTTPS or local development URL"
+    );
+    let steps = args["steps"].as_array().context("Missing steps")?;
+    ensure!(
+        !steps.is_empty() && steps.len() <= 12,
+        "Supply 1 to 12 steps"
+    );
+    for step in steps {
+        ensure!(
+            step.as_object().is_some_and(|map| map.len() == 1)
+                && (plain(step, "click").is_ok() || plain(step, "expect").is_ok()),
+            "Invalid browser step"
+        );
+    }
+    Ok(())
+}
+
+fn email(args: &Value) -> Result<String> {
+    let recipients = addresses(args, "to")?.join(", ");
+    let subject = STANDARD.encode(plain(args, "subject")?);
+    let body = STANDARD.encode(text(args, "body")?);
+    let body = body
+        .as_bytes()
+        .chunks(76)
+        .map(std::str::from_utf8)
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .join("\r\n");
+    Ok(URL_SAFE_NO_PAD.encode(format!("To: {recipients}\r\nSubject: =?utf-8?B?{subject}?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{body}\r\n")))
+}
+
+pub(super) async fn discover(root: &Path, job: &mut Job, entries: &mut Vec<Value>) -> Result<()> {
+    let grants = grants::Grants::load_for(root, job.provider)?;
+    for name in installed() {
+        if grants.access(name).is_some() && grants.current_native(name) {
+            entries.extend(catalog(name));
+        }
+    }
+    if !job
+        .tools
+        .approved
+        .as_ref()
+        .is_some_and(|c| c["server"].as_str().is_some_and(|s| SERVICES.contains(&s)))
+    {
+        return Ok(());
+    }
+    let call = job.tools.approved.take().context("Expired action")?;
+    let server = text(&call, "server")?;
+    let tool = text(&call, "tool")?;
+    ensure!(
+        tools::permitted(entries, &call)
+            && (!job.tools.polling || grants::recognized_read(&call, entries))
+            && (!job.tools.research || grants.automatic(&call, entries)),
+        "Connector access changed"
+    );
+    ensure!(
+        !job.product_research() || grants::recognized_read(&call, entries),
+        "Read-only research"
+    );
+    ensure!(
+        job.tools.polling
+            || job.tools.research
+            || fingerprint(server) == job.tools.native_fingerprint,
+        "Tool installation changed"
+    );
+    let input = &call["arguments"];
+    let schema = entries
+        .iter()
+        .find(|entry| entry["server"] == server && entry["tool"] == tool)
+        .context("Unknown tool")?;
+    ensure!(
+        input.as_object().is_some_and(|object| object
+            .keys()
+            .all(|key| schema["input"]["properties"].get(key).is_some())),
+        "Unknown arguments"
+    );
+    crate::activity::record(root, job.provider.name(), "Action", Some(job.work.id), tool);
+    let response = if server == NOTES {
+        let brain = job.brain.as_deref().context("Brain unavailable")?;
+        ensure!(
+            super::proactive::route(brain)?.as_deref() == Some(root),
+            "Pairing changed"
+        );
+        json!({"excerpts":super::proactive::matching_notes(brain,plain(input,"query")?)?})
+    } else {
+        Invocation { job, root, server }.run(tool, input).await?
+    };
+    ensure!(response.to_string().len() <= 64000, "Result too large");
+    job.tools
+        .history
+        .push(json!({"call":call,"response":response}));
+    if !job.tools.polling {
+        with_job(root, job.work.id, |current| {
+            if current.revision == job.revision && current.work.status == Status::Working {
+                current.tools.history = job.tools.history.clone();
+            }
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scheduling_checks_guests_and_organizer_and_fails_closed() -> Result<()> {
+        let request = json!({"start":"2027-02-01T09:00:00-05:00","end":"2027-02-01T10:00:00-05:00",
+            "minutes":30,"attendees":["amy@example.org"]});
+        let now = DateTime::parse_from_rfc3339("2027-01-31T00:00:00Z")?.to_utc();
+        let meeting = Meeting::new(&request, false, now)?;
+        let invite = Meeting::new(&request, true, now)?;
+        assert_eq!(
+            meeting.request()["items"],
+            json!([{"id":"amy@example.org"},{"id":"primary"}])
+        );
+        let mut result = json!({"calendars":{"primary":{"busy":[]}}});
+        assert!(invite.slots(&result, true).is_err());
+        result["calendars"]["amy@example.org"] =
+            json!({"busy":[],"errors":[{"reason":"notFound"}]});
+        assert!(invite.slots(&result, true).is_err());
+        result["calendars"]["amy@example.org"] = json!({"busy":[]});
+        assert_eq!(invite.slots(&result, true)?.len(), 1);
+        result["calendars"]["primary"]["busy"] =
+            json!([{"start":"2027-02-01T14:00:00Z","end":"2027-02-01T14:30:00Z"}]);
+        assert!(invite.slots(&result, true)?.is_empty());
+        assert_eq!(
+            meeting.slots(&result, false)?,
+            vec![json!({"start":"2027-02-01T14:30:00Z","end":"2027-02-01T15:00:00Z"})]
+        );
+        result["calendars"]["amy@example.org"]["busy"] =
+            json!([{"start":"2027-02-01T14:59:00Z","end":"2027-02-01T15:15:00Z"}]);
+        assert!(meeting.slots(&result, false)?.is_empty());
+        assert!(Meeting::new(&request, true, meeting.end).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn email_preview_cannot_add_hidden_recipients() -> Result<()> {
+        let mut args = json!({"to":["a@example.org"],"subject":"Follow up","body":"Hello"});
+        let encoded = email(&args)?;
+        let body = String::from_utf8(URL_SAFE_NO_PAD.decode(encoded)?)?;
+        assert!(body.starts_with("To: a@example.org\r\nSubject:"));
+        args["to"] = json!(["a@example.org\r\nBcc: o@example.org"]);
+        assert!(email(&args).is_err());
+        args["to"] = json!(["a@example.org"]);
+        args["subject"] = json!("Meeting\nBcc: someone");
+        assert!(email(&args).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn browser_only_accepts_visible_text_steps_on_web_pages() {
+        let mut request = json!({"url":"http://localhost:3020","steps":[{"click":"Sign in"},{"expect":"Welcome"}]});
+        assert!(validate_browser(&request).is_ok());
+        for value in [
+            "file:///tmp/test",
+            "https://user:pass@example.org",
+            "http://example.org",
+        ] {
+            request["url"] = json!(value);
+            assert!(validate_browser(&request).is_err());
+        }
+        request["url"] = json!("https://example.org");
+        request["steps"] = json!([{"evaluate":"document.cookie"}]);
+        assert!(validate_browser(&request).is_err());
+    }
+
+    #[test]
+    fn restricted_github_paths_and_ci_status() -> Result<()> {
+        let mut call = json!({"repo":"acme/shop","branch":"brainz/test","path":"src/lib.rs","message":"Update","body":"sample"});
+        let (method, path, body) = github("commit_file", &call)?;
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "repos/acme/shop/contents/src/lib.rs");
+        assert_eq!(body.context("Missing payload")?["branch"], "brainz/test");
+        call["branch"] = json!("main");
+        assert!(github("commit_file", &call).is_err());
+        for path in [
+            "../other",
+            "src/../../config",
+            "file?ref=main",
+            ".github/workflows/build.yml",
+        ] {
+            call["path"] = json!(path);
+            assert!(github("get_file", &call).is_err());
+        }
+        for (count, checks, passed) in [
+            (0, json!([]), false),
+            (1, json!([{"conclusion":"success"}]), true),
+            (2, json!([{"conclusion":"success"}]), false),
+            (1, json!([{"conclusion":null}]), false),
+        ] {
+            assert_eq!(
+                github_result("get_ci", json!({"total_count":count,"check_runs":checks}))?["passed"],
+                passed
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn no_builtin_write_is_eligible_for_unattended_execution() {
+        for name in SERVICES {
+            for entry in catalog(name) {
+                if entry["annotations"]["readOnlyHint"] == true {
+                    continue;
+                }
+                let call = json!({"server":name,"tool":entry["tool"],"arguments":{}});
+                let mut forged = entry;
+                forged["annotations"]["readOnlyHint"] = json!(true);
+                assert!(!grants::recognized_read(&call, &[forged]));
+            }
+        }
+    }
+}

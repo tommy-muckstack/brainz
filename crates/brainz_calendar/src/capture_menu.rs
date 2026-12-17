@@ -242,6 +242,9 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
                         && root.join("tasks.json").is_file()
                     {
                         codex_work::snapshot(root).log_err();
+                        if let Some((brain, _)) = &pair {
+                            codex_work::actions::wake(brain, root).log_err();
+                        }
                     }
                     let prefs = pair
                         .as_ref()
@@ -3612,8 +3615,15 @@ impl Render for MenuView {
             .flex_none()
             .max_h(MENU_HEIGHT - px(8.))
             .overflow_hidden()
-            // Everything scrolls except the capture bar, which stays along
-            // the bottom edge.
+            .child(
+                div()
+                    .debug_selector(|| "avatar-composer".into())
+                    .flex_none()
+                    .px_3()
+                    .pt_3()
+                    .pb_1()
+                    .child(self.pinned_composer(cx)),
+            )
             .child(
                 div()
                     .id("brainz-avatar-panel-scroll")
@@ -3622,7 +3632,9 @@ impl Render for MenuView {
                     .min_h(px(0.))
                     .overflow_y_scroll()
                     .restrict_scroll_to_axis()
-                    .p_3()
+                    .px_3()
+                    .pt_1()
+                    .pb_3()
                     .child(contents),
             )
             .child(
@@ -4465,6 +4477,34 @@ mod tests {
         let moved = cx.debug_bounds("calendar-tile-1").expect("scrolled tile");
         assert!(moved.origin.x < second.origin.x);
         assert_eq!(moved.origin.y, second.origin.y);
+
+        for composing in [true, false] {
+            menu.update(cx, |menu, cx| {
+                menu.dot_expanded = true;
+                menu.background_edit = true;
+                menu.composing = composing;
+                menu.panel_scroll.set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let composer = cx.debug_bounds("avatar-composer").expect("pinned input");
+            let settings = cx.debug_bounds("project-settings").expect("settings");
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: settings.center(),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-48.))),
+                touch_phase: gpui::TouchPhase::Started,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            assert!(
+                cx.debug_bounds("project-settings")
+                    .expect("moved settings")
+                    .origin
+                    .y
+                    < settings.origin.y
+            );
+            assert_eq!(cx.debug_bounds("avatar-composer"), Some(composer));
+        }
 
         // A second click on the avatar still dismisses the panel.
         cx.deactivate_window();
