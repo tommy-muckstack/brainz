@@ -836,27 +836,6 @@ impl MenuView {
                     )
                 },
             )
-            .when(
-                codex
-                    && work.status == Status::Ready
-                    && work.sections.is_empty()
-                    && work.meeting_id.is_none(),
-                |row| {
-                    row.child(
-                        IconButton::new(
-                            SharedString::from(format!("revise-{id}")),
-                            IconName::Pencil,
-                        )
-                        .icon_size(IconSize::XSmall)
-                        .disabled(busy)
-                        .aria_label("Revise task")
-                        .tooltip(ui::Tooltip::text("Ask the agent to revise this task"))
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| this.compose(Some(id), window, cx),
-                        )),
-                    )
-                },
-            )
             .when(work.status.active(), |row| {
                 row.child(
                     action(SharedString::from(format!("steer-{id}")), "Steer")
@@ -1452,24 +1431,25 @@ impl MenuView {
             .map(|(index, work)| (work.id, index))
             .collect::<std::collections::HashMap<_, _>>();
         let mut meetings = HashSet::new();
+        let mut conversations = HashSet::new();
         let today = Local::now().date_naive();
         for (i, work) in tasks
             .iter()
             .filter(|item| item.status != Status::NeedsYou)
             .enumerate()
         {
-            // Show a meeting once even while a new answer is running.
+            // A reply and its document share one entry, even during a run.
             let mut open_id = work.id;
             if let Some(meeting) = &work.meeting {
                 if !meetings.insert(&meeting.key) {
                     continue;
                 }
-                if let Some(parent) = tasks.iter().find(|p| {
-                    p.status == Status::Ready
-                        && p.meeting.as_ref().is_some_and(|m| m.key == meeting.key)
-                }) {
+                if let Some(parent) = tasks.iter().find(|p| codex_work::meeting::same(p, meeting)) {
                     open_id = parent.id;
                 }
+            }
+            if !conversations.insert(open_id) {
+                continue;
             }
             let id = work.id;
             let ready = work.status == Status::Ready;
@@ -1498,7 +1478,9 @@ impl MenuView {
             } else {
                 work.status.label()
             };
-            let caption = if let Some(meeting) = &work.meeting {
+            let caption = if let Some(meeting) = &work.meeting
+                && codex_work::meeting::task_id(meeting).is_none()
+            {
                 format!("{} · {status}", meeting.start.format("%b %-d, %-I:%M %p"))
             } else {
                 format!(
@@ -1567,6 +1549,96 @@ impl MenuView {
             );
         }
         list
+    }
+
+    fn decision_history(&self, tasks: &[&Work], cx: &Context<Self>) -> Option<AnyElement> {
+        let today = Local::now().date_naive();
+        let mut records = tasks
+            .iter()
+            .filter(|work| work.status == Status::Ready)
+            .flat_map(|work| {
+                work.sections.iter().filter_map(move |part| {
+                    part.review_on.map(|day| (part.done, day, work.id, part))
+                })
+            })
+            .collect::<Vec<_>>();
+        if records.is_empty() {
+            return None;
+        }
+        records.sort_by_key(|(done, day, _, _)| (*done, *day));
+        let due = records
+            .iter()
+            .filter(|(done, day, _, _)| !done && *day <= today)
+            .count();
+        let title = if due > 0 {
+            format!("Decisions · {due} due")
+        } else {
+            format!("Decisions · {}", records.len())
+        };
+        let mut panel = v_flex().gap_1().child(
+            h_flex().child(
+                action("history-toggle", title)
+                    .start_icon(Icon::new(IconName::HistoryRerun).size(IconSize::Small))
+                    .end_icon(
+                        Icon::new(if self.show_decisions {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(IconSize::XSmall),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_decisions = !this.show_decisions;
+                        cx.notify();
+                    })),
+            ),
+        );
+        if self.show_decisions {
+            for (done, day, id, part) in records {
+                let key = part.key.clone();
+                let date = if done {
+                    "Reviewed".into()
+                } else if day <= today {
+                    "Due".into()
+                } else {
+                    day.format("%b %-d").to_string()
+                };
+                let label = part
+                    .body
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty() && !line.starts_with('#'))
+                    .unwrap_or(&part.title)
+                    .chars()
+                    .take(100)
+                    .collect::<String>();
+                panel = panel.child(
+                    h_flex()
+                        .id(SharedString::from(format!("decision-{key}")))
+                        .gap_2()
+                        .rounded_md()
+                        .px_2()
+                        .py_1()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(cx.theme().colors().element_hover))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .child(Label::new(label).truncate().size(LabelSize::Small)),
+                        )
+                        .child(small(date))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if !this.same_brain(cx) {
+                                return;
+                            }
+                            this.open_result(id, window, cx);
+                            result_note::jump_to_section(&this.dot_root, id, &key, cx);
+                        })),
+                );
+            }
+        }
+        Some(panel.into_any_element())
     }
 
     pub(super) fn render_workbench(&mut self, cx: &Context<Self>) -> impl IntoElement {
@@ -1862,6 +1934,7 @@ impl MenuView {
         if !self.dot_expanded {
             return panel;
         }
+        panel = panel.children(self.decision_history(&tasks, cx));
         if self.prep_in_crew()
             && !self.composing
             && !self.background_edit

@@ -193,7 +193,7 @@ pub fn next_steps(
     let prep = next
         .filter(|event| {
             (event.start - now).num_minutes() <= PREP_AHEAD_MINUTES
-                && (event.attendees > 1 || !event.attendee_names.is_empty())
+                && event.has_guests()
         })
         .map(|event| {
             let names = first_names(event);
@@ -501,6 +501,7 @@ mod tests {
             all_day: false,
             calendar: "Work".into(),
             attendees: 0,
+            has_other_attendees: None,
             location: None,
             color: None,
             url: None,

@@ -657,6 +657,7 @@ const PREP_LEAD: chrono::Duration = chrono::Duration::minutes(30);
 
 fn due(event: &CalendarEvent, now: DateTime<Local>) -> bool {
     !event.all_day
+        && event.has_guests()
         && !event.skip_auto_prep
         && event.end > event.start
         && now < event.start
@@ -754,7 +755,10 @@ pub fn tick(
                 settings.prep
                     && (!readable
                         || events.iter().any(|event| {
-                            !event.skip_auto_prep && event.end > now && key(event) == *id
+                            event.has_guests()
+                                && !event.skip_auto_prep
+                                && event.end > now
+                                && key(event) == *id
                         }))
             }
             Some(Origin::FollowUp(..)) => settings.followups,
@@ -1168,6 +1172,7 @@ mod tests {
             skip_auto_prep: false,
             calendar: "Team".into(),
             attendees: 2,
+            has_other_attendees: None,
             location: None,
             color: None,
             url: None,
@@ -1178,6 +1183,9 @@ mod tests {
         };
         assert!(!due(&event, now - chrono::Duration::seconds(1)));
         assert!(due(&event, now));
+        event.has_other_attendees = Some(false);
+        assert!(!due(&event, now));
+        event.has_other_attendees = Some(true);
         assert!(due(&event, event.start - chrono::Duration::minutes(29)));
         assert!(due(&event, event.start - chrono::Duration::seconds(1)));
         assert!(!due(&event, event.start));

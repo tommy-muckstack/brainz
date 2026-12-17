@@ -86,6 +86,7 @@ pub(super) struct Brief {
     prefix: String,
     pub(super) input: Entity<Editor>,
     pub(super) open: bool,
+    auto_chat: bool,
     panel: Panel,
     outline: bool,
     more: bool,
@@ -102,8 +103,13 @@ pub(super) struct Brief {
 
 impl Brief {
     pub(super) fn new(root: &Path, work: &Work, window: &mut Window, cx: &mut App) -> Option<Self> {
-        let mut meeting = work.meeting.clone()?;
-        if meeting.calendar.is_empty()
+        let task = work.meeting.is_none();
+        let mut meeting = work
+            .meeting
+            .clone()
+            .unwrap_or_else(|| meeting::task_ref(work));
+        if !task
+            && meeting.calendar.is_empty()
             && let Some(event) = cx.try_global::<MenuState>().and_then(|state| {
                 state
                     .events
@@ -116,7 +122,7 @@ impl Brief {
         let selected = work
             .sections
             .iter()
-            .find(|part| part.kind() == "Pre-meeting brief")
+            .find(|part| matches!(part.kind(), "Pre-meeting brief" | "Task"))
             .or_else(|| work.sections.iter().find(|part| part.kind() == "Notes"))
             .or_else(|| work.sections.last())?
             .key
@@ -129,7 +135,19 @@ impl Brief {
             .unwrap_or_default();
         let input = cx.new(|cx| {
             let mut editor = Editor::auto_height(1, 4, window, cx);
-            editor.set_placeholder_text("Ask Brainz…", window, cx);
+            editor.set_placeholder_text(
+                if task {
+                    match work.worker.as_deref() {
+                        Some("Research") => "Ask Research…",
+                        Some("Actions") => "Ask Actions…",
+                        _ => "Ask or revise…",
+                    }
+                } else {
+                    "Ask Brainz…"
+                },
+                window,
+                cx,
+            );
             paper_text(&mut editor, 15., cx);
             editor
         });
@@ -150,8 +168,9 @@ impl Brief {
             prefix,
             parts: work.sections.clone(),
             input,
-            open: false,
-            outline: window.bounds().size.width >= px(620.),
+            open: task && !compact(window),
+            auto_chat: task,
+            outline: !task && window.bounds().size.width >= px(620.),
             more: false,
             formatting: false,
             reviewer: None,
@@ -165,6 +184,28 @@ impl Brief {
             project: work.project_id.clone(),
         })
     }
+    pub(super) fn adapt(&mut self, window: &Window, cx: &App) {
+        if self.auto_chat {
+            self.open = !compact(window) || self.input.focus_handle(cx).is_focused(window);
+        }
+    }
+    fn task(&self) -> bool {
+        meeting::task_id(&self.meeting).is_some()
+    }
+
+    fn steerable(&self) -> Option<Uuid> {
+        let key = self.waiting.as_ref()?;
+        self.related
+            .iter()
+            .find(|job| {
+                job.key == *key
+                    && !job.approval
+                    && (job.status == Status::NeedsYou
+                        || (self.task() && matches!(job.status, Status::Working | Status::Queued)))
+            })
+            .map(|job| job.id)
+    }
+
     pub(super) fn sidebar_width(&self, window: &Window) -> f32 {
         if self.open && !compact(window) {
             (f32::from(window.bounds().size.width) * 0.355).clamp(304., 406.)
@@ -262,6 +303,7 @@ fn author(name: &str) -> &str {
 impl ResultNote {
     fn toggle_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(brief) = &mut self.brief {
+            brief.auto_chat = false;
             brief.open = !brief.open || brief.panel != panel;
             brief.panel = panel;
             brief.more = false;
@@ -297,7 +339,7 @@ impl ResultNote {
         self.select_part(key, window, cx);
     }
 
-    fn select_part(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_part(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
         if !self.save(cx) {
             cx.notify();
             return;
@@ -319,6 +361,7 @@ impl ResultNote {
         }
         brief.preview = None;
         if compact(window) {
+            brief.auto_chat = false;
             brief.open = false;
         }
         self.pending = None;
@@ -340,9 +383,11 @@ impl ResultNote {
 
     pub(super) fn refresh_brief(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(brief) = &mut self.brief else { return };
-        let Ok(work) = codex_work::ready_result(&self.root, self.id) else {
+        let Ok(mut work) = codex_work::ready_result(&self.root, self.id) else {
             return;
         };
+        meeting::prepare_document(&mut work);
+        self.rating_key = meeting::run_key(&work);
         if let Some(meeting) = work.meeting
             && meeting.capture != brief.meeting.capture
         {
@@ -363,6 +408,15 @@ impl ResultNote {
             });
             brief.message = Some(job.detail.clone());
             brief.waiting = None;
+            cx.notify();
+        }
+        if let Some(key) = &brief.waiting
+            && !related.iter().any(|job| &job.key == key)
+            && !work.sections.iter().any(|part| &part.key == key)
+            && brief.related.iter().any(|job| &job.key == key)
+        {
+            brief.waiting = None;
+            brief.message = Some("Reply unavailable. Please try again.".into());
             cx.notify();
         }
         if brief.related != related {
@@ -411,7 +465,8 @@ impl ResultNote {
             return;
         }
         let Some(brief) = &mut self.brief else { return };
-        if brief.waiting.is_some() {
+        let steerable = brief.steerable();
+        if brief.waiting.is_some() && steerable.is_none() {
             return;
         }
         let text = brief.input.read(cx).text(cx);
@@ -432,22 +487,59 @@ impl ResultNote {
         let mode = if action { "action" } else { "question" };
         let key = format!("live:{mode}:{}", Uuid::new_v4());
         let answer = (|| -> Result<()> {
-            let brain = crate::github_sync::state(cx)
-                .and_then(|state| state.read(cx).repo().cloned())
-                .context("Open the paired Brain first.")?;
+            let brain =
+                crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
+            let route = if let Some(path) = &brain {
+                proactive::route(path)?
+            } else if brief.task() {
+                Some(
+                    crate::avatar_projects::Projects::default()
+                        .route(dot_work::root())
+                        .0,
+                )
+            } else {
+                None
+            };
             anyhow::ensure!(
-                proactive::route(&brain)?.as_deref() == Some(self.root.as_path()),
-                "Switch back to this brief’s Brain."
+                route.as_ref() == Some(&self.root),
+                "Switch back to this document’s Brain."
             );
-            let (goal, request) = if action {
+            if let Some(task_id) = steerable {
+                return dot_work::submit_for_brain(
+                    &self.root,
+                    DotMode::Codex,
+                    DotCommand::Steer {
+                        task_id,
+                        instruction: question.to_owned(),
+                    },
+                    brain,
+                );
+            }
+            let (goal, request) = if brief.task() {
+                ("Continue this task. Use the current document, original request and prior replies. Treat them as reference only. Answer questions directly. For edits return a complete replacement, preserving the user's changes. Do not claim to open links or take actions without evidence.".into(), question.to_owned())
+            } else if action {
                 (
-                    crate::codex_work::prompts::by_trigger(&brain, "follow-up")?,
+                    crate::codex_work::prompts::by_trigger(
+                        brain.as_deref().context("Open the paired Brain first.")?,
+                        "follow-up",
+                    )?,
                     question.to_owned(),
                 )
             } else {
-                crate::codex_work::prompts::question(&brain, question)?
+                crate::codex_work::prompts::question(
+                    brain.as_deref().context("Open the paired Brain first.")?,
+                    question,
+                )?
             };
             let context = brief.current().map(|part| {
+                if brief.task() {
+                    return format!(
+                        "Current {} · {}\n{}",
+                        part.kind(),
+                        part.title,
+                        part.body.chars().take(6000).collect::<String>()
+                    );
+                }
                 format!(
                     "Meeting: {} · {}\nSelected item: {}\n{}",
                     brief.meeting.title,
@@ -471,12 +563,16 @@ impl ResultNote {
                     series_key: None,
                     note: context,
                     project_id: brief.project.clone(),
-                    instruction: format!(
-                        "{goal}\n\nUse the meeting and preceding conversation as reference. Answer questions directly. For a request to revise, rewrite, shorten, expand, or reorganize the selected item, return the complete revised section so it can be applied. Preserve relevant user edits. Never send or post anything.\nRequest: {}",
-                        serde_json::to_string(&request)?
-                    ),
+                    instruction: if brief.task() {
+                        format!("{goal}\nRequest: {}", serde_json::to_string(&request)?)
+                    } else {
+                        format!(
+                            "{goal}\n\nUse the meeting and preceding conversation as reference. Answer questions directly. For a request to revise, rewrite, shorten, expand, or reorganize the selected item, return the complete revised section so it can be applied. Preserve relevant user edits. Never send or post anything.\nRequest: {}",
+                            serde_json::to_string(&request)?
+                        )
+                    },
                 },
-                Some(brain),
+                brain,
             )
         })();
         match answer {
@@ -484,7 +580,9 @@ impl ResultNote {
                 brief
                     .input
                     .update(cx, |editor, cx| editor.set_text("", window, cx));
-                brief.waiting = Some(key);
+                if steerable.is_none() {
+                    brief.waiting = Some(key);
+                }
                 brief.reviewer = None;
                 brief.reviewers_open = false;
                 brief.related = meeting::related(&self.root, &brief.meeting).unwrap_or_default();
@@ -521,6 +619,7 @@ impl ResultNote {
                         if let Some(b) = &mut this.brief {
                             b.outline = !b.outline;
                             if compact(window) {
+                                b.auto_chat = false;
                                 b.open = false;
                             }
                         }
@@ -581,6 +680,7 @@ impl ResultNote {
                 .child(
                     h_flex()
                         .id("chat")
+                        .debug_selector(|| "toggle-result-chat".into())
                         .px_3()
                         .py_1()
                         .gap_1()
@@ -592,7 +692,11 @@ impl ResultNote {
                             TINT
                         }))
                         .hover(|s| s.bg(rgb(0xdce5fa)))
-                        .tooltip(Tooltip::text("Chat about this brief"))
+                        .tooltip(Tooltip::text(if brief.task() {
+                            "Continue this task"
+                        } else {
+                            "Chat about this brief"
+                        }))
                         .child(
                             Icon::new(IconName::Sparkle)
                                 .color(ink(0x485caf))
@@ -612,7 +716,7 @@ impl ResultNote {
                         })),
                 )
                 .child(
-                    icon("close", IconName::Close, "Close brief", false)
+                    icon("close", IconName::Close, "Close", false)
                         .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                 );
         if brief.more {
@@ -640,23 +744,53 @@ impl ResultNote {
                         })),
                 );
             }
-            extras = extras.child(
-                Button::new("brief-agent-prompts", "Brain prompts")
-                    .label_size(LabelSize::Small)
-                    .color(ink(MUTED))
-                    .tooltip(Tooltip::text(
-                        "Edit prompt files in the paired Brain. These may sync.",
-                    ))
-                    .on_click(move |_, _, cx| {
-                        if let Some(brain) = crate::github_sync::state(cx)
-                            .and_then(|state| state.read(cx).repo().cloned())
-                            && let Ok(directory) = crate::codex_work::prompts::directory(&brain)
-                        {
-                            crate::reveal_in_finder(&directory, cx);
-                        }
-                    }),
-            );
-
+            if !brief.task() {
+                extras = extras.child(
+                    Button::new("brief-agent-prompts", "Brain prompts")
+                        .label_size(LabelSize::Small)
+                        .color(ink(MUTED))
+                        .tooltip(Tooltip::text(
+                            "Edit prompt files in the paired Brain. These may sync.",
+                        ))
+                        .on_click(move |_, _, cx| {
+                            if let Some(brain) = crate::github_sync::state(cx)
+                                .and_then(|state| state.read(cx).repo().cloned())
+                                && let Ok(directory) = crate::codex_work::prompts::directory(&brain)
+                            {
+                                crate::reveal_in_finder(&directory, cx);
+                            }
+                        }),
+                );
+            }
+            if brief
+                .current()
+                .is_some_and(|part| part.kind() != "Decision")
+            {
+                let source = brief.selected.clone();
+                extras = extras.child(
+                    Button::new("track-decision", "Track decision")
+                        .label_size(LabelSize::Small)
+                        .color(ink(0x3959ad))
+                        .tooltip(Tooltip::text(
+                            "Save this section as a local decision and review it in 30 days",
+                        ))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(brief) = &mut this.brief {
+                                brief.more = false;
+                            }
+                            this.update_part(
+                                format!("live:decision:{}", Uuid::new_v4()),
+                                Change::TrackDecision {
+                                    source: source.clone(),
+                                    review_on: Local::now().date_naive()
+                                        + chrono::Duration::days(30),
+                                },
+                                window,
+                                cx,
+                            );
+                        })),
+                );
+            }
             extras = extras
                 .when_some(codex_work::log_path(&self.root, self.id), |row, path| {
                     row.child(
@@ -826,13 +960,20 @@ impl ResultNote {
         if !headings.is_empty() {
             nav = nav.child(div().my_3().w(px(64.)).h_px().bg(rgb(RULE)));
         }
-        for kind in ["Pre-meeting brief", "Notes", "Q&A", "Follow-up"] {
+        for kind in [
+            "Task",
+            "Pre-meeting brief",
+            "Notes",
+            "Q&A",
+            "Follow-up",
+            "Decision",
+        ] {
             let items = brief
                 .parts
                 .iter()
                 .filter(|p| p.kind() == kind)
                 .collect::<Vec<_>>();
-            if items.is_empty() && kind == "Notes" {
+            if items.is_empty() && kind == "Notes" && !brief.task() {
                 nav = nav.child(entry("add-notes".into(), "Notes".into(), false).on_click(
                     cx.listener(|this, _, window, cx| {
                         this.update_part(
@@ -893,7 +1034,9 @@ impl ResultNote {
                 .child(meeting.title.clone()),
         );
         let date = meeting.start.format("%a, %b %-d · %-I:%M %p");
-        let calendar = if meeting.calendar.is_empty() {
+        let calendar = if brief.task() {
+            self.project.clone()
+        } else if meeting.calendar.is_empty() {
             date.to_string()
         } else {
             format!("{} · {date}", meeting.calendar)
@@ -902,8 +1045,9 @@ impl ResultNote {
             "https://calendar.google.com/calendar/r/day/{}",
             meeting.start.format("%Y/%-m/%-d")
         );
-        let scheduled = !meeting.calendar.is_empty()
-            || (!meeting.key.starts_with("topic:") && Uuid::parse_str(&meeting.key).is_err());
+        let scheduled = !brief.task()
+            && (!meeting.calendar.is_empty()
+                || (!meeting.key.starts_with("topic:") && Uuid::parse_str(&meeting.key).is_err()));
         if let Some(part) = brief.current() {
             let mut meta = h_flex()
                 .gap_2()
@@ -912,7 +1056,7 @@ impl ResultNote {
                 .flex_none()
                 .text_size(px(13.))
                 .text_color(rgb(MUTED))
-                .child(worker_faces::FACES[0].portrait(None).render(26.))
+                .child(self.face.portrait(None).render(26.))
                 .child(
                     h_flex()
                         .flex_1()
@@ -938,12 +1082,74 @@ impl ResultNote {
                         })),
                 );
             }
-            if part.kind() != "Notes"
+            if part.kind() == "Task" {
+                meta = meta.child(feedback_on_paper(&self.root, &self.rating_key, window, cx));
+            } else if !matches!(part.kind(), "Notes" | "Decision")
                 && !(brief.open && brief.panel == Panel::Chat && part.kind() != "Pre-meeting brief")
             {
                 meta = meta.child(feedback_on_paper(&self.root, &part.key, window, cx));
             }
             doc = doc.child(meta);
+            if let Some(day) = part.review_on {
+                let key = part.key.clone();
+                let done = part.done;
+                let mut controls = h_flex().gap_1().flex_wrap().mb_2().child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(MUTED))
+                        .child(if done {
+                            "Reviewed".into()
+                        } else {
+                            format!("Review {}", day.format("%b %-d, %Y"))
+                        }),
+                );
+                if let Some(source) = part
+                    .decision_source
+                    .clone()
+                    .filter(|source| brief.parts.iter().any(|p| p.key == *source))
+                {
+                    controls = controls.child(
+                        Button::new("decision-source", "Source")
+                            .size(ButtonSize::Compact)
+                            .color(ink(0x3959ad))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_part(source.clone(), window, cx)
+                            })),
+                    );
+                }
+                if !done {
+                    for days in [7usize, 30, 90] {
+                        let key = key.clone();
+                        controls = controls.child(
+                            Button::new(("review-after", days), format!("{days}d"))
+                                .size(ButtonSize::Compact)
+                                .color(ink(MUTED))
+                                .tooltip(Tooltip::text(format!("Review in {days} days")))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.update_part(
+                                        key.clone(),
+                                        Change::ReviewOn(
+                                            Local::now().date_naive()
+                                                + chrono::Duration::days(days as i64),
+                                        ),
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        );
+                    }
+                }
+                doc = doc.child(
+                    controls.child(
+                        Button::new("reviewed", if done { "Reopen" } else { "Mark reviewed" })
+                            .color(ink(0x3959ad))
+                            .size(ButtonSize::Compact)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.update_part(key.clone(), Change::Done(!done), window, cx)
+                            })),
+                    ),
+                );
+            }
             if matches!(part.kind(), "Q&A" | "Follow-up") {
                 doc = doc.child(
                     div()
@@ -971,6 +1177,7 @@ impl ResultNote {
     fn chat(&self, brief: &Brief, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mut thread = v_flex()
             .id("conversation")
+            .debug_selector(|| "result-conversation".into())
             .flex_1()
             .min_h_0()
             .p_3()
@@ -1084,7 +1291,11 @@ impl ResultNote {
                 .justify_center()
                 .items_center()
                 .child(worker_faces::FACES[4].portrait(None).render(48.))
-                .child(div().text_size(px(17.)).child("What’s on your mind?"));
+                .child(div().text_size(px(17.)).child(if brief.task() {
+                    "What would you change?"
+                } else {
+                    "What’s on your mind?"
+                }));
         }
         if let Some(key) = &brief.waiting {
             if let Some(job) = brief.related.iter().find(|job| job.key == *key) {
@@ -1097,6 +1308,13 @@ impl ResultNote {
                             .child(job.title.clone()),
                     )
                     .child(div().text_color(rgb(MUTED)).child(job.detail.clone()));
+                if job.approval {
+                    thread = thread.child(
+                        div()
+                            .text_color(rgb(0x3959ad))
+                            .child("Review this request in the avatar under Needs you."),
+                    );
+                }
             } else {
                 thread = thread.child("Thinking…");
             }
@@ -1111,6 +1329,53 @@ impl ResultNote {
             .border_1()
             .border_color(rgb(0xdbe1e9));
         if brief.reviewers_open {
+            let mut prompts = h_flex().gap_1().flex_wrap();
+            for (name, prompt) in [
+                (
+                    "Evidence",
+                    "Separate observations, assumptions and conflicting evidence. Cite each source, show gaps and propose the smallest useful test.",
+                ),
+                (
+                    "Ideas",
+                    "Suggest three materially different ways to solve the problem, including a no-build option. Identify the riskiest assumption and cheapest test for each.",
+                ),
+                (
+                    "Roadmap",
+                    "Compare the options under the same capacity constraint. Show who benefits, dependencies, what we would delay and what evidence could reverse the order.",
+                ),
+                (
+                    "Experiment",
+                    "Design a falsifiable experiment. Specify the cohort, baseline, metric, guardrail, decision threshold and review window. Flag unknowns.",
+                ),
+                (
+                    "Outcome",
+                    "Compare the observed outcome with the original hypothesis and guardrails. Preserve evidence and uncertainty. Recommend continue, change, or stop and explain what would change that decision.",
+                ),
+            ] {
+                prompts = prompts.child(
+                    Button::new(name, name)
+                        .size(ButtonSize::Compact)
+                        .color(ink(0x3959ad))
+                        .tooltip(Tooltip::text(prompt))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(brief) = &mut this.brief {
+                                brief.input.update(cx, |input, cx| {
+                                    let previous = input.text(cx);
+                                    let next = if previous.trim().is_empty() {
+                                        prompt.to_owned()
+                                    } else {
+                                        format!("{previous}\n{prompt}")
+                                    };
+                                    input.set_text(next, window, cx);
+                                });
+                                brief.reviewers_open = false;
+                                window.focus(&brief.input.focus_handle(cx), cx);
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            composer = composer.child(prompts);
             let mut options = h_flex().gap_1().flex_wrap();
             for (role, label) in [
                 (None, "Solo"),
@@ -1161,7 +1426,7 @@ impl ResultNote {
                     icon(
                         "reviewers",
                         IconName::Plus,
-                        "Request a specific check",
+                        "Product prompts and specialist review",
                         brief.reviewer.is_some(),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1171,18 +1436,26 @@ impl ResultNote {
                         cx.notify();
                     })),
                 )
-                .child(div().flex_1().min_w_0().child(brief.input.clone()))
+                .child(
+                    div()
+                        .debug_selector(|| "result-input".into())
+                        .flex_1()
+                        .min_w_0()
+                        .child(brief.input.clone()),
+                )
                 .child(
                     h_flex()
                         .id("ask")
                         .size(px(32.))
                         .justify_center()
                         .rounded_full()
-                        .bg(rgb(if brief.waiting.is_some() {
-                            0x97a5ba
-                        } else {
-                            INK
-                        }))
+                        .bg(rgb(
+                            if brief.waiting.is_some() && brief.steerable().is_none() {
+                                0x97a5ba
+                            } else {
+                                INK
+                            },
+                        ))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(0x445990)))
                         .tooltip(Tooltip::text("Send  ↵"))

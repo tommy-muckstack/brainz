@@ -65,7 +65,7 @@ fn kind(job: &Job) -> &'static str {
         {
             "Topic"
         }
-        None if !job.work.sections.is_empty() => "Meeting brief",
+        None if job.work.meeting.is_some() => "Meeting brief",
         None if job.connector_task => "Task with connected tools",
         None => "Task",
     }

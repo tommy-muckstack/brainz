@@ -34,3 +34,23 @@ In the avatar gear, choose **Off**, **Review** (default) or **Auto-read** for ea
 - **Browser tests** use Node.js, installed Chrome and Playwright in a temporary profile. Use a test site and review all steps. Clicks may change data. Redirects and cross-origin requests are blocked, so some sites will fail.
 
 From the repository root, run `script/brainz-actions-setup check` to inspect installed tools. Run `script/brainz-actions-setup google`, `browser` or `both` to install the optional packages under `~/.config/brainz/actions` using npm. Sign in separately. The helper does not connect accounts. Reopen the gear after setup.
+
+## Continue a task
+
+Open a local result from Work. Wide windows show the document and conversation side by side. In a narrow window use **Ask Brainz** or the sparkle icon to switch views. Enter sends a message and Shift-Enter adds a line. Send another message while a task reply is running to steer it. If the agent needs clarification, answer in the same input. Tool approvals still go through **Needs you**.
+
+The conversation uses the original request, current section and recent replies, within context limits. A task keeps its specialist. Research stays read-only. Actions can propose changes for approval. Choosing a separate reviewer runs a text-only check. Chat alone does not give an agent access to private links or signed-in browser sessions.
+
+Open a reply in the document or use its plus or pencil icon to append or replace text. Use **Activity and versions** to restore an earlier version. The original task and its replies stay together.
+
+## Track a decision
+
+1. Open a task or meeting section. Choose **… → Track decision** to create an editable snapshot linked to that section. Keep the recommendation you chose, the evidence, what you deferred and the metric that could change your mind.
+2. The initial review date is 30 days away. Use **7d**, **30d** or **90d** to reschedule. The avatar’s **Decisions** list shows what is due and opens the record directly. This does not create a calendar event.
+3. In chat, use **+** to draft a question about evidence, ideas, a roadmap, an experiment or the outcome. Edit the prompt before sending. When results arrive, record what happened and choose **Mark reviewed**. You can reopen it later.
+
+**Decision history** is a separate source in Crew settings. Research and Actions can request relevant excerpts from explicitly tracked decisions within the same Brain and project. Unassigned tasks search only unassigned decisions. Each lookup asks by default. Ordinary chat and notes are excluded from the decision search. Decisions live in the local document and are removed with it.
+
+## Personal calendar reminders
+
+Events without other participants keep their countdown. Brainz skips automatic meeting prep and hides the join, recording and brief creation controls for these reminders. If a provider supplies no participants, the event is treated as personal. You can still open the event in Calendar.
