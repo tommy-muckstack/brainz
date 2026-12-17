@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- Chat with any task result in the same document and chat layout as meeting briefs. Replies stay with the task, and you can restore earlier versions.
+- Track a decision from a document, with a review date of 7, 30 or 90 days. Find due and reviewed decisions under Decisions in the avatar.
+
+### Improved
+
+- Calendar events with only you get a simple countdown reminder, without recording, joining or prep.
+
 ## 0.1.117 (2026-12-17)
 
 ### Added
