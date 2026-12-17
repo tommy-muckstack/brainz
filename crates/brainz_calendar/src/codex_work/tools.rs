@@ -461,7 +461,10 @@ fn append_available_tools(
         return;
     };
     for (tool, schema) in tools {
-        if !allowed_for_slack(name, tool, schema) || !enabled(config, tool) {
+        if tool == "uploadAttachmentToJiraIssue"
+            || !allowed_for_slack(name, tool, schema)
+            || !enabled(config, tool)
+        {
             continue;
         }
         catalog.push(json!({"server":name,"tool":tool,"annotations":schema["annotations"],"description":schema["description"],"input":schema["inputSchema"]}));
@@ -495,7 +498,11 @@ fn allowed_for_slack(server: &str, tool: &str, schema: &Value) -> bool {
 }
 
 pub(super) fn permitted(catalog: &[Value], call: &Value) -> bool {
+    // Rovo exposes uploads both directly and via executeWrite. Neither path
+    // shows the user the actual pixels or binds approval to the reviewed PNG.
     call["arguments"].is_object()
+        && call["tool"] != "uploadAttachmentToJiraIssue"
+        && call["arguments"]["name"] != "uploadAttachmentToJiraIssue"
         && catalog
             .iter()
             .any(|entry| entry["server"] == call["server"] && entry["tool"] == call["tool"])
@@ -504,9 +511,15 @@ pub(super) fn permitted(catalog: &[Value], call: &Value) -> bool {
 pub(super) fn review(job: &mut Job, call: Value) -> Result<()> {
     let arguments = serde_json::to_string_pretty(&call["arguments"])?;
     ensure!(arguments.len() <= 4000, "Argument preview too large");
-    job.work.decision = Some(format!("Allow {} · {} once?", call["server"], call["tool"]));
-    job.work.reason =
-        Some("Review the exact arguments below. This may change external data.".into());
+    if call["server"] == EVIDENCE && call["tool"] == "evidence_attach" {
+        job.work.decision = Some("Review screenshot attachment?".into());
+        job.work.reason =
+            Some("Next, check the image and ticket. Only Upload PNG shares the screenshot.".into());
+    } else {
+        job.work.decision = Some(format!("Allow {} · {} once?", call["server"], call["tool"]));
+        job.work.reason =
+            Some("Review the exact arguments below. This may change external data.".into());
+    }
     job.work.approval = Some((Uuid::new_v4(), arguments));
     job.tools.pending = Some(call);
     job.update(Status::NeedsYou, "Waiting for MCP permission.");
@@ -531,6 +544,31 @@ mod tests {
             &toml::from_str("url='https://example.org/mcp'\n[env]\nMYMAN_BRAIN_ROOT='legacy'")?
         ));
         Ok(())
+    }
+
+    #[test]
+    fn jira_uploads_require_the_reviewed_image_path() {
+        let catalog = vec![
+            json!({"server":"atlassian","tool":"executeWrite"}),
+            json!({"server":"atlassian","tool":"uploadAttachmentToJiraIssue"}),
+            json!({"server":EVIDENCE,"tool":"evidence_attach"}),
+        ];
+        assert!(!permitted(
+            &catalog,
+            &json!({"server":"atlassian","tool":"executeWrite","arguments":{"name":"uploadAttachmentToJiraIssue"}})
+        ));
+        assert!(!permitted(
+            &catalog,
+            &json!({"server":"atlassian","tool":"uploadAttachmentToJiraIssue","arguments":{}})
+        ));
+        assert!(permitted(
+            &catalog,
+            &json!({"server":"atlassian","tool":"executeWrite","arguments":{"name":"createJiraIssue"}})
+        ));
+        assert!(permitted(
+            &catalog,
+            &json!({"server":EVIDENCE,"tool":"evidence_attach","arguments":{"destination":"jira","issue":"QA-42","id":Uuid::new_v4()}})
+        ));
     }
 
     #[test]

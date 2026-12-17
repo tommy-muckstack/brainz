@@ -99,12 +99,64 @@ struct CaptureChecks {
         try unchanged.write(to:path,options:.atomic)
         let altered = try? Evidence.source(testFolder,result,rendered:true)
         precondition(altered == nil)
+        try await jiraChecks(rendered)
         let jira = try EvidenceUpload.jira(host:"test.atlassian.net",issue:"QA-12",email:"test",token:"sample",image:rendered)
         precondition(jira.url?.path == "/rest/api/3/issue/QA-12/attachments" && jira.httpMethod == "POST")
         precondition(jira.httpBody?.range(of:rendered) != nil && jira.value(forHTTPHeaderField:"X-Atlassian-Token") == "no-check")
         let fakeHost = try? EvidenceUpload.jira(host:"test.atlassian.net.example.com",issue:"QA-12",email:"test",token:"sample",image:rendered)
         precondition(fakeHost == nil)
         print("PASS demo timing, task signals, isolated GitHub draft, DM constraints, diff, redaction, bounds, original preservation, workspace isolation, review digest, Jira multipart")
+    }
+
+    @MainActor static func jiraChecks(_ rendered: Data) async throws {
+        precondition(JiraAccount.site(" https://TEST.atlassian.net/ ") == "test.atlassian.net")
+        for value in ["test.atlassian.net.other.com", "user@test.atlassian.net", "team.atlassian.net/path",
+                      "team.atlassian.net:9000", "http://team.atlassian.net", "team.atlassian.net?redirect=1"] {
+            precondition(JiraAccount.site(value) == nil)
+        }
+        let account = JiraAccount(host: "test.atlassian.net", email: "me@example.com", token: "fake")
+        let cloud = UUID().uuidString.lowercased()
+        var approved = false
+        var requests: [URLRequest] = []
+        func review(_ title: String, _ message: String, _ image: NSImage) -> Bool {
+            precondition(title.contains("QA-12") && message.contains(account.host) && message.contains(account.email))
+            precondition(!message.contains(account.token) && image.size.width == 416)
+            return approved
+        }
+        func send(_ request: URLRequest) async throws -> Data {
+            precondition(approved)
+            requests.append(request)
+            if request.httpMethod == "GET" {
+                precondition(request.url?.absoluteString == "https://test.atlassian.net/_edge/tenant_info")
+                precondition(request.value(forHTTPHeaderField: "Authorization") == nil && request.httpBody == nil)
+                return try JSONSerialization.data(withJSONObject: ["cloudId": cloud])
+            }
+            precondition(request.url?.absoluteString == "https://api.atlassian.com/ex/jira/\(cloud)/rest/api/3/issue/QA-12/attachments")
+            precondition(request.httpBody?.range(of: rendered) != nil)
+            return Data(#"[{"id":12345}]"#.utf8)
+        }
+        let cancelled = await EvidenceUpload.submitJira(data: rendered, issue: "QA-12", account: account,
+                                                        scoped: true, approve: review, send: send)
+        precondition(cancelled["status"] as? String == "cancelled" && requests.isEmpty)
+        approved = true
+        let invalid = await EvidenceUpload.submitJira(data: rendered, issue: "QA-12/other", account: account,
+                                                      scoped: true, approve: review, send: send)
+        precondition(invalid["status"] as? String == "configure_jira" && requests.isEmpty)
+        let result = await EvidenceUpload.submitJira(data: rendered, issue: "QA-12", account: account,
+                                                     scoped: true, approve: review, send: send)
+        precondition(result["status"] as? String == "attached" && requests.count == 2)
+        precondition(result["sha256"] as? String == Evidence.digest(rendered))
+        precondition(result["attachmentId"] as? String == "12345")
+        let denied = await EvidenceUpload.submitJira(data: rendered, issue: "QA-12", account: account,
+                                                     scoped: false, approve: review, send: { _ in throw CaptureError.permissionDenied })
+        precondition(denied["status"] as? String == "jira_access_denied")
+        let unknown = await EvidenceUpload.submitJira(data: rendered, issue: "QA-12", account: account,
+                                                      scoped: false, approve: review, send: { request in
+            requests.append(request)
+            throw CaptureError.interrupted
+        })
+        precondition(unknown["status"] as? String == "unconfirmed_check_issue_before_retry" && requests.count == 3)
+        print("PASS Jira consent, site isolation, scoped upload, exact PNG and no retry after uncertain transfer")
     }
 
     /// Spoken audio in the format screen capture saves comes back as

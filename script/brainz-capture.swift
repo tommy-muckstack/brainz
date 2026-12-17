@@ -507,6 +507,11 @@ struct BrainzCapture {
         umask(0o077)
         #if !CAPTURE_TEST
         let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments == ["jira-settings"] {
+            NSApplication.shared.setActivationPolicy(.accessory)
+            JiraAccount.configure()
+            return
+        }
         if arguments.count == 2, arguments[0] == "edit" {
             openEditor(URL(fileURLWithPath: arguments[1]))
             return
