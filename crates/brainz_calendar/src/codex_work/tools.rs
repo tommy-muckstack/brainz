@@ -74,7 +74,14 @@ const EVIDENCE: &str = "brainz:evidence";
 
 fn wants_evidence(job: &Job) -> bool {
     job.automatic.is_none()
-        && job.work.prep_key.is_none()
+        && (job.work.prep_key.is_none()
+            || (job.actions()
+                && job
+                    .work
+                    .meeting
+                    .as_ref()
+                    .and_then(super::meeting::task_id)
+                    .is_some()))
         && job.instructions.iter().any(|instruction| {
             let instruction = instruction.to_lowercase();
             [
@@ -458,7 +465,15 @@ async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
             }
         });
     }
-    if job.work.is_live() {
+    if job.work.is_live()
+        && !(job.actions()
+            && job
+                .work
+                .meeting
+                .as_ref()
+                .and_then(super::meeting::task_id)
+                .is_some())
+    {
         catalog.retain(|entry| {
             entry["annotations"]["readOnlyHint"] == true
                 && entry["annotations"]["destructiveHint"] != true

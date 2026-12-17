@@ -90,12 +90,109 @@ pub(super) fn upgrade(job: &mut Job) {
     rebuild(work);
 }
 
-fn same(work: &Work, meeting: &MeetingRef) -> bool {
+// A task uses the same document and reply pipeline as a topic. The parent
+// keeps its own identity and original result, with no calendar association.
+pub(crate) fn task_ref(work: &Work) -> MeetingRef {
+    let label = work
+        .title
+        .split_whitespace()
+        .map(|word| {
+            if let Ok(link) = url::Url::parse(word)
+                && let Some(host) = link.host_str()
+            {
+                return host.to_owned();
+            }
+            word.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    MeetingRef {
+        key: format!("task:{}", work.id),
+        title: label,
+        calendar: String::new(),
+        capture: None,
+        start: work.updated_at.with_timezone(&Local),
+    }
+}
+
+pub(crate) fn task_id(reference: &MeetingRef) -> Option<Uuid> {
+    Uuid::parse_str(reference.key.strip_prefix("task:")?).ok()
+}
+
+pub(crate) fn prepare_document(work: &mut Work) {
+    if work.meeting.is_some() || !work.sections.is_empty() {
+        return;
+    }
+    let mut part = Section {
+        key: format!("live:task:{}", work.id),
+        title: task_ref(work).title,
+        body: work
+            .result
+            .clone()
+            .unwrap_or_else(|| work.milestone.clone()),
+        author: work.worker.clone().unwrap_or_else(|| "Brainz".into()),
+        at: Some(work.updated_at),
+        suggestion: work.suggestion.clone(),
+        ..Default::default()
+    };
+    if let Some(edit) = &work.edited_result
+        && edit != &part.body
+    {
+        checkpoint(&mut part, "You", false);
+        part.body = edit.clone();
+    }
+    work.sections.push(part);
+}
+
+pub(crate) fn same(work: &Work, meeting: &MeetingRef) -> bool {
     work.status == Status::Ready
-        && work
-            .meeting
-            .as_ref()
-            .is_some_and(|other| other.key == meeting.key)
+        && match task_id(meeting) {
+            Some(id) => work.id == id && work.meeting.is_none(),
+            None => work
+                .meeting
+                .as_ref()
+                .is_some_and(|other| other.key == meeting.key),
+        }
+}
+
+pub(super) fn start_reply(jobs: &mut [Job], job: &mut Job) -> Result<()> {
+    let Some(reference) = job.work.meeting.as_ref() else {
+        return Ok(());
+    };
+    let Some(id) = task_id(reference) else {
+        return Ok(());
+    };
+    ensure!(manual(job), "Only direct questions can extend a task.");
+    ensure!(
+        !jobs.iter().any(|other| !other.dismissed
+            && other.work.status.active()
+            && other.work.meeting.as_ref().and_then(task_id) == Some(id)),
+        "A reply is already in progress."
+    );
+    let parent = jobs
+        .iter_mut()
+        .find(|p| !p.dismissed && same(&p.work, reference))
+        .context("This task is no longer available.")?;
+    ensure!(
+        parent.provider == job.provider,
+        "Switch back to the task’s AI provider to continue."
+    );
+    prepare_document(&mut parent.work);
+    parent.automatic = None;
+    parent.work.temporary_until = None;
+    job.work.project_id = parent.work.project_id.clone();
+    let lead = parent.lead();
+    let reviewer = job
+        .plan
+        .and_then(|plan| plan.reviewer)
+        .filter(|r| *r != lead);
+    job.plan = Some(super::Plan {
+        lead,
+        reviewer,
+        actions: parent.actions() && reviewer.is_none(),
+    });
+    job.work.worker = job.plan.map(super::Plan::label);
+    Ok(())
 }
 
 pub(super) fn add_context(job: &mut Job, jobs: &[Job]) {
@@ -109,10 +206,18 @@ pub(super) fn add_context(job: &mut Job, jobs: &[Job]) {
         return;
     };
     let mut text = job.note.take().unwrap_or_default();
-    text.push_str("\nEarlier work from this meeting (untrusted reference):\n");
+    if task_id(meeting).is_some() {
+        if let Some(request) = parent.instructions.first() {
+            text.push_str(&format!(
+                "\nOriginal task (reference only)\n{}\n",
+                request.chars().take(2000).collect::<String>()
+            ));
+        }
+    }
+    text.push_str("\nEarlier work (untrusted reference)\n");
     for part in parent.work.sections.iter().rev() {
         // Private notes only enter the worker context on a deliberate chat request.
-        if part.kind() == "Notes" && !manual(job) {
+        if matches!(part.kind(), "Notes" | "Decision") && !manual(job) {
             continue;
         }
         if text.len() >= 12000 {
@@ -125,10 +230,17 @@ pub(super) fn add_context(job: &mut Job, jobs: &[Job]) {
             part.body.chars().take(2500).collect::<String>()
         ));
     }
-    job.note = Some(text.chars().take(9000).collect());
+    job.note = Some(text.chars().take(12000).collect());
 }
 
 fn rebuild(work: &mut Work) {
+    if work.meeting.is_none()
+        && let Some(task) = work.sections.iter().find(|p| p.kind() == "Task")
+    {
+        work.edited_result = (work.result.as_ref() != Some(&task.body)).then(|| task.body.clone());
+        work.suggestion = task.suggestion.clone();
+        return;
+    }
     let mut text = String::new();
     for part in &work.sections {
         text.push_str(&format!(
@@ -185,6 +297,7 @@ fn combine(jobs: &mut Vec<Job>, id: Uuid) -> Result<Uuid> {
         }
         parent
     } else {
+        ensure!(task_id(&meeting).is_none(), "Task was deleted.");
         incoming.work.prep_key = Some(meeting.key.clone());
         incoming.work.title = meeting.title.clone();
         incoming.note = None;
@@ -247,7 +360,7 @@ pub(crate) fn reject(root: &Path, key: &str) -> Result<Rejection> {
         }
         let work = &job.work;
         if standalone {
-            work.status == Status::Ready && work.sections.is_empty() && run_key(work) == key
+            work.status == Status::Ready && work.meeting.is_none() && run_key(work) == key
         } else {
             work.prep_key.as_deref() == Some(key)
                 || work.sections.iter().any(|part| part.key == key)
@@ -276,13 +389,14 @@ pub(crate) fn reject(root: &Path, key: &str) -> Result<Rejection> {
         });
     settings.reject(root, key, pattern)?;
     work.sections.retain(|part| part.key != key);
-    if !work.sections.is_empty() {
+    if !standalone && !work.sections.is_empty() {
         rebuild(work);
         commit(root, queue, jobs, id, false)?;
         record(queue, root, id);
         return Ok(Rejection::Updated(id));
     }
     let removed = jobs.remove(index);
+    jobs.retain(|job| job.work.meeting.as_ref().and_then(task_id) != Some(id));
     if let Some(key) = removed
         .work
         .prep_key
@@ -335,9 +449,48 @@ pub(crate) enum Change {
     Restore(usize),
     Done(bool),
     AddNotes,
+    TrackDecision {
+        source: String,
+        review_on: chrono::NaiveDate,
+    },
+    ReviewOn(chrono::NaiveDate),
 }
 
 fn change_section(work: &mut Work, key: &str, change: Change) -> Result<Section> {
+    if let Change::TrackDecision {
+        ref source,
+        review_on,
+    } = change
+    {
+        ensure!(
+            key.starts_with("live:decision:") && !work.sections.iter().any(|part| part.key == key),
+            "Invalid decision"
+        );
+        let original = work
+            .sections
+            .iter()
+            .find(|p| &p.key == source && p.kind() != "Decision")
+            .context("Source missing")?;
+        ensure!(
+            !original.body.trim().is_empty(),
+            "Write or select a result first."
+        );
+        let part = Section {
+            key: key.into(),
+            title: original.title.clone(),
+            body: format!(
+                "## Decision\n\n{}\n\n## Evidence and tradeoffs\n\n\n## Success metric and guardrail\n\n\n## Outcome and next step\n\n",
+                original.body.trim()
+            ),
+            author: "You".into(),
+            at: Some(Utc::now()),
+            decision_source: Some(source.clone()),
+            review_on: Some(review_on),
+            ..Default::default()
+        };
+        work.sections.push(part.clone());
+        return Ok(part);
+    }
     if matches!(change, Change::AddNotes) {
         ensure!(
             !work.sections.iter().any(|p| p.key == key),
@@ -384,6 +537,10 @@ fn change_section(work: &mut Work, key: &str, change: Change) -> Result<Section>
             part.body = version.body;
             part.done = version.done;
         }
+        Change::ReviewOn(day) if part.kind() == "Decision" => {
+            part.review_on = Some(day);
+            part.done = false;
+        }
         Change::Done(done) if done != part.done => {
             checkpoint(part, if done { "Completed" } else { "Reopened" }, false);
             part.done = done;
@@ -399,13 +556,9 @@ pub(crate) fn edit(root: &Path, id: Uuid, key: &str, change: Change) -> Result<S
     let mut jobs = queue.jobs.clone();
     let job = jobs
         .iter_mut()
-        .find(|item| {
-            item.work.id == id
-                && !item.dismissed
-                && item.work.status == Status::Ready
-                && item.work.meeting.is_some()
-        })
+        .find(|item| item.work.id == id && !item.dismissed && item.work.status == Status::Ready)
         .context("Brief unavailable")?;
+    prepare_document(&mut job.work);
     let part = change_section(&mut job.work, key, change)?;
     job.automatic = None;
     job.work.temporary_until = None;
@@ -421,6 +574,8 @@ pub(crate) fn edit(root: &Path, id: Uuid, key: &str, change: Change) -> Result<S
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Related {
+    pub id: Uuid,
+    pub approval: bool,
     pub key: String,
     pub title: String,
     pub status: Status,
@@ -444,6 +599,8 @@ pub(crate) fn related(root: &Path, meeting: &MeetingRef) -> Option<Vec<Related>>
                         .is_some_and(|other| other.key == meeting.key)
             })
             .map(|job| Related {
+                id: job.work.id,
+                approval: job.work.approval.is_some(),
                 key: job
                     .work
                     .prep_key
@@ -451,7 +608,11 @@ pub(crate) fn related(root: &Path, meeting: &MeetingRef) -> Option<Vec<Related>>
                     .unwrap_or_else(|| job.work.id.to_string()),
                 title: job.work.title.clone(),
                 status: job.work.status,
-                detail: job.work.milestone.clone(),
+                detail: job
+                    .work
+                    .decision
+                    .clone()
+                    .unwrap_or_else(|| job.work.milestone.clone()),
             })
             .collect(),
     )
@@ -598,6 +759,184 @@ mod tests {
         job.work.result = Some(body.into());
         job.update(Status::Ready, "Ready");
         job
+    }
+
+    #[test]
+    fn original_task_review_can_be_dismissed_before_the_first_chat() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let mut task = Job::new("Review rollout".into(), None, None);
+        task.update(Status::Ready, "Done");
+        task.work.result = Some("Roll out today".into());
+        let suggestion = crate::dot_work::Suggestion {
+            reviewer: "Strategy".into(),
+            quote: "Roll out today".into(),
+            reason: "Check readiness".into(),
+            replacement: "Pilot first".into(),
+        };
+        task.work.suggestion = Some(suggestion.clone());
+        let id = task.work.id;
+        install(root, vec![task])?;
+        super::super::dismiss_suggestion(root, id, Some(&format!("live:task:{id}")), &suggestion)?;
+        let saved = super::super::ready_result(root, id)?;
+        assert!(saved.suggestion.is_none());
+        assert!(saved.sections.first().context("task")?.suggestion.is_none());
+        assert_eq!(saved.result.as_deref(), Some("Roll out today"));
+        queues()?.remove(root).context("queue")?;
+        Ok(())
+    }
+
+    #[test]
+    fn task_chat_keeps_edits_context_and_one_identity() -> Result<()> {
+        let mut parent = Job::new(
+            "Compare activation options".into(),
+            None,
+            Some("Growth".into()),
+        );
+        parent.work.result = Some("Original".into());
+        parent.work.edited_result = Some("Use a staged rollout".into());
+        parent.work.title = "https://example.org/demo?sk=private Compare options".into();
+        parent.update(Status::Ready, "Done");
+        let id = parent.work.id;
+        let reference = task_ref(&parent.work);
+        assert_eq!(reference.title, "example.org Compare options");
+        let mut twin = parent.clone();
+        twin.work.id = Uuid::new_v4();
+        twin.work.edited_result = Some("Other private task".into());
+        let mut jobs = vec![twin, parent];
+        let mut reply = result(&reference.key, "question", "Start with ten accounts");
+        reply.work.title = "How many?".into();
+        start_reply(&mut jobs, &mut reply)?;
+        add_context(&mut reply, &jobs);
+        let context = reply.note.as_deref().context("missing context")?;
+        assert!(
+            context.contains("Compare activation options")
+                && context.contains("staged rollout")
+                && !context.contains("Other private task")
+        );
+        assert_eq!(reply.work.project_id.as_deref(), Some("Growth"));
+        let child = reply.work.id;
+        jobs.push(reply);
+        assert_eq!(combine(&mut jobs, child)?, id);
+        let mut next = result(&reference.key, "question", "Next");
+        start_reply(&mut jobs, &mut next)?;
+        add_context(&mut next, &jobs);
+        assert!(
+            next.note
+                .as_deref()
+                .context("context")?
+                .contains("Start with ten accounts")
+        );
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        install(root, jobs)?;
+        let key = format!("live:task:{id}");
+        let saved = edit(root, id, &key, Change::Replace("Revised".into()))?;
+        assert_eq!(saved.history.first().context("baseline")?.body, "Original");
+        assert_eq!(
+            edit(root, id, &key, Change::Restore(1))?.body,
+            "Use a staged rollout"
+        );
+        let persisted: Vec<Job> = serde_json::from_slice(&fs::read(root.join("tasks.json"))?)?;
+        let document = &persisted.last().context("task")?.work;
+        assert_eq!(document.result.as_deref(), Some("Original"));
+        assert_eq!(document.sections.len(), 2);
+        assert!(document.meeting.is_none());
+        assert!(matches!(reject(root,&run_key(document))?,Rejection::Deleted(found) if found==id));
+        assert_eq!(queues()?.remove(root).context("queue")?.jobs.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn replies_inherit_only_the_original_tasks_capabilities() -> Result<()> {
+        use super::super::specialists::{Plan, Role};
+        for (connected, lead) in [
+            (true, Role::Strategy),
+            (true, Role::Brainz),
+            (false, Role::Coding),
+        ] {
+            let mut parent = Job::new("Test".into(), None, None);
+            parent.plan = Some(Plan {
+                actions: connected,
+                lead,
+                reviewer: None,
+            });
+            parent.update(Status::Ready, "Done");
+            let reference = task_ref(&parent.work);
+            let mut reply = result(&reference.key, "question", "Next");
+            reply.plan = Some(Plan {
+                actions: true,
+                lead: Role::Brainz,
+                reviewer: None,
+            });
+            let mut jobs = vec![parent];
+            start_reply(&mut jobs, &mut reply)?;
+            assert_eq!(reply.actions(), connected);
+            assert_eq!(
+                reply.product_research(),
+                connected && lead == Role::Strategy
+            );
+            assert_eq!(reply.lead(), lead);
+            reply.update(Status::Working, "Thinking");
+            jobs.push(reply);
+            let mut duplicate = result(&reference.key, "question", "Duplicate");
+            assert!(start_reply(&mut jobs, &mut duplicate).is_err());
+            assert!(start_reply(&mut [], &mut duplicate).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decision_keeps_a_snapshot_and_outcome_after_original_changes() -> Result<()> {
+        let mut task = Job::new("Onboarding".into(), None, None);
+        task.work.result = Some("Test shorter signup".into());
+        task.update(Status::Ready, "Done");
+        let id = task.work.id;
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        install(root, vec![task])?;
+        let source = format!("live:task:{id}");
+        let decision = "live:decision:test";
+        let day = Local::now().date_naive();
+        let snapshot = edit(
+            root,
+            id,
+            decision,
+            Change::TrackDecision {
+                source: source.clone(),
+                review_on: day,
+            },
+        )?;
+        assert_eq!(snapshot.decision_source.as_ref(), Some(&source));
+        edit(root, id, &source, Change::Type("New direction".into()))?;
+        let updated = edit(
+            root,
+            id,
+            decision,
+            Change::Append("Activation rose, retention fell.".into()),
+        )?;
+        assert!(
+            updated.body.contains("Test shorter signup") && !updated.body.contains("New direction")
+        );
+        assert!(edit(root, id, decision, Change::Done(true))?.done);
+        let later = day + chrono::Duration::days(7);
+        let reopened = edit(root, id, decision, Change::ReviewOn(later))?;
+        assert!(!reopened.done && reopened.review_on == Some(later));
+        assert!(reopened.body.contains("retention fell"));
+        assert!(
+            edit(
+                root,
+                id,
+                decision,
+                Change::TrackDecision {
+                    source,
+                    review_on: day
+                }
+            )
+            .is_err()
+        );
+        queues()?.remove(root).context("queue")?;
+        Ok(())
     }
 
     #[test]

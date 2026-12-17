@@ -152,6 +152,14 @@ fn status_has_chatgpt(output: &std::process::Output) -> bool {
             .any(|bytes| String::from_utf8_lossy(bytes).contains("Logged in using ChatGPT"))
 }
 
+fn project_for<'a>(work: &'a Work, series: &'a HashMap<String, Option<String>>) -> Option<&'a str> {
+    work.series_key
+        .as_ref()
+        .and_then(|key| series.get(key))
+        .unwrap_or(&work.project_id)
+        .as_deref()
+}
+
 impl Queue {
     fn load(root: &Path) -> Result<Self> {
         fs::DirBuilder::new()
@@ -195,11 +203,7 @@ impl Queue {
 
     fn display_work(&self, job: &Job) -> Work {
         let mut work = job.display_work();
-        if let Some(key) = &work.series_key
-            && let Some(choice) = self.series_projects.get(key)
-        {
-            work.project_id = choice.clone();
-        }
+        work.project_id = project_for(&work, &self.series_projects).map(str::to_owned);
         work
     }
 
@@ -583,6 +587,7 @@ pub(crate) fn dismiss_suggestion(
         .find(|j| j.work.id == id && j.work.status == Status::Ready && !j.dismissed)
         .context("Task unavailable")?;
     let slot = if let Some(key) = section {
+        meeting::prepare_document(&mut job.work);
         &mut job
             .work
             .sections
@@ -598,6 +603,9 @@ pub(crate) fn dismiss_suggestion(
         "This suggestion has changed."
     );
     *slot = None;
+    if section.is_some_and(|key| key.starts_with("live:task:")) {
+        job.work.suggestion = None;
+    }
     let previous = std::mem::replace(&mut queue.jobs, jobs);
     if let Err(e) = queue.save(root) {
         queue.jobs = previous;
@@ -701,6 +709,7 @@ pub(super) fn delete_ready(root: &Path, id: Uuid, version: chrono::DateTime<Utc>
         })
         .context("This run changed. Refresh before deleting it.")?;
     let removed = jobs.remove(index);
+    jobs.retain(|job| job.work.meeting.as_ref().and_then(meeting::task_id) != Some(id));
     if let Some(meeting) = &removed.work.meeting {
         // A late completion must not resurrect a deleted meeting.
         jobs.retain(|job| {
@@ -810,15 +819,9 @@ pub fn submit(root: &Path, command: Command, brain: Option<PathBuf>) -> Result<(
             note,
             project_id,
         } => {
-            let adding_section = meeting.as_ref().is_some_and(|meeting| {
-                jobs.iter().any(|job| {
-                    job.work.status == Status::Ready
-                        && job
-                            .work
-                            .meeting
-                            .as_ref()
-                            .is_some_and(|other| other.key == meeting.key)
-                })
+            let adding_section = meeting.as_ref().is_some_and(|reference| {
+                jobs.iter()
+                    .any(|job| !job.dismissed && meeting::same(&job.work, reference))
             });
             // The rolling task limit must never silently delete a working document.
             if !adding_section
@@ -901,7 +904,22 @@ pub fn submit(root: &Path, command: Command, brain: Option<PathBuf>) -> Result<(
                         "The requested source is unavailable."
                     );
                 }
-                if plan.is_none() {
+                meeting::start_reply(&mut jobs, &mut job)?;
+                if job.actions() {
+                    ensure!(
+                        job.brain.is_some(),
+                        "Open the original paired Brain to continue."
+                    );
+                    job.tools = grants::Grants::load_for(root, job.provider)?.session(root)?;
+                }
+                if plan.is_none()
+                    || job
+                        .work
+                        .meeting
+                        .as_ref()
+                        .and_then(meeting::task_id)
+                        .is_some()
+                {
                     meeting::add_context(&mut job, &jobs);
                 }
             } else if (plan.is_none() || job.actions())
@@ -928,6 +946,29 @@ pub fn submit(root: &Path, command: Command, brain: Option<PathBuf>) -> Result<(
                 .iter_mut()
                 .find(|job| job.work.id == task_id)
                 .context("Task unavailable")?;
+            if job
+                .work
+                .meeting
+                .as_ref()
+                .and_then(meeting::task_id)
+                .is_some()
+            {
+                ensure!(
+                    matches!(
+                        job.work.status,
+                        Status::Working
+                            | Status::Queued
+                            | Status::NeedsYou
+                            | Status::Failed
+                            | Status::Stopped
+                    ),
+                    "Reply already finished."
+                );
+                if let Some(question) = &job.work.decision {
+                    job.work.title.push_str(&format!("\n\n{question}"));
+                }
+                job.work.title.push_str(&format!("\n\n{instruction}"));
+            }
             job.brain = brain;
             if job.actions() {
                 let mut session = grants::Grants::load_for(root, job.provider)?.session(root)?;

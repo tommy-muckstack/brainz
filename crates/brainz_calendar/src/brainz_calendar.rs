@@ -159,8 +159,9 @@ struct HelperEvent {
     skip_auto_prep: bool,
     calendar: String,
     #[serde(default)]
-    #[allow(dead_code)]
     attendees: u32,
+    #[serde(default)]
+    has_other_attendees: Option<bool>,
     #[serde(default)]
     location: Option<String>,
     #[serde(default)]
@@ -186,8 +187,8 @@ pub struct CalendarEvent {
     pub all_day: bool,
     pub skip_auto_prep: bool,
     pub calendar: SharedString,
-    #[allow(dead_code)]
     pub attendees: u32,
+    pub has_other_attendees: Option<bool>,
     pub location: Option<SharedString>,
     pub color: Option<Hsla>,
     pub url: Option<String>,
@@ -195,6 +196,15 @@ pub struct CalendarEvent {
     pub attendee_names: Vec<String>,
     pub organizer: Option<String>,
     pub attendee_emails: Vec<String>,
+}
+
+impl CalendarEvent {
+    pub fn has_guests(&self) -> bool {
+        // Older helpers return only raw participant counts and names.
+        self.has_other_attendees.unwrap_or_else(|| {
+            self.attendees > 1 || self.attendee_names.len() > 1 || self.attendee_emails.len() > 1
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -301,6 +311,7 @@ fn load_events_with_request(request_access: bool) -> Result<(LoadState, Vec<Cale
                 skip_auto_prep: event.skip_auto_prep,
                 calendar: event.calendar.into(),
                 attendees: event.attendees,
+                has_other_attendees: event.has_other_attendees,
                 location: event.location.map(Into::into),
                 color: event.color.as_deref().and_then(parse_hex),
                 url: event.url,

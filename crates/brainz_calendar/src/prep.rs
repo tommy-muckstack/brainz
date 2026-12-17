@@ -529,6 +529,7 @@ mod tests {
             all_day: false,
             calendar: "Work".into(),
             attendees: 0,
+            has_other_attendees: None,
             location: None,
             color: None,
             url: None,

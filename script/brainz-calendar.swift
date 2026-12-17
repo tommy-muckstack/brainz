@@ -50,6 +50,12 @@ func hex(_ color: CGColor?) -> String? {
 }
 
 let list: [[String: Any]] = events.map { event in
+    // Calendar can include the owner and booked rooms in the attendee count.
+    let participants = event.attendees ?? []
+    let hasGuest = participants.contains {
+        !$0.isCurrentUser && $0.participantType != .room && $0.participantType != .resource
+    }
+    let invitedBySomeoneElse = !participants.isEmpty && event.organizer?.isCurrentUser == false
     var item: [String: Any] = [
         "id": event.eventIdentifier ?? "",
         "title": event.title ?? "Untitled",
@@ -57,18 +63,19 @@ let list: [[String: Any]] = events.map { event in
         "end": iso.string(from: event.endDate),
         "all_day": event.isAllDay,
         "skip_auto_prep": event.status == .canceled || event.availability == .free ||
-            (event.attendees ?? []).contains { $0.isCurrentUser && $0.participantStatus == .declined },
+            participants.contains { $0.isCurrentUser && $0.participantStatus == .declined },
         "calendar": event.calendar.title,
-        "attendees": event.attendees?.count ?? 0,
+        "attendees": participants.count,
+        "has_other_attendees": hasGuest || invitedBySomeoneElse,
     ]
     if let location = event.location, !location.isEmpty { item["location"] = location }
     if let notes = event.notes, !notes.isEmpty { item["notes"] = String(notes.prefix(2000)) }
-    let names = (event.attendees ?? []).compactMap { $0.name }.filter { !$0.isEmpty }
+    let names = participants.compactMap { $0.name }.filter { !$0.isEmpty }
     if !names.isEmpty { item["attendee_names"] = Array(names.prefix(30)) }
     if let organizer = event.organizer?.name, !organizer.isEmpty { item["organizer"] = organizer }
     // Brainz matches attendees to the brain by email domain, so the mailto
     // addresses travel too (same cap as the names).
-    let emails = (event.attendees ?? []).compactMap { participant -> String? in
+    let emails = participants.compactMap { participant -> String? in
         guard let url = participant.url as URL?, url.scheme?.lowercased() == "mailto" else { return nil }
         let address = url.absoluteString.dropFirst("mailto:".count)
         return address.isEmpty ? nil : String(address).lowercased()

@@ -142,6 +142,7 @@ pub(super) fn recognized_read(call: &Value, catalog: &[Value]) -> bool {
             "canvas_list_boards"
                 | "canvas_read"
                 | "search_notes"
+                | "search_decisions"
                 | "check_availability"
                 | "get_pull_request"
                 | "pull_request_read"

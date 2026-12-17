@@ -97,6 +97,10 @@ pub struct Suggestion {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Section {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_on: Option<chrono::NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<Suggestion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<Version>,
@@ -116,6 +120,8 @@ pub struct Section {
 impl Section {
     pub fn kind(&self) -> &'static str {
         match self.key.split(':').nth(1) {
+            Some("task") => "Task",
+            Some("decision") => "Decision",
             Some("prep") => "Pre-meeting brief",
             Some("notes") => "Notes",
             Some("research" | "calendar" | "question") => "Q&A",

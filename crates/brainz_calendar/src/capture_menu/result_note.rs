@@ -92,6 +92,26 @@ pub(super) fn after_rejection(root: &Path, outcome: codex_work::meeting::Rejecti
     cx.refresh_windows();
 }
 
+pub(super) fn jump_to_section(root: &Path, id: Uuid, key: &str, cx: &mut App) {
+    for window in cx
+        .windows()
+        .into_iter()
+        .filter_map(|handle| handle.downcast::<ResultNote>())
+    {
+        if window
+            .read(cx)
+            .is_ok_and(|note| note.id == id && note.root == root)
+        {
+            window
+                .update(cx, |note, window, cx| {
+                    note.select_part(key.to_owned(), window, cx)
+                })
+                .log_err();
+            break;
+        }
+    }
+}
+
 pub(super) fn close_deleted(root: &Path, id: Uuid, cx: &mut App) {
     for handle in cx
         .windows()
@@ -205,7 +225,7 @@ pub(super) fn show_result(
     let id = work.id;
     let version = work.updated_at;
     let saved_root = root.clone();
-    let size = if work.sections.is_empty() {
+    let size = if !local && work.sections.is_empty() {
         gpui::size(px(480.), px(540.))
     } else {
         let available = display
@@ -275,7 +295,13 @@ pub(super) fn show_result(
                 note.decorate(window, cx);
                 decorate(&note.source.clone(), false, window, cx);
             });
-            focus_input_panel(view.read(cx).editor.focus_handle(cx), window, cx);
+            let note = view.read(cx);
+            let input = note
+                .brief
+                .as_ref()
+                .filter(|b| b.open)
+                .map_or(&note.editor, |b| &b.input);
+            focus_input_panel(input.focus_handle(cx), window, cx);
             view
         },
     )?;
@@ -398,7 +424,7 @@ impl ResultNote {
 
     fn new(
         root: PathBuf,
-        work: Work,
+        mut work: Work,
         project: String,
         face: worker_faces::Face,
         local: bool,
@@ -406,6 +432,9 @@ impl ResultNote {
         cx: &mut Context<Self>,
     ) -> Self {
         let id = work.id;
+        if local {
+            codex_work::meeting::prepare_document(&mut work);
+        }
         let brief = local
             .then(|| Brief::new(&root, &work, window, cx))
             .flatten();
@@ -420,6 +449,7 @@ impl ResultNote {
         let opening = work
             .edited_result
             .clone()
+            .filter(|_| !grouped)
             .unwrap_or_else(|| original.clone());
         let editor = note_editor(&opening, false, window, cx);
         if grouped {
@@ -1625,6 +1655,9 @@ impl ResultNote {
 
 impl Render for ResultNote {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(brief) = &mut self.brief {
+            brief.adapt(window, cx);
+        }
         let rating = (self.local && self.brief.is_none())
             .then(|| feedback(&self.root, &self.rating_key, window, cx).into_any_element());
         let meeting_body = self
@@ -1913,6 +1946,62 @@ mod tests {
             assert_eq!(note.editor.read(cx).text(cx), "my Original brief");
             assert_eq!(note.source.read(cx).text(cx), "Original brief");
             assert!(!note.dirty);
+        });
+    }
+
+    #[gpui::test]
+    fn task_chat_is_responsive_and_keeps_unsent_text_separate(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let work = serde_json::from_value(serde_json::json!({
+            "id":Uuid::new_v4(),"title":"Evaluate activation","status":"ready","result":"Try a pilot",
+            "milestone":"Finished","updated_at":chrono::Utc::now()
+        })).expect("fixture");
+        let (note, cx) = cx.add_window_view(|window, cx| {
+            ResultNote::new(
+                PathBuf::new(),
+                work,
+                "Growth".into(),
+                worker_faces::FACES[0],
+                true,
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(px(1000.), px(680.)));
+        cx.run_until_parked();
+        let input = cx
+            .debug_bounds("result-input")
+            .expect("chat visible beside document");
+        assert!(input.origin.x > px(600.) && input.origin.y > px(480.));
+        cx.simulate_click(input.center(), Default::default());
+        cx.simulate_keystrokes("w h y enter");
+        cx.run_until_parked();
+        note.read_with(cx, |note, cx| {
+            assert_eq!(note.editor.read(cx).text(cx), "Try a pilot");
+            assert_eq!(
+                note.brief.as_ref().expect("brief").input.read(cx).text(cx),
+                "why"
+            );
+        });
+        cx.simulate_resize(gpui::size(px(480.), px(540.)));
+        cx.run_until_parked();
+        for open in [false, true] {
+            let toggle = cx.debug_bounds("toggle-result-chat").expect("chat toggle");
+            cx.simulate_click(toggle.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("result-input").is_some(), open);
+        }
+        note.read_with(cx, |note, cx| {
+            assert_eq!(
+                note.brief.as_ref().expect("brief").input.read(cx).text(cx),
+                "why"
+            );
         });
     }
 

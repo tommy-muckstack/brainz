@@ -575,6 +575,9 @@ fn notice_actions(kind: &NoticeKind, cx: &App) -> NoticeActions {
     let NoticeKind::Meeting(event) = kind else {
         return NoticeActions::default();
     };
+    if !event.has_guests() {
+        return NoticeActions::default();
+    }
     NoticeActions {
         join: avatar_help::meeting_link(event),
         prep: crate::prep::state(cx)
@@ -593,14 +596,17 @@ fn notice_size(kind: &NoticeKind, _actions: &NoticeActions, cx: &App) -> Size<Pi
     // The text follows the UI font size, so the card grows with it.
     let scale =
         (f32::from(theme_settings::ThemeSettings::get_global(cx).ui_font_size(cx)) / 16.).max(1.);
-    // Every card has a row of buttons: a meeting always has Join or Open.
     if matches!(kind, NoticeKind::Call(..)) {
         return Size {
             width: (px(316.) * scale).round(),
             height: (px(176.) * scale).round(),
         };
     }
-    let height = NOTICE_HEIGHT;
+    let height = if matches!(kind,NoticeKind::Meeting(event) if !event.has_guests()) {
+        px(56.)
+    } else {
+        NOTICE_HEIGHT
+    };
     Size {
         width: ((if matches!(kind, NoticeKind::Meeting(_)) {
             px(288.)
@@ -1252,6 +1258,7 @@ pub struct MenuView {
     delete_ready: Option<(uuid::Uuid, DateTime<chrono::Utc>)>,
     dot_editor: Entity<Editor>,
     dot_expanded: bool,
+    show_decisions: bool,
     show_cards: bool,
     dot_error: Option<String>,
     dot_feedback: Option<&'static str>,
@@ -1504,6 +1511,7 @@ impl MenuView {
             delete_ready: None,
             dot_editor,
             dot_expanded: true,
+            show_decisions: false,
             show_cards: false,
             dot_error: None,
             dot_feedback: None,
@@ -1687,7 +1695,10 @@ impl MenuView {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let colors = cx.theme().colors();
-        let join = avatar_help::meeting_link(event);
+        let join = event
+            .has_guests()
+            .then(|| avatar_help::meeting_link(event))
+            .flatten();
         let brief = self.brief_for(event);
         let can_prep = self
             .dot_inbox
@@ -1721,15 +1732,18 @@ impl MenuView {
                     }),
                 )
             })
-            .when(!native_capture::recording(cx), |row| {
-                row.child(small("brainz-event-record", "Record").on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        native_capture::record_meeting(meeting.clone(), cx);
-                        this.close(window, cx);
-                    },
-                )))
-            })
+            .when(
+                event.has_guests() && !native_capture::recording(cx),
+                |row| {
+                    row.child(small("brainz-event-record", "Record").on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            native_capture::record_meeting(meeting.clone(), cx);
+                            this.close(window, cx);
+                        },
+                    )))
+                },
+            )
             .map(|row| match brief {
                 Some((id, true)) => row.child(small("brainz-event-brief", "Open brief").on_click(
                     cx.listener(move |this, _, window, cx| {
@@ -1740,7 +1754,7 @@ impl MenuView {
                 Some((_, false)) => {
                     row.child(small("brainz-event-brief", "Preparing…").disabled(true))
                 }
-                None if can_prep => row.child(
+                None if can_prep && event.has_guests() => row.child(
                     small("brainz-event-brief", "Create brief").on_click(cx.listener(
                         move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -3444,12 +3458,18 @@ impl Render for MenuView {
                                                         )
                                                     })
                                                 })
-                                                .child(self.event_actions(
-                                                    index,
-                                                    &event,
-                                                    group.clone(),
-                                                    cx,
-                                                ))
+                                                .when(
+                                                    event.has_guests()
+                                                        || self.brief_for(&event).is_some(),
+                                                    |tile| {
+                                                        tile.child(self.event_actions(
+                                                            index,
+                                                            &event,
+                                                            group.clone(),
+                                                            cx,
+                                                        ))
+                                                    },
+                                                )
                                                 .child(
                                                     div()
                                                         .absolute()
@@ -3751,7 +3771,7 @@ impl NoticeView {
                 loop {
                     let lookup = this
                         .update(cx, |notice, cx| match &notice.kind {
-                            NoticeKind::Meeting(event) => cx
+                            NoticeKind::Meeting(event) if event.has_guests() => cx
                                 .try_global::<MenuState>()
                                 .and_then(|state| state.work_root.clone())
                                 .map(|root| (root, proactive::key(event))),
@@ -4189,6 +4209,7 @@ impl Render for NoticeView {
         let mut buttons = Vec::new();
         match &self.kind {
             NoticeKind::Call(..) => unreachable!(),
+            NoticeKind::Meeting(event) if !event.has_guests() => {}
             NoticeKind::Meeting(event) => {
                 let recording = native_capture::recording(cx);
                 if self.actions.join.is_some() && !recording {
@@ -4379,6 +4400,7 @@ mod tests {
             all_day,
             calendar: "Work".into(),
             attendees: 0,
+            has_other_attendees: None,
             location: None,
             color: None,
             url: None,
@@ -4777,6 +4799,37 @@ mod tests {
             urgency(&soon, start + chrono::Duration::seconds(30)),
             Urgency::Now
         );
+    }
+
+    #[gpui::test]
+    fn reminders_still_notify_without_meeting_actions(cx: &mut gpui::TestAppContext) {
+        let mut reminder = event("Focus time", at(9, 0), 30, false);
+        reminder.location = Some("https://meet.google.com/abc-defg-hij".into());
+        let notice = |event: &CalendarEvent| {
+            pick_notice(
+                std::slice::from_ref(event),
+                None,
+                at(8, 55),
+                &HashSet::new(),
+            )
+            .expect("countdown")
+        };
+        cx.update(|cx| {
+            assert_eq!(
+                notice_actions(&notice(&reminder), cx),
+                NoticeActions::default()
+            );
+            reminder.attendees = 2;
+            reminder.attendee_names = vec!["Me".into(), "Conference room".into()];
+            reminder.has_other_attendees = Some(false);
+            assert_eq!(
+                notice_actions(&notice(&reminder), cx),
+                NoticeActions::default()
+            );
+            reminder.attendees = 1;
+            reminder.has_other_attendees = Some(true);
+            assert!(notice_actions(&notice(&reminder), cx).join.is_some());
+        });
     }
 
     #[test]

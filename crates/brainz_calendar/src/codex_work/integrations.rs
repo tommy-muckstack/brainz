@@ -23,11 +23,13 @@ const DRIVE: &str = "brainz:drive";
 const GITHUB: &str = "brainz:github";
 const BROWSER: &str = "brainz:browser";
 const NOTES: &str = "brainz:notes";
-const SERVICES: [&str; 6] = [NOTES, CALENDAR, MAIL, DRIVE, GITHUB, BROWSER];
+const DECISIONS: &str = "brainz:decisions";
+const SERVICES: [&str; 7] = [DECISIONS, NOTES, CALENDAR, MAIL, DRIVE, GITHUB, BROWSER];
 
 pub(crate) fn label(server: &str) -> &str {
     match server {
         NOTES => "Brain notes",
+        DECISIONS => "Decision history",
         CALENDAR => "Google Calendar",
         DRIVE => "Drive & Docs",
         MAIL => "Gmail",
@@ -69,11 +71,14 @@ fn executable(server: &str) -> Option<PathBuf> {
 pub(super) fn installed() -> Vec<&'static str> {
     SERVICES
         .into_iter()
-        .filter(|name| *name == NOTES || executable(name).is_some())
+        .filter(|name| matches!(*name, NOTES | DECISIONS) || executable(name).is_some())
         .collect()
 }
 
 pub(super) fn fingerprint(server: &str) -> Option<String> {
+    if server == DECISIONS {
+        return Some("project-decisions-v1".into());
+    }
     if server == NOTES {
         return Some("local-note-search-v1".into());
     }
@@ -173,6 +178,12 @@ fn catalog(server: &str) -> Vec<Value> {
             "input":{"type":"object","required":required,"additionalProperties":false,"properties":properties}}));
     };
     match server {
+        DECISIONS => add(
+            "search_decisions",
+            true,
+            "Find up to five local decisions and outcomes in the same project by topic keyword. Cite document title and decision ID. Results exclude untracked chat and notes.",
+            "query",
+        ),
         NOTES => add(
             "search_notes",
             true,
@@ -788,6 +799,64 @@ fn email(args: &Value) -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(format!("To: {recipients}\r\nSubject: =?utf-8?B?{subject}?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{body}\r\n")))
 }
 
+fn decisions(
+    jobs: &[Job],
+    series: &std::collections::HashMap<String, Option<String>>,
+    project: Option<&str>,
+    query: &str,
+) -> Value {
+    let terms = query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .take(8)
+        .collect::<Vec<_>>();
+    let mut matches = Vec::new();
+    for job in jobs {
+        if job.dismissed
+            || job.work.status != Status::Ready
+            || super::project_for(&job.work, series) != project
+        {
+            continue;
+        }
+        for part in job
+            .work
+            .sections
+            .iter()
+            .filter(|part| part.decision_source.is_some() && part.kind() == "Decision")
+        {
+            let content = format!("{} {}", part.title, part.body).to_lowercase();
+            let score = terms.iter().filter(|term| content.contains(*term)).count();
+            if score > 0 {
+                matches.push((score, part));
+            }
+        }
+    }
+    matches.sort_by_key(|(score, part)| std::cmp::Reverse((*score, part.at)));
+    let results = matches
+        .into_iter()
+        .take(5)
+        .map(|(_, part)| {
+            let mut excerpt = part.body.chars().take(1200).collect::<String>();
+            // Preserve the outcome at the end of long records as well as the initial bet.
+            let remainder = &part.body[excerpt.len()..];
+            let remaining = remainder.chars().count();
+            if remaining > 600 {
+                excerpt.push_str(" … ");
+            }
+            excerpt.extend(remainder.chars().skip(remaining.saturating_sub(600)));
+            json!({
+                "id": part.key,
+                "title": part.title,
+                "updated": part.at,
+                "review_on": part.review_on,
+                "reviewed": part.done,
+                "excerpt": excerpt
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({"decisions":results})
+}
+
 pub(super) async fn discover(root: &Path, job: &mut Job, entries: &mut Vec<Value>) -> Result<()> {
     let grants = grants::Grants::load_for(root, job.provider)?;
     for name in installed() {
@@ -834,13 +903,25 @@ pub(super) async fn discover(root: &Path, job: &mut Job, entries: &mut Vec<Value
         "Unknown arguments"
     );
     crate::activity::record(root, job.provider.name(), "Action", Some(job.work.id), tool);
-    let response = if server == NOTES {
+    let response = if matches!(server, NOTES | DECISIONS) {
         let brain = job.brain.as_deref().context("Brain unavailable")?;
         ensure!(
             super::proactive::route(brain)?.as_deref() == Some(root),
             "Pairing changed"
         );
-        json!({"excerpts":super::proactive::matching_notes(brain,plain(input,"query")?)?})
+        let query = plain(input, "query")?;
+        if server == DECISIONS {
+            let queues = super::queues()?;
+            let queue = queues.get(root).context("Missing decision history")?;
+            decisions(
+                &queue.jobs,
+                &queue.series_projects,
+                job.work.project_id.as_deref(),
+                query,
+            )
+        } else {
+            json!({"excerpts":super::proactive::matching_notes(brain,query)?})
+        }
     } else {
         Invocation { job, root, server }.run(tool, input).await?
     };
@@ -861,6 +942,52 @@ pub(super) async fn discover(root: &Path, job: &mut Job, entries: &mut Vec<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn decisions_are_explicit_scoped_and_reviewed_by_default() {
+        let mut task = Job::new("Draft".into(), None, Some("alpha".into()));
+        task.update(Status::Ready, "Ready");
+        task.work.sections = vec![
+            crate::dot_work::Section {
+                key: "live:question:1".into(),
+                body: "activation private conversation".into(),
+                ..Default::default()
+            },
+            crate::dot_work::Section {
+                key: "live:decision:1".into(),
+                title: "Activation".into(),
+                body: "Test fewer steps".into(),
+                decision_source: Some("live:question:1".into()),
+                ..Default::default()
+            },
+        ];
+        task.work.series_key = Some("series".into());
+        let mut other = task.clone();
+        other.work.series_key = None;
+        other.work.project_id = Some("beta".into());
+        let jobs = vec![task, other];
+        let found = decisions(&jobs, &Default::default(), Some("alpha"), "activation");
+        assert_eq!(found["decisions"].as_array().map(Vec::len), Some(1));
+        assert!(!found.to_string().contains("private conversation"));
+        let series = [("series".into(), Some("beta".into()))]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            decisions(&jobs, &series, Some("alpha"), "activation")["decisions"],
+            json!([])
+        );
+        assert_eq!(
+            decisions(&jobs, &Default::default(), None, "activation")["decisions"],
+            json!([])
+        );
+        assert_eq!(
+            decisions(&jobs, &Default::default(), Some("alpha"), "unrelated")["decisions"],
+            json!([])
+        );
+        let call = json!({"server":DECISIONS,"tool":"search_decisions","arguments":{"query":"activation"}});
+        assert!(grants::recognized_read(&call, &catalog(DECISIONS)));
+        assert!(!grants::Grants::default().automatic(&call, &catalog(DECISIONS)));
+    }
+
     #[test]
     fn scheduling_checks_guests_and_organizer_and_fails_closed() -> Result<()> {
         let request = json!({"start":"2027-02-01T09:00:00-05:00","end":"2027-02-01T10:00:00-05:00",
