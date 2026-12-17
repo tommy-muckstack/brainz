@@ -243,6 +243,10 @@ fn mutate<R>(cx: &mut App, change: impl FnOnce(&mut Saved) -> R) -> R {
 /// Makes a new sticky near the top of the primary screen. The avatar's arm
 /// pops it in, and the window opens once the puff lands.
 pub fn add(cx: &mut App) {
+    add_with_text(String::new(), cx)
+}
+
+pub(crate) fn add_with_text(text: String, cx: &mut App) {
     let (x, y) = cx
         .primary_display()
         .map(|display| {
@@ -258,7 +262,7 @@ pub fn add(cx: &mut App) {
         saved.next_id += 1;
         saved.stickies.push(Sticky {
             id: saved.next_id,
-            text: String::new(),
+            text,
             shown: true,
             x: x - offset,
             y: y + offset,

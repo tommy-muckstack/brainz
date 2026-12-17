@@ -206,6 +206,7 @@ pub(super) fn add_context(job: &mut Job, jobs: &[Job]) {
         return;
     };
     let mut text = job.note.take().unwrap_or_default();
+    let selected = text.clone();
     if task_id(meeting).is_some() {
         if let Some(request) = parent.instructions.first() {
             text.push_str(&format!(
@@ -214,12 +215,30 @@ pub(super) fn add_context(job: &mut Job, jobs: &[Job]) {
             ));
         }
     }
+    let mut seen = std::collections::HashSet::new();
+    let mut parts = parent
+        .work
+        .sections
+        .iter()
+        .rev()
+        .filter(|part| {
+            let body = part.body.trim();
+            // Private notes only enter the worker context on a deliberate chat request.
+            !body.is_empty()
+                && (manual(job) || !matches!(part.kind(), "Notes" | "Decision" | "Discovery"))
+                && !selected.ends_with(&body.chars().take(6000).collect::<String>())
+                && seen.insert(body)
+        })
+        .collect::<Vec<_>>();
+    parts.sort_by_key(|part| {
+        std::cmp::Reverse((
+            part.author == "You",
+            !part.done && part.kind() == "Follow-up",
+            part.at,
+        ))
+    });
     text.push_str("\nEarlier work (untrusted reference)\n");
-    for part in parent.work.sections.iter().rev() {
-        // Private notes only enter the worker context on a deliberate chat request.
-        if matches!(part.kind(), "Notes" | "Decision" | "Discovery") && !manual(job) {
-            continue;
-        }
+    for part in parts {
         if text.len() >= 12000 {
             break;
         }

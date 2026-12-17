@@ -1,5 +1,31 @@
 # Work from the Brainz avatar
 
+## Start locally
+
+Open the avatar to capture a screenshot, record a meeting, or create a sticky.
+On a fresh Mac, **Try a sample note** creates an editable local checklist with
+fictional data. **Open a Brain** opens the folder picker. You can leave the
+Brain and AI provider disconnected while using the local tools.
+
+The command field stays below the work list. The folder icon opens Calendar,
+Sticky Notes and Captures. The clock opens local activity. Decisions appear
+first. Only outstanding decisions count toward the avatar badge. Queued work
+waits for capacity. A second face appears while an optional reviewer is
+checking a passage or when a suggestion is available.
+
+## Choose context
+
+With a paired Brain, **Task only** starts with no attached notes. Open that
+control to choose an excerpt from a recent meeting in the current project
+or select **Find notes** to search across the paired Brain using your request.
+The pinned Markdown note is also offered if available. Select a source to
+preview its text. Select it again to remove it. You can include up to three
+excerpts of up to 2,000 bytes each. These are snapshots. Reopen the picker
+and search again to use a later version. The active provider receives your
+request, applicable instructions and selected text. The excerpts remain
+with a specialist task for revisions or with that Quick chat for follow-ups.
+Changing projects clears the source selection.
+
 ## Choose a specialist
 
 Type in the avatar. **Auto** shows the proposed lead before you send.
@@ -18,7 +44,7 @@ session with the reviewer’s instructions. A passage may quote source
 material. The reviewer can return one proposed edit with a reason.
 Use **Apply** to accept it or **Keep draft** to dismiss it. The original stays intact until you edit it.
 A missing suggestion is not a guarantee that the work is correct.
-If the lead needs a decision, answer it first. **Today** lists current
+If the lead needs a decision, answer it first. **Brainz** lists current
 work and recently finished results. Select a row to open it or use the
 ellipsis to see actions, including revision and deletion.
 
@@ -27,7 +53,7 @@ ellipsis to see actions, including revision and deletion.
 - Direct specialist tasks use the text you supply. They skip automatic
   Brain searches and connector discovery. The selected AI provider still
   processes your request. Use **Quick chat** for a conversation with
-  matching notes, or the dotted **+** for work with Brain sources.
+  optional sources, or the dotted **+** for work with Brain sources.
 - Role instructions, tasks, logs and feedback live under the local app
   data directory, scoped to the paired Brain. A private plan cannot be
   submitted through a bridge. **My prompts** in the meeting menu
@@ -49,12 +75,19 @@ granted scopes. The helper discovers an available model for that account
 and uses the [streaming Responses API](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
 with storage disabled.
 
-This build supports one ChatGPT registration per local data directory.
-It saves the host ID, client ID, validated identity and OAuth tokens in
-`quick-ask/oauth.json` under the app data directory. Keep that directory
-private and out of backups shared with others. The helper uses a
-user-only file and directory (0600 and 0700). **Sign out** attempts
-revocation and clears local tokens. Sign in again to renew access.
+Quick Ask stores one ChatGPT registration per local data directory in
+macOS Keychain. On first use after an upgrade, the helper migrates the
+legacy OAuth profile and verifies it before removing the file. Unlock
+Keychain to retry if migration fails. **Sign out** attempts revocation and
+clears local tokens. Codex and Claude manage their own CLI sessions.
+
+On macOS, Brainz also migrates saved Notion backup and pasted MyMan tokens
+on access. MyMan manages its own issued credentials. Reconnect any existing
+MyMan connectors in each client to replace old launch settings that may
+contain a token. New registrations keep secrets out of connector JSON and
+TOML. The actions launcher passes the credential to the running companion.
+After Node or the companion changes, reconnect to approve the new binaries.
+Previous backups and copies of old settings may still contain credentials.
 
 **Settings → AI → Ask Brainz** selects the avatar provider on this Mac.
 Codex is the default and keeps the existing ChatGPT connection. Select
@@ -81,8 +114,8 @@ in the note. The last two completed exchanges provide context. Use
 **Stop** to interrupt or **Retry** to try again. Select text or **Copy**
 the full response. Scroll wide tables sideways.
 
-For every question and follow-up, Brainz automatically searches the paired
-Brain locally and sends matching excerpts with the question to the selected provider.
+In Quick chat, **Auto search** opts this conversation into matching notes
+from the paired Brain on each turn. It replaces any manually selected excerpts.
 **Sources** shows the exact excerpts included for that turn when there are
 matches. With no paired Brain or no matches, only the question and recent
 turns are used. Changing Brains blocks further requests from the old note.
@@ -213,12 +246,12 @@ expression. Reduce Motion keeps the row still.
 3. Start the task and close the avatar. Keep Brainz running. Each
    Brain can run five local jobs at once. Additional requests queue
    until a slot opens. Scroll the strip sideways to see more cards.
-4. Answer a question in **Needs you** with **Steer**. While a task runs,
+4. Answer a question in **Needs you** with **Answer**. While a task runs,
    steering interrupts its current attempt and reruns it under the same
    task ID with the new direction. **Stop** requests an interrupt and
    waits for the process to exit. A queued or waiting task stops locally.
 5. Choose **Open** on a Ready card to edit the result. Opening clears the
-   avatar badge for that version. New agent work can bring it back.
+   unread dot for that version. New agent work can bring it back.
    **Original** and **My edits** switch versions in ordinary task notes.
    **Copy** takes the visible version. Use the pencil beside **Open** on
    ordinary tasks to request a revision.
@@ -248,9 +281,9 @@ With the menu closed, the avatar shows the faces of local workers running
 now. Click the faces to open **Crew**. Queued and stopping jobs stay in the
 menu. The numbered badge counts decisions waiting for you.
 
-Click the **Ready** count to open the newest unread result from the last
-24 hours. Successfully opening the result clears its indicator. Just
-opening the menu keeps it unread. Read state resets when you switch Brains
+A dot beside a result marks unread work from the last 24 hours.
+Opening the result clears its indicator. Opening the menu keeps it unread.
+The in-memory view of read state resets when you switch Brains
 or restart the app. Dismissed and expired jobs are excluded.
 
 The queue supports five concurrent jobs. A role can have more than one

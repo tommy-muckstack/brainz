@@ -70,6 +70,7 @@ fn failure(code: Option<i32>) -> &'static str {
         Some(3) => "ChatGPT plan permission is required.",
         Some(6) => "Check usage in Settings → AI → Ask Brainz.",
         Some(7) => "Could not verify sign-in. Try again.",
+        Some(10) => "Unlock your Mac keychain and allow Brainz access, then retry.",
         Some(9) => "Sign-in was not completed. Try again.",
         Some(8) => "Signed out locally. Check access in ChatGPT settings.",
         _ => "ChatGPT unavailable. Check the connection and retry.",

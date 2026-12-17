@@ -323,6 +323,13 @@ fn notion_token_path() -> PathBuf {
 }
 
 pub fn saved_notion_token() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::connector_secrets::load(&notion_token_path())
+            .log_err()
+            .flatten()
+    }
+    #[cfg(not(target_os = "macos"))]
     std::fs::read_to_string(notion_token_path())
         .ok()
         .map(|token| token.trim().to_owned())
@@ -340,24 +347,36 @@ pub fn save_notion_token(token: &str) -> Result<()> {
     .request("GET", "/users/me", None)
     .context("Notion didn't accept that token")?;
     let path = notion_token_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+        crate::connector_secrets::save(&path, token)
     }
-    let mut file = options
-        .open(&path)
-        .with_context(|| format!("writing {}", path.display()))?;
-    writeln!(file, "{token}")?;
-    Ok(())
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&path)
+            .with_context(|| format!("writing {}", path.display()))?;
+        writeln!(file, "{token}")?;
+        Ok(())
+    }
 }
 
 pub fn forget_notion_token() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::connector_secrets::forget(&notion_token_path())
+    }
+    #[cfg(not(target_os = "macos"))]
     match std::fs::remove_file(notion_token_path()) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),

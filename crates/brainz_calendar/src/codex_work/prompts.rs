@@ -64,6 +64,14 @@ const DEFAULTS: &[DefaultPrompt] = &[
     },
 ];
 
+#[cfg(test)]
+pub(super) fn test_daily() -> Result<Prompt> {
+    let dir = tempfile::tempdir()?;
+    let brain = dir.path().join("brain");
+    fs::create_dir(&brain)?;
+    parse(&directory_in(&dir.path().join("data"), &brain)?.join("Daily review.md"))
+}
+
 #[derive(Clone)]
 pub(crate) struct Prompt {
     pub id: String,

@@ -161,10 +161,13 @@ impl MenuView {
             .into_any_element()
     }
 
-    fn ask_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn ask_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let state = self.ask.read(cx);
         let mut panel = v_flex().gap_1().w_full();
-        if state.account.is_none() && !state.connecting {
+        if state.account.is_none()
+            && !state.connecting
+            && (!self.dot_online || self.command.quick_chat)
+        {
             panel = panel.child(
                 h_flex()
                     .gap_1()
@@ -184,7 +187,7 @@ impl MenuView {
                             })),
                     )
                     .child(
-                        action("ask-connect-codex", "Connect Codex")
+                        action("ask-connect-codex", "Connect ChatGPT")
                             .style(ButtonStyle::Filled)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Err(error) = brainz_ai::AvatarProvider::Codex.select() {
@@ -222,6 +225,7 @@ impl MenuView {
             .err()
             .map(|error| error.to_string());
         self.composing = false;
+        self.command.sources = Default::default();
         self.task_note = None;
         self.task_meeting = None;
         cx.notify();
@@ -289,6 +293,7 @@ impl MenuView {
                 .toggle_state(active.is_none())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.projects.selected = None;
+                    this.command.sources = Default::default();
                     this.composing = false;
                     this.task_note = None;
                     this.task_meeting = None;
@@ -310,6 +315,7 @@ impl MenuView {
                     .toggle_state(selected)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.projects.selected = Some(id.clone());
+                        this.command.sources = Default::default();
                         this.composing = false;
                         this.task_note = None;
                         this.task_meeting = None;
@@ -872,13 +878,20 @@ impl MenuView {
             )
             .when(work.status.active(), |row| {
                 row.child(
-                    action(SharedString::from(format!("steer-{id}")), "Steer")
-                        .start_icon(Icon::new(IconName::Pencil).size(IconSize::XSmall))
-                        .aria_label(format!("Steer {}", work.title))
-                        .disabled(busy || pending)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.compose(Some(id), window, cx)
-                        })),
+                    action(
+                        SharedString::from(format!("steer-{id}")),
+                        if work.status == Status::NeedsYou {
+                            "Answer"
+                        } else {
+                            "Steer"
+                        },
+                    )
+                    .start_icon(Icon::new(IconName::Pencil).size(IconSize::XSmall))
+                    .aria_label(format!("Steer {}", work.title))
+                    .disabled(busy || pending)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.compose(Some(id), window, cx)),
+                    ),
                 )
                 .child(
                     action(SharedString::from(format!("stop-{id}")), "Stop")
@@ -906,12 +919,14 @@ impl MenuView {
         IconButton::new("background-settings", IconName::BrainzSettings)
             .tab_index(0_isize)
             .aria_label("Crew settings")
-            .tooltip(ui::Tooltip::text("Crew settings"))
+            .tooltip(ui::Tooltip::text("Projects, automation and access"))
             .toggle_state(self.background_edit)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.background_edit = !this.background_edit;
+                this.library = false;
                 if !this.background_edit {
                     this.projects.selected = None;
+                    this.command.sources = Default::default();
                     this.projects.editing = false;
                 } else if this
                     .dot_inbox
@@ -1456,30 +1471,14 @@ impl MenuView {
                 );
             }
         }
-        let destination = if self
-            .dot_inbox
-            .as_ref()
-            .is_some_and(|inbox| inbox.mode == DotMode::Codex)
-        {
-            "Answer via Steer"
-        } else if work
-            .review_url
-            .as_deref()
-            .and_then(dot_work::external)
-            .is_some()
-        {
-            "Open review"
-        } else {
-            "Check source"
-        };
         v_flex()
             .debug_selector(|| "decision-card".into())
             .id("needs-you")
             .anchor_scroll(Some(self.decision_anchor.clone()))
-            .rounded(px(16.))
+            .rounded(px(18.))
             .border_1()
-            .border_color(colors.border_variant)
-            .bg(colors.surface_background)
+            .border_color(colors.text_accent.opacity(0.23))
+            .bg(colors.text_accent.opacity(0.07))
             .p_3()
             .gap_1()
             .child(header)
@@ -1497,7 +1496,8 @@ impl MenuView {
                         .clone()
                         .unwrap_or_else(|| work.milestone.clone()),
                 )
-                .size(LabelSize::Small),
+                .size(LabelSize::Default)
+                .weight(gpui::FontWeight::SEMIBOLD),
             )
             .when_some(work.reason.clone(), |row, reason| row.child(small(reason)))
             .child(self.permission_row(work, busy, cx))
@@ -1509,11 +1509,9 @@ impl MenuView {
                 row.child(
                     h_flex()
                         .justify_between()
-                        .child(small(if self.dot_pending_stops.contains(&work.id) {
-                            "Stop requested"
-                        } else {
-                            destination
-                        }))
+                        .when(self.dot_pending_stops.contains(&work.id), |row| {
+                            row.child(small("Stop requested"))
+                        })
                         .child(self.work_actions(work, busy, cx)),
                 )
             })
@@ -1618,6 +1616,16 @@ impl MenuView {
                     None
                 }
             });
+            let reviewer = work
+                .worker
+                .as_deref()
+                .and_then(|worker| worker.split_once(" + "))
+                .filter(|_| work.status == Status::Working || work.suggestion.is_some())
+                .and_then(|(_, name)| {
+                    codex_work::specialists::Role::ALL
+                        .into_iter()
+                        .find(|role| role.name() == name)
+                });
             let title = work
                 .meeting
                 .as_ref()
@@ -1659,7 +1667,24 @@ impl MenuView {
                     .gap_3()
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().colors().element_hover))
-                    .child(face.portrait(None).render(28.))
+                    .child(
+                        h_flex()
+                            .w(px(40.))
+                            .justify_center()
+                            .child(face.portrait(None).render(if reviewer.is_some() {
+                                26.
+                            } else {
+                                34.
+                            }))
+                            .when_some(reviewer, |row, role| {
+                                row.child(
+                                    div()
+                                        .ml(px(-9.))
+                                        .mt_2()
+                                        .child(role.face().portrait(None).render(26.)),
+                                )
+                            }),
+                    )
                     .child(
                         v_flex()
                             .flex_1()
@@ -1676,6 +1701,28 @@ impl MenuView {
                                     })
                                     .truncate(),
                             ),
+                    )
+                    .when(
+                        work.status == Status::Queued
+                            || work.status == Status::Working
+                            || work.status == Status::Failed,
+                        |row| {
+                            row.child(
+                                Icon::new(match work.status {
+                                    Status::Queued => IconName::Clock,
+                                    Status::Failed => IconName::Warning,
+                                    _ => IconName::ArrowRight,
+                                })
+                                .size(IconSize::XSmall)
+                                .color(
+                                    if work.status == Status::Failed {
+                                        Color::Error
+                                    } else {
+                                        Color::Muted
+                                    },
+                                ),
+                            )
+                        },
                     )
                     .when(unread, |row| {
                         row.child(
@@ -1831,8 +1878,32 @@ impl MenuView {
         Some(panel.into_any_element())
     }
 
+    fn local_start(&self, cx: &Context<Self>) -> impl IntoElement {
+        let sample = action("sample-note", "Try a sample note").on_click(cx.listener(|this,_,window,cx|{
+            let text = "Pilot check-in\n\nDecision: Start with two teams.\n\n- [ ] Choose a launch date\n- [ ] Review feedback on Friday";
+            crate::sticky::add_with_text(text.to_owned(),cx);
+            this.close(window,cx);
+        }));
+        let open =
+            action("open-brain", "Open a Brain").on_click(cx.listener(|this, _, window, cx| {
+                this.close(window, cx);
+                in_workspace(cx, |window, cx| {
+                    window.dispatch_action(Box::new(workspace::Open::default()), cx)
+                });
+            }));
+        v_flex()
+            .debug_selector(|| "local-start".into())
+            .p_3()
+            .gap_2()
+            .rounded_xl()
+            .bg(cx.theme().colors().element_background)
+            .child(Label::new("Start on this Mac").weight(gpui::FontWeight::SEMIBOLD))
+            .child(small("Notes and captures work without an account."))
+            .child(h_flex().gap_1().child(sample).child(open))
+    }
+
     pub(super) fn render_workbench(&mut self, cx: &Context<Self>) -> impl IntoElement {
-        let mut panel = v_flex().gap_1().w_full().child(self.ask_panel(cx));
+        let mut panel = v_flex().gap_1().w_full();
         if let Some(error) = &self.dot_error {
             panel = panel.child(small(error.clone()).color(Color::Error));
         }
@@ -2069,7 +2140,7 @@ impl MenuView {
                         action(
                             "crew-toggle",
                             if compact_list {
-                                "Work"
+                                "Brainz"
                             } else if codex {
                                 "Details"
                             } else {
@@ -2081,6 +2152,7 @@ impl MenuView {
                         .aria_label("Toggle task list")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.dot_expanded = !this.dot_expanded;
+                            this.library = false;
                             cx.notify();
                         })),
                     )
@@ -2131,14 +2203,34 @@ impl MenuView {
                             ),
                         )
                     })
+                    .child(crew)
+                    .child(
+                        div().debug_selector(|| "library-toggle".into()).child(
+                            IconButton::new("library", IconName::Folder)
+                                .aria_label("Calendar, stickies and captures")
+                                .tooltip(ui::Tooltip::text("Calendar, stickies and captures"))
+                                .toggle_state(self.library)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.library = !this.library;
+                                    if this.library {
+                                        this.dot_expanded = this.composing;
+                                        this.background_edit = false;
+                                    } else {
+                                        this.dot_expanded = true;
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    )
                     .when(!compact_list, |row| {
                         row.child(
-                            IconButton::new("activity", IconName::HistoryRerun)
-                                .tab_index(0_isize)
-                                .aria_label("Open local activity")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_activity(window, cx)
-                                })),
+                        IconButton::new("activity", IconName::HistoryRerun)
+                            .tab_index(0_isize)
+                            .aria_label("Open local activity")
+                            .tooltip(ui::Tooltip::text("Activity on this Mac"))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_activity(window, cx)),
+                            ),
                         )
                     })
                     .when(
@@ -2216,33 +2308,51 @@ impl MenuView {
                 }
                 panel.child(screen)
             })
-            .when(!self.dot_online, |panel| {
-                panel.child(small(if codex {
-                    "Offline · Sign in via Chat"
-                } else {
-                    "Bridge offline · Last update"
-                }))
+            .when(!self.dot_online && !codex, |panel| {
+                panel.child(small("Bridge offline · Last update"))
             })
             .when(
-                !compact_list
-                    && (count(Status::Queued) + count(Status::Waiting) > 0 || !self.dot_expanded),
+                !self.dot_online
+                    && codex
+                    && self.ask.read(cx).configured()
+                    && !self.command.quick_chat,
                 |panel| {
-                    let counts = [
-                        (Status::Working, "working"),
-                        (Status::NeedsYou, "needs you"),
-                        (Status::Ready, "ready"),
-                        (Status::Queued, "queued"),
-                        (Status::Waiting, "waiting"),
-                    ]
-                    .into_iter()
-                    .filter(|(status, _)| count(*status) > 0)
-                    .map(|(status, label)| format!("{} {label}", count(status)))
-                    .collect::<Vec<_>>();
-                    panel.when(!counts.is_empty(), |panel| {
-                        panel.child(small(counts.join(" · ")))
-                    })
+                    panel.child(
+                        action("use-quick-chat", "Use Quick chat")
+                            .tooltip(ui::Tooltip::text(
+                                "Task worker offline. Sign in from Chat to run specialist tasks.",
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.command.quick_chat = true;
+                                window.focus(&this.editor.focus_handle(cx), cx);
+                                cx.notify();
+                            })),
+                    )
                 },
-            );
+            )
+            .when(
+                self.brain.is_none()
+                    && tasks.is_empty()
+                    && !self.library
+                    && !self.composing
+                    && self.captures.is_empty()
+                    && crate::sticky::list(cx).is_empty(),
+                |panel| panel.child(self.local_start(cx)),
+            )
+            .when(!compact_list && !self.dot_expanded && !self.library, |panel| {
+                let counts = [
+                    (Status::Working, "working"),
+                    (Status::NeedsYou, "needs you"),
+                    (Status::Queued, "queued"),
+                ]
+                .into_iter()
+                .filter(|(status, _)| count(*status) > 0)
+                .map(|(status, label)| format!("{} {label}", count(status)))
+                .collect::<Vec<_>>();
+                panel.when(!counts.is_empty(), |panel| {
+                    panel.child(small(counts.join(" · ")))
+                })
+            });
         if self.background_edit {
             panel = panel.child(self.project_row(cx));
             if codex {

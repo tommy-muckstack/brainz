@@ -776,15 +776,10 @@ mod native {
         (working as f32 * 15. + 14.).clamp(36., 90.)
     }
 
-    pub(super) fn over_presence(x: f32, y: f32, working: usize, ready: bool) -> bool {
-        let inside =
-            |top, width| (top..top + STRIP_HEIGHT).contains(&y) && (x - 48.).abs() < width * 0.5;
-        (working > 0 && inside(STRIP_TOP, presence_width(working)))
-            || (ready
-                && inside(
-                    STRIP_TOP + if working > 0 { STRIP_HEIGHT + 2. } else { 0. },
-                    72.,
-                ))
+    pub(super) fn over_presence(x: f32, y: f32, working: usize) -> bool {
+        working > 0
+            && (STRIP_TOP..STRIP_TOP + STRIP_HEIGHT).contains(&y)
+            && (x - 48.).abs() < presence_width(working) * 0.5
     }
 
     fn presence_strip(
@@ -792,13 +787,9 @@ mod native {
         reduce_motion: bool,
     ) -> impl IntoElement {
         let working = status.working.iter().filter(|slot| **slot).count();
-        let pill = |ready: bool, width: f32, label: String| {
+        let pill = |width: f32, label: String| {
             h_flex()
-                .id(if ready {
-                    "open-finished-work"
-                } else {
-                    "open-working-crew"
-                })
+                .id("open-working-crew")
                 .aria_label(label)
                 .w(px(width))
                 .h(px(STRIP_HEIGHT))
@@ -811,7 +802,7 @@ mod native {
                 .on_click(move |_, window, cx| {
                     let anchor = window.bounds();
                     let display = window.display(cx).map(|display| display.id());
-                    cx.defer(move |cx| crate::capture_menu::show_crew(anchor, display, ready, cx));
+                    cx.defer(move |cx| crate::capture_menu::show_crew(anchor, display, cx));
                 })
         };
         let mut strip = v_flex()
@@ -822,7 +813,6 @@ mod native {
             .items_center();
         if working > 0 {
             let mut workers = pill(
-                false,
                 presence_width(working),
                 format!("Show Crew · {working} working"),
             );
@@ -867,24 +857,6 @@ mod native {
                 };
             }
             strip = strip.child(workers);
-        }
-        if status.ready > 0 {
-            strip = strip.child(
-                pill(
-                    true,
-                    72.,
-                    format!("Open newest result · {} unread", status.ready),
-                )
-                .gap_1()
-                .text_size(px(11.))
-                .text_color(rgb(0xe3ffec))
-                .child(
-                    Icon::new(IconName::Check)
-                        .size(IconSize::XSmall)
-                        .color(Color::Custom(rgb(0x8ce7b2).into())),
-                )
-                .child(format!("{} ready", status.ready)),
-            );
         }
         strip
     }
@@ -958,7 +930,6 @@ mod native {
                                     x,
                                     y,
                                     status.working.iter().filter(|slot| **slot).count(),
-                                    status.ready > 0,
                                 )
                         });
                     let changed = avatar.click_through != Some(through);
@@ -1661,9 +1632,7 @@ mod native {
             let cursor = self.cursor;
             let sleepy = sleepy();
             let status = crate::capture_menu::presence(cx);
-            let has_news = crate::capture_menu::has_unseen(cx);
             let decisions = crate::capture_menu::decisions(cx);
-            let news_color = cx.theme().colors().text_accent;
             let character = div()
                 .id("brainz-avatar")
                 .relative()
@@ -1977,37 +1946,17 @@ mod native {
             let alerts = self.alerts;
             // Always wrapped, so an alert never restarts the idle routine.
             // A dot when the menu holds something new for you.
-            let news_dot = div()
-                .absolute()
-                .top(px(AVATAR_HOP + 8.))
-                .right(px(10.))
-                .size(px(11.))
-                .rounded_full()
-                .border_2()
-                .border_color(color)
-                .bg(news_color)
-                .with_animation(
-                    "brainz-avatar-news",
-                    Animation::new(Duration::from_millis(2600))
-                        .repeat()
-                        .with_easing(gpui::pulsating_between(0.55, 1.)),
-                    |dot, delta| dot.opacity(delta),
-                );
-            let character = div()
-                .relative()
-                .child(character)
-                .when(has_news && decisions == 0, |this| this.child(news_dot))
-                .with_animation(
-                    ("brainz-avatar-alert", alerts),
-                    Animation::new(AVATAR_SHAKE),
-                    move |this, delta| {
-                        if alerts == 0 {
-                            return this;
-                        }
-                        let shake = (delta * std::f32::consts::TAU * 5.).sin() * 4. * (1. - delta);
-                        this.left(px(shake))
-                    },
-                );
+            let character = div().relative().child(character).with_animation(
+                ("brainz-avatar-alert", alerts),
+                Animation::new(AVATAR_SHAKE),
+                move |this, delta| {
+                    if alerts == 0 {
+                        return this;
+                    }
+                    let shake = (delta * std::f32::consts::TAU * 5.).sin() * 4. * (1. - delta);
+                    this.left(px(shake))
+                },
+            );
             // Clicks land on the body only, not the room around it.
             let hit = div()
                 .id("brainz-avatar-hit")
@@ -2317,13 +2266,11 @@ mod tests {
     #[test]
     fn body_and_visible_decision_badge_take_clicks() {
         use native::{over_avatar, over_body, over_presence};
-        assert!(!over_presence(48., 99., 0, false));
-        assert!(over_presence(48., 99., 1, false));
-        assert!(!over_presence(10., 99., 1, false));
-        assert!(over_presence(10., 99., 5, false));
-        assert!(over_presence(48., 127., 2, true));
-        assert!(!over_presence(48., 127., 2, false));
-        assert!(over_presence(48., 99., 0, true));
+        assert!(!over_presence(48., 99., 0));
+        assert!(over_presence(48., 99., 1));
+        assert!(!over_presence(10., 99., 1));
+        assert!(over_presence(10., 99., 5));
+        assert!(!over_presence(48., 127., 2));
         assert!(!over_avatar(79., 20., false));
         assert!(over_avatar(79., 20., true));
         assert!(!over_avatar(87., 20., true));

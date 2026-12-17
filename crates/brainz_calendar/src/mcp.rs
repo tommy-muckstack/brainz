@@ -1101,6 +1101,15 @@ impl HostedConnector {
         if self.is_myman() {
             let companion = myman.context("Install and configure the optional companion first.")?;
             anyhow::ensure!(companion.has_companion(), "No companion found.");
+            #[cfg(target_os = "macos")]
+            if self.name == crate::myman::ACTIONS_CONNECTOR {
+                crate::myman::register_actions(&companion.root)?;
+                let launch = serde_json::json!({"type":"stdio","command":std::env::current_exe()?,"args":["--brainz-myman-actions"]});
+                return match client {
+                    McpClient::Claude => connect_claude(self.name, launch),
+                    McpClient::Codex => connect_codex(self.name, claude_to_codex(&launch)),
+                };
+            }
         }
         match (client, self.transport) {
             (McpClient::Claude, HostedTransport::Http { url }) => {
@@ -1148,8 +1157,7 @@ impl HostedConnector {
     }
 
     /// The expanded arguments and env for a local connector. The My Man
-    /// pair gets the configured export folder, the machine id, and the
-    /// saved agent credential.
+    /// pair gets the configured export folder and machine id.
     fn stdio_launch(
         &self,
         args: &[&str],
