@@ -187,6 +187,7 @@ fn notice_key(event: &CalendarEvent) -> String {
 
 #[derive(Default)]
 struct MenuState {
+    opening: bool,
     calls: crate::call_cards::Stack,
     recorder: native_capture::Recorder,
     worker_faces: worker_faces::Faces,
@@ -1091,6 +1092,9 @@ pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) 
 }
 
 fn open_menu(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) {
+    if std::mem::replace(&mut cx.default_global::<MenuState>().opening, true) {
+        return;
+    }
     let brain = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
     let draft = cx
         .default_global::<MenuState>()
@@ -1106,6 +1110,7 @@ fn open_menu(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) {
         cx.update(|cx| {
             let steps = next_steps(cx);
             let state = cx.default_global::<MenuState>();
+            state.opening = false;
             let events = state.events.clone();
             let needs_permission = state.needs_permission;
             let (bounds, above) = beside(
