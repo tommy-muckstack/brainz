@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 #[path = "meeting_brief.rs"]
 mod meeting_brief;
-use meeting_brief::Brief;
+use meeting_brief::AgentArtifact;
 #[path = "brief_canvas.rs"]
 mod brief_canvas;
 #[path = "brief_tools.rs"]
@@ -16,8 +16,9 @@ mod brief_tools;
 use brief_tools::Insert;
 
 pub(super) struct ResultNote {
+    approval: Option<Uuid>,
     suggestion: Option<dot_work::Suggestion>,
-    brief: Option<Brief>,
+    brief: Option<AgentArtifact>,
     rating_key: String,
     insert: Option<Insert>,
     selection: Range<usize>,
@@ -104,7 +105,8 @@ pub(super) fn jump_to_section(root: &Path, id: Uuid, key: &str, cx: &mut App) {
         {
             window
                 .update(cx, |note, window, cx| {
-                    note.select_part(key.to_owned(), window, cx)
+                    note.select_part(key.to_owned(), window, cx);
+                    note.reveal_signal(window, cx);
                 })
                 .log_err();
             break;
@@ -225,6 +227,7 @@ pub(super) fn show_result(
     let id = work.id;
     let version = work.updated_at;
     let saved_root = root.clone();
+    let approval = work.approval.as_ref().map(|(token, _)| *token);
     let size = if !local && work.sections.is_empty() {
         gpui::size(px(480.), px(540.))
     } else {
@@ -247,7 +250,7 @@ pub(super) fn show_result(
         .filter_map(|handle| handle.downcast::<ResultNote>())
     {
         let note = handle.read(cx)?;
-        if note.root == root && note.id == id {
+        if note.root == root && note.id == id && note.approval == approval {
             handle.update(cx, |note, window, cx| {
                 if note.brief.is_some() {
                     note.refresh_brief(window, cx);
@@ -278,7 +281,7 @@ pub(super) fn show_result(
                 }
                 note.focus(window, cx)
             })?;
-            if local {
+            if local && approval.is_none() {
                 codex_work::meeting::mark_read(&root, id, version).log_err();
             }
             return Ok(());
@@ -299,13 +302,13 @@ pub(super) fn show_result(
             let input = note
                 .brief
                 .as_ref()
-                .filter(|b| b.open)
+                .filter(|b| b.open && approval.is_none())
                 .map_or(&note.editor, |b| &b.input);
             focus_input_panel(input.focus_handle(cx), window, cx);
             view
         },
     )?;
-    if local {
+    if local && approval.is_none() {
         codex_work::meeting::mark_read(&saved_root, id, version).log_err();
     }
     Ok(())
@@ -432,17 +435,18 @@ impl ResultNote {
         cx: &mut Context<Self>,
     ) -> Self {
         let id = work.id;
+        let approval = work.approval.as_ref().map(|(token, _)| *token);
         if local {
             codex_work::meeting::prepare_document(&mut work);
         }
         let brief = local
-            .then(|| Brief::new(&root, &work, window, cx))
+            .then(|| AgentArtifact::new(&root, &work, window, cx))
             .flatten();
         let grouped = brief.is_some();
         let rating_key = codex_work::meeting::run_key(&work);
         let original = brief
             .as_ref()
-            .and_then(Brief::body)
+            .and_then(AgentArtifact::body)
             .map(str::to_owned)
             .or(work.result)
             .unwrap_or(work.milestone);
@@ -451,7 +455,7 @@ impl ResultNote {
             .clone()
             .filter(|_| !grouped)
             .unwrap_or_else(|| original.clone());
-        let editor = note_editor(&opening, false, window, cx);
+        let editor = note_editor(&opening, approval.is_some(), window, cx);
         if grouped {
             meeting_brief::paper_editor(&editor, cx);
         }
@@ -474,6 +478,13 @@ impl ResultNote {
             cx.spawn_in(window, async move |this, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_secs(1)).await;
+                    if let Some(token) = approval {
+                        if !codex_work::reviewing(&root, id, token) {
+                            cx.update(|window, _| window.remove_window()).log_err();
+                            break;
+                        }
+                        continue;
+                    }
                     if grouped
                         && this
                             .update_in(cx, |note, window, cx| note.refresh_brief(window, cx))
@@ -489,6 +500,7 @@ impl ResultNote {
             })
         };
         Self {
+            approval,
             root,
             id,
             suggestion: if local && work.edited_result.is_none() {
@@ -1346,11 +1358,17 @@ fn set_pinned(window: &Window, pinned: bool) {
 
 impl ResultNote {
     fn decorate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.approval.is_some() {
+            return;
+        }
         decorate(&self.editor, self.brief.is_some(), window, cx);
         self.refresh_tables(true, window, cx);
     }
 
     fn refresh_tables(&mut self, source_too: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.approval.is_some() {
+            return;
+        }
         let width = self.brief.as_ref().map_or_else(
             || f32::from(window.bounds().size.width) - 40.,
             |brief| brief.page_width(window) - 14.,
@@ -1585,7 +1603,7 @@ impl ResultNote {
                             let section = this
                                 .brief
                                 .as_ref()
-                                .and_then(Brief::current)
+                                .and_then(AgentArtifact::current)
                                 .map(|part| part.key.as_str());
                             if codex_work::dismiss_suggestion(
                                 &this.root, this.id, section, &dismiss,
@@ -1726,7 +1744,8 @@ impl Render for ResultNote {
                     return;
                 }
                 let modifiers = key.modifiers;
-                if this.viewing_original
+                if this.approval.is_some()
+                    || this.viewing_original
                     || !modifiers.platform
                     || modifiers.alt
                     || modifiers.control
@@ -2002,6 +2021,85 @@ mod tests {
                 note.brief.as_ref().expect("brief").input.read(cx).text(cx),
                 "why"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn approval_artifact_preserves_literal_preview_and_revision_input(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let token = Uuid::new_v4();
+        let body = "To   Alex\nContent   **literal** [details](https://example.com)";
+        let mut work: Work = serde_json::from_value(serde_json::json!({
+            "id":Uuid::new_v4(),"title":"Pilot outreach","status":"needs_you",
+            "milestone":"Review","decision":"Send this message?","updated_at":chrono::Utc::now()
+        }))
+        .expect("approval fixture");
+        work.approval = Some((token, body.into()));
+        work.sections.push(dot_work::Section {
+            key: format!("live:approval:{token}"),
+            body: body.into(),
+            ..Default::default()
+        });
+        let (note, cx) = cx.add_window_view(|window, cx| {
+            ResultNote::new(
+                PathBuf::new(),
+                work,
+                "Growth".into(),
+                worker_faces::FACES[0],
+                true,
+                window,
+                cx,
+            )
+        });
+        for width in [480., 1000.] {
+            cx.simulate_resize(gpui::size(px(width), px(540.)));
+            cx.run_until_parked();
+            let bounds = cx
+                .debug_bounds("artifact-approval-controls")
+                .expect("review controls");
+            assert!(bounds.right() <= px(width) && bounds.bottom() <= px(540.));
+            assert!(
+                cx.debug_bounds("approval-preview")
+                    .is_some_and(|b| b.size.height > px(50.))
+            );
+        }
+        note.update_in(cx, |note, window, cx| note.focus(window, cx));
+        cx.simulate_keystrokes("cmd-a cmd-b x");
+        cx.run_until_parked();
+        note.update_in(cx, |note, window, cx| {
+            assert_eq!(note.editor.read(cx).text(cx), body);
+            assert!(!note.dirty);
+            window.focus(
+                &note
+                    .brief
+                    .as_ref()
+                    .expect("artifact")
+                    .input
+                    .focus_handle(cx),
+                cx,
+            );
+        });
+        cx.simulate_keystrokes("w a i t");
+        cx.run_until_parked();
+        note.read_with(cx, |note, cx| {
+            assert_eq!(
+                note.brief
+                    .as_ref()
+                    .expect("artifact")
+                    .input
+                    .read(cx)
+                    .text(cx),
+                "wait"
+            );
+            assert_eq!(note.approval, Some(token));
         });
     }
 

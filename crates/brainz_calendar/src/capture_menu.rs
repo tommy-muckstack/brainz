@@ -244,6 +244,7 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
                         codex_work::snapshot(root).log_err();
                         if let Some((brain, _)) = &pair {
                             codex_work::actions::wake(brain, root).log_err();
+                            codex_work::ownership::tick(brain, root).log_err();
                         }
                     }
                     let prefs = pair
@@ -1260,6 +1261,7 @@ pub struct MenuView {
     dot_expanded: bool,
     show_decisions: bool,
     show_cards: bool,
+    all_work: bool,
     dot_error: Option<String>,
     dot_feedback: Option<&'static str>,
     dot_submitting: bool,
@@ -1513,6 +1515,7 @@ impl MenuView {
             dot_expanded: true,
             show_decisions: false,
             show_cards: false,
+            all_work: false,
             dot_error: None,
             dot_feedback: None,
             dot_submitting: false,

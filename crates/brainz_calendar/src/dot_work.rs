@@ -96,6 +96,9 @@ pub struct Suggestion {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Section {
+    #[cfg(target_os = "macos")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) watch: Option<Box<crate::codex_work::ownership::Watch>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_on: Option<chrono::NaiveDate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

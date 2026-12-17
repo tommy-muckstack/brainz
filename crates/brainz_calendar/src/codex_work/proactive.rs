@@ -50,7 +50,7 @@ pub(super) enum Origin {
     FollowUp(String, String),
 }
 
-fn digest(text: &str) -> String {
+pub(super) fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
@@ -419,6 +419,10 @@ pub(crate) fn matching_notes(brain: &Path, question: &str) -> Result<Option<Stri
 }
 
 pub(crate) fn matching_excerpts(brain: &Path, question: &str) -> Result<Vec<String>> {
+    excerpts(brain, question, 3)
+}
+
+pub(super) fn excerpts(brain: &Path, question: &str, limit: usize) -> Result<Vec<String>> {
     let config = preferences_for(brain)?;
     let mut keys = terms(question);
     let filler = "what who which how are was were will have that this about from into our can could you please tell give show find summary summarize prepare draft brain work";
@@ -505,7 +509,11 @@ pub(crate) fn matching_excerpts(brain: &Path, question: &str) -> Result<Vec<Stri
         ));
     }
     matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    Ok(matches.into_iter().take(3).map(|(_, text)| text).collect())
+    Ok(matches
+        .into_iter()
+        .take(limit)
+        .map(|(_, text)| text)
+        .collect())
 }
 
 fn context(
@@ -673,7 +681,9 @@ pub fn route(brain: &Path) -> Result<Option<PathBuf>> {
 pub fn clear(root: &Path) -> Result<()> {
     if let Some(queue) = queues()?.get_mut(root) {
         queue.highlights.clear();
-        queue.jobs.retain(|job| job.automatic.is_none());
+        queue
+            .jobs
+            .retain(|job| job.automatic.is_none() && job.monitor.is_none());
     }
     Ok(())
 }
@@ -1079,6 +1089,10 @@ fn enqueue(root: &Path, mut job: Job, launch: bool) -> Result<()> {
 pub fn dismiss(root: &Path, id: Uuid) -> Result<()> {
     let mut queues = queues()?;
     let queue = queues.get_mut(root).context("Missing queue")?;
+    dismiss_locked(queue, root, id)
+}
+
+pub(super) fn dismiss_locked(queue: &mut super::Queue, root: &Path, id: Uuid) -> Result<()> {
     let job = queue
         .jobs
         .iter_mut()

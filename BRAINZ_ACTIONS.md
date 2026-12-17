@@ -20,7 +20,7 @@ Use Actions for requests that may change something or need to resume later.
 
 > Check whether PR 42 in owner/repo has merged. If it is open, check every hour for two days. When it merges, draft a release note for me.
 
-Open **Needs you** to see the next request. Check the destination, account, content and time. Choose **Allow once**, **Revise** or **Deny**. Each change needs its own approval. Calendar invites recheck the organizer and guests immediately before sending. If availability is unknown or busy, no invitation is sent.
+Open **Needs you** to see the next request. Check the destination, account, content and time. Choose **Approve** to allow one request, **Deny** to stop it, or **Open** to review the complete agent artifact. In the artifact, use the input to request a revision to a tool call. The pending request is read-only. Closing the window leaves it undecided. A proposed private draft only needs a yes or no. Each external change needs its own approval. Calendar invites recheck the organizer and guests immediately before sending. If availability is unknown or busy, no invitation is sent.
 
 A watch needs a successful read and separate approval to repeat that read. Checks can run every 15 minutes to 24 hours for up to 30 days. Waiting tasks free their worker slot. Stop a task to cancel future checks. Keep Brainz running with the same Brain paired and provider signed in. Overdue checks resume when available. If a write was interrupted, verify the destination before trying again.
 
@@ -50,6 +50,19 @@ Open a reply in the document or use its plus or pencil icon to append or replace
 3. In chat, use **+** to draft a question about evidence, ideas, a roadmap, an experiment or the outcome. Edit the prompt before sending. When results arrive, record what happened and choose **Mark reviewed**. You can reopen it later.
 
 **Decision history** is a separate source in Crew settings. Research and Actions can request relevant excerpts from explicitly tracked decisions within the same Brain and project. Unassigned tasks search only unassigned decisions. Each lookup asks by default. Ordinary chat and notes are excluded from the decision search. Decisions live in the local document and are removed with it.
+
+## Watch a product decision
+
+Open a task or meeting brief, choose **… → Track decision**, then write the agreed audience, success metric, constraints and what would change your mind. Choose **Watch** on the decision. Select sources and choose **Watch decision**. Monitoring is optional and requires the paired Brain and original provider.
+
+- With no additional sources selected, the watch reviews the decision itself when it changes. You can include the document’s Notes. To find recurring themes, enable **Auto-read** for Brain notes in Crew and select the matching notes query. The query uses the first non-heading line of the decision. It searches the paired Brain across projects, respects excluded paths and sends up to 12 matching excerpts to your selected provider. Only enable this for appropriate material.
+- For a linked issue or launch, first use Research to read the actual Jira issue, GitHub status, Mixpanel report or another supported source. Enable Auto-read for that source. In the original task, select up to three reads including matching notes. Review the exact arguments before starting. New choices come from successful reads in the current task session. A saved watch retains its selections across restarts. Changing connector settings can require a fresh read and setup.
+- The app checks on this Mac every six hours for 30 days. Checks wait while the app is closed or signed out. Changed evidence can consume one worker run within your daily limit. **Check now** forces another review. A failure keeps the last findings and retries after two hours. Pause, mark reviewed or delete the document to stop. After pausing you can restart or clear the watch and feedback.
+- The avatar puts approvals first and displays up to three recent or important conversations. Choose **All work** for the rest. A new priority signal takes you to its decision. **Mark seen** clears the indicator. Inspect the quotes before acting. The app checks that quotes occur in the supplied excerpts. You decide whether the conclusion follows.
+
+A suggestion from one note stays quiet. A pattern generally needs three distinct sources for priority. A helpful vote lowers that threshold to two. A thumbs-down removes the finding and raises it to four. The watch remembers votes locally by normalized theme and evidence fingerprints. Repeated quotes and explicitly labeled accounts are deduplicated where possible. Put an account on its own line such as `Customer: Pilot shop A`. Source counts are approximate and do not establish the number of independent people. A scope, launch or QA concern grounded in a direct issue, report or build read can surface earlier.
+
+Use **Discuss** to bring a finding into the document’s chat. **Try prototype** opens a small clickable flow when the agent proposes one. These local screens have no executable code or connection to the real product. Expand the finding and choose **Prepare in Actions** to start a connected task from the draft, such as a staging test, issue correction or interview invite. Review each permission request in **Needs you**. A suggested test has not run until you see its result.
 
 ## Personal calendar reminders
 

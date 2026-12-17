@@ -21,6 +21,40 @@ fn small(text: impl Into<SharedString>) -> Label {
     Label::new(text).size(LabelSize::Small).color(Color::Muted)
 }
 
+fn request_summary(arguments: &str) -> String {
+    let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_str(arguments) else {
+        return arguments.into();
+    };
+    let mut lines = Vec::new();
+    for key in [
+        "to",
+        "channel",
+        "channel_id",
+        "issueIdOrKey",
+        "project",
+        "repo",
+        "url",
+        "assignee",
+        "title",
+        "summary",
+        "text",
+        "body",
+    ] {
+        if let Some(value) = fields.remove(key) {
+            lines.push(format!("{key}   {value}"));
+        }
+    }
+    lines.extend(
+        fields
+            .into_iter()
+            .map(|(key, value)| format!("{key}   {value}")),
+    );
+    if lines.is_empty() {
+        return arguments.into();
+    }
+    lines.join("\n")
+}
+
 fn workspace_for(
     brain: &Path,
     cx: &App,
@@ -1225,65 +1259,85 @@ impl MenuView {
         let mut panel = v_flex().gap_1();
         if let Some((token, arguments)) = &work.approval {
             let token = *token;
-            let suggestion = work.temporary_until.is_some() && arguments.is_empty();
-            let (accept, reject) = if suggestion {
-                ("Start draft", "Dismiss")
-            } else {
-                ("Allow once", "Deny")
-            };
             if !arguments.is_empty() {
                 panel = panel.child(
                     div()
                         .id(SharedString::from(format!("arguments-{id}")))
-                        .max_h(px(130.))
+                        .max_h(px(88.))
                         .overflow_y_scroll()
-                        .child(small(arguments.clone()).color(Color::Default)),
+                        .rounded_lg()
+                        .px_2()
+                        .py_1()
+                        .bg(cx.theme().colors().element_background)
+                        .child(small(request_summary(arguments)).color(Color::Default)),
                 );
             }
+            let project = self.project_name(work);
             panel = panel.child(
                 h_flex()
                     .gap_1()
                     .child(
-                        action(SharedString::from(format!("permit-{id}-{token}")), accept)
-                            .aria_label(format!("{accept} for {}", work.title))
-                            .disabled(busy)
+                        action(
+                            SharedString::from(format!("permit-{id}-{token}")),
+                            "Approve",
+                        )
+                        .style(ButtonStyle::Filled)
+                        .aria_label(format!("Approve once for {}", work.title))
+                        .disabled(busy)
+                        .tooltip(ui::Tooltip::text("Approve this request once"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.same_brain(cx) {
+                                this.error = Some("Switch back to the original Brain.".into());
+                            } else if let Err(error) =
+                                codex_work::approve(&this.dot_root, id, token)
+                            {
+                                this.error = Some(error.to_string());
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        action(SharedString::from(format!("deny-{id}-{token}")), "Deny")
+                            .disabled(self.dot_submitting)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.same_brain(cx) {
-                                    this.error = Some(
-                                        "Brain changed. Reopen the avatar to review this request."
-                                            .into(),
-                                    );
-                                    cx.notify();
-                                    return;
-                                }
-                                if let Err(error) = codex_work::approve(&this.dot_root, id, token) {
-                                    this.error = Some(error.to_string())
+                                if let Err(error) = codex_work::deny(&this.dot_root, id, token) {
+                                    this.error = Some(error.to_string());
                                 }
                                 cx.notify();
                             })),
                     )
-                    .when(!suggestion, |row| {
-                        row.child(
-                            action(SharedString::from(format!("adjust-{id}-{token}")), "Revise")
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.compose(Some(id), window, cx)
-                                })),
-                        )
-                    })
+                    .child(div().flex_1())
                     .child(
-                        action(SharedString::from(format!("deny-{id}-{token}")), reject)
-                            .aria_label(format!("{reject} {}", work.title))
-                            .disabled(self.dot_submitting)
+                        action(SharedString::from(format!("open-{id}-{token}")), "Open")
+                            .tooltip(ui::Tooltip::text(
+                                "Review the full request in its agent artifact",
+                            ))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                if suggestion {
-                                    if let Err(error) = proactive::dismiss(&this.dot_root, id) {
-                                        this.error = Some(error.to_string())
-                                    }
-                                } else {
-                                    this.queue_dot_command(Some(id), true, window, cx)
+                                if !this.same_brain(cx) {
+                                    return;
                                 }
-                                cx.notify();
+                                let root = this.dot_root.clone();
+                                let face = cx
+                                    .default_global::<MenuState>()
+                                    .worker_faces
+                                    .result_face(id);
+                                let display = window.display(cx).map(|display| display.id());
+                                if let Err(error) = codex_work::approval_document(&root, id, token)
+                                    .and_then(|work| {
+                                        result_note::show_result(
+                                            root,
+                                            work,
+                                            project.clone(),
+                                            face,
+                                            true,
+                                            display,
+                                            cx,
+                                        )
+                                    })
+                                {
+                                    this.error = Some(error.to_string());
+                                    cx.notify();
+                                }
                             })),
                     ),
             );
@@ -1366,13 +1420,12 @@ impl MenuView {
             .debug_selector(|| "decision-card".into())
             .id("needs-you")
             .anchor_scroll(Some(self.decision_anchor.clone()))
-            .rounded_lg()
+            .rounded(px(16.))
             .border_1()
-            .border_color(colors.border)
+            .border_color(colors.border_variant)
             .bg(colors.surface_background)
-            .px_2()
-            .py_1()
-            .gap_0p5()
+            .p_3()
+            .gap_1()
             .child(header)
             .child(
                 h_flex()
@@ -1393,7 +1446,7 @@ impl MenuView {
             .when_some(work.reason.clone(), |row, reason| row.child(small(reason)))
             .child(self.permission_row(work, busy, cx))
             .when(
-                work.temporary_until.is_some() && work.meeting_id.is_none(),
+                self.show_cards && work.temporary_until.is_some() && work.meeting_id.is_none(),
                 |row| row.child(self.pattern_controls(work, cx)),
             )
             .when(work.approval.is_none(), |row| {
@@ -1412,7 +1465,8 @@ impl MenuView {
 
     fn recent_work(&self, tasks: &[&Work], cx: &Context<Self>) -> impl IntoElement {
         let mut list = v_flex().w_full().gap_1();
-        let mut older = false;
+        let mut shown = 0;
+        let mut more = false;
         // Running workers are in slot order, other groups in inbox order.
         let group = |status| tasks.iter().copied().filter(move |w| w.status == status);
         let slots = self
@@ -1432,12 +1486,37 @@ impl MenuView {
             .collect::<std::collections::HashMap<_, _>>();
         let mut meetings = HashSet::new();
         let mut conversations = HashSet::new();
-        let today = Local::now().date_naive();
-        for (i, work) in tasks
+        let unread = |work: &Work| {
+            cx.try_global::<MenuState>().is_some_and(|state| {
+                let version = (work.id, work.updated_at);
+                state.attention.ready.contains(&version) && !state.viewed.contains(&version)
+            })
+        };
+        let mut ordered = tasks
             .iter()
+            .copied()
             .filter(|item| item.status != Status::NeedsYou)
-            .enumerate()
-        {
+            .collect::<Vec<_>>();
+        ordered.sort_by_key(|work| {
+            let priority = if work
+                .sections
+                .iter()
+                .any(|part| part.watch.as_ref().is_some_and(|watch| watch.attention))
+            {
+                0
+            } else if unread(work)
+                || (work.status == Status::Failed
+                    && work.updated_at > chrono::Utc::now() - chrono::Duration::hours(24))
+            {
+                1
+            } else if work.status.active() {
+                2
+            } else {
+                3
+            };
+            (priority, std::cmp::Reverse(work.updated_at))
+        });
+        for (i, work) in ordered.into_iter().enumerate() {
             // A reply and its document share one entry, even during a run.
             let mut open_id = work.id;
             if let Some(meeting) = &work.meeting {
@@ -1451,13 +1530,14 @@ impl MenuView {
             if !conversations.insert(open_id) {
                 continue;
             }
+            if !self.all_work && shown >= 3 {
+                more = true;
+                break;
+            }
+            shown += 1;
             let id = work.id;
             let ready = work.status == Status::Ready;
             let at = work.updated_at.with_timezone(&Local);
-            if !older && !work.status.active() && at.date_naive() < today {
-                older = true;
-                list = list.child(small("Earlier").mt_2());
-            }
             let face = if work.meeting.is_some() {
                 codex_work::specialists::Role::Meetings.face()
             } else {
@@ -1465,34 +1545,47 @@ impl MenuView {
                     .map(|state| state.worker_faces.result_face(id))
                     .unwrap_or(worker_faces::FACES[4])
             };
-            let unread = cx.try_global::<MenuState>().is_some_and(|state| {
-                let version = (id, work.updated_at);
-                state.attention.ready.contains(&version) && !state.viewed.contains(&version)
-            });
-            let status = if ready && !unread {
-                if work.edited_result.is_some() {
-                    "Edited"
+            let unread = unread(work);
+            let signal = work.sections.iter().find_map(|part| {
+                let watch = part.watch.as_ref()?;
+                if watch.attention {
+                    Some((
+                        part.key.clone(),
+                        watch
+                            .findings
+                            .iter()
+                            .find(|finding| finding.priority)?
+                            .theme
+                            .clone(),
+                    ))
                 } else {
-                    "Open"
+                    None
                 }
-            } else {
-                work.status.label()
-            };
-            let caption = if let Some(meeting) = &work.meeting
-                && codex_work::meeting::task_id(meeting).is_none()
-            {
-                format!("{} · {status}", meeting.start.format("%b %-d, %-I:%M %p"))
-            } else {
-                format!(
-                    "{} · {status} · {}",
-                    work.worker.as_deref().unwrap_or("Brainz"),
-                    age(at, Local::now())
-                )
-            };
+            });
             let title = work
                 .meeting
                 .as_ref()
                 .map_or_else(|| work.title.clone(), |m| m.title.clone());
+            let (title, caption) = if let Some((_, theme)) = &signal {
+                (theme.clone(), format!("New signal · {title}"))
+            } else if ready {
+                let stamp = age(at, Local::now());
+                (
+                    title,
+                    if unread {
+                        format!("New · {stamp}")
+                    } else {
+                        stamp
+                    },
+                )
+            } else if work.status == Status::Failed {
+                (title, "Blocked · Review details".to_owned())
+            } else {
+                (
+                    title,
+                    format!("{} · {}", work.status.label(), work.milestone),
+                )
+            };
             let index = slots.get(&id).copied().unwrap_or(i);
             let details = move |this: &mut Self, cx: &mut Context<Self>| {
                 this.show_cards = true;
@@ -1510,7 +1603,7 @@ impl MenuView {
                     .gap_3()
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().colors().element_hover))
-                    .child(face.portrait(None).render(34.))
+                    .child(face.portrait(None).render(28.))
                     .child(
                         v_flex()
                             .flex_1()
@@ -1520,7 +1613,13 @@ impl MenuView {
                                     .weight(gpui::FontWeight::SEMIBOLD)
                                     .truncate(),
                             )
-                            .child(small(caption).truncate()),
+                            .child(
+                                small(caption)
+                                    .when(work.status == Status::Failed, |label| {
+                                        label.color(Color::Warning)
+                                    })
+                                    .truncate(),
+                            ),
                     )
                     .when(unread, |row| {
                         row.child(
@@ -1542,10 +1641,29 @@ impl MenuView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if ready || open_id != id {
                             this.open_result(open_id, window, cx);
+                            if let Some((key, _)) = &signal {
+                                result_note::jump_to_section(&this.dot_root, open_id, key, cx);
+                            }
                         } else {
                             details(this, cx);
                         }
                     })),
+            );
+        }
+        if more || self.all_work && shown > 3 {
+            list = list.child(
+                action(
+                    "more-work",
+                    if self.all_work {
+                        "Show less"
+                    } else {
+                        "All work"
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.all_work = !this.all_work;
+                    cx.notify();
+                })),
             );
         }
         list
@@ -1565,12 +1683,24 @@ impl MenuView {
         if records.is_empty() {
             return None;
         }
-        records.sort_by_key(|(done, day, _, _)| (*done, *day));
+        records.sort_by_key(|(done, day, _, part)| {
+            (
+                *done,
+                !part.watch.as_ref().is_some_and(|watch| watch.attention),
+                *day,
+            )
+        });
+        let changes = records
+            .iter()
+            .filter(|(_, _, _, part)| part.watch.as_ref().is_some_and(|watch| watch.attention))
+            .count();
         let due = records
             .iter()
             .filter(|(done, day, _, _)| !done && *day <= today)
             .count();
-        let title = if due > 0 {
+        let title = if changes > 0 {
+            format!("Decisions · {changes} with new signals")
+        } else if due > 0 {
             format!("Decisions · {due} due")
         } else {
             format!("Decisions · {}", records.len())
@@ -1596,8 +1726,12 @@ impl MenuView {
         if self.show_decisions {
             for (done, day, id, part) in records {
                 let key = part.key.clone();
-                let date = if done {
+                let date = if part.watch.as_ref().is_some_and(|watch| watch.attention) {
+                    "New signal".into()
+                } else if done {
                     "Reviewed".into()
+                } else if part.watch.as_ref().is_some_and(|watch| watch.blocked()) {
+                    "Blocked".into()
                 } else if day <= today {
                     "Due".into()
                 } else {
@@ -1789,10 +1923,46 @@ impl MenuView {
             .filter(|work| worker_faces::running(work))
             .count()
             >= worker_faces::FACES.len();
-        if compact_list || (codex && running.is_empty()) {
+        if compact_list {
+            let watches = tasks
+                .iter()
+                .flat_map(|work| &work.sections)
+                .filter_map(|part| part.watch.as_deref())
+                .filter(|watch| watch.active())
+                .collect::<Vec<_>>();
+            let blocked = watches.iter().filter(|watch| watch.blocked()).count();
+            let mut labels = Vec::new();
+            let working = running.len()
+                + watches
+                    .iter()
+                    .filter(|watch| watch.status == "Checking")
+                    .count();
+            if working > 0 {
+                labels.push(format!("{working} working"));
+            }
+            if blocked > 0 {
+                labels.push(format!("{blocked} blocked"));
+            } else if !watches.is_empty() && working == 0 {
+                labels.push(format!("{} watching", watches.len()));
+            }
+            if count(Status::Queued) > 0 {
+                labels.push(format!("{} queued", count(Status::Queued)));
+            } else if count(Status::Waiting) > 0 {
+                labels.push(format!("{} waiting", count(Status::Waiting)));
+            }
+            crew = h_flex().flex_1().min_w_0().gap_1();
+            for work in running.iter().take(2) {
+                if let Some(face) = face_for(work) {
+                    crew = crew.child(face.render(20.));
+                }
+            }
+            crew = crew.child(div().min_w_0().flex_1().child(
+                small(labels.into_iter().take(2).collect::<Vec<_>>().join(" · ")).truncate(),
+            ));
+        } else if codex && running.is_empty() {
             crew = h_flex().gap_1().child(div().flex_1());
         }
-        if full || compact_list || (codex && running.is_empty()) {
+        if !compact_list && (full || (codex && running.is_empty())) {
             crew = crew.child(
                 ui::ButtonLike::new("queue-task")
                     .aria_label("New task with Brain sources")
@@ -1835,15 +2005,7 @@ impl MenuView {
                         action(
                             "crew-toggle",
                             if compact_list {
-                                if tasks.iter().any(|w| {
-                                    w.status.active()
-                                        || w.updated_at.with_timezone(&Local).date_naive()
-                                            == Local::now().date_naive()
-                                }) {
-                                    "Today"
-                                } else {
-                                    "Work"
-                                }
+                                "Work"
                             } else if codex {
                                 "Details"
                             } else {
@@ -1858,6 +2020,7 @@ impl MenuView {
                             cx.notify();
                         })),
                     )
+                    .child(crew)
                     .when(codex, |row| {
                         row.child(
                             div().debug_selector(|| "work-view".into()).child(
@@ -1885,15 +2048,16 @@ impl MenuView {
                             ),
                         )
                     })
-                    .child(crew)
-                    .child(
-                        IconButton::new("activity", IconName::HistoryRerun)
-                            .tab_index(0_isize)
-                            .aria_label("Open local activity")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_activity(window, cx)),
-                            ),
-                    )
+                    .when(!compact_list, |row| {
+                        row.child(
+                            IconButton::new("activity", IconName::HistoryRerun)
+                                .tab_index(0_isize)
+                                .aria_label("Open local activity")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_activity(window, cx)
+                                })),
+                        )
+                    })
                     .when(
                         codex || self.brain.is_some() || !self.projects.pins.is_empty(),
                         |row| row.child(self.background_button(cx)),
@@ -1907,7 +2071,8 @@ impl MenuView {
                 }))
             })
             .when(
-                count(Status::Queued) + count(Status::Waiting) > 0 || !self.dot_expanded,
+                !compact_list
+                    && (count(Status::Queued) + count(Status::Waiting) > 0 || !self.dot_expanded),
                 |panel| {
                     let counts = [
                         (Status::Working, "working"),
@@ -2353,7 +2518,7 @@ impl MenuView {
                                             .child(
                                                 h_flex()
                                                     .gap_1()
-                                                    .child(face.portrait(None).render(34.))
+                                                    .child(face.portrait(None).render(28.))
                                                     .child(
                                                         v_flex()
                                                             .flex_1()

@@ -449,6 +449,7 @@ pub(crate) enum Change {
     Restore(usize),
     Done(bool),
     AddNotes,
+    Monitor(super::ownership::Change),
     TrackDecision {
         source: String,
         review_on: chrono::NaiveDate,
@@ -512,6 +513,7 @@ fn change_section(work: &mut Work, key: &str, change: Change) -> Result<Section>
         .find(|item| item.key == key)
         .context("Item unavailable")?;
     match change {
+        Change::Monitor(action) => super::ownership::change(part, action)?,
         Change::Type(text) if text != part.body => {
             checkpoint(part, "You", true);
             part.body = text;
@@ -546,6 +548,11 @@ fn change_section(work: &mut Work, key: &str, change: Change) -> Result<Section>
             part.done = done;
         }
         _ => {}
+    }
+    if part.done
+        && let Some(watch) = &mut part.watch
+    {
+        watch.pause();
     }
     Ok(part.clone())
 }
