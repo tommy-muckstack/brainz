@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Improved
+
+- The wrench avatar looks more like a wrench, with an open jaw and a longer handle. It moves like metal too: it barely squashes, twirls twice when it spins, and ratchets instead of wobbling.
+
 ## 0.1.118 (2026-12-17)
 
 ### Added
