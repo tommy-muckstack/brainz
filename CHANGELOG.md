@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Improved
+
+- Open the avatar menu with Option-Space and type directly into Ask Brainz.
+- Choose camera access during recording setup, position a rounded camera preview and pick a colored backdrop.
+- Ask when someone returns from PTO and get relevant evidence from permitted Brain notes.
+
 ## 0.1.125 (2026-12-17)
 
 ### Improved

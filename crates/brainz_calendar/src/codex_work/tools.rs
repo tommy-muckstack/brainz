@@ -718,7 +718,14 @@ pub(super) fn review(job: &mut Job, call: Value) -> Result<()> {
         "Argument preview too large"
     );
     if call["server"] == super::meeting_source::SERVER {
-        job.work.decision = Some("Use these meeting sources?".into());
+        job.work.decision = Some(
+            if call["source"].is_null() {
+                "Search Brain notes?"
+            } else {
+                "Use these meeting sources?"
+            }
+            .into(),
+        );
         job.work.reason = Some(format!(
             "Share excerpts from the sources below with {} for this request only.",
             job.provider.name()
