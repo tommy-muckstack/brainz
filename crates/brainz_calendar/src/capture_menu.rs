@@ -5,6 +5,7 @@
 //! child of the avatar's window, so it travels with the avatar when dragged.
 
 mod brain_lookup;
+mod chat_images;
 mod command_center;
 pub(crate) mod native_capture;
 mod result_note;
@@ -866,7 +867,7 @@ pub(crate) mod native {
                     if companion {
                         continue;
                     }
-                    if view.update_in(cx,dismiss).is_err() || keep_companions {break;}
+                    if view.update_in(cx,dismiss).is_err() {break;}
                 }
             }).detach();
         }).log_err();
@@ -1204,7 +1205,16 @@ fn open_menu(
                 .log_err();
             #[cfg(target_os = "macos")]
             if let Some(menu) = opened {
-                native::dismiss_on_outside_press(menu, true, MenuView::close, cx);
+                native::dismiss_on_outside_press(
+                    menu,
+                    true,
+                    |menu, window, cx| {
+                        if !menu.images.loading {
+                            menu.close(window, cx);
+                        }
+                    },
+                    cx,
+                );
             }
             sync_notice(cx);
             mark_seen(cx);
@@ -1230,6 +1240,7 @@ pub struct MenuView {
     brain: Option<PathBuf>,
     editor: Entity<Editor>,
     ask: Entity<brainz_ai::QuickAsk>,
+    images: chat_images::Tray,
     _ask_observer: gpui::Subscription,
     _ask_input: gpui::Subscription,
     projects: crate::avatar_projects::Projects,
@@ -1483,6 +1494,7 @@ impl MenuView {
         });
         Self {
             command: Default::default(),
+            images: Default::default(),
             background: proactive::Settings::load(&dot_root)
                 .log_err()
                 .unwrap_or_default(),

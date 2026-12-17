@@ -1,0 +1,397 @@
+use super::*;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use gpui::{ClipboardEntry, ExternalPaths};
+use image::{ImageDecoder as _, ImageReader, codecs::jpeg::JpegEncoder};
+use std::io::{Cursor, Read as _};
+use std::os::unix::fs::OpenOptionsExt as _;
+
+pub(super) const IMAGE_QUESTION: &str = "What do you notice in the attached images?";
+const MAX_IMAGES: usize = 4;
+const MAX_BYTES: usize = 20 * 1024 * 1024;
+
+#[derive(Clone)]
+pub(super) struct Photo {
+    pub data: Arc<str>,
+    pub preview: Arc<Image>,
+}
+
+#[derive(Default)]
+pub(super) struct Tray {
+    pub items: Vec<Photo>,
+    pub loading: bool,
+    error: Option<&'static str>,
+}
+
+enum Input {
+    File(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+impl Input {
+    fn prepare(self) -> Result<Photo> {
+        let bytes = match self {
+            Self::File(path) => {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(path)?;
+                anyhow::ensure!(file.metadata()?.is_file());
+                let mut bytes = Vec::new();
+                file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+                bytes
+            }
+            Self::Bytes(bytes) => bytes,
+        };
+        anyhow::ensure!(bytes.len() <= MAX_BYTES);
+        let format = image::guess_format(&bytes)?;
+        anyhow::ensure!(matches!(
+            format,
+            image::ImageFormat::Jpeg
+                | image::ImageFormat::Png
+                | image::ImageFormat::WebP
+                | image::ImageFormat::Tiff
+                | image::ImageFormat::Gif
+        ));
+        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(12000);
+        limits.max_image_height = Some(12000);
+        limits.max_alloc = Some(160 * 1024 * 1024);
+        reader.limits(limits);
+        let mut decoder = reader.into_decoder()?;
+        let (width, height) = decoder.dimensions();
+        anyhow::ensure!(
+            width.saturating_mul(height) <= 32_000_000
+                && decoder.total_bytes() <= 160 * 1024 * 1024
+        );
+        let orientation = decoder.orientation()?;
+        let mut image = image::DynamicImage::from_decoder(decoder)?;
+        image.apply_orientation(orientation);
+        let image = if image.width().max(image.height()) > 1920 {
+            image.thumbnail(1920, 1920)
+        } else {
+            image
+        };
+        // Flatten transparency before JPEG encoding so hidden RGB values stay hidden.
+        let mut canvas = image::RgbaImage::from_pixel(
+            image.width(),
+            image.height(),
+            image::Rgba([255, 255, 255, 255]),
+        );
+        image::imageops::overlay(&mut canvas, &image, 0, 0);
+        let rgb = image::DynamicImage::ImageRgba8(canvas).into_rgb8();
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 88).encode_image(&rgb)?;
+        anyhow::ensure!(jpeg.len() <= 3 * 1024 * 1024);
+        let preview = image::DynamicImage::ImageRgb8(rgb).thumbnail(144, 144);
+        let mut thumbnail = Vec::new();
+        JpegEncoder::new_with_quality(&mut thumbnail, 85).encode_image(&preview)?;
+        Ok(Photo {
+            data: STANDARD.encode(jpeg).into(),
+            preview: Arc::new(Image::from_bytes(ImageFormat::Jpeg, thumbnail)),
+        })
+    }
+}
+
+pub(super) trait Chat: Render + Sized {
+    fn tray(&mut self) -> &mut Tray;
+    fn field(&self) -> &Entity<Editor>;
+}
+
+impl Chat for MenuView {
+    fn tray(&mut self) -> &mut Tray {
+        &mut self.images
+    }
+    fn field(&self) -> &Entity<Editor> {
+        &self.editor
+    }
+}
+
+fn load<V: Chat>(view: &mut V, inputs: Vec<Input>, window: &mut Window, cx: &mut Context<V>) {
+    let tray = view.tray();
+    if tray.loading || inputs.is_empty() {
+        return;
+    }
+    if inputs.len() + tray.items.len() > MAX_IMAGES {
+        tray.error = Some("Attach up to four images at a time.");
+        cx.notify();
+        return;
+    }
+    tray.error = None;
+    tray.loading = true;
+    cx.notify();
+    cx.spawn_in(window, async move |view, cx| {
+        let result = cx
+            .background_spawn(async move {
+                inputs
+                    .into_iter()
+                    .map(Input::prepare)
+                    .collect::<Result<Vec<_>>>()
+            })
+            .await;
+        view.update_in(cx, |view, window, cx| {
+            let tray = view.tray();
+            tray.loading = false;
+            match result {
+                Ok(items) => tray.items.extend(items),
+                Err(_) => {
+                    tray.error = Some("Use PNG, JPEG, WebP, GIF or TIFF up to 20 MB and 32 MP.")
+                }
+            }
+            window.focus(&view.field().focus_handle(cx), cx);
+            cx.notify();
+        })
+        .log_err();
+    })
+    .detach();
+}
+
+pub(super) fn picker<V: Chat>(tray: &Tray, cx: &Context<V>) -> impl IntoElement {
+    IconButton::new("attach-chat-images", IconName::Image)
+        .aria_label("Attach images to quick chat")
+        .tooltip(ui::Tooltip::text(
+            "Add images to Quick chat · Paste ⌘V or drop files",
+        ))
+        .disabled(tray.loading || tray.items.len() >= MAX_IMAGES)
+        .on_click(cx.listener(|view, _, window, cx| {
+            let tray = view.tray();
+            if tray.loading {
+                return;
+            }
+            tray.loading = true;
+            tray.error = None;
+            cx.notify();
+            let selection = cx.prompt_for_paths(gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: true,
+                prompt: Some("Add images".into()),
+            });
+            cx.spawn_in(window, async move |view, cx| {
+                let selected = selection.await;
+                view.update_in(cx, |view, window, cx| {
+                    view.tray().loading = false;
+                    match selected {
+                        Ok(Ok(Some(files))) => load(
+                            view,
+                            files.into_iter().map(Input::File).collect(),
+                            window,
+                            cx,
+                        ),
+                        Ok(Ok(None)) => {}
+                        _ => view.tray().error = Some("Couldn’t open the image picker."),
+                    }
+                    window.focus(&view.field().focus_handle(cx), cx);
+                    cx.notify();
+                })
+                .log_err();
+            })
+            .detach();
+        }))
+}
+
+pub(super) fn paste<V: Chat>(
+    view: &mut V,
+    _: &editor::actions::Paste,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let Some(clipboard) = cx.read_from_clipboard() else {
+        return;
+    };
+    let mut inputs = Vec::new();
+    for entry in clipboard.into_entries() {
+        match entry {
+            ClipboardEntry::Image(image) => inputs.push(Input::Bytes(image.bytes)),
+            ClipboardEntry::ExternalPaths(paths) => {
+                inputs.extend(paths.paths().iter().cloned().map(Input::File))
+            }
+            ClipboardEntry::String(_) => {}
+        }
+    }
+    if !inputs.is_empty() {
+        cx.stop_propagation();
+        load(view, inputs, window, cx);
+    }
+}
+
+pub(super) fn drop_files<V: Chat>(
+    view: &mut V,
+    paths: &ExternalPaths,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    cx.stop_propagation();
+    load(
+        view,
+        paths.paths().iter().cloned().map(Input::File).collect(),
+        window,
+        cx,
+    );
+}
+
+impl Tray {
+    pub fn blocked(&self) -> bool {
+        self.loading || self.error.is_some()
+    }
+
+    pub fn question(&self, text: &str) -> String {
+        if text.trim().is_empty() && !self.items.is_empty() {
+            IMAGE_QUESTION.into()
+        } else {
+            text.trim().to_owned()
+        }
+    }
+
+    pub fn row<V: Chat>(&self, cx: &Context<V>) -> Option<AnyElement> {
+        if self.items.is_empty() && !self.loading && self.error.is_none() {
+            return None;
+        }
+        let mut row = h_flex().gap_2().flex_wrap();
+        for (index, photo) in self.items.iter().enumerate() {
+            row = row.child(
+                div()
+                    .relative()
+                    .size(px(58.))
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .bg(cx.theme().colors().editor_background)
+                    .child(
+                        img(photo.preview.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(move || format!("chat-remove-{index}"))
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .rounded_full()
+                            .bg(cx.theme().colors().elevated_surface_background)
+                            .child(
+                                IconButton::new(("remove-chat-image", index), IconName::Close)
+                                    .icon_size(IconSize::XSmall)
+                                    .aria_label(format!("Remove image {}", index + 1))
+                                    .tooltip(ui::Tooltip::text("Remove image"))
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        let tray = view.tray();
+                                        if index < tray.items.len() {
+                                            tray.items.remove(index);
+                                        }
+                                        tray.error = None;
+                                        window.focus(&view.field().focus_handle(cx), cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
+        if self.loading {
+            row = row.child(
+                Label::new("Adding images…")
+                    .color(Color::Muted)
+                    .size(LabelSize::Small),
+            );
+        }
+        if let Some(error) = self.error {
+            row = row
+                .child(Label::new(error).color(Color::Error).size(LabelSize::Small))
+                .child(
+                    IconButton::new("clear-image-error", IconName::Close)
+                        .aria_label("Dismiss image error")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.tray().error = None;
+                            cx.notify();
+                        })),
+                );
+        }
+        Some(row.into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Vec<u8> {
+        let mut encoded = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(12, 8)
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .expect("encode fixture");
+        encoded.into_inner()
+    }
+
+    #[test]
+    fn selected_files_are_decoded_and_reencoded_without_paths_or_metadata() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("private.png");
+        std::fs::write(&file, sample())?;
+        let from_file = Input::File(file).prepare()?;
+        let clipboard = Input::Bytes(sample()).prepare()?;
+        assert_eq!(from_file.data, clipboard.data);
+        let jpeg = STANDARD.decode(from_file.data.as_ref())?;
+        assert_eq!(image::guess_format(&jpeg)?, image::ImageFormat::Jpeg);
+        let decoded = image::load_from_memory(&jpeg)?.into_rgb8();
+        assert_eq!(decoded.dimensions(), (12, 8));
+        assert!(decoded.pixels().all(|pixel| pixel.0 == [255, 255, 255]));
+        assert!(Input::Bytes(b"not a picture".to_vec()).prepare().is_err());
+        assert!(Input::File(directory.path().into()).prepare().is_err());
+        Ok(())
+    }
+
+    #[gpui::test]
+    fn avatar_paste_keeps_text_and_limits_images(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let directory = tempfile::tempdir().expect("fixture directory");
+        let (menu, cx) = cx.add_window_view(|window, cx| {
+            let menu = MenuView::new(
+                None,
+                vec![],
+                vec![],
+                vec![],
+                directory.path().into(),
+                false,
+                false,
+                window,
+                cx,
+            );
+            focus_input_panel(menu.focus_handle(cx), window, cx);
+            menu
+        });
+        cx.simulate_resize(gpui::size(MENU_WIDTH, MENU_HEIGHT));
+        cx.run_until_parked();
+        cx.write_to_clipboard(ClipboardItem::new_string("Review this".into()));
+        cx.dispatch_action(editor::actions::Paste);
+        cx.run_until_parked();
+        for _ in 0..=MAX_IMAGES {
+            cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(
+                ImageFormat::Png,
+                sample(),
+            )));
+            cx.dispatch_action(editor::actions::Paste);
+            cx.run_until_parked();
+        }
+        menu.read_with(cx, |menu, cx| {
+            assert_eq!(menu.editor.read(cx).text(cx), "Review this");
+            assert_eq!(menu.images.items.len(), MAX_IMAGES);
+            assert!(menu.images.error.is_some());
+            assert!(!menu.images.question("").is_empty());
+        });
+        let remove = cx.debug_bounds("chat-remove-1").expect("remove image");
+        cx.simulate_click(remove.center(), Default::default());
+        cx.run_until_parked();
+        menu.read_with(cx, |menu, cx| {
+            assert_eq!(menu.images.items.len(), MAX_IMAGES - 1);
+            assert!(menu.images.error.is_none());
+            assert_eq!(menu.editor.read(cx).text(cx), "Review this");
+        });
+    }
+}
