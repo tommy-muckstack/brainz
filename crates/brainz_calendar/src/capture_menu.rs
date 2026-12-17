@@ -5,6 +5,7 @@
 //! child of the avatar's window, so it travels with the avatar when dragged.
 
 mod brain_lookup;
+mod command_center;
 pub(crate) mod native_capture;
 mod result_note;
 mod workbench;
@@ -38,7 +39,7 @@ use crate::{
     quick_capture::{self, Reaction},
 };
 
-const MENU_WIDTH: Pixels = px(360.);
+const MENU_WIDTH: Pixels = px(396.);
 /// The menu's window is this tall and see-through; the panel inside it hugs
 /// the edge nearest the avatar, so it can grow without the window moving.
 const MENU_HEIGHT: Pixels = px(640.);
@@ -1215,6 +1216,7 @@ pub fn owns(window: gpui::AnyWindowHandle) -> bool {
 }
 
 pub struct MenuView {
+    command: command_center::Composer,
     brain: Option<PathBuf>,
     editor: Entity<Editor>,
     ask: Entity<brainz_ai::QuickAsk>,
@@ -1247,6 +1249,7 @@ pub struct MenuView {
     delete_ready: Option<(uuid::Uuid, DateTime<chrono::Utc>)>,
     dot_editor: Entity<Editor>,
     dot_expanded: bool,
+    show_cards: bool,
     dot_error: Option<String>,
     dot_feedback: Option<&'static str>,
     dot_submitting: bool,
@@ -1295,15 +1298,14 @@ impl MenuView {
         cx: &mut Context<Self>,
     ) -> Self {
         let editor = cx.new(|cx| {
-            let mut editor = Editor::single_line(window, cx);
+            let mut editor = Editor::auto_height(1, 4, window, cx);
             editor.set_placeholder_text("Ask Brainz…", window, cx);
             editor
         });
         let ask = cx.new(brainz_ai::QuickAsk::new);
         let observer = cx.observe(&ask, |_, _, cx| cx.notify());
-        let ask_input = cx.subscribe(&editor, |this, _, event: &editor::EditorEvent, cx| {
-            if matches!(event, editor::EditorEvent::BufferEdited) && !this.ask.read(cx).configured()
-            {
+        let ask_input = cx.subscribe(&editor, |_, _, event: &editor::EditorEvent, cx| {
+            if matches!(event, editor::EditorEvent::BufferEdited) {
                 cx.notify();
             }
         });
@@ -1464,6 +1466,7 @@ impl MenuView {
             }
         });
         Self {
+            command: Default::default(),
             background: proactive::Settings::load(&dot_root)
                 .log_err()
                 .unwrap_or_default(),
@@ -1498,6 +1501,7 @@ impl MenuView {
             delete_ready: None,
             dot_editor,
             dot_expanded: true,
+            show_cards: false,
             dot_error: None,
             dot_feedback: None,
             dot_submitting: false,
@@ -1568,7 +1572,7 @@ impl MenuView {
         {
             self.queue_dot_command(self.steering, false, window, cx);
         } else if self.editor.focus_handle(cx).contains_focused(window, cx) {
-            self.ask_question(window, cx);
+            self.send_command(window, cx);
         } else {
             cx.propagate();
         }
@@ -1643,6 +1647,7 @@ impl MenuView {
         self.submit_dot_command(
             mode,
             DotCommand::Start {
+                plan: None,
                 worker_slot: self.requested_slot,
                 meeting: Some(event.into()),
                 prep_key: Some(prep_key),
@@ -1893,6 +1898,7 @@ impl MenuView {
                 instruction: instruction.clone(),
             },
             (None, false) => DotCommand::Start {
+                plan: None,
                 worker_slot: self.requested_slot,
                 meeting: self
                     .task_meeting
@@ -1934,6 +1940,7 @@ impl MenuView {
         if self.dot_submitting || self.dot_error.is_some() {
             return;
         }
+        let private_command = matches!(&command, DotCommand::Start { plan: Some(_), .. });
         let brain = if mode == DotMode::Codex
             && !matches!(&command, DotCommand::Stop { .. })
             && self.brain.is_some()
@@ -1970,7 +1977,14 @@ impl MenuView {
                             "Request queued. Waiting for the bridge."
                         });
                         this.error = None;
-                        if clear_instruction.as_ref().is_some_and(|previous| {
+                        if private_command {
+                            if clear_instruction.as_ref().is_some_and(|previous| {
+                                this.editor.read(cx).text(cx).trim() == previous
+                            }) {
+                                this.editor.update(cx, |ed, cx| ed.set_text("", window, cx));
+                                this.command = Default::default();
+                            }
+                        } else if clear_instruction.as_ref().is_some_and(|previous| {
                             this.dot_editor.read(cx).text(cx).trim() == previous
                         }) {
                             if let Some(key) = this.suggestion_key.take() {
@@ -3568,7 +3582,8 @@ impl Render for MenuView {
                         }
                     }
                     "enter"
-                        if this.editor.focus_handle(cx).contains_focused(window, cx)
+                        if !key.modifiers.shift
+                            && this.editor.focus_handle(cx).contains_focused(window, cx)
                             || (this.composing
                                 && this
                                     .dot_editor
@@ -3906,6 +3921,23 @@ fn free_time_label(until: Option<DateTime<Local>>, now: DateTime<Local>) -> Stri
 }
 
 fn feedback(root: &Path, key: &str, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    feedback_row(root, key, false, window, cx)
+}
+fn feedback_on_paper(
+    root: &Path,
+    key: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    feedback_row(root, key, true, window, cx)
+}
+fn feedback_row(
+    root: &Path,
+    key: &str,
+    paper: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
     let state = window.use_keyed_state(SharedString::from(format!("rating-{key}")), cx, |_, _| {
         (
             proactive::Settings::load(root)
@@ -3933,6 +3965,13 @@ fn feedback(root: &Path, key: &str, window: &mut Window, cx: &mut App) -> impl I
                 .tab_index(0_isize)
                 .aria_label(label)
                 .toggle_state(vote == Some(up))
+                .when(paper, |button| {
+                    button
+                        .hover_background(gpui::rgb(0xe5ebf7).into())
+                        .active_background(gpui::rgb(0xd5e1f6).into())
+                        .icon_color(Color::Custom(gpui::rgb(0x687482).into()))
+                        .selected_icon_color(Color::Custom(gpui::rgb(0x3959ad).into()))
+                })
                 .tooltip(ui::Tooltip::text(label))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();

@@ -1,8 +1,76 @@
 use super::*;
 use crate::dot_work::{MeetingRef, Section};
 use codex_work::meeting::{self, Change, Related};
-use gpui::ScrollHandle;
+use codex_work::specialists::{Plan, Role};
+use gpui::{ScrollHandle, rgb};
 use ui::Tooltip;
+
+const INK: u32 = 0x1b2733;
+const MUTED: u32 = 0x687482;
+const RULE: u32 = 0xe5e9ef;
+const TINT: u32 = 0xf3f6fa;
+
+fn ink(color: u32) -> Color {
+    Color::Custom(rgb(color).into())
+}
+
+fn icon(
+    id: impl Into<gpui::ElementId>,
+    glyph: IconName,
+    label: &'static str,
+    active: bool,
+) -> IconButton {
+    IconButton::new(id, glyph)
+        .hover_background(rgb(0xe5ebf7).into())
+        .active_background(rgb(0xd5e1f6).into())
+        .icon_color(ink(if active { 0x3855ad } else { MUTED }))
+        .aria_label(label)
+        .tab_index(0_isize)
+        .tooltip(Tooltip::text(label))
+}
+
+fn paper_text(editor: &mut Editor, size: f32, cx: &mut Context<Editor>) {
+    editor.set_text_style_refinement(gpui::TextStyleRefinement {
+        font_family: Some("Google Sans".into()),
+        font_size: Some(px(size).into()),
+        color: Some(rgb(INK).into()),
+        line_height: Some(gpui::relative(1.67)),
+        ..Default::default()
+    });
+    editor.set_current_line_highlight(Some(editor::CurrentLineHighlight::None));
+    editor.set_cursor_color(Some(rgb(0x3455ae).into()), cx);
+    editor.set_selection_color(Some(rgb(0xcadfff).into()), cx);
+}
+
+pub(super) fn paper_editor(editor: &Entity<Editor>, cx: &mut App) {
+    editor.update(cx, |ed, cx| {
+        paper_text(ed, 17., cx);
+        ed.set_surface_color(Some(gpui::white()), cx);
+        ed.set_show_vertical_scrollbar(false, cx);
+    })
+}
+
+fn outline(text: &str) -> Vec<(usize, String)> {
+    let mut entries = Vec::new();
+    let mut offset = 0;
+    let mut fenced = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            fenced = !fenced;
+        } else if !fenced
+            && let Some(title) = brief_format::heading(trimmed)
+                .map(|(n, _)| &trimmed[n..])
+                .or_else(|| trimmed.strip_prefix("**")?.strip_suffix("**"))
+            && !title.is_empty()
+            && title.len() <= 180
+        {
+            entries.push((offset, brief_format::plain(title)));
+        }
+        offset += line.len();
+    }
+    entries
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Panel {
@@ -14,9 +82,16 @@ pub(super) struct Brief {
     meeting: MeetingRef,
     parts: Vec<Section>,
     selected: String,
+    // Preserve a generated title exactly when displaying it in the page header.
+    prefix: String,
     pub(super) input: Entity<Editor>,
     pub(super) open: bool,
     panel: Panel,
+    outline: bool,
+    more: bool,
+    formatting: bool,
+    reviewer: Option<Role>,
+    reviewers_open: bool,
     waiting: Option<String>,
     related: Vec<Related>,
     message: Option<String>,
@@ -46,9 +121,16 @@ impl Brief {
             .or_else(|| work.sections.last())?
             .key
             .clone();
+        let prefix = work
+            .sections
+            .iter()
+            .find(|p| p.key == selected)
+            .map(|p| title_prefix(p, &meeting.title))
+            .unwrap_or_default();
         let input = cx.new(|cx| {
             let mut editor = Editor::auto_height(1, 4, window, cx);
-            editor.set_placeholder_text("Ask to revise this section…", window, cx);
+            editor.set_placeholder_text("Ask Brainz…", window, cx);
+            paper_text(&mut editor, 15., cx);
             editor
         });
         let related = meeting::related(root, &meeting).unwrap_or_default();
@@ -65,9 +147,15 @@ impl Brief {
         Some(Self {
             meeting,
             selected,
+            prefix,
             parts: work.sections.clone(),
             input,
-            open: !compact(window),
+            open: false,
+            outline: window.bounds().size.width >= px(620.),
+            more: false,
+            formatting: false,
+            reviewer: None,
+            reviewers_open: false,
             panel: Panel::Chat,
             waiting,
             related,
@@ -85,8 +173,33 @@ impl Brief {
         }
     }
     fn contents_width(&self, window: &Window) -> f32 {
-        (f32::from(window.bounds().size.width) * 0.205).clamp(176., 220.)
+        if !self.outline {
+            return 0.;
+        }
+        let available = f32::from(window.bounds().size.width) - self.sidebar_width(window);
+        if available < 620. {
+            156.
+        } else {
+            (available * 0.21).clamp(146., 224.)
+        }
     }
+    pub(super) fn page_width(&self, window: &Window) -> f32 {
+        (f32::from(window.bounds().size.width)
+            - self.sidebar_width(window)
+            - self.contents_width(window)
+            - 64.)
+            .clamp(180., 740.)
+    }
+    pub(super) fn body(&self) -> Option<&str> {
+        self.current()
+            .map(|part| part.body.strip_prefix(&self.prefix).unwrap_or(&part.body))
+    }
+    pub(super) fn clear_suggestion(&mut self) {
+        if let Some(part) = self.parts.iter_mut().find(|part| part.key == self.selected) {
+            part.suggestion = None;
+        }
+    }
+
     pub(super) fn current(&self) -> Option<&Section> {
         self.parts.iter().find(|part| part.key == self.selected)
     }
@@ -101,8 +214,34 @@ impl Brief {
         Ok(())
     }
     pub(super) fn save(&mut self, root: &Path, id: Uuid, text: String) -> Result<()> {
-        self.apply(root, id, &self.selected.clone(), Change::Type(text))
+        self.apply(
+            root,
+            id,
+            &self.selected.clone(),
+            Change::Type(format!("{}{text}", self.prefix)),
+        )
     }
+}
+
+fn title_prefix(part: &Section, title: &str) -> String {
+    if part.kind() != "Pre-meeting brief" || title.trim().is_empty() {
+        return String::new();
+    }
+    let Some((first, rest)) = part.body.split_once('\n') else {
+        return String::new();
+    };
+    let normalize = |s: &str| {
+        s.trim()
+            .trim_start_matches('#')
+            .trim()
+            .trim_matches('*')
+            .replace(['—', '–'], "-")
+    };
+    if normalize(first) != normalize(title) {
+        return String::new();
+    }
+    let rest = rest.trim_start_matches(['\n', '\r']);
+    part.body[..part.body.len() - rest.len()].to_owned()
 }
 
 fn compact(window: &Window) -> bool {
@@ -121,10 +260,12 @@ fn author(name: &str) -> &str {
 }
 
 impl ResultNote {
-    pub(super) fn toggle_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(brief) = &mut self.brief {
-            brief.open = !brief.open;
-            if brief.open && brief.panel == Panel::Chat {
+            brief.open = !brief.open || brief.panel != panel;
+            brief.panel = panel;
+            brief.more = false;
+            if brief.open && panel == Panel::Chat {
                 brief.chat_scroll.scroll_to_bottom();
                 window.focus(&brief.input.focus_handle(cx), cx);
             } else {
@@ -170,7 +311,12 @@ impl ResultNote {
         {
             codex_work::meeting::mark_read(&self.root, self.id, work.updated_at).log_err();
         }
+        brief.prefix = title_prefix(part, &brief.meeting.title);
+        let body = part.body.strip_prefix(&brief.prefix).unwrap_or(&part.body);
         brief.selected = key;
+        if window.bounds().size.width < px(620.) {
+            brief.outline = false;
+        }
         brief.preview = None;
         if compact(window) {
             brief.open = false;
@@ -178,10 +324,11 @@ impl ResultNote {
         self.pending = None;
         self.insert = None;
         self.selection = 0..0;
-        self.original = part.body.clone();
-        self.last_text = part.body.clone();
-        self.editor = note_editor(&part.body, false, window, cx);
-        self.source = note_editor(&part.body, true, window, cx);
+        self.original = body.to_owned();
+        self.last_text = body.to_owned();
+        self.editor = note_editor(body, false, window, cx);
+        paper_editor(&self.editor, cx);
+        self.source = note_editor(body, true, window, cx);
         self.editor_tables.clear();
         self.source_tables.clear();
         (self._edits, self._selections) = Self::subscribe_editor(&self.editor, window, cx);
@@ -273,6 +420,15 @@ impl ResultNote {
             window.focus(&brief.input.focus_handle(cx), cx);
             return;
         }
+        let action = action
+            || [
+                "draft a follow-up",
+                "draft follow-up",
+                "draft a follow up",
+                "write a follow-up",
+            ]
+            .iter()
+            .any(|prefix| question.to_ascii_lowercase().starts_with(prefix));
         let mode = if action { "action" } else { "question" };
         let key = format!("live:{mode}:{}", Uuid::new_v4());
         let answer = (|| -> Result<()> {
@@ -304,6 +460,10 @@ impl ResultNote {
                 &self.root,
                 DotMode::Codex,
                 DotCommand::Start {
+                    plan: brief.reviewer.map(|reviewer| Plan {
+                        lead: Role::Meetings,
+                        reviewer: Some(reviewer),
+                    }),
                     worker_slot: None,
                     meeting: Some(brief.meeting.clone()),
                     prep_key: Some(key.clone()),
@@ -324,6 +484,8 @@ impl ResultNote {
                     .input
                     .update(cx, |editor, cx| editor.set_text("", window, cx));
                 brief.waiting = Some(key);
+                brief.reviewer = None;
+                brief.reviewers_open = false;
                 brief.related = meeting::related(&self.root, &brief.meeting).unwrap_or_default();
                 brief.message = None;
                 brief.chat_scroll.scroll_to_bottom();
@@ -340,263 +502,436 @@ impl ResultNote {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let meeting = &brief.meeting;
-        let mut calendar = meeting.start.format("%a, %b %-d · %-I:%M %p").to_string();
-        if !meeting.calendar.is_empty() {
-            calendar = format!("{} · {calendar}", meeting.calendar);
-        }
-        let day = meeting.start.format("%Y/%-m/%-d");
-        let url = format!("https://calendar.google.com/calendar/r/day/{day}");
-        let border = cx.theme().colors().border;
-        let mut header = h_flex()
-            .px_3()
-            .py_1()
-            .gap_1()
-            .border_b_1()
-            .border_color(border);
-        if !meeting.calendar.is_empty()
-            || (!meeting.key.starts_with("topic:") && Uuid::parse_str(&meeting.key).is_err())
-        {
-            header = header.child(
-                Button::new("brief-calendar", calendar)
-                    .start_icon(Icon::new(IconName::BrainzCalendar).size(IconSize::Small))
-                    .label_size(LabelSize::Small)
-                    .tooltip(Tooltip::text("Open this day in Google Calendar"))
-                    .on_click(move |_, _, cx| cx.open_url(&url)),
-            );
-        } else {
-            header = header.child(
-                Label::new(format!("Conversation · {calendar}"))
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            );
-        }
-        if let Some(id) = meeting.capture {
-            header = header.child(
-                Button::new("brief-transcript", "Transcript")
-                    .label_size(LabelSize::Small)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let path = crate::github_sync::state(cx)
-                            .and_then(|state| state.read(cx).repo().cloned())
-                            .filter(|brain| {
-                                proactive::route(brain).ok().flatten().as_ref() == Some(&this.root)
-                            })
-                            .and_then(|brain| native_capture::meeting_transcript(&brain, id));
-                        if let Some(path) = path {
-                            cx.open_with_system(&path);
-                        } else if let Some(brief) = &mut this.brief {
-                            brief.message = Some("Transcript unavailable in this Brain.".into());
-                            cx.notify();
+        let kind = brief.current().map_or("Meeting", Section::kind);
+        let mut header =
+            h_flex()
+                .flex_none()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .child(
+                    icon(
+                        "outline",
+                        IconName::ListTree,
+                        "Toggle contents",
+                        brief.outline,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(b) = &mut this.brief {
+                            b.outline = !b.outline;
+                            if compact(window) {
+                                b.open = false;
+                            }
                         }
+                        this.refresh_tables(false, window, cx);
+                        cx.notify();
                     })),
-            );
-        }
-        header = header.child(
-            Button::new("brief-agent-prompts", "Prompts")
-                .label_size(LabelSize::Small)
-                .tooltip(Tooltip::text(
-                    "Edit this Brain’s agent prompt Markdown files",
-                ))
-                .on_click(move |_, _, cx| {
-                    if let Some(brain) = crate::github_sync::state(cx)
-                        .and_then(|state| state.read(cx).repo().cloned())
-                        && let Ok(directory) = crate::codex_work::prompts::directory(&brain)
-                    {
-                        crate::reveal_in_finder(&directory, cx);
-                    }
-                }),
-        );
-        let mut body = h_flex().flex_1().min_h_0().items_start();
-        if brief.open && !compact(window) {
-            body = body.child(self.contents(brief, window, cx));
-        }
-        if !brief.open || !compact(window) {
-            body = body.child(self.document(brief, window, cx));
-        }
-        if brief.open {
-            let mut panel = v_flex()
-                .h_full()
-                .min_w_0()
-                .border_l_1()
-                .border_color(border)
-                .bg(cx.theme().colors().surface_background)
-                .when(compact(window), |row| row.flex_1())
-                .when(!compact(window), |row| {
-                    row.flex_none().w(px(brief.sidebar_width(window)))
-                });
-            let mut tabs = h_flex().gap_1().p_2().border_b_1().border_color(border);
-            for (mode, name) in [(Panel::Chat, "Chat"), (Panel::Activity, "Activity")] {
-                tabs = tabs.child(
-                    Button::new(name, name)
-                        .toggle_state(brief.panel == mode)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(brief) = &mut this.brief {
-                                brief.panel = mode;
-                                if mode == Panel::Chat {
-                                    window.focus(&brief.input.focus_handle(cx), cx);
-                                }
+                )
+                .child(
+                    h_flex()
+                        .id("result-grip")
+                        .h(px(32.))
+                        .flex_1()
+                        .min_w_0()
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(13.))
+                                .text_color(rgb(MUTED))
+                                .child(kind),
+                        ),
+                )
+                .child(
+                    icon(
+                        "formatting",
+                        IconName::Pencil,
+                        "Formatting tools",
+                        brief.formatting,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(b) = &mut this.brief {
+                            b.formatting = !b.formatting;
+                        }
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    icon(
+                        "history",
+                        IconName::HistoryRerun,
+                        "Activity and versions",
+                        brief.open && brief.panel == Panel::Activity,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_panel(Panel::Activity, window, cx)
+                    })),
+                )
+                .child(
+                    icon("more", IconName::Ellipsis, "More actions", brief.more).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(b) = &mut this.brief {
+                                b.more = !b.more;
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    h_flex()
+                        .id("chat")
+                        .px_3()
+                        .py_1()
+                        .gap_1()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(rgb(if brief.open && brief.panel == Panel::Chat {
+                            0xe1e7ff
+                        } else {
+                            TINT
+                        }))
+                        .hover(|s| s.bg(rgb(0xdce5fa)))
+                        .tooltip(Tooltip::text("Chat about this brief"))
+                        .child(
+                            Icon::new(IconName::Sparkle)
+                                .color(ink(0x485caf))
+                                .size(IconSize::Small),
+                        )
+                        .when(window.bounds().size.width > px(470.), |row| {
+                            row.child(div().text_size(px(13.)).child(
+                                if brief.open && brief.panel == Panel::Chat {
+                                    "Hide chat"
+                                } else {
+                                    "Ask Brainz"
+                                },
+                            ))
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_panel(Panel::Chat, window, cx)
+                        })),
+                )
+                .child(
+                    icon("close", IconName::Close, "Close brief", false)
+                        .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                );
+        if brief.more {
+            let mut extras = h_flex().justify_end().gap_2().flex_wrap().px_4().pb_1();
+            if let Some(id) = meeting.capture {
+                extras = extras.child(
+                    Button::new("brief-transcript", "Transcript")
+                        .label_size(LabelSize::Small)
+                        .color(ink(MUTED))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let path = crate::github_sync::state(cx)
+                                .and_then(|state| state.read(cx).repo().cloned())
+                                .filter(|brain| {
+                                    proactive::route(brain).ok().flatten().as_ref()
+                                        == Some(&this.root)
+                                })
+                                .and_then(|brain| native_capture::meeting_transcript(&brain, id));
+                            if let Some(path) = path {
+                                cx.open_with_system(&path);
+                            } else if let Some(brief) = &mut this.brief {
+                                brief.message =
+                                    Some("Transcript unavailable in this Brain.".into());
                                 cx.notify();
                             }
                         })),
                 );
             }
-            if compact(window) {
-                tabs = tabs.child(div().flex_1()).child(
-                    Button::new("back-to-brief", "Back to brief")
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_chat(window, cx))),
+            extras = extras.child(
+                Button::new("brief-agent-prompts", "Brain prompts")
+                    .label_size(LabelSize::Small)
+                    .color(ink(MUTED))
+                    .tooltip(Tooltip::text(
+                        "Edit prompt files in the paired Brain. These may sync.",
+                    ))
+                    .on_click(move |_, _, cx| {
+                        if let Some(brain) = crate::github_sync::state(cx)
+                            .and_then(|state| state.read(cx).repo().cloned())
+                            && let Ok(directory) = crate::codex_work::prompts::directory(&brain)
+                        {
+                            crate::reveal_in_finder(&directory, cx);
+                        }
+                    }),
+            );
+
+            extras = extras
+                .when_some(codex_work::log_path(&self.root, self.id), |row, path| {
+                    row.child(
+                        icon("log", IconName::FileMarkdown, "Open local log", false)
+                            .on_click(move |_, _, cx| cx.open_with_system(&path)),
+                    )
+                })
+                .child(
+                    icon(
+                        "copy",
+                        if self.copied {
+                            IconName::Check
+                        } else {
+                            IconName::Copy
+                        },
+                        "Copy section as Markdown",
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(format!(
+                            "{}{}",
+                            this.brief.as_ref().map_or("", |b| b.prefix.as_str()),
+                            this.editor.read(cx).text(cx)
+                        )));
+                        this.copied = true;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    icon(
+                        "pin",
+                        if self.pinned {
+                            IconName::Unpin
+                        } else {
+                            IconName::Pin
+                        },
+                        "Pin or unpin brief",
+                        self.pinned,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.pinned = !this.pinned;
+                        set_pinned(window, this.pinned);
+                        cx.notify();
+                    })),
                 );
+            header = header.flex_wrap().child(extras.w_full());
+        }
+        let mut body = h_flex().flex_1().min_h_0().items_start();
+        if !brief.open || !compact(window) {
+            let narrow = window.bounds().size.width < px(620.);
+            let mut page = h_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .justify_center()
+                .items_start()
+                .px_4()
+                .pt(px(if window.bounds().size.height < px(500.) {
+                    6.
+                } else {
+                    32.
+                }));
+            if brief.outline {
+                page = page.child(self.contents(brief, window, cx));
             }
-            panel = panel.child(tabs).child(match brief.panel {
-                Panel::Chat => self.chat(brief, window, cx),
-                Panel::Activity => self.activity(brief, cx),
-            });
-            body = body.child(panel);
+            if !narrow || !brief.outline {
+                page = page.child(self.document(brief, window, cx));
+            }
+            body = body.child(page);
+        }
+        if brief.open {
+            body = body.child(
+                v_flex()
+                    .h_full()
+                    .min_w_0()
+                    .rounded(px(20.))
+                    .bg(rgb(0xf7f9fc))
+                    .mr_2()
+                    .p_1()
+                    .when(compact(window), |p| p.flex_1().ml_2())
+                    .when(!compact(window), |p| {
+                        p.flex_none().w(px(brief.sidebar_width(window)))
+                    })
+                    .child(match brief.panel {
+                        Panel::Chat => self.chat(brief, window, cx),
+                        Panel::Activity => self.activity(brief, cx),
+                    }),
+            );
         }
         v_flex()
             .flex_1()
             .min_h_0()
+            .font_family("Google Sans")
+            .text_color(rgb(INK))
+            .text_size(px(14.))
+            .pb_2()
             .child(header)
             .when_some(brief.message.clone(), |row, msg| {
-                row.child(
-                    div()
-                        .px_3()
-                        .child(Label::new(msg).color(Color::Error).line_clamp(3)),
-                )
+                row.child(div().px_3().text_color(rgb(0xab3340)).child(msg))
             })
             .child(body)
             .into_any_element()
     }
 
     fn contents(&self, brief: &Brief, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let mut contents = v_flex()
+        let mut nav = v_flex()
             .id("brief-contents")
             .h_full()
-            .min_h_0()
             .flex_none()
             .w(px(brief.contents_width(window)))
-            .gap_2()
             .overflow_y_scroll()
-            .px_3()
-            .py_3()
-            .border_r_1()
-            .border_color(cx.theme().colors().border_variant)
-            .bg(cx.theme().colors().surface_background)
+            .pr_5()
+            .pt_1()
             .child(
-                Label::new("CONTENTS")
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted),
+                div()
+                    .mb_3()
+                    .text_size(px(12.))
+                    .text_color(rgb(0x828c99))
+                    .child("Contents"),
             );
-        let mut previous = "";
-        for (index, part) in brief.parts.iter().enumerate() {
-            if part.kind() != previous {
-                contents = contents.child(
-                    Label::new(part.kind().to_uppercase())
-                        .mt_2()
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                );
-                previous = part.kind();
-            }
-            let key = part.key.clone();
-            contents = contents.child(
-                Button::new(("brief-content", index), part.title.clone())
-                    .size(ButtonSize::Compact)
-                    .label_size(LabelSize::Small)
-                    .toggle_state(part.key == brief.selected)
-                    .tooltip(Tooltip::text(part.title.clone()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_part(key.clone(), window, cx)
-                    })),
-            );
-        }
-        contents.into_any_element()
-    }
-
-    fn document(&self, brief: &Brief, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let border = cx.theme().colors().border;
-        let current = brief.current().map(Section::kind);
-        let mut tabs = h_flex().p_2().gap_1().border_b_1().border_color(border);
-        for (kind, name) in [
-            ("Pre-meeting brief", "Pre-meeting"),
-            ("Notes", "Notes"),
-            ("Follow-up", "Follow-ups"),
-        ] {
-            let mut items = brief.parts.iter().filter(|p| p.kind() == kind);
-            let key = items.next().map(|p| p.key.clone());
-            if key.is_none() && kind != "Notes" {
-                continue;
-            }
-            let count = items.count() + usize::from(key.is_some());
-            let label = if kind == "Follow-up" {
-                format!("{name}  {count}")
-            } else {
-                name.to_string()
-            };
-            tabs = tabs.child(
-                Button::new(kind, label)
-                    .toggle_state(current == Some(kind))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(key) = key.as_ref() {
-                            this.select_part(key.clone(), window, cx);
-                        } else {
-                            this.update_part(
-                                format!("live:notes:{}", Uuid::new_v4()),
-                                Change::AddNotes,
-                                window,
-                                cx,
-                            );
+        let entry = |id: SharedString, label: String, active: bool| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .pl_3()
+                .py_2()
+                .border_l_1()
+                .border_color(if active {
+                    rgb(0x67778b).into()
+                } else {
+                    gpui::transparent_black()
+                })
+                .text_size(px(13.))
+                .text_color(rgb(if active { INK } else { MUTED }))
+                .hover(|s| s.text_color(rgb(INK)).bg(rgb(TINT)))
+                .tooltip(Tooltip::text(label.clone()))
+                .child(div().truncate().child(label))
+        };
+        let headings = outline(&self.last_text);
+        let current = headings
+            .iter()
+            .rposition(|(at, _)| *at <= self.selection.start)
+            .unwrap_or_default();
+        for (i, (at, label)) in headings.iter().enumerate() {
+            let at = *at;
+            nav = nav.child(
+                entry(format!("heading-{i}").into(), label.clone(), current == i).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        if window.bounds().size.width < px(620.)
+                            && let Some(b) = &mut this.brief
+                        {
+                            b.outline = false;
                         }
-                    })),
+                        this.editor.update(cx, |ed, cx| {
+                            let pos = MultiBufferOffset(at);
+                            ed.change_selections(Default::default(), window, cx, |s| {
+                                s.select_ranges([pos..pos])
+                            });
+                            ed.request_autoscroll(editor::scroll::Autoscroll::top(), cx);
+                        });
+                        this.focus(window, cx);
+                        cx.notify();
+                    }),
+                ),
             );
         }
-        let mut doc = v_flex().flex_1().min_w_0().h_full().child(tabs);
-        if let Some(part) = brief.current() {
-            let mut info = h_flex().px_3().py_1().gap_1();
+        if !headings.is_empty() {
+            nav = nav.child(div().my_3().w(px(64.)).h_px().bg(rgb(RULE)));
+        }
+        for kind in ["Pre-meeting brief", "Notes", "Q&A", "Follow-up"] {
             let items = brief
                 .parts
                 .iter()
-                .filter(|p| p.kind() == part.kind())
+                .filter(|p| p.kind() == kind)
                 .collect::<Vec<_>>();
-            if items.len() > 1 {
-                let mut choices = h_flex()
-                    .gap_1()
-                    .flex_1()
-                    .min_w_0()
-                    .id("item-index")
-                    .overflow_x_scroll();
-                for (i, item) in items.into_iter().enumerate() {
-                    let key = item.key.clone();
-                    let label = format!("{}{}", if item.done { "✓ " } else { "" }, i + 1);
-                    choices = choices.child(
-                        Button::new(("part", i), label)
-                            .size(ButtonSize::Compact)
-                            .tooltip(Tooltip::text(item.title.clone()))
-                            .toggle_state(item.key == brief.selected)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_part(key.clone(), window, cx)
-                            })),
-                    );
-                }
-                doc = doc.child(h_flex().px_3().pt_1().child(choices));
+            if items.is_empty() && kind == "Notes" {
+                nav = nav.child(entry("add-notes".into(), "Notes".into(), false).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.update_part(
+                            format!("live:notes:{}", Uuid::new_v4()),
+                            Change::AddNotes,
+                            window,
+                            cx,
+                        )
+                    }),
+                ));
             }
-            let label = if part.kind() == "Pre-meeting brief" || part.kind() == "Notes" {
-                format!("{}   {}", author(&part.author), stamp(part.at))
-            } else {
-                part.title.clone()
-            };
-            info = info.child(
-                div().min_w_0().flex_1().child(
-                    Label::new(label)
-                        .color(Color::Muted)
-                        .size(LabelSize::Small)
-                        .truncate(),
-                ),
-            );
-            if part.kind() == "Follow-up" {
-                let done = part.done;
+            for part in &items {
                 let key = part.key.clone();
-                info = info.child(
-                    Button::new("complete-follow-up", if done { "Reopen" } else { "Done" })
-                        .size(ButtonSize::Compact)
+                let label = if items.len() > 1 {
+                    format!("{kind} · {}", part.title)
+                } else {
+                    kind.to_owned()
+                };
+                let label = if part.done {
+                    format!("✓ {label}")
+                } else {
+                    label
+                };
+                nav = nav.child(
+                    entry(
+                        format!("open-{key}").into(),
+                        label,
+                        headings.is_empty() && brief.selected == key,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_part(key.clone(), window, cx)
+                    })),
+                );
+            }
+        }
+        nav.into_any_element()
+    }
+
+    fn document(&self, brief: &Brief, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let meeting = &brief.meeting;
+        let width = brief.page_width(window);
+        let size = if width < 420. {
+            25.
+        } else if width < 610. {
+            31.
+        } else {
+            39.
+        };
+        let mut doc = v_flex().w(px(width)).min_w_0().h_full().child(
+            div()
+                .text_size(px(size))
+                .line_height(gpui::relative(1.18))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .id("brief-title")
+                .max_h(px(size * 2.4))
+                .overflow_hidden()
+                .tooltip(Tooltip::text(meeting.title.clone()))
+                .child(meeting.title.clone()),
+        );
+        let date = meeting.start.format("%a, %b %-d · %-I:%M %p");
+        let calendar = if meeting.calendar.is_empty() {
+            date.to_string()
+        } else {
+            format!("{} · {date}", meeting.calendar)
+        };
+        let url = format!(
+            "https://calendar.google.com/calendar/r/day/{}",
+            meeting.start.format("%Y/%-m/%-d")
+        );
+        let scheduled = !meeting.calendar.is_empty()
+            || (!meeting.key.starts_with("topic:") && Uuid::parse_str(&meeting.key).is_err());
+        if let Some(part) = brief.current() {
+            let mut meta = h_flex()
+                .gap_2()
+                .mt_3()
+                .mb_5()
+                .flex_none()
+                .text_size(px(13.))
+                .text_color(rgb(MUTED))
+                .child(worker_faces::FACES[0].portrait(None).render(26.))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .id("calendar")
+                        .gap_1()
+                        .when(scheduled, |row| {
+                            row.cursor_pointer()
+                                .hover(|s| s.text_color(rgb(0x3855ad)))
+                                .tooltip(Tooltip::text("Open this day in Google Calendar"))
+                                .on_click(move |_, _, cx| cx.open_url(&url))
+                        })
+                        .child(div().truncate().child(calendar)),
+                );
+            if part.kind() == "Follow-up" {
+                let key = part.key.clone();
+                let done = part.done;
+                meta = meta.child(
+                    Button::new("done", if done { "Reopen" } else { "Done" })
+                        .color(ink(INK))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.update_part(key.clone(), Change::Done(!done), window, cx)
                         })),
@@ -605,31 +940,40 @@ impl ResultNote {
             if part.kind() != "Notes"
                 && !(brief.open && brief.panel == Panel::Chat && part.kind() != "Pre-meeting brief")
             {
-                info = info.child(feedback(&self.root, &part.key, window, cx));
+                meta = meta.child(feedback_on_paper(&self.root, &part.key, window, cx));
             }
-            doc = doc.child(info);
+            doc = doc.child(meta);
+            if matches!(part.kind(), "Q&A" | "Follow-up") {
+                doc = doc.child(
+                    div()
+                        .pb_3()
+                        .text_size(px(19.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(part.title.clone()),
+                );
+            }
         }
-        doc.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .px_3()
-                .py_2()
-                .child(self.editor.clone()),
-        )
-        .child(self.format_bar(cx))
-        .into_any_element()
+        if let Some(s) = brief
+            .current()
+            .and_then(|p| p.suggestion.as_ref())
+            .filter(|_| self.original == self.last_text)
+        {
+            doc = doc.child(self.suggestion_view(s, cx));
+        }
+        doc.child(div().flex_1().min_h_0().child(self.editor.clone()))
+            .when(
+                brief.formatting || !self.selection.is_empty() || self.insert.is_some(),
+                |doc| doc.child(self.format_bar(cx)),
+            )
+            .into_any_element()
     }
-
     fn chat(&self, brief: &Brief, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let border = cx.theme().colors().border;
-        let background = cx.theme().colors().editor_background;
         let mut thread = v_flex()
             .id("conversation")
             .flex_1()
             .min_h_0()
             .p_3()
-            .gap_4()
+            .gap_5()
             .overflow_y_scroll()
             .track_scroll(&brief.chat_scroll);
         let mut empty = true;
@@ -642,180 +986,215 @@ impl ResultNote {
             empty = false;
             let key = part.key.clone();
             let mut actions =
-                h_flex().gap_1().flex_wrap().child(
-                    Button::new(
+                h_flex().gap_1().child(
+                    icon(
                         ("open", i),
-                        if part.kind() == "Follow-up" {
-                            "Open draft"
-                        } else {
-                            "Open answer"
-                        },
+                        IconName::ArrowUpRight,
+                        "Open in document",
+                        false,
                     )
-                    .size(ButtonSize::Compact)
-                    .label_size(LabelSize::Small)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_part(key.clone(), window, cx)
                     })),
                 );
             if brief.selected != part.key {
-                let selected = brief.selected.clone();
-                let text = part.body.clone();
-                actions = actions.child(
-                    Button::new(("apply", i), "Apply to selected section")
-                        .size(ButtonSize::Compact)
-                        .label_size(LabelSize::Small)
-                        .tooltip(Tooltip::text(
-                            "Replace the selected section with this chat revision and keep its previous version",
-                        ))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.update_part(
-                                selected.clone(),
-                                Change::Replace(text.clone()),
-                                window,
-                                cx,
-                            )
-                        })),
-                );
-                let selected = brief.selected.clone();
-                let text = part.body.clone();
-                actions = actions.child(
-                    Button::new(("append", i), "Append to selected section")
-                        .size(ButtonSize::Compact)
-                        .label_size(LabelSize::Small)
-                        .tooltip(Tooltip::text(
-                            "Add this chat reply to the end of the selected section",
-                        ))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.update_part(
-                                selected.clone(),
-                                Change::Append(text.clone()),
-                                window,
-                                cx,
-                            )
-                        })),
-                );
+                for (append, glyph, label) in [
+                    (true, IconName::Plus, "Append to current section"),
+                    (
+                        false,
+                        IconName::Pencil,
+                        "Replace current section and keep its previous version",
+                    ),
+                ] {
+                    let key = brief.selected.clone();
+                    let text = part.body.clone();
+                    actions = actions.child(
+                        icon(
+                            (if append { "append" } else { "replace" }, i),
+                            glyph,
+                            label,
+                            false,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.update_part(
+                                    key.clone(),
+                                    if append {
+                                        Change::Append(text.clone())
+                                    } else {
+                                        Change::Replace(text.clone())
+                                    },
+                                    window,
+                                    cx,
+                                )
+                            },
+                        )),
+                    );
+                }
             }
             thread = thread.child(
                 v_flex()
                     .flex_none()
                     .gap_2()
                     .child(
-                        div()
-                            .ml_5()
-                            .p_2()
-                            .rounded_lg()
-                            .bg(background)
-                            .child(Label::new(part.title.clone())),
+                        h_flex().justify_end().pl_4().child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(16.))
+                                .bg(rgb(0xe7edf6))
+                                .child(part.title.clone()),
+                        ),
                     )
                     .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Label::new(if part.kind() == "Follow-up" {
-                                    "Follow-up"
-                                } else {
-                                    "Brainz"
-                                })
-                                .color(Color::Accent)
-                                .size(LabelSize::Small),
-                            )
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Label::new(stamp(part.at))
-                                        .color(Color::Muted)
-                                        .size(LabelSize::XSmall)
-                                        .truncate(),
-                                ),
-                            )
-                            .child(feedback(&self.root, &part.key, window, cx)),
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child(author(&part.author).to_owned()),
                     )
-                    .child(Label::new(part.body.clone()).line_clamp(10))
-                    .child(actions),
+                    .child(
+                        div()
+                            .line_height(gpui::relative(1.5))
+                            .child(part.body.clone()),
+                    )
+                    .when(
+                        part.suggestion.is_some() && brief.selected != part.key,
+                        |row| {
+                            let key = part.key.clone();
+                            row.child(
+                                Button::new(("review", i), "View suggestion")
+                                    .color(ink(0x3959ad))
+                                    .size(ButtonSize::Compact)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.select_part(key.clone(), window, cx)
+                                    })),
+                            )
+                        },
+                    )
+                    .child(
+                        actions
+                            .child(div().flex_1())
+                            .child(feedback_on_paper(&self.root, &part.key, window, cx)),
+                    ),
             );
         }
         if empty && brief.waiting.is_none() {
-            thread = thread.child(Label::new("Ask about this meeting").color(Color::Muted));
-            for (i, prompt) in [
-                "What questions are still open?",
-                "Summarize the decisions and owners.",
-                "Draft a follow-up for attendees.",
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                thread = thread.child(
-                    div()
-                        .id(("prompt", i))
-                        .p_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(border)
-                        .cursor_pointer()
-                        .hover(|row| row.bg(background))
-                        .child(Label::new(prompt).size(LabelSize::Small))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(brief) = &this.brief {
-                                brief
-                                    .input
-                                    .update(cx, |input, cx| input.set_text(prompt, window, cx));
-                                window.focus(&brief.input.focus_handle(cx), cx);
-                            }
-                        })),
-                );
-            }
+            thread = thread
+                .justify_center()
+                .items_center()
+                .child(worker_faces::FACES[4].portrait(None).render(48.))
+                .child(div().text_size(px(17.)).child("What’s on your mind?"));
         }
         if let Some(key) = &brief.waiting {
             if let Some(job) = brief.related.iter().find(|job| job.key == *key) {
-                thread = thread.child(Label::new(job.title.clone())).child(
-                    Label::new(format!("{} · {}", job.status.label(), job.detail))
-                        .color(Color::Muted),
-                );
+                thread = thread
+                    .child(
+                        div()
+                            .rounded_xl()
+                            .p_2()
+                            .bg(rgb(0xe7edf6))
+                            .child(job.title.clone()),
+                    )
+                    .child(div().text_color(rgb(MUTED)).child(job.detail.clone()));
             } else {
-                thread = thread.child(Label::new("Working…").color(Color::Muted));
+                thread = thread.child("Thinking…");
             }
         }
-        let target = brief
-            .current()
-            .map(|part| part.title.as_str())
-            .unwrap_or("Meeting");
-        let composer =
-            v_flex()
-                .flex_none()
-                .m_2()
-                .p_2()
-                .rounded_lg()
-                .gap_2()
-                .border_1()
-                .border_color(border)
-                .bg(background)
+        let mut composer = v_flex()
+            .flex_none()
+            .m_2()
+            .p_2()
+            .gap_2()
+            .rounded(px(20.))
+            .bg(gpui::white())
+            .border_1()
+            .border_color(rgb(0xdbe1e9));
+        if brief.reviewers_open {
+            let mut options = h_flex().gap_1().flex_wrap();
+            for (role, label) in [
+                (None, "Solo"),
+                (Some(Role::Strategy), "Assumptions"),
+                (Some(Role::Coding), "Technical risks"),
+            ] {
+                options = options.child(
+                    Button::new(label, label)
+                        .color(ink(if role == brief.reviewer {
+                            0x3959ad
+                        } else {
+                            MUTED
+                        }))
+                        .size(ButtonSize::Compact)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(b) = &mut this.brief {
+                                b.reviewer = role;
+                                b.reviewers_open = false;
+                                window.focus(&b.input.focus_handle(cx), cx);
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            composer = composer
                 .child(
-                    Label::new(format!("Chat edits · {target}"))
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
+                    div()
+                        .text_size(px(12.))
+                        .px_2()
+                        .text_color(rgb(MUTED))
+                        .child("If needed, a second run checks one passage against your request."),
                 )
-                .child(brief.input.clone())
+                .child(options);
+        }
+        if let Some(role) = brief.reviewer {
+            composer = composer.child(
+                div()
+                    .pl_2()
+                    .text_color(rgb(0x3959ad))
+                    .text_size(px(12.))
+                    .child(role.check().unwrap_or_default()),
+            );
+        }
+        composer = composer.child(
+            h_flex()
+                .gap_1()
+                .child(
+                    icon(
+                        "reviewers",
+                        IconName::Plus,
+                        "Request a specific check",
+                        brief.reviewer.is_some(),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(b) = &mut this.brief {
+                            b.reviewers_open = !b.reviewers_open;
+                        }
+                        cx.notify();
+                    })),
+                )
+                .child(div().flex_1().min_w_0().child(brief.input.clone()))
                 .child(
                     h_flex()
-                        .gap_1()
-                        .justify_between()
+                        .id("ask")
+                        .size(px(32.))
+                        .justify_center()
+                        .rounded_full()
+                        .bg(rgb(if brief.waiting.is_some() {
+                            0x97a5ba
+                        } else {
+                            INK
+                        }))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0x445990)))
+                        .tooltip(Tooltip::text("Send  ↵"))
                         .child(
-                            Button::new("draft", "Draft follow-up")
-                                .label_size(LabelSize::Small)
-                                .disabled(brief.waiting.is_some())
-                                .tooltip(Tooltip::text("Create a private draft in Follow-ups"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.ask_brief(true, window, cx)
-                                })),
+                            Icon::new(IconName::ArrowUp)
+                                .color(ink(0xffffff))
+                                .size(IconSize::Small),
                         )
-                        .child(
-                            Button::new("ask", "Ask ↵")
-                                .style(ButtonStyle::Filled)
-                                .disabled(brief.waiting.is_some())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.ask_brief(false, window, cx)
-                                })),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.ask_brief(false, window, cx)),
                         ),
-                );
+                ),
+        );
         v_flex()
             .min_h_0()
             .flex_1()
@@ -824,7 +1203,7 @@ impl ResultNote {
             .into_any_element()
     }
     fn activity(&self, brief: &Brief, cx: &mut Context<Self>) -> AnyElement {
-        let border = cx.theme().colors().border;
+        let border = rgb(RULE);
         let mut list = v_flex()
             .id("activity-log")
             .min_h_0()
@@ -839,13 +1218,13 @@ impl ResultNote {
                     .flex_none()
                     .child(
                         Label::new(job.status.label())
-                            .color(Color::Accent)
+                            .color(ink(0x3959ad))
                             .size(LabelSize::Small),
                     )
-                    .child(Label::new(job.title.clone()).line_clamp(3))
+                    .child(Label::new(job.title.clone()).color(ink(INK)).line_clamp(3))
                     .child(
                         Label::new(job.detail.clone())
-                            .color(Color::Muted)
+                            .color(ink(MUTED))
                             .line_clamp(3),
                     ),
             );
@@ -865,22 +1244,23 @@ impl ResultNote {
                         .justify_between()
                         .child(
                             Label::new(part.kind())
-                                .color(Color::Accent)
+                                .color(ink(0x3959ad))
                                 .size(LabelSize::Small),
                         )
                         .child(
                             Button::new(("jump", i), "Open")
+                                .color(ink(INK))
                                 .size(ButtonSize::Compact)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.select_part(key.clone(), window, cx)
                                 })),
                         ),
                 )
-                .child(Label::new(part.title.clone()).line_clamp(3))
+                .child(Label::new(part.title.clone()).color(ink(INK)).line_clamp(3))
                 .child(
                     Label::new(format!("{}  {}", author(&part.author), stamp(part.at)))
                         .size(LabelSize::Small)
-                        .color(Color::Muted),
+                        .color(ink(MUTED)),
                 );
             for (j, version) in part.history.iter().enumerate().rev() {
                 let key = part.key.clone();
@@ -900,6 +1280,7 @@ impl ResultNote {
                 );
                 row = row.child(
                     Button::new(SharedString::from(format!("version-{i}-{j}")), title)
+                        .color(ink(INK))
                         .size(ButtonSize::Compact)
                         .label_size(LabelSize::Small)
                         .toggle_state(preview)
@@ -914,30 +1295,55 @@ impl ResultNote {
                     let key = part.key.clone();
                     row = row
                         .child(
-                            div()
-                                .p_2()
-                                .rounded_md()
-                                .bg(cx.theme().colors().editor_background)
-                                .child(
-                                    Label::new(if version.body.is_empty() {
-                                        "Empty note".into()
-                                    } else {
-                                        version.body.clone()
-                                    })
-                                    .size(LabelSize::Small),
-                                ),
+                            div().p_2().rounded_md().bg(gpui::white()).child(
+                                Label::new(if version.body.is_empty() {
+                                    "Empty note".into()
+                                } else {
+                                    version.body.clone()
+                                })
+                                .size(LabelSize::Small)
+                                .color(ink(INK)),
+                            ),
                         )
                         .child(
-                            Button::new(("restore", i), "Restore this version").on_click(
-                                cx.listener(move |this, _, window, cx| {
+                            Button::new(("restore", i), "Restore this version")
+                                .color(ink(INK))
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     this.update_part(key.clone(), Change::Restore(j), window, cx)
-                                }),
-                            ),
+                                })),
                         );
                 }
             }
             list = list.child(row);
         }
         list.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn outline_uses_source_byte_offsets_and_skips_canvas_code() {
+        let text = "🥁\n## Goals\n```flow\n# Hidden\n```\n**Next**";
+        assert_eq!(
+            outline(text),
+            vec![
+                (text.find("##").unwrap(), "Goals".into()),
+                (text.find("**").unwrap(), "Next".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_title_is_promoted_without_changing_the_saved_markdown() {
+        let part = Section {
+            key: "live:prep:1".into(),
+            body: "# Design — Review\r\n\r\nDiscuss".into(),
+            ..Default::default()
+        };
+        let prefix = title_prefix(&part, "Design - Review");
+        assert_eq!(format!("{prefix}Discuss"), part.body);
+        assert!(title_prefix(&part, "Other").is_empty());
     }
 }

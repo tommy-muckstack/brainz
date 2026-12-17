@@ -60,6 +60,7 @@ pub(super) fn running(work: &Work) -> bool {
 pub(super) struct Faces {
     scope: Option<(PathBuf, DotMode)>,
     completed: std::collections::HashMap<Uuid, Face>,
+    roles: std::collections::HashMap<Uuid, Face>,
     slots: [Option<Uuid>; FACES.len()],
 }
 
@@ -75,6 +76,21 @@ impl Faces {
             self.completed.clear();
         }
 
+        use codex_work::specialists::Role;
+        self.roles.clear();
+        if inbox.mode == DotMode::Codex {
+            for work in &inbox.items {
+                let lead = work.worker.as_deref().and_then(|s| s.split(" + ").next());
+                let role = if work.meeting.is_some() {
+                    Some(Role::Meetings)
+                } else {
+                    Role::ALL.into_iter().find(|r| Some(r.name()) == lead)
+                };
+                if let Some(role) = role {
+                    self.roles.insert(work.id, role.face());
+                }
+            }
+        }
         let status = |id: Uuid| {
             inbox
                 .items
@@ -148,8 +164,9 @@ impl Faces {
     }
 
     pub(super) fn result_face(&self, id: Uuid) -> Face {
-        self.completed
+        self.roles
             .get(&id)
+            .or_else(|| self.completed.get(&id))
             .copied()
             .or_else(|| self.get(id))
             .unwrap_or_else(|| {
@@ -159,7 +176,11 @@ impl Faces {
     }
 
     pub(super) fn get(&self, id: Uuid) -> Option<Face> {
-        FACES.get(self.position(id)).copied()
+        self.roles
+            .get(&id)
+            .filter(|_| self.position(id) < FACES.len())
+            .or_else(|| FACES.get(self.position(id)))
+            .copied()
     }
 }
 
@@ -687,6 +708,10 @@ mod tests {
         });
         cx.run_until_parked();
         menu.read_with(cx, |menu, cx| assert_eq!(menu.idle_workers(cx).count(), 0));
+        let details = cx.debug_bounds("work-view").expect("work details");
+        cx.simulate_click(details.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("recent-0").is_none());
         let plus = cx
             .debug_bounds("queue-task-plus")
             .expect("queue while full");
@@ -836,23 +861,28 @@ mod tests {
             "expected movement {first:?} {second:?} to {moved:?}"
         );
         assert_eq!(moved.origin.y, second.origin.y);
-        let idle = cx.debug_bounds("crew-idle-1").expect("available cat");
-        cx.simulate_click(idle.center(), Default::default());
+        // Idle capacity no longer competes with the private role picker.
+        assert!(cx.debug_bounds("crew-idle-1").is_none());
+        let picker = cx.debug_bounds("choose-role").expect("automatic routing");
+        cx.simulate_click(picker.center(), Default::default());
+        cx.run_until_parked();
+        let strategy = cx.debug_bounds("agent-Strategy").expect("strategy role");
+        cx.simulate_click(strategy.center(), Default::default());
         cx.run_until_parked();
         cx.simulate_keystrokes("p l a n");
         menu.update(cx, |menu, cx| {
-            assert_eq!(menu.requested_slot, Some(1));
-            assert_eq!(menu.dot_editor.read(cx).text(cx), "plan");
-            menu.composing = false;
-            cx.notify();
-        });
-        menu.update(cx, |menu, cx| {
+            assert_eq!(menu.requested_slot, None);
+            assert_eq!(menu.editor.read(cx).text(cx), "plan");
+            assert_eq!(
+                menu.command.plan("plan").lead,
+                codex_work::specialists::Role::Strategy
+            );
             menu.dot_online = false;
             cx.notify();
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("crew-portrait-1").is_none());
-        assert!(cx.debug_bounds("crew-idle-1").is_some());
+        assert!(cx.debug_bounds("crew-idle-1").is_none());
         menu.read_with(cx, |menu, cx| assert_eq!(menu.idle_workers(cx).count(), 0));
     }
 }

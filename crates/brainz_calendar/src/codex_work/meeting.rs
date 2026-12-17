@@ -151,6 +151,7 @@ fn combine(jobs: &mut Vec<Job>, id: Uuid) -> Result<Uuid> {
     let mut incoming = jobs.remove(index);
     let meeting = incoming.work.meeting.clone().context("Missing meeting")?;
     let mut part = Section {
+        suggestion: incoming.work.suggestion.take(),
         key: format!("live:prep:{id}"),
         title: meeting.title.clone(),
         body: incoming
@@ -322,6 +323,7 @@ fn checkpoint(part: &mut Section, author: &str, typing: bool) {
             at: part.at,
         });
     }
+    part.suggestion = None;
     part.at = Some(now);
     part.author = author.into();
 }
@@ -693,6 +695,36 @@ mod tests {
         };
         queue.save(root)?;
         queues()?.insert(root.into(), queue);
+        Ok(())
+    }
+
+    #[test]
+    fn a_review_stays_out_of_the_draft_and_future_context_until_applied() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut answer = result("today", "question", "Ship to all accounts.");
+        let id = answer.work.id;
+        let key = answer.work.prep_key.clone().context("key")?;
+        let proposal = crate::dot_work::Suggestion {
+            reviewer: "Coding".into(),
+            quote: "Ship to all accounts.".into(),
+            reason: "No rollback plan".into(),
+            replacement: "Start with a small canary.".into(),
+        };
+        answer.work.suggestion = Some(proposal.clone());
+        let mut jobs = vec![answer];
+        combine(&mut jobs, id)?;
+        let mut next = result("today", "question", "");
+        add_context(&mut next, &jobs);
+        let context = next.note.context("context")?;
+        assert!(context.contains("Ship to all accounts.") && !context.contains("canary"));
+        install(root, jobs)?;
+        assert!(super::super::dismiss_suggestion(root, id, Some("wrong"), &proposal).is_err());
+        super::super::dismiss_suggestion(root, id, Some(&key), &proposal)?;
+        let saved = super::super::ready_result(root, id)?;
+        let part = saved.sections.first().context("section")?;
+        assert!(part.suggestion.is_none() && part.history.is_empty());
+        assert_eq!(part.body, "Ship to all accounts.");
         Ok(())
     }
 
