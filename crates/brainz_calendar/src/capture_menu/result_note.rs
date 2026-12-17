@@ -2164,13 +2164,14 @@ mod tests {
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             editor::init(cx);
         });
-        let work=serde_json::from_value(serde_json::json!({
+        let work: dot_work::Work=serde_json::from_value(serde_json::json!({
             "id":Uuid::new_v4(),"title":"Weekly","status":"ready","result":"Agenda",
             "meeting":{"key":"one","calendar":"Work","start":Local::now(),"duration_seconds":123,"title":"Weekly"},
             "sections":[{"key":"live:prep:a","title":"Weekly","body":"Agenda","done":false},
             {"key":"live:research:b","title":"When?","body":"On Thursday.","done":false}],
             "milestone":"Finished","updated_at":chrono::Utc::now()
         })).expect("meeting");
+        let meeting = work.meeting.clone().expect("linked meeting");
         let (note, cx) = cx.add_window_view(|window, cx| {
             let mut note = ResultNote::new(
                 PathBuf::new(),
@@ -2190,6 +2191,15 @@ mod tests {
         let tab = cx.debug_bounds("brief-live-tab").expect("Live in contents");
         cx.simulate_click(tab.center(), Default::default());
         cx.run_until_parked();
+        assert!(cx.debug_bounds("live-highlights").is_some());
+        assert!(cx.debug_bounds("live-transcript").is_none());
+        cx.update(|_, cx| {
+            native_capture::simulate_captions(Path::new(""), meeting, cx);
+            cx.refresh_windows();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("live-transcript").is_some());
+        assert!(cx.debug_bounds("interim-caption").is_some());
         assert!(cx.debug_bounds("live-highlights").is_some());
         assert!(cx.debug_bounds("document-formatting").is_some());
         note.read_with(cx, |note, cx| {

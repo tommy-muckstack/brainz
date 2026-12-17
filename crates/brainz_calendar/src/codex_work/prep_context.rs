@@ -50,7 +50,7 @@ pub(super) fn has_previous(root: &Path, event: &CalendarEvent) -> Result<bool> {
         .is_some_and(|queue| !prior_notes(&queue.jobs, &series, event.start).is_empty()))
 }
 
-fn excerpt(text: &str, limit: usize) -> String {
+pub(super) fn excerpt(text: &str, limit: usize) -> String {
     let content = without_urls(text);
     if content.chars().count() <= limit {
         return content;

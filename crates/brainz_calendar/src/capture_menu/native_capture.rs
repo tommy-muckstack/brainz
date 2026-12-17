@@ -45,6 +45,71 @@ struct Entry {
     duration_seconds: Option<u64>,
 }
 
+#[derive(Clone, Deserialize)]
+pub(super) struct Caption {
+    pub speaker: String,
+    pub time: String,
+    pub text: String,
+}
+
+#[derive(Clone, Deserialize)]
+pub(super) struct CaptionFrame {
+    session: Uuid,
+    pub start: usize,
+    pub lines: Vec<Caption>,
+    pub partials: Vec<Caption>,
+}
+
+type CaptionSender = smol::channel::Sender<CaptionFrame>;
+
+fn caption_stream(cx: &mut App) -> (Entity<Option<CaptionFrame>>, CaptionSender) {
+    // Speech corrections replace the preceding snapshot, even if the UI is busy.
+    let (sender, receiver) = smol::channel::bounded(1);
+    let frames = cx.new(|cx| {
+        cx.spawn(async move |frames, cx| {
+            while let Ok(frame) = receiver.recv().await {
+                if frames
+                    .update(cx, |latest, cx| {
+                        *latest = Some(frame);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        None
+    });
+    (frames, sender)
+}
+
+#[cfg(test)]
+pub(super) fn simulate_captions(root: &Path, meeting: dot_work::MeetingRef, cx: &mut App) {
+    let session = Uuid::new_v4();
+    let (frames, sender) = caption_stream(cx);
+    let recorder = &mut cx.default_global::<MenuState>().recorder;
+    recorder.meeting = Some(meeting);
+    recorder.live = Some(LiveCall {
+        root: Some(root.into()),
+        session,
+        started: Local::now(),
+        listening: true,
+        stopped: None,
+    });
+    recorder.captions = Some(frames);
+    let input = format!(
+        "{}\n{{\"status\":\"cancelled\"}}\n",
+        serde_json::json!({
+            "session":session,"start":0,
+            "lines":[{"speaker":"Me","time":"00:02","text":"When?"}],
+            "partials":[{"speaker":"Call","time":"00:04","text":"On Friday"}]
+        })
+    );
+    read_meeting_output(input.as_bytes(), sender).expect("synthetic meeting pipe");
+}
+
 #[derive(Clone, PartialEq)]
 pub(super) struct LiveCall {
     pub session: Uuid,
@@ -55,6 +120,23 @@ pub(super) struct LiveCall {
 }
 
 impl Recorder {
+    pub(super) fn captions_for<'a>(
+        &'a self,
+        root: &Path,
+        meeting: &dot_work::MeetingRef,
+        cx: &'a App,
+    ) -> Option<&'a CaptionFrame> {
+        let live = self.live_for(root, meeting)?;
+        if !live.listening || live.stopped.is_some() {
+            return None;
+        }
+        self.captions
+            .as_ref()?
+            .read(cx)
+            .as_ref()
+            .filter(|frame| frame.session == live.session)
+    }
+
     fn notice_to_retire(&self, now: DateTime<Local>) -> Option<String> {
         let call = self.live.as_ref()?;
         let event = self.meeting.as_ref()?.event.as_deref()?;
@@ -87,6 +169,7 @@ pub(super) struct Review {
 #[derive(Default)]
 pub(super) struct Recorder {
     live: Option<LiveCall>,
+    captions: Option<Entity<Option<CaptionFrame>>>,
     meeting: Option<dot_work::MeetingRef>,
     active: Option<(Kind, Option<PathBuf>)>,
     pub(super) draft: Option<Review>,
@@ -138,6 +221,11 @@ pub(super) fn meeting_transcript(brain: &Path, id: Uuid) -> Option<PathBuf> {
             .join(id.to_string().to_uppercase()),
     )?
     .transcript
+}
+
+pub(crate) fn recording_text(brain: &Path, id: Uuid) -> Option<String> {
+    let path = meeting_transcript(brain, id)?;
+    read_private(&path, 1_000_000).filter(|text| !text.trim().is_empty())
 }
 
 fn link_recording(brain: &Path, meeting: Option<dot_work::MeetingRef>, file: &Path) -> Result<()> {
@@ -261,6 +349,22 @@ pub(super) fn recent(brain: Option<&Path>) -> Vec<Capture> {
     captures
 }
 
+fn read_meeting_output(reader: impl std::io::BufRead, captions: CaptionSender) -> Result<Vec<u8>> {
+    let mut response = None;
+    for line in reader.split(b'\n') {
+        let line = line?;
+        if let Ok(frame) = serde_json::from_slice::<CaptionFrame>(&line) {
+            // A closed brief must never interrupt the underlying recording.
+            if captions.force_send(frame).is_err() {
+                continue;
+            }
+        } else {
+            response = Some(line);
+        }
+    }
+    response.context("Missing meeting capture result")
+}
+
 #[allow(clippy::disallowed_methods, reason = "runs on the background executor")]
 fn invoke(
     brain: Option<&Path>,
@@ -268,6 +372,7 @@ fn invoke(
     stop: bool,
     title: Option<String>,
     ui_font: Option<String>,
+    captions: Option<CaptionSender>,
 ) -> Result<(bool, Option<PathBuf>)> {
     let executable = std::env::current_exe()?;
     let mut command = Command::new(executable.with_file_name("brainz-capture"));
@@ -289,9 +394,27 @@ fn invoke(
             command.env("BRAINZ_UI_FONT", font);
         }
     }
-    let output = command.output()?;
-    anyhow::ensure!(output.status.success(), "Capture helper failed");
-    let response: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let output = if let Some(captions) = captions {
+        use std::process::Stdio;
+        let mut child = command
+            .env("BRAINZ_BRIEF_CAPTIONS", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let result = child
+            .stdout
+            .take()
+            .context("Missing meeting pipe")
+            .and_then(|pipe| read_meeting_output(std::io::BufReader::new(pipe), captions));
+        anyhow::ensure!(child.wait()?.success(), "Capture helper failed");
+        result?
+    } else {
+        let output = command.output()?;
+        anyhow::ensure!(output.status.success(), "Capture helper failed");
+        output.stdout
+    };
+    let response: serde_json::Value = serde_json::from_slice(&output)?;
     let saved = response["status"] != "cancelled";
     // Only a regular file inside this Brain's private capture library.
     // Compared resolved, since a Brain can sit behind a symlinked folder.
@@ -357,6 +480,13 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
         (current, false)
     };
     recorder.error = None;
+    let captions = if kind == Kind::Meeting && !stop && brain.is_some() {
+        let (frames, sender) = caption_stream(cx);
+        cx.default_global::<MenuState>().recorder.captions = Some(frames);
+        Some(sender)
+    } else {
+        None
+    };
     cx.refresh_windows();
     let joined_notice = meeting
         .as_ref()
@@ -377,7 +507,7 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
         }
         let result = cx
             .background_spawn(async move {
-                let result=invoke(brain.as_deref(), kind, stop, title, ui_font)?;
+                let result=invoke(brain.as_deref(), kind, stop, title, ui_font, captions)?;
                 if kind==Kind::Meeting && !stop && let (true,Some(file))=&result && let Some(brain)=brain.as_deref(){
                     link_recording(brain,meeting,file).log_err();
                 }
@@ -392,6 +522,7 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
                 recorder.active = None;
                 recorder.meeting = None;
                 recorder.live=None;
+                recorder.captions=None;
                 recorder.saving = false;
             }
             match result {
@@ -1358,6 +1489,67 @@ pub(super) fn listen(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn live_corrections_replace_partials_and_stop_at_session_boundaries(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let now = Local::now();
+        let meeting =
+            dot_work::MeetingRef::from(&super::super::tests::event("pilot", now, 30, false));
+        let root = Path::new("/example");
+        let session = Uuid::new_v4();
+        let (frames, sender) = cx.update(caption_stream);
+        let mut recorder = Recorder {
+            meeting: Some(meeting.clone()),
+            live: Some(LiveCall {
+                root: Some(root.into()),
+                session,
+                started: now,
+                listening: true,
+                stopped: None,
+            }),
+            captions: Some(frames),
+            ..Default::default()
+        };
+        let mut input = String::new();
+        for words in ["Thurs", "Thursday"] {
+            input.push_str(&format!(
+                "{}\n",
+                serde_json::json!({
+                    "session":session,"start":1,"lines":[],
+                    "partials":[{"speaker":"Call","time":"00:04","text":words}]
+                })
+            ));
+        }
+        let result = r#"{"file":"Meeting.m4a"}"#;
+        input.push_str(result);
+        assert_eq!(
+            read_meeting_output(input.as_bytes(), sender).expect("result"),
+            result.as_bytes()
+        );
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let frame = recorder.captions_for(root, &meeting, cx).expect("current");
+            assert_eq!(frame.partials.len(), 1);
+            assert_eq!(frame.partials.first().expect("corrected").text, "Thursday");
+            assert!(
+                recorder
+                    .captions_for(Path::new("/other"), &meeting, cx)
+                    .is_none()
+            );
+            recorder.live.as_mut().expect("call").listening = false;
+            assert!(recorder.captions_for(root, &meeting, cx).is_none());
+            let live = recorder.live.as_mut().expect("call");
+            live.listening = true;
+            live.stopped = Some(5);
+            assert!(recorder.captions_for(root, &meeting, cx).is_none());
+            let live = recorder.live.as_mut().expect("call");
+            live.stopped = None;
+            live.session = Uuid::new_v4();
+            assert!(recorder.captions_for(root, &meeting, cx).is_none());
+        });
+    }
 
     #[test]
     fn live_status_and_notice_are_specific_to_the_recorded_invite() {
