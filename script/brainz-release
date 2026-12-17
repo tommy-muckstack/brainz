@@ -255,6 +255,41 @@ else
     exit 1
 fi
 
+# GitHub uploads of the large DMG sometimes stall with no progress, so each
+# attempt gets a deadline (perl's alarm, as macOS has no `timeout`) and the
+# release stays a draft until the asset is confirmed.
+with_deadline() { perl -e 'alarm shift; exec @ARGV or die "exec: $!"' "$@"; }
+
+publish_github() {
+    local prerelease_flag=() attempt
+    if [[ "$CHANNEL" == preview ]]; then prerelease_flag=(--prerelease); fi
+    gh release create "v$VERSION" --draft --repo "$GH_REPO" --title "Brainz $VERSION" \
+        --target "$RELEASE_COMMIT" \
+        --notes-file "$DIST/release-notes.md" ${prerelease_flag[@]+"${prerelease_flag[@]}"}
+    for attempt in 1 2 3; do
+        if with_deadline 480 gh release upload "v$VERSION" "$DMG_PATH" --clobber --repo "$GH_REPO"; then
+            break
+        fi
+        echo "GitHub upload attempt $attempt failed or stalled; retrying." >&2
+        if (( attempt == 3 )); then return 1; fi
+    done
+    local uploaded
+    uploaded=$(gh release view "v$VERSION" --repo "$GH_REPO" --json assets \
+        --jq ".assets[] | select(.name == \"$(basename "$DMG_PATH")\") | .size")
+    if [[ "$uploaded" != "$(stat -f %z "$DMG_PATH")" ]]; then
+        echo "GitHub asset size does not match the DMG." >&2
+        return 1
+    fi
+    gh release edit "v$VERSION" --draft=false --repo "$GH_REPO" >/dev/null
+}
+
+publish_latest() {
+    npx --yes vercel@51.6.1 blob put "$DMG_PATH" --pathname "$SLUG.dmg" \
+        --access public --allow-overwrite true --content-type application/x-apple-diskimage --cache-control-max-age 300
+    verify_download "$BLOB_HOST/$SLUG.dmg"
+}
+
+github_pid=""
 if ! $NO_GITHUB && command -v gh >/dev/null 2>&1; then
     # This is a fork, so `gh` would otherwise target upstream Zed.
     GH_REPO="$(git remote get-url origin | sed -E 's#.*github.com[:/]##; s#\.git$##')"
@@ -262,21 +297,21 @@ if ! $NO_GITHUB && command -v gh >/dev/null 2>&1; then
     if gh release view "v$VERSION" --repo "$GH_REPO" >/dev/null 2>&1; then
         echo "Release v$VERSION already exists; refusing to overwrite it." >&2
         exit 1
-    else
-        prerelease_flag=()
-        if [[ "$CHANNEL" == preview ]]; then prerelease_flag=(--prerelease); fi
-        gh release create "v$VERSION" "$DMG_PATH" --repo "$GH_REPO" --title "Brainz $VERSION" \
-            --target "$RELEASE_COMMIT" \
-            --notes-file "$DIST/release-notes.md" ${prerelease_flag[@]+"${prerelease_flag[@]}"}
     fi
+    publish_github &
+    github_pid=$!
 fi
 
+# The GitHub release and the latest DMG upload run side by side; the feed,
+# which is what moves people to this version, goes out only after both.
+if ! $NO_UPLOAD && [[ "$CHANNEL" == stable ]]; then
+    publish_latest
+fi
+if [[ -n "$github_pid" ]] && ! wait "$github_pid"; then
+    echo "GitHub release v$VERSION failed; feed left unchanged." >&2
+    exit 1
+fi
 if ! $NO_UPLOAD; then
-    if [[ "$CHANNEL" == stable ]]; then
-        npx --yes vercel@51.6.1 blob put "$DMG_PATH" --pathname "$SLUG.dmg" \
-            --access public --allow-overwrite true --content-type application/x-apple-diskimage --cache-control-max-age 300
-        verify_download "$BLOB_HOST/$SLUG.dmg"
-    fi
     npx --yes vercel@51.6.1 blob put "$FEED_PATH" --pathname "$FEED_NAME" \
         --access public --allow-overwrite true --content-type application/json --cache-control-max-age 300
 fi
