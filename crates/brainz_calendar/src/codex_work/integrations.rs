@@ -787,7 +787,7 @@ pub(super) fn prep_enabled(grants: &grants::Grants) -> bool {
     })
 }
 
-pub(super) fn google_file(link: &str) -> Option<(&'static str, String)> {
+pub(crate) fn google_file(link: &str) -> Option<(&'static str, String)> {
     let url = url::Url::parse(link).ok()?;
     if url.scheme() != "https"
         || url.host_str() != Some("docs.google.com")
@@ -809,6 +809,68 @@ pub(super) fn google_file(link: &str) -> Option<(&'static str, String)> {
         _ => return None,
     };
     Some((server, segment(id).ok()?.to_owned()))
+}
+
+// The sidebar only needs metadata. Keep this separate from reading the
+// document body for a worker, and never resolve arbitrary links on the web.
+fn title_args(id: &str) -> [String; 5] {
+    [
+        "docs".into(),
+        "documents".into(),
+        "get".into(),
+        "--params".into(),
+        json!({"documentId":id, "fields":"documentId,title"}).to_string(),
+    ]
+}
+
+fn is_title_lookup(args: &[String]) -> bool {
+    let Some(params) = args
+        .last()
+        .and_then(|arg| serde_json::from_str::<Value>(arg).ok())
+    else {
+        return false;
+    };
+    params["documentId"]
+        .as_str()
+        .is_some_and(|id| segment(id).is_ok() && args == title_args(id))
+}
+
+pub(crate) async fn document_title(root: &Path, id: &str) -> Option<String> {
+    segment(id).ok()?;
+    let provider = brainz_ai::AvatarProvider::current();
+    let granted = || {
+        provider == brainz_ai::AvatarProvider::current()
+            && super::proactive::Settings::load(root).is_ok_and(|s| s.connected_prep)
+            && grants::Grants::load_for(root, provider).is_ok_and(|g| {
+                g.access(DRIVE) == Some(grants::Access::Research) && g.current_native(DRIVE)
+            })
+    };
+    if !granted() {
+        return None;
+    }
+    let data = Invocation {
+        root,
+        job: None,
+        server: DRIVE,
+    }
+    .invoke(&title_args(id), None)
+    .await
+    .ok()?;
+    if !granted() || data["documentId"].as_str()? != id {
+        return None;
+    }
+    let title = data["title"].as_str()?.trim();
+    (!title.is_empty()).then(|| title.chars().take(256).collect())
+}
+
+#[test]
+fn sidebar_doc_lookup_only_accepts_the_exact_title_request() {
+    assert!(is_title_lookup(&title_args("doc_1")));
+    assert!(!is_title_lookup(&title_args("../another")));
+    let mut args = title_args("doc_1");
+    args[4] = json!({"documentId":"doc_1","fields":"body"}).to_string();
+    assert!(!is_title_lookup(&args));
+    assert!(!is_title_lookup(&title_args("doc_1")[..4]));
 }
 
 pub(super) async fn prep_file(root: &Path, job: &Job, server: &str, id: &str) -> Option<String> {
@@ -899,13 +961,17 @@ impl Invocation<'_> {
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_HOST", "github.com")
             .env_remove("NODE_OPTIONS");
+        if self.job.is_none() {
+            ensure!(
+                input.is_none()
+                    && ((self.server == CALENDAR
+                        && args.starts_with(&["calendar".into(), "events".into(), "list".into()]))
+                        || (self.server == DRIVE && is_title_lookup(args))),
+                "Only invite and document title lookups are allowed"
+            );
+        }
         let check = || -> Result<()> {
             let Some(job) = self.job else {
-                ensure!(
-                    self.server == CALENDAR
-                        && args.starts_with(&["calendar".into(), "events".into(), "list".into()]),
-                    "Only invite lookup is allowed"
-                );
                 return Ok(());
             };
             ensure!(

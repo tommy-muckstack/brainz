@@ -148,61 +148,56 @@ fn load<V: Chat>(view: &mut V, inputs: Vec<Input>, window: &mut Window, cx: &mut
 }
 
 pub(super) fn picker<V: Chat>(tray: &Tray, cx: &Context<V>) -> impl IntoElement {
-    IconButton::new(
-        "attach-chat-images",
-        if V::ARTIFACT {
-            IconName::Plus
+    IconButton::new("attach-chat-images", IconName::Plus)
+        .aria_label("Attach images")
+        .tooltip(ui::Tooltip::text(if V::ARTIFACT {
+            "Attach images · Paste ⌘V or drop files. Other files insert their paths only."
         } else {
-            IconName::Image
-        },
-    )
-    .aria_label("Attach images")
-    .tooltip(ui::Tooltip::text(if V::ARTIFACT {
-        "Attach images · Paste ⌘V or drop files. Other files insert their paths only."
-    } else {
-        "Add images to Quick chat · Paste ⌘V or drop files"
-    }))
-    .when(V::ARTIFACT, |button| {
-        button
-            .icon_color(Color::Custom(gpui::rgb(0x52627a).into()))
-            .hover_background(gpui::rgb(0xe5ebf7).into())
-    })
-    .disabled(tray.loading || tray.items.len() >= MAX_IMAGES)
-    .on_click(cx.listener(|view, _, window, cx| {
-        let tray = view.tray();
-        if tray.loading {
-            return;
-        }
-        tray.loading = true;
-        tray.error = None;
-        cx.notify();
-        let selection = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Add images".into()),
-        });
-        cx.spawn_in(window, async move |view, cx| {
-            let selected = selection.await;
-            view.update_in(cx, |view, window, cx| {
-                view.tray().loading = false;
-                match selected {
-                    Ok(Ok(Some(files))) => load(
-                        view,
-                        files.into_iter().map(Input::File).collect(),
-                        window,
-                        cx,
-                    ),
-                    Ok(Ok(None)) => {}
-                    _ => view.tray().error = Some("Couldn’t open the image picker."),
-                }
-                window.focus(&view.field().focus_handle(cx), cx);
-                cx.notify();
-            })
-            .log_err();
+            "Add images to Quick chat · Paste ⌘V or drop files"
+        }))
+        .when(V::ARTIFACT, |button| {
+            button
+                .icon_color(Color::Custom(gpui::rgb(0x52627a).into()))
+                .hover_background(gpui::rgb(0xe5ebf7).into())
         })
-        .detach();
-    }))
+        .disabled(!tray.can_add())
+        .on_click(cx.listener(|view, _, window, cx| choose_images(view, window, cx)))
+}
+
+pub(super) fn choose_images<V: Chat>(view: &mut V, window: &mut Window, cx: &mut Context<V>) {
+    let tray = view.tray();
+    if !tray.can_add() {
+        return;
+    }
+    tray.loading = true;
+    tray.error = None;
+    cx.notify();
+    let selection = cx.prompt_for_paths(gpui::PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: true,
+        prompt: Some("Add images".into()),
+    });
+    cx.spawn_in(window, async move |view, cx| {
+        let selected = selection.await;
+        view.update_in(cx, |view, window, cx| {
+            view.tray().loading = false;
+            match selected {
+                Ok(Ok(Some(files))) => load(
+                    view,
+                    files.into_iter().map(Input::File).collect(),
+                    window,
+                    cx,
+                ),
+                Ok(Ok(None)) => {}
+                _ => view.tray().error = Some("Couldn’t open the image picker."),
+            }
+            window.focus(&view.field().focus_handle(cx), cx);
+            cx.notify();
+        })
+        .log_err();
+    })
+    .detach();
 }
 
 pub(super) fn paste<V: Chat>(
@@ -317,6 +312,10 @@ pub(super) fn drop_files<V: Chat>(
 }
 
 impl Tray {
+    pub fn can_add(&self) -> bool {
+        !self.loading && self.items.len() < MAX_IMAGES
+    }
+
     pub fn blocked(&self) -> bool {
         self.loading || self.error.is_some()
     }

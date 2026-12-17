@@ -8,9 +8,13 @@ Click the name or chevron on **Work**, **Calendar**, **Sticky Notes** or **Captu
 
 On Mac, the native screenshot tool stores the PNG, metadata and any OCR text under `~/Library/Application Support/Brainz/Captures/`, outside the paired Brain. It also copies the image to the system clipboard. At startup and daily while running, Brainz deletes recognized screenshots older than 90 days, including their OCR and rendering metadata. It skips recent edits, unrecognized files, symbolic links, video and meeting recordings. Export anything you want to keep. This does not remove earlier copies you shared or saved elsewhere.
 
+## Adding context
+
+Open **+** in Ask Brainz. Choose **Meeting notes** for recent briefs or **Brain notes** to find excerpts matching your prompt. An empty prompt shows recent Brain notes. Select up to three excerpts. Click the note count to review the text or remove a selection. Escape or a click outside dismisses the menu.
+
 ## Images in Quick chat
 
-Paste a screenshot with **⌘V**, drag files onto the avatar input or use the image button. An attachment routes the message to Quick chat. Remove an image with the × on its thumbnail. Send a question or just the images. You can add more in the follow-up field.
+Paste a screenshot with **⌘V**, drag files onto the avatar input or choose **+ → Add images** below the prompt. An image routes the message to Quick chat. Remove an image with the × on its thumbnail. Send a question or just the images. You can add more in the follow-up field.
 
 Attach up to four PNG, JPEG, WebP, GIF or TIFF files per message, each up to 20 MB and 32 megapixels. Brainz sends a resized still image to your chosen provider when you submit. The chat retains the last two completed turns for follow-ups. Image data stays out of the Brain and local Activity log. The question text still appears in Activity.
 
@@ -165,9 +169,9 @@ Hover over a box and drag a side dot to another box or click a dot and then clic
 
 ## Meeting prep
 
-**Where we left off** summarizes relevant prior meetings when supported by the notes. Prep can use earlier saved meeting notes in the same calendar series and relevant notes from the paired Brain. **Attachments** below the contents lists the invitation and related links. Open a file from there to see the original. The invite can fall back to event details and the day in Calendar. **Sources** stays separate from the editable text.
+**Where we left off** summarizes relevant prior meetings when supported by the notes. Prep can use earlier saved meeting notes in the same calendar series and relevant notes from the paired Brain. **Attachments** below the contents shows the dated calendar invite and up to four related links. Expand the remaining links or **Transcripts** separately. Transcripts show the source and the date from a matching note or invitation when available. Open a file from there to see the original. The invite can fall back to event details and the day in Calendar. **Sources** stays separate from the editable text.
 
-For linked Google files, enable **Research before meetings** and allow automatic reads for the appropriate connectors. Calendar access can resolve a matching invitation and its attachments. Prep can include excerpts from up to three linked Docs, Sheets or Slides files. A link by itself does not mean Brainz read the file. Relevant excerpts go to the active provider.
+For linked Google files, enable **Research before meetings** and allow automatic reads for the appropriate connectors. Calendar access can resolve a matching invitation and its attachments. With **Research before meetings** and Drive & Docs Auto-read enabled, opening a brief can retrieve up to three missing Google Doc titles from the invite and related Brain notes. This lookup requests only the document ID and title, and the titles stay in the open brief. Prep can include excerpts from up to three linked Docs, Sheets or Slides files. A link by itself does not mean Brainz read the file. Relevant excerpts go to the active provider.
 
 Select text and choose a color from the formatting bar or use **⌘U** for underline. Use **Tab** and **Shift-Tab** to change list levels.
 

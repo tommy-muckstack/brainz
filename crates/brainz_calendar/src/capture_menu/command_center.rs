@@ -1,4 +1,5 @@
 //! The main avatar chooses a local role independently of execution capacity.
+use super::workbench::small;
 use super::*;
 use codex_work::specialists::{Plan, Role};
 use ui::Tooltip;
@@ -14,9 +15,17 @@ pub(super) struct Composer {
     editing: Option<(Role, Entity<Editor>)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddPage {
+    Menu,
+    Meetings,
+    Brain,
+    Selected,
+}
+
 #[derive(Default)]
 pub(super) struct Sources {
-    open: bool,
+    page: Option<AddPage>,
     auto: bool,
     selected: Vec<String>,
     matches: Vec<String>,
@@ -42,15 +51,25 @@ impl Sources {
         }
     }
 
-    fn label(&self) -> &'static str {
+    fn label(&self) -> Option<&'static str> {
         match self.selected.len() {
-            0 if self.auto => "Auto search",
-            0 => "Task only",
-            1 => "1 source",
-            2 => "2 sources",
-            _ => "3 sources",
+            0 => self.auto.then_some("Auto search"),
+            1 => Some("1 note"),
+            2 => Some("2 notes"),
+            _ => Some("3 notes"),
         }
     }
+}
+
+fn source_label(header: &str) -> (&str, Option<&str>) {
+    if let Some((prefix, time)) = header.rsplit_once(" · ")
+        && let Some((title, date)) = prefix.rsplit_once(" · ")
+        && date.contains(',')
+        && time.contains(':')
+    {
+        return (title, header.get(title.len() + " · ".len()..));
+    }
+    (header.rsplit('/').next().unwrap_or(header), None)
 }
 
 fn brief_source(work: &dot_work::Work) -> Option<String> {
@@ -325,6 +344,9 @@ impl MenuView {
     }
 
     pub(super) fn send_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dismiss_add_menu(window, cx) {
+            return;
+        }
         let text = self.editor.read(cx).text(cx).trim().to_owned();
         if self.images.blocked()
             || (text.is_empty() && self.images.items.is_empty())
@@ -387,7 +409,11 @@ impl MenuView {
         self.command.sources.search = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let mut hits = proactive::matching_excerpts(&brain, &query)?;
+                    let mut hits = if query.trim().is_empty() {
+                        proactive::recent(&brain)?
+                    } else {
+                        proactive::matching_excerpts(&brain, &query)?
+                    };
                     if let Some(path) =
                         target.filter(|path| path.extension().is_some_and(|ext| ext == "md"))
                     {
@@ -424,119 +450,269 @@ impl MenuView {
         cx.notify();
     }
 
-    fn source_picker(&self, quick: bool, cx: &Context<Self>) -> AnyElement {
-        let sources = &self.command.sources;
-        let mut choices = sources.selected.clone();
-        for text in sources.matches.iter().cloned().chain(
-            self.dot_inbox
-                .iter()
-                .flat_map(|inbox| inbox.items.iter())
-                .filter(|work| self.projects.includes(work.project_id.as_deref()))
-                .filter_map(brief_source)
-                .take(5),
-        ) {
-            if !choices.contains(&text) {
-                choices.push(text)
-            }
+    pub(super) fn dismiss_add_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.command.sources.page.take().is_none() {
+            return false;
         }
-        let find_notes = Button::new(
-            "find-sources",
-            if sources.search.is_some() {
-                "Searching…"
-            } else {
-                "Find notes"
-            },
-        )
-        .disabled(self.brain.is_none() || sources.search.is_some())
-        .tooltip(Tooltip::text(
-            "Search this Brain using your request and include the pinned note as an option",
-        ))
-        .on_click(cx.listener(|this, _, _, cx| this.find_sources(cx)));
-        let auto = Button::new("auto-search", "Auto search")
-            .toggle_state(sources.auto)
-            .tooltip(Tooltip::text(
-                "Send matching Brain excerpts automatically on each question",
-            ))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.command.sources = Sources {
-                    open: true,
-                    auto: !this.command.sources.auto,
-                    ..Default::default()
-                };
-                cx.notify();
-            }));
-        let done =
-            Button::new("sources-done", "Done").on_click(cx.listener(|this, _, window, cx| {
-                this.command.sources.open = false;
-                window.focus(&this.editor.focus_handle(cx), cx);
-                cx.notify();
-            }));
-        let disclosure = if sources.auto {
-            "Matching notes go to your provider on every question."
-        } else if quick {
-            "Selected text goes to your provider for this chat."
-        } else {
-            "Selected text goes to the lead and stays with this task."
-        };
-        let mut panel = v_flex()
-            .gap_1()
-            .pt_1()
+        window.focus(&self.editor.focus_handle(cx), cx);
+        cx.notify();
+        true
+    }
+
+    fn add_menu(&self, quick: bool, cx: &Context<Self>) -> impl IntoElement {
+        let sources = &self.command.sources;
+        let colors = cx.theme().colors();
+        let mut trigger = div()
+            .relative()
+            .flex_none()
+            .debug_selector(|| "ask-add".into())
             .child(
-                h_flex()
-                    .gap_1()
-                    .child(find_notes)
-                    .when(quick, |row| row.child(auto))
-                    .child(div().flex_1())
-                    .child(done),
-            )
-            .child(
-                Label::new(disclosure)
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
+                IconButton::new("ask-plus", IconName::Plus)
+                    .aria_label("Add images or notes")
+                    .tooltip(Tooltip::text("Add images or notes"))
+                    .toggle_state(sources.page.is_some())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.command.expanded = false;
+                        this.command.sources.page = Some(AddPage::Menu);
+                        cx.notify();
+                    })),
             );
-        if let Some(message) = sources.message {
-            panel = panel.child(Label::new(message).size(LabelSize::Small));
+        let Some(page) = sources.page else {
+            return trigger;
+        };
+        let mut menu = v_flex()
+            .id("ask-add-menu")
+            .debug_selector(|| "ask-add-menu".into())
+            .occlude()
+            .w(px(if page == AddPage::Menu { 220. } else { 316. }))
+            .p_1p5()
+            .gap_0p5()
+            .rounded_xl()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.elevated_surface_background)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if page == AddPage::Menu {
+            let item = |id: &'static str, icon, title: &'static str| {
+                h_flex()
+                    .id(id)
+                    .debug_selector(move || id.into())
+                    .aria_label(title)
+                    .w_full()
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|row| row.bg(colors.element_hover))
+                    .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
+                    .child(div().flex_1().child(Label::new(title)))
+            };
+            menu = menu.child(
+                item("ask-upload", IconName::Image, "Add images…")
+                    .tooltip(Tooltip::text("Opens Quick chat · Paste ⌘V or drop images"))
+                    .when(!self.images.can_add(), |row| row.opacity(0.5))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.dismiss_add_menu(window, cx);
+                        chat_images::choose_images(this, window, cx);
+                    })),
+            );
+            if self.brain.is_some() {
+                for (id, icon, title, target) in [
+                    (
+                        "add-meeting",
+                        IconName::BrainzCalendar,
+                        "Meeting notes",
+                        AddPage::Meetings,
+                    ),
+                    (
+                        "add-brain",
+                        IconName::FileMarkdown,
+                        "Brain notes",
+                        AddPage::Brain,
+                    ),
+                ] {
+                    menu = menu.child(
+                        item(id, icon, title)
+                            .child(
+                                Icon::new(IconName::ChevronRight)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.command.sources.page = Some(target);
+                                if target == AddPage::Brain {
+                                    this.find_sources(cx);
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                if quick && sources.selected.is_empty() {
+                    menu = menu
+                        .child(div().h_px().bg(colors.border_variant).mx_2().my_1())
+                        .child(
+                            item("auto-search", IconName::MagnifyingGlass, "Auto search")
+                                .when(sources.auto, |row| {
+                                    row.child(Icon::new(IconName::Check).size(IconSize::Small))
+                                })
+                                .tooltip(Tooltip::text(
+                                    "Include matching Brain notes with each Quick chat question",
+                                ))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.command.sources.auto = !this.command.sources.auto;
+                                    this.dismiss_add_menu(window, cx);
+                                })),
+                        );
+                }
+            }
+        } else {
+            menu = menu.child(self.source_picker(page, quick, cx));
+        }
+        // Draw above Work without resizing the pinned composer. The dismiss
+        // layer keeps an outside click from activating a task beneath the menu.
+        trigger = trigger.child(
+            gpui::deferred(gpui::anchored().position(point(px(0.), px(0.))).child(
+                div().w(MENU_WIDTH).h(MENU_HEIGHT).occlude().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.dismiss_add_menu(window, cx);
+                    }),
+                ),
+            ))
+            .with_priority(1),
+        );
+        trigger.child(
+            gpui::deferred(
+                gpui::anchored()
+                    .offset(point(px(0.), px(32.)))
+                    .snap_to_window_with_margin(px(10.))
+                    .child(menu),
+            )
+            .with_priority(2),
+        )
+    }
+
+    fn source_picker(&self, page: AddPage, quick: bool, cx: &Context<Self>) -> AnyElement {
+        let sources = &self.command.sources;
+        let (title, choices) = match page {
+            AddPage::Meetings => (
+                "Meeting notes",
+                self.dot_inbox
+                    .iter()
+                    .flat_map(|inbox| inbox.items.iter())
+                    .filter(|work| self.projects.includes(work.project_id.as_deref()))
+                    .filter_map(brief_source)
+                    .take(12)
+                    .collect::<Vec<_>>(),
+            ),
+            AddPage::Brain => ("Brain notes", sources.matches.clone()),
+            AddPage::Selected => ("Attached notes", sources.selected.clone()),
+            AddPage::Menu => return div().into_any_element(),
+        };
+        let mut panel = v_flex().gap_1().child(
+            h_flex()
+                .gap_1()
+                .child(
+                    IconButton::new("back-to-add", IconName::ChevronLeft)
+                        .aria_label("Back")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.command.sources.page = Some(AddPage::Menu);
+                            cx.notify();
+                        })),
+                )
+                .child(Label::new(title))
+                .child(div().flex_1())
+                .child(Button::new("sources-done", "Done").on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.dismiss_add_menu(window, cx);
+                    },
+                ))),
+        );
+        if choices.is_empty() {
+            let message = match page {
+                AddPage::Brain if sources.search.is_some() => "Searching…",
+                AddPage::Brain => sources.message.unwrap_or("No matching notes."),
+                AddPage::Meetings => "No recent meeting notes in this project.",
+                _ => "No notes attached.",
+            };
+            return panel
+                .child(div().p_2().child(small(message)))
+                .into_any_element();
         }
         let mut items = v_flex()
             .id("source-list")
-            .max_h(px(174.))
+            .max_h(px(228.))
             .overflow_y_scroll()
             .gap_1();
         for (index, text) in choices.into_iter().enumerate() {
             let selected = sources.selected.contains(&text);
-            let (title, body) = text.split_once('\n').unwrap_or((&text, ""));
+            let disabled = !selected && sources.selected.len() >= 3;
+            let (header, body) = text.split_once('\n').unwrap_or((&text, ""));
+            let (title, detail) = source_label(header);
+            let colors = cx.theme().colors();
             items = items.child(
-                v_flex()
+                h_flex()
+                    .id(("source", index))
+                    .debug_selector(move || format!("note-choice-{index}"))
                     .flex_none()
-                    .rounded_lg()
-                    .p_1()
-                    .bg(cx.theme().colors().surface_background)
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .when(disabled, |row| row.opacity(0.5))
+                    .when(!disabled, |row| {
+                        row.cursor_pointer()
+                            .hover(|row| row.bg(colors.element_hover))
+                    })
+                    .tooltip(Tooltip::text(header.to_owned()))
                     .child(
-                        Button::new(("source", index), title.to_owned())
-                            .full_width()
-                            .disabled(!selected && sources.selected.len() >= 3)
-                            .start_icon(
-                                Icon::new(if selected {
-                                    IconName::Check
-                                } else {
-                                    IconName::Plus
-                                })
-                                .size(IconSize::Small),
-                            )
-                            .on_click(cx.listener({
-                                let text = text.clone();
-                                move |this, _, _, cx| {
-                                    this.command.sources.toggle(&text);
-                                    cx.notify();
-                                }
-                            })),
+                        Icon::new(if selected {
+                            IconName::Check
+                        } else {
+                            IconName::Plus
+                        })
+                        .size(IconSize::Small)
+                        .color(if selected {
+                            Color::Accent
+                        } else {
+                            Color::Muted
+                        }),
                     )
-                    .when(selected, |row| {
-                        row.child(Label::new(body.to_owned()).size(LabelSize::Small))
-                    }),
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().child(title.to_owned()))
+                            .when_some(detail, |row, date| row.child(small(date.to_owned())))
+                            .when(selected, |row| {
+                                row.child(
+                                    small(body.to_owned())
+                                        .when(page != AddPage::Selected, |label| {
+                                            label.line_clamp(3)
+                                        }),
+                                )
+                            }),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.command.sources.toggle(&text);
+                        cx.notify();
+                    })),
             );
         }
-        panel.child(items).into_any_element()
+        panel = panel.child(items);
+        let message = if sources.selected.len() >= 3 {
+            "3 notes attached. Remove one to add another."
+        } else if quick {
+            "Selected excerpts go to your chat provider."
+        } else {
+            "Selected excerpts stay with this task."
+        };
+        panel
+            .child(div().p_1().child(small(message)))
+            .into_any_element()
     }
 
     fn edit_role(&mut self, role: Role, window: &mut Window, cx: &mut Context<Self>) {
@@ -625,90 +801,94 @@ impl MenuView {
         let attached = !self.images.items.is_empty();
         let quick = attached || !local || self.command.quick_chat;
         let lead = if quick { Role::Brainz } else { plan.lead };
-        let mut panel =
-            v_flex()
-                .gap_2()
-                .p_2()
-                .rounded(px(18.))
-                .border_1()
-                .border_color(colors.border_variant)
-                .bg(colors.element_background)
-                .id("quick-chat-composer")
-                .capture_action(cx.listener(chat_images::paste))
-                .on_drop(cx.listener(chat_images::drop_files))
-                .on_drop(cx.listener(chat_images::drop_text))
-                .children(self.images.row(cx))
-                .child(
-                    h_flex()
-                        .items_start()
-                        .gap_2()
-                        .px_1()
-                        .pt_1()
-                        .child(
-                            lead.badge("ask-avatar", 24.)
-                                .debug_selector(|| "ask-avatar".into()),
-                        )
-                        .child(
-                            div()
-                                .debug_selector(|| "ask-prompt".into())
-                                .flex_1()
-                                .min_w_0()
-                                .child(self.editor.clone()),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .when(
-                            local
-                                && !attached
-                                && (self.command.quick_chat
-                                    || self.command.actions
-                                    || self.command.lead.is_some()),
-                            |row| {
-                                row.child(
-                                    Button::new(
-                                        "clear-override",
-                                        if quick {
-                                            "Quick chat".to_owned()
-                                        } else {
-                                            plan.label()
-                                        },
-                                    )
-                                    .size(ButtonSize::Compact)
-                                    .end_icon(Icon::new(IconName::Close).size(IconSize::XSmall))
-                                    .tooltip(Tooltip::text("Return to automatic routing"))
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            let sources = std::mem::take(&mut this.command.sources);
-                                            this.command = Composer {
-                                                sources,
-                                                ..Default::default()
-                                            };
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                            },
-                        )
-                        .child(div().flex_1())
-                        .child(chat_images::picker(&self.images, cx))
-                        .when(self.brain.is_some(), |row| {
+        let mut panel = v_flex()
+            .gap_2()
+            .p_2()
+            .rounded(px(18.))
+            .border_1()
+            .border_color(colors.border_variant)
+            .bg(colors.element_background)
+            .id("quick-chat-composer")
+            .capture_action(cx.listener(chat_images::paste))
+            .on_drop(cx.listener(chat_images::drop_files))
+            .on_drop(cx.listener(chat_images::drop_text))
+            .child(
+                div().px_1().pt_1().w_full().child(
+                    div()
+                        .debug_selector(|| "ask-prompt".into())
+                        .w_full()
+                        .child(self.editor.clone()),
+                ),
+            )
+            .children(self.images.row(cx))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(self.add_menu(quick, cx))
+                    .child(
+                        lead.badge("ask-avatar", 24.)
+                            .debug_selector(|| "ask-avatar".into()),
+                    )
+                    .when(
+                        local
+                            && !attached
+                            && (self.command.quick_chat
+                                || self.command.actions
+                                || self.command.lead.is_some()),
+                        |row| {
                             row.child(
-                                Button::new("context-scope", self.command.sources.label())
-                                    .size(ButtonSize::Compact)
-                                    .label_size(LabelSize::Small)
-                                    .toggle_state(self.command.sources.open)
-                                    .tooltip(Tooltip::text("Choose notes or a meeting excerpt"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.command.expanded = false;
-                                        this.command.sources.open = !this.command.sources.open;
+                                Button::new(
+                                    "clear-override",
+                                    if quick {
+                                        "Quick chat".to_owned()
+                                    } else {
+                                        plan.label()
+                                    },
+                                )
+                                .size(ButtonSize::Compact)
+                                .end_icon(Icon::new(IconName::Close).size(IconSize::XSmall))
+                                .tooltip(Tooltip::text("Return to automatic routing"))
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        let sources = std::mem::take(&mut this.command.sources);
+                                        this.command = Composer {
+                                            sources,
+                                            ..Default::default()
+                                        };
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             )
-                        })
-                        .child(
-                            div().rounded_full().bg(gpui::rgb(0xf6d779)).child(
+                        },
+                    )
+                    .child(div().flex_1())
+                    .when_some(self.command.sources.label(), |row, label| {
+                        row.child(
+                            Button::new("attached-context", label)
+                                .size(ButtonSize::Compact)
+                                .label_size(LabelSize::Small)
+                                .tooltip(Tooltip::text(if self.command.sources.auto {
+                                    "Turn off automatic Brain search"
+                                } else {
+                                    "Review attached notes"
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.command.sources.auto {
+                                        this.command.sources.auto = false;
+                                    } else {
+                                        this.command.sources.page = Some(AddPage::Selected);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .debug_selector(|| "ask-send".into())
+                            .flex_none()
+                            .rounded_full()
+                            .bg(gpui::rgb(0xf6d779))
+                            .child(
                                 IconButton::new("ask-submit", IconName::ArrowUp)
                                     .hover_background(gpui::rgb(0xffe699).into())
                                     .active_background(gpui::rgb(0xecc663).into())
@@ -730,8 +910,8 @@ impl MenuView {
                                         this.send_command(window, cx)
                                     })),
                             ),
-                        ),
-                );
+                    ),
+            );
         if plan.actions && !quick {
             panel = panel.child(
                 Label::new(if plan.lead == Role::Strategy {
@@ -742,11 +922,6 @@ impl MenuView {
                 .size(LabelSize::Small)
                 .color(Color::Muted),
             );
-        }
-        if self.command.sources.open {
-            return panel
-                .child(self.source_picker(quick, cx))
-                .into_any_element();
         }
         panel.into_any_element()
     }
@@ -1006,6 +1181,75 @@ mod tests {
         assert!(!manual.plan("Use Mixpanel").actions);
     }
 
+    #[gpui::test]
+    fn add_menu_floats_and_attaches_only_requested_notes(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let directory = tempfile::tempdir().expect("test folder");
+        let (menu, cx) = cx.add_window_view(|window, cx| {
+            MenuView::new(
+                Some(directory.path().into()),
+                vec![],
+                vec![],
+                vec![],
+                directory.path().into(),
+                false,
+                false,
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(MENU_WIDTH, MENU_HEIGHT));
+        menu.update(cx, |menu, cx| {
+            menu.dot_inbox = Some(serde_json::from_value(serde_json::json!({
+                "version":1,"mode":"codex","items":[{
+                    "id":uuid::Uuid::new_v4(),"title":"Project sync","status":"ready","milestone":"Done","updated_at":"2026-12-15T12:00:00Z",
+                    "meeting":{"title":"Project sync","key":"test","start":"2026-12-15T11:00:00Z","calendar":"Demo"},
+                    "sections":[{"key":"live:notes:2","title":"Notes","body":"Approved date","done":false}]
+                }]
+            })).expect("inbox"));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let trigger = cx.debug_bounds("ask-add").expect("plus");
+        let composer = cx.debug_bounds("avatar-composer").expect("composer");
+        cx.simulate_click(trigger.center(), Default::default());
+        cx.run_until_parked();
+        let panel = cx.debug_bounds("ask-add-menu").expect("menu");
+        assert!(panel.top() >= trigger.bottom() && panel.right() <= MENU_WIDTH);
+        assert!(cx.debug_bounds("ask-upload").is_some());
+        assert!(cx.debug_bounds("note-choice-0").is_none());
+        assert_eq!(cx.debug_bounds("avatar-composer"), Some(composer));
+        for selector in ["add-meeting", "note-choice-0"] {
+            let bounds = cx.debug_bounds(selector).expect("meeting choice");
+            cx.simulate_click(bounds.center(), Default::default());
+            cx.run_until_parked();
+        }
+        menu.read_with(cx, |menu, _| {
+            let source = menu.command.sources.attachment().expect("attached excerpt");
+            assert!(source.contains("Approved date"));
+            let (title, date) = source_label(source.lines().next().expect("header"));
+            assert_eq!(title, "Project sync");
+            assert!(date.is_some());
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ask-add-menu").is_none());
+        menu.read_with(cx, |menu, _| assert!(!menu.closing));
+        cx.simulate_click(trigger.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ask-add-menu").is_some());
+        cx.simulate_click(composer.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ask-add-menu").is_none());
+    }
+
     #[test]
     fn context_is_opt_in_bounded_and_removable() {
         let mut sources = Sources {
@@ -1013,8 +1257,10 @@ mod tests {
             ..Default::default()
         };
         assert!(sources.attachment().is_none());
+        assert!(sources.label().is_none());
         assert!(!sources.auto());
         sources.auto = true;
+        assert_eq!(sources.label(), Some("Auto search"));
         for name in ["First", "Second", "Third", "Fourth"] {
             sources.toggle(name)
         }

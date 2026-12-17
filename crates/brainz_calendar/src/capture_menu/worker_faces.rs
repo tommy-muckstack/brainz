@@ -926,7 +926,12 @@ mod tests {
         assert!(cx.debug_bounds("choose-role").is_none());
         let avatar = cx.debug_bounds("ask-avatar").expect("avatar");
         let prompt = cx.debug_bounds("ask-prompt").expect("prompt");
-        assert!(avatar.right() <= prompt.left());
+        let add = cx.debug_bounds("ask-add").expect("attach");
+        let send = cx.debug_bounds("ask-send").expect("send");
+        assert!(prompt.bottom() <= add.top() && prompt.bottom() <= send.top());
+        assert!(add.right() <= avatar.left() && avatar.right() < send.left());
+        assert!(prompt.left() < add.right() && prompt.right() > send.left());
+        assert!((add.center().y - send.center().y).abs() <= px(1.));
         cx.simulate_click(prompt.center(), Default::default());
         cx.simulate_keystrokes("p l a n");
         for (prompt, selector) in [

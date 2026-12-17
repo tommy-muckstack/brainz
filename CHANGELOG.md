@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Improved
+
+- Type across the full width of Ask Brainz and use the + menu below to add images or notes.
+- Find the dated calendar invite and named documents in meeting briefs. Transcripts stay collapsed until you open them.
+
 ## 0.1.124 (2026-12-17)
 
 ### Improved

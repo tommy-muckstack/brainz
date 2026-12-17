@@ -428,9 +428,15 @@ fn series_note(files: &[(SystemTime, PathBuf)], title: &str) -> Option<PathBuf> 
     named_recap(files, &format!("meeting {title}"))
 }
 
+pub(crate) struct MeetingLink {
+    pub url: String,
+    pub name: Option<String>,
+    pub date: Option<chrono::NaiveDate>,
+}
+
 // Keep links from personal notes on this device. Only return links from
 // matching notes or lines, never the surrounding text to the provider.
-pub(crate) fn meeting_links(brain: &Path, title: &str) -> Result<Vec<crate::sticky_links::Link>> {
+pub(crate) fn meeting_links(brain: &Path, title: &str) -> Result<Vec<MeetingLink>> {
     let config = preferences_for(brain)?;
     let mut keys = terms(title);
     keys.retain(|word| {
@@ -452,7 +458,7 @@ pub(crate) fn meeting_links(brain: &Path, title: &str) -> Result<Vec<crate::stic
         ))
     });
     let owner = terms(&config.owner_label());
-    let mut links = Vec::new();
+    let mut links: Vec<MeetingLink> = Vec::new();
     for (_, path) in files.iter().take(350) {
         let Some(text) = read(&brain.join(path)) else {
             continue;
@@ -474,6 +480,14 @@ pub(crate) fn meeting_links(brain: &Path, title: &str) -> Result<Vec<crate::stic
                 .lines()
                 .take(8)
                 .any(|line| line.starts_with("# ") && matches(line));
+        // Only a matching meeting note can date a link. Index files and
+        // incidental mentions aren't evidence of the meeting date.
+        let date = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|_| whole)
+            .and_then(|stem| stem.get(..10))
+            .and_then(|start| chrono::NaiveDate::parse_from_str(start, "%Y-%m-%d").ok());
         for line in text.lines().filter(|line| whole || matches(line)) {
             let label = match line.trim_start().split_once(':').map(|(key, _)| key) {
                 Some("agenda-doc") => Some("Meeting agenda"),
@@ -487,13 +501,18 @@ pub(crate) fn meeting_links(brain: &Path, title: &str) -> Result<Vec<crate::stic
                 if let Some(label) = label {
                     link.name = Some(label.to_owned());
                 }
-                if links
-                    .iter()
-                    .any(|other: &crate::sticky_links::Link| other.url == link.url)
-                {
+                if let Some(existing) = links.iter_mut().find(|other| other.url == link.url) {
+                    if existing.name.is_none() || label.is_some() {
+                        existing.name = link.name;
+                    }
+                    existing.date = existing.date.or(date);
                     continue;
                 }
-                links.push(link);
+                links.push(MeetingLink {
+                    url: link.url,
+                    name: link.name,
+                    date,
+                });
                 if links.len() >= 12 {
                     return Ok(links);
                 }
@@ -527,7 +546,7 @@ pub(crate) fn matching_excerpts(brain: &Path, question: &str) -> Result<Vec<Stri
     excerpts(brain, question, 3)
 }
 
-pub(super) fn recent(brain: &Path) -> Result<Vec<String>> {
+pub(crate) fn recent(brain: &Path) -> Result<Vec<String>> {
     ensure!(brain.is_dir(), "Brain unavailable");
     let mut files = notes(brain, &preferences_for(brain)?);
     files.sort_unstable_by(|left, right| right.cmp(left));
@@ -1578,6 +1597,12 @@ mod tests {
         assert_eq!(
             links.first().and_then(|l| l.name.as_deref()),
             Some("Meeting agenda")
+        );
+        assert_eq!(links[0].date, chrono::NaiveDate::from_ymd_opt(2026, 11, 1));
+        assert!(
+            links
+                .iter()
+                .any(|link| link.name.as_deref() == Some("Agenda") && link.date.is_none())
         );
         let text = prep_notes(&brain, "👋 Alex <> Sam [w]")?.context("missing recap")?;
         assert!(text.contains("Hold rollout") && !text.contains("/d/run"));
