@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- Research mode in the avatar: read-only product research across your connected sources, with cited evidence and gaps called out.
+- Actions mode in the avatar: calendar scheduling, Gmail, Google Docs, GitHub branches and draft PRs, browser tests and connected tools like Jira, Notion and Slack. Every change waits for your approval in Needs you. Reminders and watches can resume a task later.
+- Jira and Mixpanel in Connectors. Screenshots attached to Jira are shown to you first, and the token stays in Keychain on this Mac.
+
+### Improved
+
+- The avatar input stays pinned at the top while you scroll.
+
 ## 0.1.116 (2026-12-17)
 
 ### Improved
