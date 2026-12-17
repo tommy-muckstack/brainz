@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.123 (2026-12-17)
+
 ### Improved
 
 - Expand Work, Calendar, Sticky Notes and Captures independently. Brainz remembers your layout on this Mac and shows recording and screenshot shortcuts on hover.
