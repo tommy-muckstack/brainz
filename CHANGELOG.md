@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.124 (2026-12-17)
+
 ### Improved
 
 - Recognize each specialist by the same avatar in Ask Brainz, active work, and chat replies.
