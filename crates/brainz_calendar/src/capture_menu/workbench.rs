@@ -1129,7 +1129,7 @@ impl MenuView {
     fn research_controls(&self, cx: &Context<Self>) -> impl IntoElement {
         use codex_work::grants::{Access, Grants};
         let mut panel = v_flex().gap_1().child(small(
-            "Auto-read allows limited research for Actions and meeting work. Changes always ask.",
+            "Auto-read covers limited reads. To write to GitHub or Jira, use Actions and approve each change in Needs you.",
         ));
         panel = panel.child(
             action("connected-prep", "Research before meetings")
@@ -1502,7 +1502,7 @@ impl MenuView {
             .when_some(work.reason.clone(), |row, reason| row.child(small(reason)))
             .child(self.permission_row(work, busy, cx))
             .when(
-                self.show_cards && work.temporary_until.is_some() && work.meeting_id.is_none(),
+                work.temporary_until.is_some() && work.meeting_id.is_none(),
                 |row| row.child(self.pattern_controls(work, cx)),
             )
             .when(work.approval.is_none(), |row| {
@@ -1517,259 +1517,15 @@ impl MenuView {
             })
     }
 
-    fn recent_work(&self, tasks: &[&Work], cx: &Context<Self>) -> impl IntoElement {
-        let mut list = v_flex().w_full().gap_1();
-        let mut shown = 0;
-        let mut more = false;
-        // Running workers are in slot order, other groups in inbox order.
-        let group = |status| tasks.iter().copied().filter(move |w| w.status == status);
-        let slots = self
-            .running_workers(cx)
-            .into_iter()
-            .chain(group(Status::Queued))
-            .chain(group(Status::Waiting))
-            .chain(
-                tasks
-                    .iter()
-                    .copied()
-                    .filter(|w| matches!(w.status, Status::Failed | Status::Stopped)),
-            )
-            .chain(group(Status::Ready))
-            .enumerate()
-            .map(|(index, work)| (work.id, index))
-            .collect::<std::collections::HashMap<_, _>>();
-        let mut meetings = HashSet::new();
-        let mut conversations = HashSet::new();
-        let unread = |work: &Work| {
-            cx.try_global::<MenuState>().is_some_and(|state| {
-                let version = (work.id, work.updated_at);
-                state.attention.ready.contains(&version) && !state.viewed.contains(&version)
-            })
-        };
-        let mut ordered = tasks
-            .iter()
-            .copied()
-            .filter(|item| item.status != Status::NeedsYou)
-            .collect::<Vec<_>>();
-        ordered.sort_by_key(|work| {
-            let priority = if work
-                .sections
+    pub(super) fn priority_signal(work: &Work) -> Option<(&str, &str)> {
+        work.sections.iter().find_map(|part| {
+            let watch = part.watch.as_ref().filter(|watch| watch.attention)?;
+            watch
+                .findings
                 .iter()
-                .any(|part| part.watch.as_ref().is_some_and(|watch| watch.attention))
-            {
-                0
-            } else if unread(work)
-                || (work.status == Status::Failed
-                    && work.updated_at > chrono::Utc::now() - chrono::Duration::hours(24))
-            {
-                1
-            } else if work.status.active() {
-                2
-            } else {
-                3
-            };
-            (priority, std::cmp::Reverse(work.updated_at))
-        });
-        for (i, work) in ordered.into_iter().enumerate() {
-            // A reply and its document share one entry, even during a run.
-            let mut open_id = work.id;
-            if let Some(meeting) = &work.meeting {
-                if !meetings.insert(&meeting.key) {
-                    continue;
-                }
-                if let Some(parent) = tasks.iter().find(|p| codex_work::meeting::same(p, meeting)) {
-                    open_id = parent.id;
-                }
-            }
-            if !conversations.insert(open_id) {
-                continue;
-            }
-            if !self.all_work && shown >= 3 {
-                more = true;
-                break;
-            }
-            shown += 1;
-            let id = work.id;
-            let ready = work.status == Status::Ready;
-            let at = work.updated_at.with_timezone(&Local);
-            let face = if work.meeting.is_some() {
-                codex_work::specialists::Role::Meetings.face()
-            } else {
-                cx.try_global::<MenuState>()
-                    .map(|state| state.worker_faces.result_face(id))
-                    .unwrap_or(worker_faces::FACES[4])
-            };
-            let unread = unread(work);
-            let signal = work.sections.iter().find_map(|part| {
-                let watch = part.watch.as_ref()?;
-                if watch.attention {
-                    Some((
-                        part.key.clone(),
-                        watch
-                            .findings
-                            .iter()
-                            .find(|finding| finding.priority)?
-                            .theme
-                            .clone(),
-                    ))
-                } else {
-                    None
-                }
-            });
-            let reviewer = work
-                .worker
-                .as_deref()
-                .and_then(|worker| worker.split_once(" + "))
-                .filter(|_| work.status == Status::Working || work.suggestion.is_some())
-                .and_then(|(_, name)| {
-                    codex_work::specialists::Role::ALL
-                        .into_iter()
-                        .find(|role| role.name() == name)
-                });
-            let title = work
-                .meeting
-                .as_ref()
-                .map_or_else(|| work.title.clone(), |m| m.title.clone());
-            let (title, caption) = if let Some((_, theme)) = &signal {
-                (theme.clone(), format!("New signal · {title}"))
-            } else if ready {
-                let stamp = age(at, Local::now());
-                (
-                    title,
-                    if unread {
-                        format!("New · {stamp}")
-                    } else {
-                        stamp
-                    },
-                )
-            } else if work.status == Status::Failed {
-                (title, "Blocked · Review details".to_owned())
-            } else {
-                (
-                    title,
-                    format!("{} · {}", work.status.label(), work.milestone),
-                )
-            };
-            let index = slots.get(&id).copied().unwrap_or(i);
-            let details = move |this: &mut Self, cx: &mut Context<Self>| {
-                this.show_cards = true;
-                this.selected_worker = Some(id);
-                this.worker_scroll
-                    .set_offset(point(-px(167.) * (index as f32), px(0.)));
-                cx.notify();
-            };
-            list = list.child(
-                h_flex()
-                    .id(SharedString::from(format!("recent-{id}")))
-                    .debug_selector(move || format!("recent-{i}"))
-                    .rounded_lg()
-                    .p_2()
-                    .gap_3()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(cx.theme().colors().element_hover))
-                    .child(
-                        h_flex()
-                            .w(px(40.))
-                            .justify_center()
-                            .child(face.portrait(None).render(if reviewer.is_some() {
-                                26.
-                            } else {
-                                34.
-                            }))
-                            .when_some(reviewer, |row, role| {
-                                row.child(
-                                    div()
-                                        .ml(px(-9.))
-                                        .mt_2()
-                                        .child(role.face().portrait(None).render(26.)),
-                                )
-                            }),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                Label::new(title)
-                                    .weight(gpui::FontWeight::SEMIBOLD)
-                                    .truncate(),
-                            )
-                            .child(
-                                small(caption)
-                                    .when(work.status == Status::Failed, |label| {
-                                        label.color(Color::Warning)
-                                    })
-                                    .truncate(),
-                            ),
-                    )
-                    .when(
-                        work.status == Status::Queued
-                            || work.status == Status::Working
-                            || work.status == Status::Failed,
-                        |row| {
-                            row.child(
-                                Icon::new(match work.status {
-                                    Status::Queued => IconName::Clock,
-                                    Status::Failed => IconName::Warning,
-                                    _ => IconName::ArrowRight,
-                                })
-                                .size(IconSize::XSmall)
-                                .color(
-                                    if work.status == Status::Failed {
-                                        Color::Error
-                                    } else {
-                                        Color::Muted
-                                    },
-                                ),
-                            )
-                        },
-                    )
-                    .when(unread, |row| {
-                        row.child(
-                            div()
-                                .size(px(7.))
-                                .rounded_full()
-                                .bg(cx.theme().colors().text_accent),
-                        )
-                    })
-                    .child(
-                        IconButton::new(("details", i), IconName::Ellipsis)
-                            .aria_label("Show work details")
-                            .tooltip(ui::Tooltip::text("Show details and actions"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                details(this, cx);
-                            })),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if ready || open_id != id {
-                            this.open_result(open_id, window, cx);
-                            if let Some((key, _)) = &signal {
-                                result_note::jump_to_section(&this.dot_root, open_id, key, cx);
-                            }
-                        } else {
-                            details(this, cx);
-                        }
-                    })),
-            );
-        }
-        if more || self.all_work && shown > 3 {
-            list = list.child(
-                action(
-                    "more-work",
-                    if self.all_work {
-                        "Show less"
-                    } else {
-                        "All work"
-                    },
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.all_work = !this.all_work;
-                    cx.notify();
-                })),
-            );
-        }
-        list
+                .find(|finding| finding.priority)
+                .map(|finding| (part.key.as_str(), finding.theme.as_str()))
+        })
     }
 
     fn decision_history(&self, tasks: &[&Work], cx: &Context<Self>) -> Option<AnyElement> {
@@ -1918,7 +1674,6 @@ impl MenuView {
             .collect();
         let count = |status| tasks.iter().filter(|work| work.status == status).count();
         let codex = inbox.mode == DotMode::Codex;
-        let compact_list = codex && !self.show_cards;
         // Inbox snapshots change order when other workers report progress.
         // Keep the current question in place until it leaves this filter.
         let decisions: Vec<_> = tasks
@@ -2010,6 +1765,7 @@ impl MenuView {
                         .toggle_state(self.selected_worker == Some(id) && self.dot_expanded)
                         .child(icon(true, true))
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
                             this.dot_expanded = true;
                             // A collapsed strip has no layout yet. GPUI clamps the last card at the edge.
                             let x = (CARD_WIDTH + CARD_GAP) * index as f32;
@@ -2040,6 +1796,7 @@ impl MenuView {
                         .disabled(occupied || busy || (self.composing && self.steering.is_some()))
                         .child(icon(occupied || busy, false))
                         .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
                             this.choose_worker(Some(slot), window, cx)
                         })),
                 );
@@ -2051,7 +1808,7 @@ impl MenuView {
             .filter(|work| worker_faces::running(work))
             .count()
             >= worker_faces::FACES.len();
-        let activities = if compact_list {
+        let activities = if codex {
             codex_work::activities(&self.dot_root)
                 .into_iter()
                 .filter(|stage| self.projects.includes(stage.project.as_deref()))
@@ -2059,48 +1816,34 @@ impl MenuView {
         } else {
             Vec::new()
         };
-        if compact_list {
-            let watches = tasks
+        if codex && running.is_empty() {
+            let mut watching = 0;
+            let mut checking = 0;
+            let mut blocked = 0;
+            for watch in tasks
                 .iter()
                 .flat_map(|work| &work.sections)
                 .filter_map(|part| part.watch.as_deref())
                 .filter(|watch| watch.active())
-                .collect::<Vec<_>>();
-            let blocked = watches.iter().filter(|watch| watch.blocked()).count();
-            let mut labels = Vec::new();
-            let working = running.len()
-                + watches
-                    .iter()
-                    .filter(|watch| watch.status == "Checking")
-                    .count();
-            if working > 0 {
-                labels.push(format!("{working} working"));
+            {
+                watching += 1;
+                checking += usize::from(watch.status == "Checking");
+                blocked += usize::from(watch.blocked());
             }
-            if blocked > 0 {
-                labels.push(format!("{blocked} blocked"));
-            } else if !watches.is_empty() && working == 0 {
-                labels.push(format!("{} watching", watches.len()));
-            }
-            if count(Status::Queued) > 0 {
-                labels.push(format!("{} queued", count(Status::Queued)));
-            } else if count(Status::Waiting) > 0 {
-                labels.push(format!("{} waiting", count(Status::Waiting)));
-            }
-            crew = h_flex().flex_1().min_w_0().gap_1();
-            for work in running.iter().take(2) {
-                if let Some(face) = face_for(work) {
-                    crew = crew.child(face.render(20.));
-                }
-            }
-            crew = crew.child(div().min_w_0().flex_1().child(
-                small(labels.into_iter().take(2).collect::<Vec<_>>().join(" · ")).truncate(),
-            ));
-        } else if codex && running.is_empty() {
-            crew = h_flex().gap_1().child(div().flex_1());
+            let status = if blocked > 0 {
+                format!("{blocked} blocked")
+            } else if checking > 0 {
+                format!("{checking} checking")
+            } else if watching > 0 {
+                format!("{watching} watching")
+            } else {
+                String::new()
+            };
+            crew = h_flex().min_w_0().child(small(status).truncate());
         }
         // Kept outside the faces row so a full crew can't push it under the buttons.
         let mut queue = None;
-        if !compact_list && (full || (codex && running.is_empty())) {
+        if full || (codex && running.is_empty()) {
             queue = Some(
                 ui::ButtonLike::new("queue-task")
                     .aria_label("New task with Brain sources")
@@ -2140,24 +1883,15 @@ impl MenuView {
                 h_flex()
                     .justify_between()
                     .child(
-                        action(
-                            "crew-toggle",
-                            if compact_list {
-                                "Brainz"
-                            } else if codex {
-                                "Details"
-                            } else {
-                                "Crew"
-                            },
-                        )
-                        .start_icon(Icon::new(IconName::BrainzWork).size(IconSize::Small))
-                        .end_icon(disclosure(self.dot_expanded))
-                        .aria_label("Toggle task list")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dot_expanded = !this.dot_expanded;
-                            this.library = false;
-                            cx.notify();
-                        })),
+                        action("crew-toggle", if codex { "Work" } else { "Crew" })
+                            .start_icon(Icon::new(IconName::BrainzWork).size(IconSize::Small))
+                            .end_icon(disclosure(self.dot_expanded))
+                            .aria_label("Toggle task list")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dot_expanded = !this.dot_expanded;
+                                this.library = false;
+                                cx.notify();
+                            })),
                     )
                     .child(
                         div()
@@ -2181,33 +1915,6 @@ impl MenuView {
                             }),
                     )
                     .children(queue)
-                    .when(codex, |row| {
-                        row.child(
-                            div().debug_selector(|| "work-view".into()).child(
-                                IconButton::new(
-                                    "show-work",
-                                    if compact_list {
-                                        IconName::Ellipsis
-                                    } else {
-                                        IconName::ListTree
-                                    },
-                                )
-                                .aria_label("Toggle work details")
-                                .tooltip(ui::Tooltip::text(if compact_list {
-                                    "Show details and actions"
-                                } else {
-                                    "Back to list"
-                                }))
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.show_cards = !this.show_cards;
-                                        this.dot_expanded = true;
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                        )
-                    })
                     .child(
                         div().debug_selector(|| "library-toggle".into()).child(
                             IconButton::new("library", IconName::Folder)
@@ -2226,23 +1933,21 @@ impl MenuView {
                                 })),
                         ),
                     )
-                    .when(!compact_list, |row| {
-                        row.child(
-                            IconButton::new("activity", IconName::HistoryRerun)
-                                .tab_index(0_isize)
-                                .aria_label("Open local activity")
-                                .tooltip(ui::Tooltip::text("Activity on this Mac"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_activity(window, cx)
-                                })),
-                        )
-                    })
+                    .child(
+                        IconButton::new("activity", IconName::HistoryRerun)
+                            .tab_index(0_isize)
+                            .aria_label("Open local activity")
+                            .tooltip(ui::Tooltip::text("Activity on this Mac"))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_activity(window, cx)),
+                            ),
+                    )
                     .when(
                         codex || self.brain.is_some() || !self.projects.pins.is_empty(),
                         |row| row.child(self.background_button(cx)),
                     ),
             )
-            .when_some(self.observing.filter(|_| compact_list), |panel, id| {
+            .when_some(self.observing.filter(|_| codex), |panel, id| {
                 let colors = cx.theme().colors();
                 let mut bar = h_flex().gap_1().px_2().py_1();
                 for (index, stage) in activities.iter().enumerate() {
@@ -2343,23 +2048,20 @@ impl MenuView {
                     && crate::sticky::list(cx).is_empty(),
                 |panel| panel.child(self.local_start(cx)),
             )
-            .when(
-                !compact_list && !self.dot_expanded && !self.library,
-                |panel| {
-                    let counts = [
-                        (Status::Working, "working"),
-                        (Status::NeedsYou, "needs you"),
-                        (Status::Queued, "queued"),
-                    ]
-                    .into_iter()
-                    .filter(|(status, _)| count(*status) > 0)
-                    .map(|(status, label)| format!("{} {label}", count(status)))
-                    .collect::<Vec<_>>();
-                    panel.when(!counts.is_empty(), |panel| {
-                        panel.child(small(counts.join(" · ")))
-                    })
-                },
-            );
+            .when(!self.dot_expanded && !self.library, |panel| {
+                let counts = [
+                    (Status::Working, "working"),
+                    (Status::NeedsYou, "needs you"),
+                    (Status::Queued, "queued"),
+                ]
+                .into_iter()
+                .filter(|(status, _)| count(*status) > 0)
+                .map(|(status, label)| format!("{} {label}", count(status)))
+                .collect::<Vec<_>>();
+                panel.when(!counts.is_empty(), |panel| {
+                    panel.child(small(counts.join(" · ")))
+                })
+            });
         if self.background_edit {
             panel = panel.child(self.project_row(cx));
             if codex {
@@ -2609,9 +2311,6 @@ impl MenuView {
                 );
             }
         }
-        if compact_list {
-            return panel.child(self.recent_work(&tasks, cx));
-        }
         let mut strip = tile_strip("workers")
             .gap(CARD_GAP)
             .track_scroll(&self.worker_scroll);
@@ -2716,7 +2415,12 @@ impl MenuView {
             .copied()
             .filter(|work| work.status == Status::Ready)
             .collect();
-        ready.sort_by_key(|work| std::cmp::Reverse(work.updated_at));
+        ready.sort_by_key(|work| {
+            (
+                Self::priority_signal(work).is_none(),
+                std::cmp::Reverse(work.updated_at),
+            )
+        });
         // Finished work sits in the same row as the crew, marked with a check.
         {
             {
@@ -2734,6 +2438,7 @@ impl MenuView {
                         .try_global::<MenuState>()
                         .map(|state| state.worker_faces.result_face(id))
                         .unwrap_or(worker_faces::FACES[0]);
+                    let signal = Self::priority_signal(work).map(|(_, theme)| theme);
                     let label = work
                         .temporary_until
                         .map(|until| {
@@ -2746,12 +2451,14 @@ impl MenuView {
                                 age(work.updated_at.with_timezone(&Local), Local::now())
                             }
                         });
-                    let preview = work
-                        .sections
-                        .last()
-                        .map(|part| part.body.as_str())
-                        .or(work.edited_result.as_deref())
-                        .or(work.result.as_deref())
+                    let preview = signal
+                        .or_else(|| {
+                            work.sections
+                                .last()
+                                .map(|part| part.body.as_str())
+                                .or(work.edited_result.as_deref())
+                                .or(work.result.as_deref())
+                        })
                         .unwrap_or(&work.milestone);
                     let unread = cx.try_global::<MenuState>().is_some_and(|state| {
                         let version = (id, work.updated_at);
@@ -2794,11 +2501,16 @@ impl MenuView {
                                                             .flex_1()
                                                             .min_w_0()
                                                             .child(self.project_label(work))
-                                                            .child(small(label).color(
-                                                                Color::Custom(
+                                                            .child(
+                                                                small(if signal.is_some() {
+                                                                    "New signal".to_owned()
+                                                                } else {
+                                                                    label
+                                                                })
+                                                                .color(Color::Custom(
                                                                     colors.text.opacity(0.84),
-                                                                ),
-                                                            )),
+                                                                )),
+                                                            ),
                                                     )
                                                     .child(
                                                         Icon::new(IconName::Check)

@@ -58,6 +58,11 @@ const DEFAULTS: &[DefaultPrompt] = &[
         body: "Find the requested fact from the available connected sources. Lead with the answer and cite specific supporting records. Use only verified evidence.",
     },
     DefaultPrompt {
+        filename: "Growth metrics.md",
+        frontmatter: "id: growth-metrics\ntrigger: metrics\nenabled: true\nmanual: true",
+        body: "Start with the team's metric definitions. Search Brain notes for growth metrics when permitted. Treat proposed metrics as provisional. Follow the approved report IDs, segments, time zones, denominators, exclusions and reporting cadence listed below. Use the fewest targeted read calls possible, favor a saved dashboard or sheet covering multiple metrics. Verify actual results for each metric before charting it. Separate usage, activation and paid outcomes. Compare complete periods at the same maturity, flag changes to tracking, and cite the report and as-of date under each chart. Lead with the decision and the largest reliable change. End with a short coverage note for any metric you could not verify and the source needed. Never infer a measure from a similarly named metric.\n\n## My definitions and saved reports\n\nAdd metric names, definitions and saved source IDs here. Keep credentials out of this file.",
+    },
+    DefaultPrompt {
         filename: "Daily review.md",
         frontmatter: "id: daily-review\ntrigger: schedule\nschedule: daily 09:00\nenabled: false\nmanual: true",
         body: "Review recent Brain notes and summarize important updates, unresolved questions, and suggested next steps. Cite the source files and keep observations separate from recommendations.",
@@ -82,6 +87,19 @@ pub(crate) struct Prompt {
     pub enabled: bool,
     pub manual: bool,
     pub body: String,
+}
+
+pub(crate) fn growth_update(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    (text.contains("growth metrics") || text.contains("growth kpi"))
+        && text
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .any(|word| {
+                matches!(
+                    word,
+                    "update" | "report" | "pull" | "show" | "review" | "refresh" | "chart"
+                )
+            })
 }
 
 pub(crate) fn directory(brain: &Path) -> Result<PathBuf> {

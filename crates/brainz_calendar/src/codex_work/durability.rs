@@ -86,6 +86,22 @@ impl Usage {
 }
 
 pub(super) fn restore(job: &mut Job, now: DateTime<Utc>) {
+    if job.needs_images
+        && job.images.is_empty()
+        && matches!(
+            job.work.status,
+            Status::Queued | Status::Working | Status::NeedsYou
+        )
+    {
+        job.work.decision = None;
+        job.work.reason = None;
+        job.wait = None;
+        job.update(
+            Status::Failed,
+            "Images were cleared when Brainz closed. Attach them again to retry.",
+        );
+        return;
+    }
     if job.actions()
         && job.wait.is_some()
         && matches!(job.work.status, Status::Queued | Status::Working)

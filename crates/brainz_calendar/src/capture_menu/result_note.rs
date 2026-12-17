@@ -11,11 +11,26 @@ mod meeting_brief;
 use meeting_brief::AgentArtifact;
 #[path = "brief_canvas.rs"]
 mod brief_canvas;
+#[path = "brief_chart.rs"]
+mod brief_chart;
 #[path = "brief_tools.rs"]
 mod brief_tools;
 use brief_tools::Insert;
 
+impl chat_images::Chat for ResultNote {
+    const ARTIFACT: bool = true;
+    fn tray(&mut self) -> &mut chat_images::Tray {
+        &mut self.images
+    }
+    fn field(&self) -> &Entity<Editor> {
+        self.brief
+            .as_ref()
+            .map_or(&self.editor, |brief| &brief.input)
+    }
+}
+
 pub(super) struct ResultNote {
+    images: chat_images::Tray,
     approval: Option<Uuid>,
     suggestion: Option<dot_work::Suggestion>,
     brief: Option<AgentArtifact>,
@@ -193,6 +208,7 @@ impl MenuView {
             work.clone()
         };
         let version = work.updated_at;
+        let signal = Self::priority_signal(&work).map(|(key, _)| key.to_owned());
         let project = self.project_name(&work);
         let face = cx
             .default_global::<MenuState>()
@@ -204,6 +220,9 @@ impl MenuView {
             self.error = Some(format!("Could not open result. {error}"));
             cx.notify();
         } else if local {
+            if let Some(key) = signal {
+                jump_to_section(&self.dot_root, id, &key, cx);
+            }
             let state = cx.default_global::<MenuState>();
             if state.work_root.as_deref() == Some(self.dot_root.as_path()) {
                 state.viewed.insert((id, version));
@@ -500,6 +519,7 @@ impl ResultNote {
             })
         };
         Self {
+            images: Default::default(),
             approval,
             root,
             id,
@@ -971,16 +991,25 @@ fn finish_cell(
 
 fn render_table(
     table: &brief_format::Table,
+    chart: Option<(&brief_chart::Chart, gpui::EntityId)>,
+    paper: bool,
     jump: Option<(gpui::WeakEntity<Editor>, usize)>,
     cx: &mut editor::display_map::BlockContext,
 ) -> AnyElement {
     let colors = cx.app.theme().colors();
-    let (border, header_bg, text, muted) = (
-        colors.border_variant,
-        colors.element_background,
-        colors.text,
-        colors.text_muted,
-    );
+    let (border, header_bg, text) = if paper {
+        (
+            gpui::rgb(0xdfe5ed).into(),
+            gpui::rgb(0xf3f6fa).into(),
+            gpui::rgb(0x1b2733).into(),
+        )
+    } else {
+        (
+            colors.border_variant,
+            colors.element_background,
+            colors.text,
+        )
+    };
     let shares = table_shares(table);
     let session = jump.map(|(editor, start)| {
         let state = cx.window.use_keyed_state(
@@ -1013,7 +1042,7 @@ fn render_table(
                         .py_1p5()
                         .text_size(px(13.))
                         .line_height(px(18.))
-                        .text_color(if header { muted } else { text })
+                        .text_color(text)
                         .when(header, |cell| cell.font_weight(gpui::FontWeight::SEMIBOLD))
                         .map(|cell| match align {
                             brief_format::Align::Left => cell,
@@ -1075,7 +1104,7 @@ fn render_table(
                             })
                             .into_any_element()
                     } else {
-                        item.hover(|item| item.bg(muted.opacity(0.13)))
+                        item.hover(|item| item.bg(text.opacity(0.07)))
                             .child(cell.clone())
                             .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
@@ -1088,29 +1117,34 @@ fn render_table(
                 },
             ))
     };
+    let grid = v_flex()
+        .w_full()
+        .when(chart.is_none(), |grid| grid.max_h_full())
+        .overflow_hidden()
+        .rounded_lg()
+        .border_1()
+        .border_color(border)
+        .child(row(&table.header, 0))
+        .children(
+            table
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(index, cells)| row(cells, index + 1)),
+        )
+        .into_any_element();
+    let content = if let Some((chart, editor)) = chart {
+        chart.render(table, grid, editor, cx)
+    } else {
+        grid
+    };
     div()
         .id(cx.block_id)
         .w(cx.max_width - cx.margins.gutter.full_width() - px(8.))
         .ml(cx.margins.gutter.full_width())
         .h(cx.line_height * cx.height as f32)
         .py_1()
-        .child(
-            v_flex()
-                .w_full()
-                .max_h_full()
-                .overflow_hidden()
-                .rounded_lg()
-                .border_1()
-                .border_color(border)
-                .child(row(&table.header, 0))
-                .children(
-                    table
-                        .rows
-                        .iter()
-                        .enumerate()
-                        .map(|(index, cells)| row(cells, index + 1)),
-                ),
-        )
+        .child(content)
         .into_any_element()
 }
 
@@ -1369,6 +1403,7 @@ impl ResultNote {
         if self.approval.is_some() {
             return;
         }
+        let paper = self.brief.is_some();
         let width = self.brief.as_ref().map_or_else(
             || f32::from(window.bounds().size.width) - 40.,
             |brief| brief.page_width(window) - 14.,
@@ -1401,7 +1436,11 @@ impl ResultNote {
                         let last_line = text[..table.lines.end]
                             .rfind('\n')
                             .map_or(0, |index| index + 1);
-                        let height = table_lines(&table, width);
+                        let chart = paper.then(|| brief_chart::Chart::parse(&table)).flatten();
+                        let id = weak.entity_id();
+                        let height = chart
+                            .as_ref()
+                            .map_or_else(|| table_lines(&table, width), brief_chart::Chart::lines);
                         let jump = (!source).then(|| (weak.clone(), table.lines.start));
                         editor::display_map::BlockProperties {
                             placement: editor::display_map::BlockPlacement::Replace(
@@ -1410,7 +1449,15 @@ impl ResultNote {
                             ),
                             height: Some(height),
                             style: editor::display_map::BlockStyle::Flex,
-                            render: Arc::new(move |cx| render_table(&table, jump.clone(), cx)),
+                            render: Arc::new(move |cx| {
+                                render_table(
+                                    &table,
+                                    chart.as_ref().map(|chart| (chart, id)),
+                                    paper,
+                                    jump.clone(),
+                                    cx,
+                                )
+                            }),
                             priority: 0,
                         }
                     })
@@ -1969,6 +2016,68 @@ mod tests {
     }
 
     #[gpui::test]
+    fn chart_and_chat_are_interactive_without_changing_the_document(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let report = "Month | Rate\n---|---\n2026-01 | 15%\n2026-02 | 19%\n2026-03 | 20%";
+        let question = "Please revise the summary to add a sentence about what changed during the first quarter and what we should do next.";
+        let work = serde_json::from_value(serde_json::json!({
+            "id":Uuid::new_v4(),"title":"Growth","status":"ready","result":report,
+            "sections":[{"key":"live:task:one","title":"Growth","body":report,"done":false},{"key":"live:question:two","title":question,"body":"A response.","done":false}],
+            "milestone":"Finished","updated_at":chrono::Utc::now()
+        })).expect("fixture");
+        let (note, cx) = cx.add_window_view(|window, cx| {
+            let mut note = ResultNote::new(
+                PathBuf::new(),
+                work,
+                "Growth".into(),
+                worker_faces::FACES[0],
+                true,
+                window,
+                cx,
+            );
+            note.decorate(window, cx);
+            note
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds("chat-question").expect("visible question");
+        let panel = cx
+            .debug_bounds("result-conversation")
+            .expect("conversation");
+        assert!(
+            bounds.left() >= panel.left()
+                && bounds.right() <= panel.right()
+                && bounds.size.height > px(54.),
+            "question {bounds:?} panel {panel:?}"
+        );
+        cx.simulate_click(bounds.center(), Default::default());
+        cx.dispatch_action(editor::actions::SelectAll);
+        cx.dispatch_action(editor::actions::Copy);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(question)
+        );
+        for data in [true, false] {
+            let toggle = cx.debug_bounds("chart-toggle").expect("chart control");
+            cx.simulate_click(toggle.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("chart-grid").is_some(), data);
+        }
+        note.read_with(cx, |note, cx| {
+            assert_eq!(note.editor.read(cx).text(cx), report)
+        });
+    }
+
+    #[gpui::test]
     fn task_chat_is_responsive_and_keeps_unsent_text_separate(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             let settings = settings::SettingsStore::test(cx);
@@ -2007,6 +2116,25 @@ mod tests {
                 note.brief.as_ref().expect("brief").input.read(cx).text(cx),
                 "why"
             );
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(20, 10)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("fixture");
+        cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(
+            ImageFormat::Png,
+            png.into_inner(),
+        )));
+        cx.dispatch_action(editor::actions::Paste);
+        cx.run_until_parked();
+        let remove = cx
+            .debug_bounds("chat-remove-0")
+            .expect("image in artifact composer");
+        cx.simulate_click(remove.center(), Default::default());
+        cx.run_until_parked();
+        note.read_with(cx, |note, cx| {
+            assert!(note.images.items.is_empty());
+            assert_eq!(note.editor.read(cx).text(cx), "Try a pilot");
         });
         cx.simulate_resize(gpui::size(px(480.), px(540.)));
         cx.run_until_parked();

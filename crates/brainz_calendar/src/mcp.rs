@@ -1531,7 +1531,18 @@ fn connect_codex_at(path: &std::path::Path, name: &str, config: toml::Value) -> 
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct LookerSettings {
+    editors: Option<[Entity<editor::Editor>; 3]>,
+    previous: Option<String>,
+    busy: bool,
+    error: Option<String>,
+}
+
 pub struct McpView {
+    #[cfg(target_os = "macos")]
+    looker: LookerSettings,
     focus_handle: FocusHandle,
     workspace: WeakEntity<Workspace>,
     connectors: Vec<Connector>,
@@ -1915,6 +1926,8 @@ impl McpView {
             focus_handle: cx.focus_handle(),
             workspace,
             connectors: Vec::new(),
+            #[cfg(target_os = "macos")]
+            looker: LookerSettings::default(),
             myman_token_saved: false,
             myman_token_editor: None,
             backup: None,
@@ -2022,6 +2035,189 @@ impl McpView {
 
     /// The paste field under the My Man actions row while no credential is
     /// saved: My Man refuses app actions from unnamed agents.
+    #[cfg(target_os = "macos")]
+    fn update_looker(&mut self, cx: &mut Context<Self>) {
+        if self.looker.busy {
+            return;
+        }
+        let inputs = self
+            .looker
+            .editors
+            .take()
+            .map(|editors| editors.map(|editor| editor.read(cx).text(cx)));
+        let previous = self.looker.previous.take();
+        self.looker.busy = true;
+        self.looker.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { crate::looker::change(previous, inputs) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.looker.busy = false;
+                this.looker.error = result.err().map(|error| error.to_string());
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn product_connectors(&self, cx: &Context<Self>) -> impl IntoElement {
+        use crate::codex_work::integrations::{DRIVE, SALESFORCE, executable};
+        let mut card = v_flex()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().colors().border);
+        for (server, label) in [(DRIVE, "Google Workspace"), (SALESFORCE, "Salesforce")] {
+            let installed = executable(server).is_some();
+            let mut row = h_flex()
+                .gap_2()
+                .child(Label::new(label))
+                .child(div().flex_1())
+                .child(
+                    Label::new(if installed {
+                        "CLI installed"
+                    } else {
+                        "Setup needed"
+                    })
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+                );
+            if server == SALESFORCE && !installed {
+                row = row.child(Button::new("install-salesforce", "Get CLI").on_click(
+                    |_, _, cx| cx.open_url("https://developer.salesforce.com/tools/salesforcecli"),
+                ));
+            } else {
+                let command = if server == SALESFORCE {
+                    "sf org login web --alias brainz"
+                } else {
+                    r#"npm install --prefix "$HOME/.config/brainz/actions" --save-exact --no-audit --no-fund @googleworkspace/cli@0.22.5 && "$HOME/.config/brainz/actions/node_modules/@googleworkspace/cli/bin/gws" auth setup && "$HOME/.config/brainz/actions/node_modules/@googleworkspace/cli/bin/gws" auth login --services calendar,gmail,drive,docs,slides,sheets"#
+                };
+                row = row.child(
+                    Button::new(server, "Copy setup")
+                        .tooltip(ui::Tooltip::text("Paste in Terminal to set up and sign in"))
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                command.to_owned(),
+                            ))
+                        }),
+                );
+            }
+            card = card.child(row);
+        }
+        card.child(
+            Label::new("Run setup in Terminal, then choose access in the avatar settings.")
+                .color(Color::Muted)
+                .size(LabelSize::Small),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn looker_card(&self, cx: &Context<Self>) -> impl IntoElement {
+        let connection = crate::looker::revision();
+        let connected = connection.is_some();
+        let mut card = v_flex()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().colors().border);
+        let mut header = h_flex()
+            .gap_2()
+            .child(Label::new("Looker API"))
+            .child(div().flex_1());
+        if self.looker.busy {
+            header = header.child(Label::new("Updating…").color(Color::Muted));
+        } else if self.looker.editors.is_none() {
+            if connected {
+                header = header
+                    .child(
+                        Label::new("Connected")
+                            .color(Color::Success)
+                            .size(LabelSize::Small),
+                    )
+                    .child(
+                        Button::new("disconnect-looker", "Disconnect").on_click(cx.listener({
+                            let connection = connection.clone();
+                            move |this, _, _, cx| {
+                                this.looker.previous = connection.clone();
+                                this.update_looker(cx);
+                            }
+                        })),
+                    );
+            }
+            header = header.child(
+                Button::new(
+                    "configure-looker",
+                    if connected { "Replace" } else { "Connect" },
+                )
+                .style(ButtonStyle::Filled)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let editors = [
+                        "Instance URL · https://company.looker.com",
+                        "Client ID",
+                        "Client secret",
+                    ]
+                    .map(|placeholder| {
+                        cx.new(|cx| {
+                            let mut input = editor::Editor::single_line(window, cx);
+                            input.set_placeholder_text(placeholder, window, cx);
+                            input.set_masked(placeholder == "Client secret", cx);
+                            input
+                        })
+                    });
+                    window.focus(&editors[0].focus_handle(cx), cx);
+                    this.looker.previous = connection.clone();
+                    this.looker.editors = Some(editors);
+                    this.looker.error = None;
+                    cx.notify();
+                })),
+            );
+        }
+        card = card.child(header).child(Label::new("Read saved reports in Research and Product discovery. Credentials stay in Mac Keychain.").size(LabelSize::Small).color(Color::Muted));
+        if let Some(editors) = &self.looker.editors {
+            for editor in editors {
+                card = card.child(
+                    div()
+                        .rounded_md()
+                        .px_2()
+                        .py_1()
+                        .border_1()
+                        .border_color(cx.theme().colors().border)
+                        .child(editor.clone()),
+                );
+            }
+            card = card.child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(Button::new("cancel-looker", "Cancel").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.looker = LookerSettings::default();
+                            cx.notify();
+                        },
+                    )))
+                    .child(
+                        Button::new("save-looker", "Test & save")
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(|this, _, _, cx| this.update_looker(cx))),
+                    ),
+            );
+        }
+        if let Some(error) = &self.looker.error {
+            card = card.child(
+                Label::new(error.clone())
+                    .size(LabelSize::Small)
+                    .color(Color::Error),
+            );
+        }
+        card
+    }
+
     fn render_myman_token_card(
         &mut self,
         window: &mut Window,
@@ -2654,6 +2850,11 @@ impl Render for McpView {
                         .color(Color::Error)
                         .into_any_element(),
                 );
+            }
+            #[cfg(target_os = "macos")]
+            {
+                rows.push(self.looker_card(cx).into_any_element());
+                rows.push(self.product_connectors(cx).into_any_element());
             }
             if let Some(card) = self.render_backup_card(window, cx) {
                 rows.push(card);

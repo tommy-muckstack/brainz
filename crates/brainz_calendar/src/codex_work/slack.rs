@@ -241,6 +241,73 @@ fn channels(response: &Value, name: &str) -> Vec<Destination> {
     matches
 }
 
+fn directory_matches(directory: &str, input: &str) -> Vec<Destination> {
+    let mut results = Vec::new();
+    let query = input.trim().trim_start_matches('@');
+    if query.is_empty() || query.starts_with('#') {
+        return results;
+    }
+    for row in directory.lines() {
+        let fields = row
+            .trim()
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        let [name, handle, id, _, _, _] = fields.as_slice() else {
+            continue;
+        };
+        if valid_id(id, &['U', 'W'])
+            && !name.is_empty()
+            && name.len() <= 80
+            && handle.len() <= 64
+            && (handle.trim_start_matches('@').eq_ignore_ascii_case(query)
+                || !input.trim().starts_with('@')
+                    && (name.eq_ignore_ascii_case(query)
+                        || name
+                            .split_whitespace()
+                            .next()
+                            .is_some_and(|first| first.eq_ignore_ascii_case(query))))
+        {
+            results.push(Destination {
+                label: format!("{name} · {handle} · {id}"),
+                id: id.to_string(),
+            });
+        }
+    }
+    results
+}
+
+pub(crate) async fn find_in(
+    brain: Option<&std::path::Path>,
+    input: String,
+) -> Result<Vec<Destination>> {
+    if direct(input.trim()).is_none()
+        && !input.trim().starts_with('#')
+        && let Some(people) =
+            brain.and_then(|brain| super::super::proactive::read(&brain.join("PEOPLE.md")))
+    {
+        let matches = directory_matches(&people, &input);
+        if !matches.is_empty() {
+            return Ok(matches);
+        }
+    }
+    ensure!(
+        !input.trim().starts_with('@'),
+        "No verified handle. Paste a Slack profile or DM link."
+    );
+    find(input).await
+}
+
+#[test]
+fn ambiguous_first_names_require_a_destination_choice() {
+    let people = "| Alex Bird | @bird | U12345678 | | | |\n| Alex West | @west | W12345678 | | | |\n| Alex | @invalid | C12345678 | | | |";
+    assert_eq!(directory_matches(people, "Alex").len(), 2);
+    assert_eq!(directory_matches(people, "@west").len(), 1);
+    assert!(directory_matches(people, "@al").is_empty());
+    assert!(directory_matches(people, "#bird").is_empty());
+}
+
 pub(crate) async fn find(input: String) -> Result<Vec<Destination>> {
     let text = input.trim();
     if let Some(destination) = direct(text) {

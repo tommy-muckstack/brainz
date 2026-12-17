@@ -282,6 +282,7 @@ fn combine(jobs: &mut Vec<Job>, id: Uuid) -> Result<Uuid> {
     let mut incoming = jobs.remove(index);
     let meeting = incoming.work.meeting.clone().context("Missing meeting")?;
     let mut part = Section {
+        replace_selection: incoming.replace_selection,
         suggestion: incoming.work.suggestion.take(),
         key: format!("live:prep:{id}"),
         title: meeting.title.clone(),
@@ -465,6 +466,10 @@ pub(crate) enum Change {
     Type(String),
     Append(String),
     Replace(String),
+    Revise {
+        previous: String,
+        body: String,
+    },
     Restore(usize),
     Done(bool),
     AddNotes,
@@ -531,8 +536,20 @@ fn change_section(work: &mut Work, key: &str, change: Change) -> Result<Section>
         .iter_mut()
         .find(|item| item.key == key)
         .context("Item unavailable")?;
+    let change = if let Change::Revise { previous, body } = change {
+        ensure!(
+            part.body == previous,
+            "You edited this section. The revision is in chat."
+        );
+        Change::Replace(body)
+    } else {
+        change
+    };
     if (matches!(&change, Change::Type(text) if text != &part.body)
-        || matches!(&change, Change::Append(_) | Change::Restore(_)))
+        || matches!(
+            &change,
+            Change::Append(_) | Change::Replace(_) | Change::Restore(_)
+        ))
         && let Some(watch) = &mut part.watch
     {
         watch.clear_pending();
@@ -904,7 +921,27 @@ mod tests {
         let root = directory.path();
         install(root, jobs)?;
         let key = format!("live:task:{id}");
-        let saved = edit(root, id, &key, Change::Replace("Revised".into()))?;
+        assert!(
+            edit(
+                root,
+                id,
+                &key,
+                Change::Revise {
+                    previous: "Original".into(),
+                    body: "Stale".into()
+                }
+            )
+            .is_err()
+        );
+        let saved = edit(
+            root,
+            id,
+            &key,
+            Change::Revise {
+                previous: "Use a staged rollout".into(),
+                body: "Revised".into(),
+            },
+        )?;
         assert_eq!(saved.history.first().context("baseline")?.body, "Original");
         assert_eq!(
             edit(root, id, &key, Change::Restore(1))?.body,

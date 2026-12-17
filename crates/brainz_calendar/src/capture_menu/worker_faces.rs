@@ -697,21 +697,37 @@ mod tests {
                 (4, Working),
                 (5, Working),
                 (6, Queued),
+                (7, Ready),
             ]);
             cx.default_global::<MenuState>()
                 .worker_faces
                 .update(&menu.dot_root, &inbox);
             menu.dot_inbox = Some(inbox);
             menu.dot_online = true;
-            menu.dot_expanded = false;
             cx.notify();
         });
         cx.run_until_parked();
         menu.read_with(cx, |menu, cx| assert_eq!(menu.idle_workers(cx).count(), 0));
-        let details = cx.debug_bounds("work-view").expect("work details");
-        cx.simulate_click(details.center(), Default::default());
-        cx.run_until_parked();
+        assert!(cx.debug_bounds("work-view").is_none());
+        let first_card = cx.debug_bounds("worker-card-0").expect("visible on open");
+        let queued = cx.debug_bounds("worker-card-5").expect("queued task");
+        let ready = cx.debug_bounds("ready-card-0").expect("completed task");
+        assert_eq!(first_card.top(), queued.top());
+        assert_eq!(first_card.top(), ready.top());
+        assert!(queued.left() > MENU_WIDTH && ready.left() > queued.right());
         assert!(cx.debug_bounds("recent-0").is_none());
+        let composer = cx.debug_bounds("avatar-composer").expect("pinned input");
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: first_card.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(-60.), px(-2.))),
+            touch_phase: gpui::TouchPhase::Started,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        let moved = cx.debug_bounds("worker-card-0").expect("scrolled task");
+        assert!(moved.left() < first_card.left());
+        assert_eq!(moved.top(), first_card.top());
+        assert_eq!(cx.debug_bounds("avatar-composer"), Some(composer));
         let plus = cx
             .debug_bounds("queue-task-plus")
             .expect("queue while full");

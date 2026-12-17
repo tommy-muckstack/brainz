@@ -174,6 +174,83 @@ fn local_tools(schemas: &Value, draft: bool) -> Result<Vec<Value>> {
         .collect())
 }
 
+fn receipt(entry: &Value) -> Option<String> {
+    let call = &entry["call"];
+    let response = &entry["response"];
+    if response.is_null() || response == "Not executed. User requested a revision." {
+        return None;
+    }
+    let server = call["server"].as_str()?;
+    let tool = call["tool"].as_str()?;
+    let action = match (server, tool) {
+        ("brainz:notes", "search_notes") => {
+            if response["excerpts"]
+                .as_str()
+                .is_some_and(|notes| !notes.trim().is_empty())
+            {
+                "Matching excerpts".to_owned()
+            } else {
+                "No matching excerpts".to_owned()
+            }
+        }
+        (_, "Get-Report" | "Get_Report") if server.to_lowercase().contains("mixpanel") => {
+            let data = response
+                .as_str()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+            let status = match data.as_ref().map(|value| &value["results"]) {
+                Some(results)
+                    if !results.is_null() && results != &json!([]) && results != &json!({}) =>
+                {
+                    "Results returned"
+                }
+                _ => "Results unconfirmed",
+            };
+            let id = call["arguments"]["bookmark_id"]
+                .as_u64()
+                .map(|id| format!(" {id}"))
+                .unwrap_or_default();
+            format!("Report{id} · {status}")
+        }
+        (_, "Search-Entities" | "Search_Entities") => "Catalog search".into(),
+        (_, "Get-Business-Context" | "Get_Business_Context") => "Business context".into(),
+        (_, "Get-Projects" | "Get_Projects") => "Project list".into(),
+        _ => tool.to_owned(),
+    };
+    Some(format!("{} · {action}", super::integrations::label(server)))
+}
+
+pub(crate) fn research_reads(root: &Path, id: Uuid) -> Option<Vec<String>> {
+    let queues = super::QUEUES.try_lock().ok()?;
+    let job = queues
+        .get(root)?
+        .jobs
+        .iter()
+        .find(|job| job.work.id == id && job.product_research() && !job.dismissed)?;
+    Some(job.receipts.clone())
+}
+
+#[test]
+fn receipts_distinguish_discovery_from_results_without_storing_content() {
+    let mut entry = json!({"call":{"server":"mixpanel","tool":"Search-Entities","arguments":{"bookmark_id":42}},"response":"private search results"});
+    assert_eq!(
+        receipt(&entry).as_deref(),
+        Some("Mixpanel · Catalog search")
+    );
+    entry["call"]["tool"] = json!("Get-Report");
+    assert_eq!(
+        receipt(&entry).as_deref(),
+        Some("Mixpanel · Report 42 · Results unconfirmed")
+    );
+    entry["response"] = json!(r#"{"results":{"count":123}}"#);
+    assert_eq!(
+        receipt(&entry).as_deref(),
+        Some("Mixpanel · Report 42 · Results returned")
+    );
+    entry["response"] = json!("Not executed. User requested a revision.");
+    assert_eq!(receipt(&entry), None);
+    assert_eq!(receipt(&json!({"call":{"server":"brainz:notes","tool":"search_notes"},"response":{"excerpts":null}})).as_deref(),Some("Brain notes · No matching excerpts"));
+}
+
 pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
     ensure!(
         !job.tools
@@ -250,17 +327,10 @@ pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
     }
     if job.actions()
         && !job.tools.polling
-        && let Some(entry) = job.tools.history.last()
+        && let Some(receipt) = job.tools.history.last().and_then(receipt)
+        && job.receipts.last() != Some(&receipt)
     {
-        let call = &entry["call"];
-        let receipt = format!(
-            "{} · {}",
-            call["server"].as_str().unwrap_or_default(),
-            call["tool"].as_str().unwrap_or_default()
-        );
-        if job.receipts.last() != Some(&receipt) {
-            job.receipts.push(receipt);
-        }
+        job.receipts.push(receipt);
     }
     Ok(catalog)
 }
@@ -444,7 +514,10 @@ async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
     }
     catalog.retain(|entry| {
         let name = entry["server"].as_str().unwrap_or_default().to_lowercase();
-        !(job.actions() || name.contains("mobbin") || name.contains("looker"))
+        !(job.actions()
+            || name.contains("mobbin")
+            || name.contains("looker")
+            || name.contains("mixpanel"))
             || super::integrations::allowed_remote(entry)
     });
     if matches!(job.automatic, Some(super::proactive::Origin::Meeting(_))) || job.product_research()

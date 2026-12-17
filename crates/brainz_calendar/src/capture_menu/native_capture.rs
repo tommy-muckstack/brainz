@@ -55,7 +55,7 @@ pub(super) struct Recorder {
     active: Option<(Kind, Option<PathBuf>)>,
     pub(super) draft: Option<Review>,
     saving: bool,
-    selecting: bool,
+    pub(super) selecting: bool,
     error: Option<&'static str>,
     unavailable: Vec<Kind>,
 }
@@ -67,6 +67,10 @@ pub(crate) fn shortcut_unavailable(kind: Kind, cx: &mut App) {
         .push(kind);
 }
 
+fn capture_root() -> PathBuf {
+    util::paths::home_dir().join("Library/Application Support/Brainz/Captures")
+}
+
 fn library(brain: Option<&Path>) -> Result<PathBuf> {
     let scope = if let Some(brain) = brain {
         let brain = brain.canonicalize()?;
@@ -74,9 +78,7 @@ fn library(brain: Option<&Path>) -> Result<PathBuf> {
     } else {
         "local".to_string()
     };
-    Ok(util::paths::home_dir()
-        .join("Library/Application Support/Brainz/Captures")
-        .join(scope))
+    Ok(capture_root().join(scope))
 }
 
 fn read_private(path: &Path, limit: u64) -> Option<String> {
@@ -135,12 +137,17 @@ pub(super) fn latest_transcript(brain: Option<&Path>) -> Option<PathBuf> {
         .find_map(|capture| capture.transcript)
 }
 
-fn tile(folder: &Path) -> Option<Capture> {
+fn capture_entry(folder: &Path) -> Option<Entry> {
     let entry: Entry =
         serde_json::from_str(&read_private(&folder.join("capture.json"), 2048)?).ok()?;
     if folder.file_name()?.to_str()? != entry.id.to_string().to_uppercase() {
         return None;
     }
+    Some(entry)
+}
+
+fn tile(folder: &Path) -> Option<Capture> {
+    let entry = capture_entry(folder)?;
     let file = folder.join(entry.kind.file());
     if !file.symlink_metadata().ok()?.is_file() {
         return None;
@@ -269,6 +276,9 @@ pub(super) fn record_meeting(meeting: dot_work::MeetingRef, cx: &mut App) {
 }
 
 pub(crate) fn trigger(kind: Kind, cx: &mut App) {
+    if kind != Kind::Screenshot {
+        cx.defer(close_menu);
+    }
     trigger_named(kind, None, cx)
 }
 
@@ -317,15 +327,8 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
                 .to_string(),
         )
     };
-    // Only wait for a visible menu to animate away. A direct screenshot
-    // shortcut should freeze the displays as soon as possible.
-    let wait_for_menu = kind != Kind::Screenshot
-        || cx
-            .windows()
-            .into_iter()
-            .any(|window| window.downcast::<MenuView>().is_some());
     cx.spawn(async move |cx| {
-        if !stop && wait_for_menu {
+        if !stop && kind != Kind::Screenshot {
             cx.background_executor().timer(MENU_CLOSE + Duration::from_millis(60)).await;
         }
         let result = cx
@@ -397,7 +400,10 @@ pub(super) fn control(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &Ap
         shortcut
     };
     let (icon, description) = match kind {
-        Kind::Screenshot => (IconName::BrainzScreenshot, "Select a screenshot"),
+        Kind::Screenshot => (
+            IconName::BrainzScreenshot,
+            "Select a screenshot · Kept locally for 90 days",
+        ),
         Kind::Video => (IconName::BrainzVideo, "Record your screen"),
         Kind::Meeting => (IconName::BrainzMeeting, "Record meeting audio"),
     };
@@ -436,10 +442,11 @@ pub(super) fn control(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &Ap
             || (kind != Kind::Screenshot && active.is_some() && !stop),
     )
     .on_click(move |_, _, cx| {
-        if !notice {
-            cx.defer(close_menu);
+        if notice {
+            trigger_named(kind, meeting.clone(), cx);
+        } else {
+            trigger(kind, cx);
         }
-        trigger_named(kind, meeting.clone(), cx);
     })
 }
 
@@ -1063,7 +1070,78 @@ pub(super) fn open_live(root: PathBuf, id: Uuid, cx: &mut App) {
     }
 }
 
+fn expire_screenshot(folder: &Path, cutoff: DateTime<Local>) -> Result<()> {
+    let Some(entry) = capture_entry(folder) else {
+        return Ok(());
+    };
+    if entry.kind != Kind::Screenshot || entry.captured >= cutoff {
+        return Ok(());
+    }
+
+    // Leave mixed folders and recent edits alone, even when the original capture is old.
+    let mut files = Vec::new();
+    for child in fs::read_dir(folder)? {
+        let child = child?;
+        if !matches!(
+            child.file_name().to_str(),
+            Some("capture.json" | "Screenshot.png" | "Text.md" | "Rendered.sha256")
+        ) || !child.file_type()?.is_file()
+            || DateTime::<Local>::from(child.metadata()?.modified()?) >= cutoff
+        {
+            return Ok(());
+        }
+        files.push(child.path());
+    }
+    let screenshot = folder.join(entry.kind.file());
+    if !files.contains(&screenshot) {
+        return Ok(());
+    }
+    for path in files {
+        fs::remove_file(path)?;
+    }
+    fs::remove_dir(folder)?;
+    Ok(())
+}
+
+fn expire_screenshots(root: &Path, now: DateTime<Local>) -> Result<()> {
+    let scopes = match fs::read_dir(root) {
+        Ok(scopes) => scopes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let cutoff = now - chrono::TimeDelta::days(90);
+    for scope in scopes {
+        let scope = scope?;
+        let name = scope.file_name();
+        let name = name.to_string_lossy();
+        if !scope.file_type()?.is_dir()
+            || !(name == "local" || name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            continue;
+        }
+        for folder in fs::read_dir(scope.path())? {
+            let folder = folder?;
+            if folder.file_type()?.is_dir() {
+                expire_screenshot(&folder.path(), cutoff).log_err();
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn listen(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_spawn(async {
+                expire_screenshots(&capture_root(), Local::now()).log_err();
+            })
+            .await;
+            cx.background_executor()
+                .timer(Duration::from_secs(24 * 60 * 60))
+                .await;
+        }
+    })
+    .detach();
     cx.spawn(async move |cx| {
         let mut previous = None;
         let mut pending = Vec::new();
@@ -1151,6 +1229,52 @@ pub(super) fn listen(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retention_only_expires_recognized_unmodified_screenshots() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let now = Local::now() + chrono::TimeDelta::days(91);
+        let create = |scope: &str, kind: Kind, days: i64| -> Result<PathBuf> {
+            let id = Uuid::new_v4();
+            let folder = root.join(scope).join(id.to_string().to_uppercase());
+            fs::create_dir_all(&folder)?;
+            fs::write(
+                folder.join("capture.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "id":id, "kind":kind.command(), "captured":now - chrono::TimeDelta::days(days)
+                }))?,
+            )?;
+            fs::write(folder.join(kind.file()), b"fixture")?;
+            fs::write(folder.join("Text.md"), b"fixture")?;
+            Ok(folder)
+        };
+        let old = create("local", Kind::Screenshot, 91)?;
+        let paired = create(&"b".repeat(64), Kind::Screenshot, 91)?;
+        fs::write(paired.join("Rendered.sha256"), b"fixture")?;
+        let mixed = create("local", Kind::Screenshot, 100)?;
+        fs::write(mixed.join("extra.md"), b"keep")?;
+        let edited = create("local", Kind::Screenshot, 100)?;
+        fs::File::open(edited.join("Screenshot.png"))?.set_modified(now.into())?;
+        let linked = create("local", Kind::Screenshot, 100)?;
+        std::os::unix::fs::symlink(mixed.join("extra.md"), linked.join("Rendered.sha256"))?;
+        let keep = [
+            mixed,
+            edited,
+            linked,
+            create("local", Kind::Screenshot, 90)?,
+            create("local", Kind::Screenshot, 30)?,
+            create("local", Kind::Meeting, 100)?,
+            create("local", Kind::Video, 100)?,
+            create("other", Kind::Screenshot, 100)?,
+        ];
+        expire_screenshots(&root, now)?;
+        assert!(!old.exists() && !paired.exists());
+        for folder in keep {
+            assert!(tile(&folder).is_some() && folder.join("Text.md").exists());
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_a_bounded_local_task_can_prefill_a_review() {

@@ -1152,16 +1152,8 @@ fn open_menu(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) {
                 .log_err();
             #[cfg(target_os = "macos")]
             if let Some(menu) = opened {
-                native::dismiss_on_outside_press(
-                    menu,
-                    true,
-                    |menu, window, cx| {
-                        if !menu.images.loading {
-                            menu.close(window, cx);
-                        }
-                    },
-                    cx,
-                );
+                native::keep_answer_visible(menu.into(), cx);
+                native::dismiss_on_outside_press(menu, true, MenuView::outside_press, cx);
             }
             sync_notice(cx);
             // The avatar looks up (or down) at the menu as it opens.
@@ -1217,9 +1209,7 @@ pub struct MenuView {
     dot_editor: Entity<Editor>,
     dot_expanded: bool,
     show_decisions: bool,
-    show_cards: bool,
     observing: Option<uuid::Uuid>,
-    all_work: bool,
     dot_error: Option<String>,
     dot_feedback: Option<&'static str>,
     dot_submitting: bool,
@@ -1476,9 +1466,7 @@ impl MenuView {
             dot_editor,
             dot_expanded: true,
             show_decisions: false,
-            show_cards: false,
             observing: None,
-            all_work: false,
             dot_error: None,
             dot_feedback: None,
             dot_submitting: false,
@@ -1507,6 +1495,14 @@ impl MenuView {
             closing: false,
             _activation: activation,
             _transparency: keep_transparent(window, cx),
+        }
+    }
+
+    fn outside_press(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The screenshot picker runs in a separate process. Its selection
+        // drag also reaches the global outside-click monitor.
+        if !self.images.loading && !cx.default_global::<MenuState>().recorder.selecting {
+            self.close(window, cx);
         }
     }
 
@@ -4447,6 +4443,12 @@ mod tests {
         });
         cx.run_until_parked();
         cx.simulate_keystrokes("a s k");
+        menu.update_in(cx, |menu, window, cx| {
+            cx.default_global::<MenuState>().recorder.selecting = true;
+            menu.outside_press(window, cx);
+            assert!(!menu.closing);
+            cx.default_global::<MenuState>().recorder.selecting = false;
+        });
         cx.deactivate_window();
         menu.update_in(cx, |menu, window, _| {
             assert!(!menu.closing);
@@ -4644,6 +4646,10 @@ mod tests {
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         assert_eq!(menu.read_with(cx, |menu, _| menu.dot_frame), 12);
+        menu.update_in(cx, |menu, window, cx| {
+            menu.outside_press(window, cx);
+            assert!(menu.closing);
+        });
     }
 
     #[gpui::test]

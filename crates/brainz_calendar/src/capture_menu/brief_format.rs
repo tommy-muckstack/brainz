@@ -403,7 +403,8 @@ pub(super) struct Table {
 pub(super) fn cell_range(text: &str, row: usize, column: usize) -> Option<Range<usize>> {
     let mut offset = 0;
     let mut lines = text.split('\n');
-    for _ in 0..if row == 0 { 0 } else { row + 1 } {
+    let has_divider = row > 0 && lines.clone().nth(1).and_then(delimiter_row).is_some();
+    for _ in 0..row + usize::from(has_divider) {
         offset += lines.next()?.len() + 1;
     }
     let line = lines.next()?;
@@ -509,8 +510,12 @@ fn delimiter_row(line: &str) -> Option<Vec<Align>> {
         .collect()
 }
 
-/// Every pipe table in `text`: a header row, a `---` row, then rows until a
-/// line without a pipe.
+// Agents sometimes omit the divider. Require repeated, evenly spaced rows
+// before treating ordinary text as a table, and keep the source untouched.
+fn pipe_row(line: &str) -> bool {
+    let line = line.trim();
+    line.contains(" | ") || (line.starts_with('|') && line.ends_with('|'))
+}
 pub(super) fn tables(text: &str) -> Vec<Table> {
     let mut starts = Vec::new();
     let mut at = 0;
@@ -520,31 +525,55 @@ pub(super) fn tables(text: &str) -> Vec<Table> {
     }
     let mut tables = Vec::new();
     let mut index = 0;
+    let mut fence = None;
     while index + 1 < starts.len() {
         let (start, header) = starts[index];
-        let Some(align) = header
-            .contains('|')
-            .then(|| delimiter_row(starts[index + 1].1))
-            .flatten()
-        else {
-            index += 1;
-            continue;
-        };
-        let header = cells(header);
-        if header.len() != align.len() {
+        let trimmed = header.trim_start();
+        if let Some(marker) = fence {
+            if trimmed.starts_with(marker) {
+                fence = None;
+            }
             index += 1;
             continue;
         }
-        let mut end = index + 1;
+        fence = ["```", "~~~"]
+            .into_iter()
+            .find(|marker| trimmed.starts_with(marker));
+        if fence.is_some() || !header.contains('|') {
+            index += 1;
+            continue;
+        };
+        let divider = delimiter_row(starts[index + 1].1);
+        let inferred = divider.is_none();
+        if inferred && (!pipe_row(header) || header.starts_with("    ")) {
+            index += 1;
+            continue;
+        }
+        let header = cells(header);
+        let align = divider.unwrap_or_else(|| vec![Align::Left; header.len()]);
+        if header.len() != align.len() || (inferred && header.len() < 2) {
+            index += 1;
+            continue;
+        }
+        let mut end = index + usize::from(!inferred);
         let mut rows = Vec::new();
         while let Some((_, line)) = starts.get(end + 1)
             && line.contains('|')
             && !line.trim().is_empty()
         {
             let mut row = cells(line);
+            if inferred
+                && (!pipe_row(line) || row.len() != header.len() || delimiter_row(line).is_some())
+            {
+                break;
+            }
             row.resize(header.len(), String::new());
             rows.push(row);
             end += 1;
+        }
+        if inferred && rows.len() < 2 {
+            index += 1;
+            continue;
         }
         let (last_start, last) = starts[end];
         tables.push(Table {
@@ -818,6 +847,31 @@ mod tests {
         assert_eq!(table.align, vec![Align::Left, Align::Right]);
         assert_eq!(table.rows, vec![vec!["Ada", "docs"], vec!["Sam", ""]]);
         assert!(tables("a | b\nnot a divider").is_empty());
+    }
+
+    #[test]
+    fn report_without_divider_keeps_all_rows_editable() {
+        let report = "Transition | Last 90 days | Previous 90 days | Change\nInterest → Trial | 20 | 15 | +5\nTrial → Paid | 12 | 10 | +2";
+        let text = format!("Funnel assessment\n\n{report}\n\nEvidence");
+        let found = tables(&text);
+        assert_eq!(found.len(), 1);
+        let table = &found[0];
+        assert_eq!(&text[table.lines.clone()], report);
+        assert_eq!(table.rows.len(), 2);
+        for (row, cells) in std::iter::once(&table.header)
+            .chain(&table.rows)
+            .enumerate()
+        {
+            for (column, content) in cells.iter().enumerate() {
+                assert_eq!(
+                    cell_range(report, row, column).and_then(|range| report.get(range)),
+                    Some(content.as_str())
+                );
+            }
+        }
+        assert!(tables(&format!("```sh\n{report}\n```")).is_empty());
+        assert!(tables("A | B\nX | Y\nZ | A | B").is_empty());
+        assert!(tables("a || b\nx || y\ny || z").is_empty());
     }
 
     #[test]
