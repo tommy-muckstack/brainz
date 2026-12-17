@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added
+
+- Pick a role for each avatar task (Brainz, Meetings, Strategy or Coding), each with its own editable private instructions.
+- Ask a second role to check one passage of a draft, then Apply its suggested change or Keep draft.
+- Added a New sticky button to the capture toolbar.
+
+### Improved
+
+- Simpler meeting brief with an outline, calendar details, notes, follow-ups, and chat and history when you want them.
+- Bold and semibold Google Sans text now shows its real weight on macOS.
+
 ## 0.1.114 (2026-12-17)
 
 ### Improved
