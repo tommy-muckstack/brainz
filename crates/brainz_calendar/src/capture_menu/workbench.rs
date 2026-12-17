@@ -1948,7 +1948,8 @@ impl MenuView {
         let running = self.running_workers(cx);
         const CARD_WIDTH: Pixels = px(163.);
         const CARD_GAP: Pixels = px(4.);
-        let mut crew = h_flex().gap_1();
+        // Faces sit close so five workers, the queue button and the folder fit in one row.
+        let mut crew = h_flex().gap_0();
         let state = cx.try_global::<MenuState>();
         for (slot, face) in worker_faces::FACES.into_iter().enumerate() {
             use gpui::{Animation, AnimationExt as _};
@@ -2097,14 +2098,16 @@ impl MenuView {
         } else if codex && running.is_empty() {
             crew = h_flex().gap_1().child(div().flex_1());
         }
+        // Kept outside the faces row so a full crew can't push it under the buttons.
+        let mut queue = None;
         if !compact_list && (full || (codex && running.is_empty())) {
-            crew = crew.child(
+            queue = Some(
                 ui::ButtonLike::new("queue-task")
                     .aria_label("New task with Brain sources")
                     .tooltip(ui::Tooltip::text("New task with Brain sources"))
                     .tab_index(0_isize)
                     .size(ButtonSize::None)
-                    .width(px(32.))
+                    .width(px(26.))
                     .height(px(30.).into())
                     .disabled(busy || (self.composing && self.steering.is_some()))
                     .child(
@@ -2161,6 +2164,7 @@ impl MenuView {
                             .id("inspect-crew")
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .child(crew)
                             .when(!activities.is_empty(), |row| {
                                 let first = activities.first().map(|stage| stage.id);
@@ -2176,6 +2180,7 @@ impl MenuView {
                                     }))
                             }),
                     )
+                    .children(queue)
                     .when(codex, |row| {
                         row.child(
                             div().debug_selector(|| "work-view".into()).child(
@@ -2203,7 +2208,6 @@ impl MenuView {
                             ),
                         )
                     })
-                    .child(crew)
                     .child(
                         div().debug_selector(|| "library-toggle".into()).child(
                             IconButton::new("library", IconName::Folder)
@@ -2224,13 +2228,13 @@ impl MenuView {
                     )
                     .when(!compact_list, |row| {
                         row.child(
-                        IconButton::new("activity", IconName::HistoryRerun)
-                            .tab_index(0_isize)
-                            .aria_label("Open local activity")
-                            .tooltip(ui::Tooltip::text("Activity on this Mac"))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_activity(window, cx)),
-                            ),
+                            IconButton::new("activity", IconName::HistoryRerun)
+                                .tab_index(0_isize)
+                                .aria_label("Open local activity")
+                                .tooltip(ui::Tooltip::text("Activity on this Mac"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_activity(window, cx)
+                                })),
                         )
                     })
                     .when(
@@ -2339,20 +2343,23 @@ impl MenuView {
                     && crate::sticky::list(cx).is_empty(),
                 |panel| panel.child(self.local_start(cx)),
             )
-            .when(!compact_list && !self.dot_expanded && !self.library, |panel| {
-                let counts = [
-                    (Status::Working, "working"),
-                    (Status::NeedsYou, "needs you"),
-                    (Status::Queued, "queued"),
-                ]
-                .into_iter()
-                .filter(|(status, _)| count(*status) > 0)
-                .map(|(status, label)| format!("{} {label}", count(status)))
-                .collect::<Vec<_>>();
-                panel.when(!counts.is_empty(), |panel| {
-                    panel.child(small(counts.join(" · ")))
-                })
-            });
+            .when(
+                !compact_list && !self.dot_expanded && !self.library,
+                |panel| {
+                    let counts = [
+                        (Status::Working, "working"),
+                        (Status::NeedsYou, "needs you"),
+                        (Status::Queued, "queued"),
+                    ]
+                    .into_iter()
+                    .filter(|(status, _)| count(*status) > 0)
+                    .map(|(status, label)| format!("{} {label}", count(status)))
+                    .collect::<Vec<_>>();
+                    panel.when(!counts.is_empty(), |panel| {
+                        panel.child(small(counts.join(" · ")))
+                    })
+                },
+            );
         if self.background_edit {
             panel = panel.child(self.project_row(cx));
             if codex {
