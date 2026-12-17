@@ -6,6 +6,11 @@
 
 - The recording countdown ticks, shakes and pulses on each number, and pops when recording starts.
 
+### Changed
+
+- Personal agent prompts and schedules now live on this Mac for each workspace. Review and copy any custom instructions from old repository templates using **My prompts**.
+- Meeting notes and transcripts now stay local by default. Use the recording widget to share individual meetings, even if you previously enabled automatic export.
+
 ## 0.1.120 (2026-12-17)
 
 ### Added

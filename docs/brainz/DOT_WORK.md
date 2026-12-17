@@ -30,8 +30,8 @@ ellipsis to see actions, including revision and deletion.
   matching notes, or the dotted **+** for work with Brain sources.
 - Role instructions, tasks, logs and feedback live under the local app
   data directory, scoped to the paired Brain. A private plan cannot be
-  submitted through a bridge. **Brain prompts** in the meeting menu
-  opens Markdown files in the paired repository. Those files may sync.
+  submitted through a bridge. **My prompts** in the meeting menu
+  opens your local templates for the current Brain.
 - There is no person-to-person handoff. A shared repository is not a
   grant to another person to read your conversation. Any future sharing
   must identify the recipient and allowed action, preview the precise
@@ -339,8 +339,8 @@ notes using words in the title. It skips all-day, free, canceled and declined
 events. Opening Brainz within the window can still start a brief. No match
 means no automatic request. Use manual Prep if you want a title-only draft.
 
-Briefs use editable Markdown prompts in the paired Brain’s `Agent Prompts/`
-folder. **Prompts** in a brief opens the folder in Finder. Interview and one-on-one
+Briefs use editable Markdown prompts on this Mac. **My prompts**
+in a brief opens your local folder in Finder. Interview and one-on-one
 titles select their matching prompt; other meetings use the general meeting
 prompt. See [customize agent prompts](CAPTURE.md#customize-agent-prompts) for
 the question and follow-up prompt files too.

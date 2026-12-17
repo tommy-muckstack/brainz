@@ -66,7 +66,7 @@ without reopening it. Click outside to close it. Brainz remembers your last choi
 ## Recording a meeting
 
 Choose **Record** on a calendar notice or **Meeting** in the avatar. You can
-also press Control Option M. Confirm what to record and where to save.
+also press Control Option M. Confirm recording on first use.
 A calendar notice supplies the event title only. Edit it in the widget.
 Click the arrows to collapse or expand the widget. Stop stays visible.
 
@@ -82,8 +82,11 @@ Click the arrows to collapse or expand the widget. Stop stays visible.
 
 ### Where the note goes
 
-When recording from Brainz with a paired Brain, **Save notes and transcript
-in Brain** is checked in the confirmation. When you stop, Brainz creates a
+Recordings start local, including after an upgrade. The old global export
+preference is ignored. To publish a single meeting, expand the widget and
+check **Share notes and transcript**. Check the destination before stopping.
+Anyone with repository access may read the text, including through Git history.
+When you stop with sharing enabled, Brainz creates a
 dated Markdown note under `meetings/`. If captions exist, it adds a linked
 file under `meetings/transcripts/`. Both carry the capture ID and link to
 each other. The main note starts with your own writing. Generated highlights
@@ -99,7 +102,7 @@ A job that was interrupted resumes when the next meeting starts. After three
 failed attempts the audio is kept and the marker becomes
 `Transcribe.failed.json`.
 The files can sync to GitHub and be found by Brain search and agents.
-Uncheck this option for a local-only recording. Direct CLI and MCP recordings
+Direct CLI and MCP recordings
 use the local library. An unavailable destination leaves the local copy intact.
 
 Open **Captures → Notes** for a recorded meeting. Brainz opens the linked
@@ -178,12 +181,17 @@ does not remove drafts, uploads or branches you already created.
 
 ### Customize agent prompts
 
-Agent prompts are ordinary Markdown files in the paired Brain’s `Agent Prompts/`
-folder. Choose **Prompts** in a meeting brief or Ask Brainz answer to reveal the
-folder in Finder. Brainz creates the default files when this folder is first
-opened or an agent first needs a prompt. Edit the files in Brainz or your
-preferred Markdown editor; Brainz keeps your edits and uses them on the next
-request. Each file starts with editable trigger metadata:
+Choose **My prompts** in a meeting brief or Ask Brainz answer to reveal your
+Markdown templates in Finder. Each macOS user gets separate defaults per
+workspace in `~/Library/Application Support/Brainz/agent-prompts/<workspace hash>/`.
+Edit a file to change your next run. Move a starter file out of that folder
+to restore its built-in version on next use. The selected AI provider receives
+the active instructions when a request runs.
+
+Brainz leaves legacy `Agent Prompts/` files in the repository untouched and
+ignores them as templates. To keep a customization, review the old file and
+copy the desired text into your local template. Review trigger settings
+separately before enabling any schedules. Each template begins with metadata.
 
 ```yaml
 ---

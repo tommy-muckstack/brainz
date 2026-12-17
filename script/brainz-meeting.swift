@@ -108,6 +108,8 @@ final class MeetingWidget: NSObject, ObservableObject {
     @Published var page = MeetingPage.transcript
     @Published var title = "Meeting"
     @Published var note = ""
+    var brainName: String?
+    @Published var shareMeeting = false
     @Published var elapsed = "00:00"
     @Published var snapshot = MeetingSnapshot()
     @Published var shots = [URL]()
@@ -408,6 +410,15 @@ struct MeetingPanel: View {
                         }
                     }
                     shotButton
+                }
+                if let name = model.brainName {
+                    Toggle(isOn: $model.shareMeeting) {
+                        Text("Share notes and transcript with \(name) on stop")
+                            .lineLimit(2).font(BrainzFont.font(12))
+                    }
+                    .toggleStyle(.checkbox).disabled(model.saving)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .help("This meeting only. Anyone with access to this repository may read the text.")
                 }
             }
         }
