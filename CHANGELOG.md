@@ -5,11 +5,17 @@
 ### Added
 
 - Start product discovery from recent notes and selected reports. Review a short list of findings, try interactive alternatives and record outcomes.
-- Inspect active workers from the avatar and connect Mobbin for design research.
+- Inspect active workers from the avatar and connect Mobbin for design research. Automatic jobs and product discovery can search Mobbin too; its examples never count as demand.
+- Record a window or the whole screen as well as an area. Pick your camera and microphone, size and shape the camera bubble, and watch a live microphone level.
+- Pause, restart or discard a recording from a small pill in the top-right corner. Paused stretches are cut from the video.
+- Edit a finished video: trim it, change the background and turn click zoom on or off with a live preview. Saves always start from the original.
+- Get on-device captions (Text.md and Captions.srt) for screen videos on macOS 26.
 
 ### Fixed
 
 - Fixed a macOS camera permission crash when starting screen recordings. Video camera and narration start off until selected.
+- Fixed Show in Finder not bringing Finder to the front, because Brainz never explained why it needs to control Finder.
+- Screen video narration is now clean, levelled microphone audio, kept in sync with the picture.
 
 ## 0.1.119 (2026-12-17)
 

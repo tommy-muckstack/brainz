@@ -8,7 +8,7 @@ Only Brainz recordings and screenshots appear in Captures. MyMan is an optional,
 | Action | Global shortcut | Result |
 | --- | --- | --- |
 | Screenshot | Shift Command S | Select a region or press Space to pick a window. Escape cancels. Vision extracts text locally. |
-| Screen video | Control Option V | Select an area to capture with Mac audio. Camera and microphone start off and remember your choices. |
+| Screen video | Control Option V | Record an area, a window or the whole screen with Mac audio. Camera and microphone start off and remember your choices. |
 | Meeting | Control Option M | Confirm microphone and all Mac audio. No video is saved. |
 | Save recording | Repeat the recording shortcut | Or press Stop in the avatar or the Mac menu bar. |
 
@@ -22,6 +22,31 @@ overlapping it. Check the highlighted pixels before clicking. Escape or
 right-click cancels. Only the selection is saved. The full display images
 are held in memory during selection. Meeting shots and interactive evidence
 use the same picker without copying to the clipboard or running OCR.
+
+## Screen videos
+
+The toolbar picks **Area**, **Window** or **Screen**, the camera and the
+microphone (with a live level meter), click highlights, click zoom and a
+background. The camera bubble comes in three sizes as a circle or a rounded
+square. Drag it anywhere; it uses the camera's best 1080p format up to 60 fps,
+and Video Effects opens Apple's portrait, Center Stage and lighting controls.
+A window recording follows that window as it moves and films only it, the
+camera and the pointer.
+
+After a three-second countdown the controls shrink into a small pill in the
+top-right corner: pause, restart, stop and discard, with microphone and
+camera toggles on hover. The pill and the area border never appear in the
+video. Paused stretches are cut out; muted stretches stay silent.
+
+Narration is recorded straight from the microphone and levelled to about
+-1 dBFS. The finished video is H.264 at the display's full pixel size with
+256 kbps AAC sound. It is copied to the clipboard, and on macOS 26 on-device
+captions are written beside it as `Text.md` and `Captions.srt`.
+
+Click the preview, or **Edit** in Captures, to open the video editor. Trim
+with QuickTime's handles, change the background and turn click zoom on or
+off while it plays. Each save renders again from the untouched original
+(`.master.mp4`), so edits never stack up.
 
 Use headphones and get permission from the people being recorded.
 Close unrelated audio sources. Recording requires macOS 15 or later.
@@ -305,7 +330,7 @@ Build with `script/brainz-local`. Test the helper without touching a live
 microphone or screen with the following commands on a Mac.
 
 ```sh
-swiftc -parse-as-library -D CAPTURE_TEST script/brainz-capture.swift script/brainz-selection.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift script/brainz-capture-test.swift -o target/capture-checks
+swiftc -parse-as-library -D CAPTURE_TEST script/brainz-capture.swift script/brainz-selection.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-video-finish.swift script/brainz-video-editor.swift script/brainz-editor.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift script/brainz-capture-test.swift -o target/capture-checks
 target/capture-checks
 ```
 
