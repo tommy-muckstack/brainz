@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.121 (2026-12-17)
+
 ### Added
 
 - Paste, drop or choose images in avatar Quick chat and follow-ups. Preview and remove attachments before sending.
