@@ -14,11 +14,11 @@ impl MenuView {
     }
 
     pub(super) fn ask_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let question = self.editor.read(cx).text(cx).trim().to_owned();
-        if self.closing || question.is_empty() {
+        let question = self.images.question(&self.editor.read(cx).text(cx));
+        if self.images.blocked() || self.closing || question.is_empty() {
             return;
         }
-        if native_capture::demo_command(&question) {
+        if self.images.items.is_empty() && native_capture::demo_command(&question) {
             self.editor
                 .update(cx, |editor, cx| editor.set_text("", window, cx));
             self.error = None;
@@ -44,6 +44,7 @@ impl MenuView {
                 .count();
             let offset = px((open % 5) as f32 * 20.);
             bounds.origin += point(offset, offset);
+            let photos = self.images.items.clone();
             let opened = cx.open_window(
                 WindowOptions {
                     is_movable: true,
@@ -53,6 +54,7 @@ impl MenuView {
                     let view = cx.new(|cx| {
                         let mut note = AnswerNote::new(brain, account, window, cx);
                         note.log_root = Some(root);
+                        note.sent = photos;
                         note.submit(question, cx);
                         note
                     });
@@ -62,6 +64,7 @@ impl MenuView {
             );
             if let Ok(handle) = opened {
                 native::keep_answer_visible(handle.into(), cx);
+                self.images = Default::default();
                 self.editor
                     .update(cx, |editor, cx| editor.set_text("", window, cx));
                 self.error = None;
@@ -80,6 +83,8 @@ pub(super) struct AnswerNote {
     markdown: Entity<Markdown>,
     editor: Entity<Editor>,
     question: String,
+    images: chat_images::Tray,
+    sent: Vec<chat_images::Photo>,
     slack_message: bool,
     draft: Option<Entity<SlackDraft>>,
     reviewing: bool,
@@ -89,6 +94,15 @@ pub(super) struct AnswerNote {
     error: Option<&'static str>,
     _updates: gpui::Subscription,
     _transparent: gpui::Subscription,
+}
+
+impl chat_images::Chat for AnswerNote {
+    fn tray(&mut self) -> &mut chat_images::Tray {
+        &mut self.images
+    }
+    fn field(&self) -> &Entity<Editor> {
+        &self.editor
+    }
 }
 
 impl AnswerNote {
@@ -157,6 +171,8 @@ impl AnswerNote {
             markdown,
             editor,
             question: String::new(),
+            sent: Vec::new(),
+            images: Default::default(),
             slack_message: false,
             draft: None,
             reviewing: false,
@@ -200,6 +216,8 @@ impl AnswerNote {
 
     fn clear(&mut self, cx: &mut App) {
         self.draft = None;
+        self.sent.clear();
+        self.images = Default::default();
         self.lookup = None;
         self.session.update(cx, |session, _| session.clear());
     }
@@ -214,8 +232,8 @@ impl AnswerNote {
     }
 
     fn follow_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let question = self.editor.read(cx).text(cx).trim().to_owned();
-        if question.is_empty() || self.busy(cx) {
+        let question = self.images.question(&self.editor.read(cx).text(cx));
+        if self.images.blocked() || question.is_empty() || self.busy(cx) {
             return;
         }
         if question.len() > 8000 {
@@ -223,6 +241,14 @@ impl AnswerNote {
             cx.notify();
             return;
         }
+        if self.brain != paired_brain(cx)
+            || self.session.read(cx).provider != brainz_ai::AvatarProvider::current()
+        {
+            self.error = Some("Brain or provider changed. Reopen Quick chat.");
+            cx.notify();
+            return;
+        }
+        self.sent = std::mem::take(&mut self.images).items;
         self.editor
             .update(cx, |editor, cx| editor.set_text("", window, cx));
         self.submit(question, cx);
@@ -230,6 +256,11 @@ impl AnswerNote {
 
     fn submit(&mut self, question: String, cx: &mut Context<Self>) {
         if self.busy(cx) {
+            return;
+        }
+        if self.session.read(cx).provider != brainz_ai::AvatarProvider::current() {
+            self.error = Some("Provider changed. Start a new question from the avatar.");
+            cx.notify();
             return;
         }
         if paired_brain(cx) != self.brain {
@@ -265,7 +296,9 @@ impl AnswerNote {
             session.retry = None;
             cx.notify();
         });
-        if let Some(brain) = self.brain.clone() {
+        if let Some(brain) = self.brain.clone()
+            && (self.sent.is_empty() || self.question != chat_images::IMAGE_QUESTION)
+        {
             self.lookup = Some(cx.spawn(async move |this, cx| {
                 let result = cx
                     .background_spawn(async move { proactive::matching_notes(&brain, &question) })
@@ -296,6 +329,7 @@ impl AnswerNote {
         let mut prompt = self
             .brain
             .as_deref()
+            .filter(|_| self.sent.is_empty() || self.question != chat_images::IMAGE_QUESTION)
             .and_then(|brain| crate::codex_work::prompts::question(brain, &self.question).ok())
             .map(|(instructions, request)| format!("{instructions}\n\nQuestion: {request}"))
             .unwrap_or_else(|| self.question.clone());
@@ -318,8 +352,10 @@ impl AnswerNote {
             prompt.push_str(&notes);
             self.sources = Some(notes);
         }
-        self.session
-            .update(cx, |session, cx| session.ask(prompt, cx));
+        let images = self.sent.iter().map(|image| image.data.clone()).collect();
+        self.session.update(cx, |session, cx| {
+            session.ask_with_images(prompt, images, cx)
+        });
     }
 }
 
@@ -582,6 +618,15 @@ impl Render for AnswerNote {
                             )
                             .child(Label::new(self.question.clone()).truncate()),
                     )
+                    .when(!reviewing, |row| {
+                        row.children(self.sent.iter().map(|image| {
+                            div().size(px(32.)).rounded_md().overflow_hidden().child(
+                                img(image.preview.clone())
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                        }))
+                    })
                     .when(
                         self.slack_message
                             && !busy
@@ -737,9 +782,14 @@ impl Render for AnswerNote {
                             .gap_1()
                             .border_t_1()
                             .border_color(colors.border_variant)
+                            .id("follow-up-composer")
+                            .capture_action(cx.listener(chat_images::paste))
+                            .on_drop(cx.listener(chat_images::drop_files))
+                            .children(self.images.row(cx))
                             .child(
                                 h_flex()
                                     .gap_2()
+                                    .child(chat_images::picker(&self.images, cx))
                                     .child(div().flex_1().min_w_0().child(self.editor.clone()))
                                     .child(
                                         Button::new(
@@ -747,6 +797,7 @@ impl Render for AnswerNote {
                                             if busy { "Stop" } else { "Ask" },
                                         )
                                         .tab_index(0_isize)
+                                        .disabled(!busy && self.images.blocked())
                                         .on_click(
                                             cx.listener(|this, _, window, cx| {
                                                 if this.busy(cx) {

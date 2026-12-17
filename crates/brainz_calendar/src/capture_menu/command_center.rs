@@ -56,10 +56,15 @@ impl MenuView {
 
     pub(super) fn send_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).text(cx).trim().to_owned();
-        if text.is_empty() || self.closing || self.command.editing.is_some() {
+        if self.images.blocked()
+            || (text.is_empty() && self.images.items.is_empty())
+            || self.closing
+            || self.command.editing.is_some()
+        {
             return;
         }
-        if native_capture::demo_command(&text)
+        if !self.images.items.is_empty()
+            || native_capture::demo_command(&text)
             || self.command.quick_chat
             || self
                 .dot_inbox
@@ -181,7 +186,8 @@ impl MenuView {
         let text = self.editor.read(cx).text(cx);
         let plan = self.command.plan(&text);
         let colors = cx.theme().colors();
-        let quick = !local || self.command.quick_chat;
+        let attached = !self.images.items.is_empty();
+        let quick = attached || !local || self.command.quick_chat;
         let label = if quick {
             "Quick chat".into()
         } else if self.command.actions {
@@ -199,6 +205,10 @@ impl MenuView {
                 .border_1()
                 .border_color(colors.border_variant)
                 .bg(colors.element_background)
+                .id("quick-chat-composer")
+                .capture_action(cx.listener(chat_images::paste))
+                .on_drop(cx.listener(chat_images::drop_files))
+                .children(self.images.row(cx))
                 .child(div().px_1().pt_1().child(self.editor.clone()))
                 .child(
                     h_flex()
@@ -212,7 +222,7 @@ impl MenuView {
                         .child(
                             div().debug_selector(|| "choose-role".to_owned()).child(
                                 Button::new("route", label)
-                                    .disabled(!local)
+                                    .disabled(!local || attached)
                                     .size(ButtonSize::Compact)
                                     .label_size(LabelSize::Small)
                                     .when(local, |b| {
@@ -230,6 +240,7 @@ impl MenuView {
                             ),
                         )
                         .child(div().flex_1())
+                        .child(chat_images::picker(&self.images, cx))
                         .child(
                             div().rounded_full().bg(gpui::rgb(0xf6d779)).child(
                                 IconButton::new("ask-submit", IconName::ArrowUp)
@@ -240,8 +251,9 @@ impl MenuView {
                                     .tooltip(Tooltip::text("Send  ↵"))
                                     .disabled(
                                         self.dot_submitting
-                                            || text.trim().is_empty()
-                                            || (!native_capture::demo_command(&text)
+                                            || self.images.blocked()
+                                            || (text.trim().is_empty() && !attached)
+                                            || ((attached || !native_capture::demo_command(&text))
                                                 && if quick {
                                                     !self.ask.read(cx).configured()
                                                 } else {
@@ -254,7 +266,7 @@ impl MenuView {
                             ),
                         ),
                 );
-        if self.command.actions {
+        if self.command.actions && !quick {
             panel = panel.child(
                 Label::new(if plan.lead == Role::Strategy {
                     "Connected research · Read only"
@@ -265,7 +277,7 @@ impl MenuView {
                 .color(Color::Muted),
             );
         }
-        if !local || !self.command.expanded {
+        if attached || !local || !self.command.expanded {
             return panel.into_any_element();
         }
         panel = panel.child(

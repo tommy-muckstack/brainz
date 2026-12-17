@@ -2,6 +2,12 @@
 
 Pair a Brain and sign in to your chosen AI provider. Open the avatar, then open the mode picker below the input. The input stays at the top as you scroll. You can still create a sticky from the plus tile in Sticky Notes.
 
+## Images in Quick chat
+
+Paste a screenshot with **⌘V**, drag files onto the avatar input or use the image button. An attachment routes the message to Quick chat. Remove an image with the × on its thumbnail. Send a question or just the images. You can add more in the follow-up field.
+
+Attach up to four PNG, JPEG, WebP, GIF or TIFF files per message, each up to 20 MB and 32 megapixels. Brainz sends a resized still image to your chosen provider when you submit. The chat retains the last two completed turns for follow-ups. Image data stays out of the Brain and local Activity log. The question text still appears in Activity.
+
 ## Research
 
 Use Research when a decision depends on evidence. This mode only offers recognized read operations. Which sources are available depends on your connections and their tool descriptions.
