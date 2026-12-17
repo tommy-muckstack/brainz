@@ -88,6 +88,8 @@ struct SignalPanel {
     expanded: Option<usize>,
     show_sources: bool,
     screen: usize,
+    alternative: bool,
+    back: Vec<usize>,
     message: Option<String>,
 }
 
@@ -146,7 +148,7 @@ impl AgentArtifact {
         let selected = work
             .sections
             .iter()
-            .find(|part| matches!(part.kind(), "Pre-meeting brief" | "Task"))
+            .find(|part| matches!(part.kind(), "Pre-meeting brief" | "Task" | "Discovery"))
             .or_else(|| work.sections.iter().find(|part| part.kind() == "Notes"))
             .or_else(|| work.sections.last())?
             .key
@@ -473,6 +475,15 @@ impl ResultNote {
         {
             for (old, new) in brief.parts.iter_mut().zip(work.sections) {
                 if old.watch != new.watch {
+                    if old.key == brief.selected
+                        && old.watch.as_ref().map(|watch| &watch.findings)
+                            != new.watch.as_ref().map(|watch| &watch.findings)
+                    {
+                        brief.signals.expanded = None;
+                        brief.signals.screen = 0;
+                        brief.signals.back.clear();
+                        brief.signals.alternative = false;
+                    }
                     old.watch = new.watch;
                     cx.notify();
                 }
@@ -1023,6 +1034,7 @@ impl ResultNote {
         }
         for kind in [
             "Task",
+            "Discovery",
             "Pre-meeting brief",
             "Notes",
             "Q&A",
@@ -1148,7 +1160,20 @@ impl ResultNote {
                         })),
                 );
             }
-            if part.kind() == "Task" {
+            if part.kind() == "Discovery" {
+                meta = meta.child(
+                    Button::new(
+                        "discover-signals",
+                        if part.watch.is_some() {
+                            "Signals"
+                        } else {
+                            "Choose sources"
+                        },
+                    )
+                    .color(ink(0x147065))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_signals(window, cx))),
+                );
+            } else if part.kind() == "Task" {
                 meta = meta.child(feedback_on_paper(&self.root, &self.rating_key, window, cx));
             } else if !matches!(part.kind(), "Notes" | "Decision")
                 && !(brief.open && brief.panel == Panel::Chat && part.kind() != "Pre-meeting brief")
@@ -1716,10 +1741,13 @@ impl ResultNote {
     pub(super) fn reveal_signal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.brief.as_ref().is_some_and(|brief| {
             !(brief.panel == Panel::Signals && brief.open)
-                && brief
-                    .current()
-                    .and_then(|part| part.watch.as_ref())
-                    .is_some_and(|watch| watch.attention || watch.blocked())
+                && brief.current().is_some_and(|part| {
+                    part.kind() == "Discovery"
+                        || part
+                            .watch
+                            .as_ref()
+                            .is_some_and(|watch| watch.attention || watch.blocked())
+                })
         }) {
             self.toggle_signals(window, cx);
         }
@@ -1866,7 +1894,10 @@ impl ResultNote {
                         ),
                     ),
             );
-        let Some(part) = brief.current().filter(|p| p.kind() == "Decision") else {
+        let Some(part) = brief
+            .current()
+            .filter(|p| matches!(p.kind(), "Decision" | "Discovery"))
+        else {
             return panel.into_any_element();
         };
         let state = &brief.signals;
@@ -1899,7 +1930,9 @@ impl ResultNote {
             };
             panel = panel.child(div().text_color(rgb(0x14675a)).child(watch.label()));
             if let Some(last) = watch.checked {
-                panel = panel.child(caption(format!("Last checked {}", date(last))));
+                panel = panel
+                    .child(caption(format!("Last checked {}", date(last))))
+                    .child(caption(watch.summary()));
             }
             if watch.active() {
                 panel = panel.child(caption(format!(
@@ -1971,7 +2004,7 @@ impl ResultNote {
         }
         if !part.done && !part.watch.as_ref().is_some_and(|watch| watch.active()) {
             panel = panel.child(caption(format!(
-                "Every 6 hours for 30 days. {} reviews changes within your daily limit. Drafts stay here.",
+                "Up to every 6 hours for 30 days. {} checks and reviews within your daily limit. Weekday digest at 4 PM.",
                 brainz_ai::AvatarProvider::current().name()
             )));
             if brief.parts.iter().any(|p| p.kind() == "Notes") {
@@ -2036,8 +2069,16 @@ impl ResultNote {
                         )),
                 );
             }
-            panel=panel.child(caption("Select up to three Auto-read sources. Matching notes search the paired Brain. Selected excerpts go to your provider.".into()));
-            if state.selected.is_empty() && !state.notes {
+            panel = panel.child(caption(
+                "Pick up to three Auto-read sources. Your provider receives the selected excerpts."
+                    .into(),
+            ));
+            if part.kind() == "Discovery" {
+                panel = panel.child(caption("Use recent notes across this Brain or run a Mixpanel or Looker report in this project to add it here.".into()));
+                if state.selected.is_empty() {
+                    return panel.into_any_element();
+                }
+            } else if state.selected.is_empty() && !state.notes {
                 panel = panel.child(caption(
                     "Decision only · Checks your edits for testable ideas and prototypes.".into(),
                 ));
@@ -2045,7 +2086,11 @@ impl ResultNote {
             let project = brief.project.clone();
             panel = panel.child(button(
                 "start-signals",
-                "Watch decision",
+                if part.kind() == "Discovery" {
+                    "Start discovery"
+                } else {
+                    "Watch decision"
+                },
                 ownership::Change::Start {
                     project,
                     reads: state.selected.clone(),
@@ -2097,7 +2142,16 @@ impl ResultNote {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(finding.theme.clone()),
                     )
-                    .child(div().child(finding.draft.clone()));
+                    .when(!finding.impact.is_empty(), |view| {
+                        view.child(div().child(finding.impact.clone())).child(
+                            div()
+                                .text_color(rgb(0x14675a))
+                                .child(finding.next_step.clone()),
+                        )
+                    })
+                    .when(expanded || finding.impact.is_empty(), |view| {
+                        view.child(div().child(finding.draft.clone()))
+                    });
                 let toggle = Button::new(
                     ("signals-detail", index),
                     if expanded {
@@ -2114,6 +2168,8 @@ impl ResultNote {
                     if let Some(b) = &mut this.brief {
                         b.signals.expanded = (!expanded).then_some(index);
                         b.signals.screen = 0;
+                        b.signals.alternative = false;
+                        b.signals.back.clear();
                         cx.notify();
                     }
                 }));
@@ -2143,7 +2199,31 @@ impl ResultNote {
                         .child(copy),
                 );
                 if expanded {
-                    if let Some(screen) = finding.prototype.get(state.screen) {
+                    let flow = if state.alternative {
+                        &finding.alternative
+                    } else {
+                        &finding.prototype
+                    };
+                    if !finding.alternative.is_empty() {
+                        let mut variants = h_flex().gap_1();
+                        for (alternative, label) in [(false, "Option A"), (true, "Option B")] {
+                            variants = variants.child(
+                                Button::new(label, label)
+                                    .toggle_state(alternative == state.alternative)
+                                    .color(ink(0x14675a))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(brief) = &mut this.brief {
+                                            brief.signals.alternative = alternative;
+                                            brief.signals.screen = 0;
+                                            brief.signals.back.clear();
+                                            cx.notify();
+                                        }
+                                    })),
+                            );
+                        }
+                        card = card.child(variants);
+                    }
+                    if let Some(screen) = flow.get(state.screen) {
                         let mut mock = v_flex()
                             .rounded_xl()
                             .p_3()
@@ -2152,7 +2232,7 @@ impl ResultNote {
                             .child(caption(format!(
                                 "Prototype · {} of {}",
                                 state.screen + 1,
-                                finding.prototype.len()
+                                flow.len()
                             )))
                             .child(
                                 div()
@@ -2164,7 +2244,6 @@ impl ResultNote {
                             .choices
                             .iter()
                             .map(|choice| (choice.label.clone(), choice.target))
-                            .chain(std::iter::once(("Restart".into(), 0)))
                             .enumerate()
                         {
                             mock = mock.child(
@@ -2172,16 +2251,58 @@ impl ResultNote {
                                     .color(ink(0x14675a))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(b) = &mut this.brief {
+                                            if b.signals.back.len() >= 32 {
+                                                b.signals.back.remove(0);
+                                            }
+                                            b.signals.back.push(b.signals.screen);
                                             b.signals.screen = target;
                                             cx.notify();
                                         }
                                     })),
                             );
                         }
+                        mock = mock.child(
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("prototype-back", "Back")
+                                        .disabled(state.back.is_empty())
+                                        .color(ink(MUTED))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(brief) = &mut this.brief
+                                                && let Some(previous) = brief.signals.back.pop()
+                                            {
+                                                brief.signals.screen = previous;
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new("prototype-reset", "Restart")
+                                        .color(ink(MUTED))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(brief) = &mut this.brief {
+                                                brief.signals.screen = 0;
+                                                brief.signals.back.clear();
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        );
                         card = card.child(mock);
                     }
                     for item in &finding.evidence {
                         card = card.child(caption(format!("{} · “{}”", item.source, item.quote)));
+                    }
+                    if !part.done {
+                        let mut outcomes = h_flex().gap_1();
+                        for (worked, label) in [(true, "Worked"), (false, "Didn’t work")] {
+                            outcomes = outcomes.child(
+                                button(label, label, finding.outcome(index, worked))
+                                    .toggle_state(watch.outcome(finding) == Some(worked)),
+                            );
+                        }
+                        card = card.child(outcomes);
                     }
                     let action = finding.clone();
                     card=card.child(Button::new(("prepare-action",index),"Prepare in Actions").color(ink(0x3959ad))

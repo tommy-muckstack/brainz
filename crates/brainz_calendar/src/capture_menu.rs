@@ -1261,6 +1261,7 @@ pub struct MenuView {
     dot_expanded: bool,
     show_decisions: bool,
     show_cards: bool,
+    observing: Option<uuid::Uuid>,
     all_work: bool,
     dot_error: Option<String>,
     dot_feedback: Option<&'static str>,
@@ -1367,6 +1368,9 @@ impl MenuView {
                                 {
                                     this.projects.pins =
                                         crate::avatar_projects::Projects::examples();
+                                }
+                                if this.observing.is_some() {
+                                    cx.notify();
                                 }
                                 if this.dot_inbox != inbox {
                                     this.dot_feedback = None;
@@ -1515,6 +1519,7 @@ impl MenuView {
             dot_expanded: true,
             show_decisions: false,
             show_cards: false,
+            observing: None,
             all_work: false,
             dot_error: None,
             dot_feedback: None,

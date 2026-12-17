@@ -865,10 +865,12 @@ impl Connector {
     }
 }
 
-fn logo_for(name: &str) -> Option<&'static str> {
+pub(crate) fn logo_for(name: &str) -> Option<&'static str> {
     let lower = name.to_lowercase();
     if lower.contains("amplitude") {
         Some("icons/brainz/logos/amplitude.png")
+    } else if lower.contains("mobbin") {
+        Some("icons/brainz/logos/mobbin.png")
     } else if lower.contains("mixpanel") {
         Some("icons/brainz/logos/mixpanel.svg")
     } else if lower.contains("posthog") {
@@ -964,6 +966,14 @@ pub const HOSTED_CONNECTORS: &[HostedConnector] = &[
             url: "https://mcp.mixpanel.com/mcp",
         },
         blurb: "Research adoption, funnels and experiments",
+    },
+    HostedConnector {
+        name: "mobbin",
+        label: "Mobbin",
+        transport: HostedTransport::Http {
+            url: "https://api.mobbin.com/mcp",
+        },
+        blurb: "Find design references across screens, flows and sections",
     },
     HostedConnector {
         name: "miro",
@@ -2154,7 +2164,7 @@ impl McpView {
                         cx.theme().colors().text_accent,
                     ))
                     .into_any_element()
-            } else if matches!(hosted.name, "atlassian" | "mixpanel") {
+            } else if matches!(hosted.name, "atlassian" | "mixpanel" | "mobbin") {
                 h_flex()
                     .gap_2()
                     .children(
