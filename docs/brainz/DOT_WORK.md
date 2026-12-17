@@ -7,8 +7,9 @@ On a fresh Mac, **Try a sample note** creates an editable local checklist with
 fictional data. **Open a Brain** opens the folder picker. You can leave the
 Brain and AI provider disconnected while using the local tools.
 
-The command field stays below the work list. The folder icon opens Calendar,
-Sticky Notes and Captures. The clock opens local activity. Decisions appear
+The command field stays at the top. Click the header of Work, Calendar,
+Sticky Notes or Captures to expand or collapse that section. Brainz saves
+each choice on this Mac. The clock opens local activity. Decisions appear
 first. Only outstanding decisions count toward the avatar badge. Queued work
 waits for capacity. A second face appears while an optional reviewer is
 checking a passage or when a suggestion is available.
@@ -28,10 +29,10 @@ Changing projects clears the source selection.
 
 ## Choose a specialist
 
-Type in the avatar. **Auto** shows the proposed lead before you send.
+Type in the avatar. Brainz chooses the lead automatically.
 Brainz handles general work, Meetings prepares agendas and follow-ups,
 Strategy weighs options and Coding reviews pasted code and proposes patches.
-Coding has no shell or file access. Select the name to override the lead.
+Coding has no shell or file access. Use **Crew settings → Agents and prompts** to override the lead.
 The pencil edits that role’s instructions on this Mac for this Brain.
 Choose **Default** and then **Save** to restore the built-in instructions.
 
@@ -44,9 +45,9 @@ session with the reviewer’s instructions. A passage may quote source
 material. The reviewer can return one proposed edit with a reason.
 Use **Apply** to accept it or **Keep draft** to dismiss it. The original stays intact until you edit it.
 A missing suggestion is not a guarantee that the work is correct.
-If the lead needs a decision, answer it first. **Brainz** lists current
-work and recently finished results. Select a row to open it or use the
-ellipsis to see actions, including revision and deletion.
+If the lead needs a decision, answer it first. **Work** lists current
+work and recently finished results. Scroll sideways through the cards.
+Open a run to steer it, answer a question or review the result.
 
 ### What stays private
 

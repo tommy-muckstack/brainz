@@ -24,6 +24,8 @@ fn deadline(line: &str) -> Option<NaiveDate> {
 
 fn normalized(title: &str) -> String {
     title
+        .trim_end_matches(" [w]")
+        .trim_end_matches(" [W]")
         .split(|ch: char| !ch.is_alphanumeric() && ch != '-')
         .filter(|word| !word.is_empty() && NaiveDate::parse_from_str(word, "%Y-%m-%d").is_err())
         .map(str::to_lowercase)
@@ -172,8 +174,9 @@ pub(super) fn previous(recaps: &[Recap], title: &str) -> Option<String> {
         .iter()
         .find(|recap| normalized(&recap.title) == key)?;
     Some(format!(
-        "Previous meeting: {}\nDecisions: {}\nCheck whether these assignments are still open: {}",
+        "Previous meeting: {} ({})\nDecisions: {}\nCheck whether these assignments are still open: {}",
         prior.title,
+        prior.source.display(),
         prior.decisions.join(" / "),
         prior.commitments.join(" / ")
     ))

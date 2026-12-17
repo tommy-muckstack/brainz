@@ -96,7 +96,7 @@ impl MenuView {
         let busy =
             self.dot_submitting || self.dot_error.is_some() || !self.dot_online || inbox.is_none();
         let slack = inbox.is_some_and(|inbox| inbox.mode == DotMode::Codex)
-            && codex_work::mentions_slack(&self.dot_editor.read(cx).text(cx));
+            && codex_work::tools::slack::compose_request(&self.dot_editor.read(cx).text(cx));
         let target = self.steering.and_then(|id| {
             inbox
                 .into_iter()
@@ -136,7 +136,7 @@ impl MenuView {
                             if full && self.steering.is_none() {
                                 "Queue"
                             } else if slack {
-                                "Draft"
+                                "Review"
                             } else if self.steering.is_some() {
                                 "Update"
                             } else {
@@ -880,18 +880,28 @@ impl MenuView {
                 row.child(
                     action(
                         SharedString::from(format!("steer-{id}")),
-                        if work.status == Status::NeedsYou {
+                        if codex {
+                            "Open"
+                        } else if work.status == Status::NeedsYou {
                             "Answer"
                         } else {
                             "Steer"
                         },
                     )
                     .start_icon(Icon::new(IconName::Pencil).size(IconSize::XSmall))
-                    .aria_label(format!("Steer {}", work.title))
-                    .disabled(busy || pending)
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.compose(Some(id), window, cx)),
-                    ),
+                    .aria_label(format!(
+                        "{} {}",
+                        if codex { "Open" } else { "Steer" },
+                        work.title
+                    ))
+                    .disabled(!codex && (busy || pending))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if codex {
+                            this.open_result(id, window, cx)
+                        } else {
+                            this.compose(Some(id), window, cx)
+                        }
+                    })),
                 )
                 .child(
                     action(SharedString::from(format!("stop-{id}")), "Stop")
@@ -923,7 +933,6 @@ impl MenuView {
             .toggle_state(self.background_edit)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.background_edit = !this.background_edit;
-                this.library = false;
                 if !this.background_edit {
                     this.projects.selected = None;
                     this.command.sources = Default::default();
@@ -1135,7 +1144,7 @@ impl MenuView {
             action("connected-prep", "Research before meetings")
                 .toggle_state(self.background.connected_prep)
                 .tooltip(ui::Tooltip::text(
-                    "Allow up to three searches of Auto-read MCP sources using the meeting topic.",
+                    "Use Auto-read sources for this meeting, including its invite and up to three linked Google files.",
                 ))
                 .on_click(cx.listener(|this, _, _, cx| {
                     if this.same_brain(cx) {
@@ -1869,30 +1878,18 @@ impl MenuView {
                     ),
             );
         }
-        let disclosure = |expanded| {
-            Icon::new(if expanded {
-                IconName::ChevronDown
-            } else {
-                IconName::ChevronRight
-            })
-            .size(IconSize::XSmall)
-            .color(Color::Muted)
-        };
         panel = panel
             .child(
                 h_flex()
                     .justify_between()
-                    .child(
-                        action("crew-toggle", if codex { "Work" } else { "Crew" })
-                            .start_icon(Icon::new(IconName::BrainzWork).size(IconSize::Small))
-                            .end_icon(disclosure(self.dot_expanded))
-                            .aria_label("Toggle task list")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dot_expanded = !this.dot_expanded;
-                                this.library = false;
-                                cx.notify();
-                            })),
-                    )
+                    .child(collapsible_header(
+                        "work",
+                        self.dot_expanded,
+                        IconName::BrainzWork,
+                        if codex { "Work" } else { "Crew" },
+                        None,
+                        cx,
+                    ))
                     .child(
                         div()
                             .id("inspect-crew")
@@ -1915,24 +1912,6 @@ impl MenuView {
                             }),
                     )
                     .children(queue)
-                    .child(
-                        div().debug_selector(|| "library-toggle".into()).child(
-                            IconButton::new("library", IconName::Folder)
-                                .aria_label("Calendar, stickies and captures")
-                                .tooltip(ui::Tooltip::text("Calendar, stickies and captures"))
-                                .toggle_state(self.library)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.library = !this.library;
-                                    if this.library {
-                                        this.dot_expanded = this.composing;
-                                        this.background_edit = false;
-                                    } else {
-                                        this.dot_expanded = true;
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                    )
                     .child(
                         IconButton::new("activity", IconName::HistoryRerun)
                             .tab_index(0_isize)
@@ -2042,13 +2021,12 @@ impl MenuView {
             .when(
                 self.brain.is_none()
                     && tasks.is_empty()
-                    && !self.library
                     && !self.composing
                     && self.captures.is_empty()
                     && crate::sticky::list(cx).is_empty(),
                 |panel| panel.child(self.local_start(cx)),
             )
-            .when(!self.dot_expanded && !self.library, |panel| {
+            .when(!self.dot_expanded, |panel| {
                 let counts = [
                     (Status::Working, "working"),
                     (Status::NeedsYou, "needs you"),
@@ -2065,7 +2043,9 @@ impl MenuView {
         if self.background_edit {
             panel = panel.child(self.project_row(cx));
             if codex {
-                panel = panel.child(self.background_controls(cx));
+                panel = panel
+                    .child(self.agent_settings(cx))
+                    .child(self.background_controls(cx));
             }
         }
         if !self.dot_expanded {
@@ -2085,7 +2065,8 @@ impl MenuView {
             panel = panel.child(self.crew_suggestions(cx));
         }
         let instruction = self.dot_editor.read(cx).text(cx);
-        let slack = codex && self.composing && codex_work::mentions_slack(&instruction);
+        let slack =
+            codex && self.composing && codex_work::tools::slack::compose_request(&instruction);
         if self.composing {
             if codex && self.steering.is_none() && self.task_note.is_none() && self.brain.is_some()
             {
@@ -2134,7 +2115,7 @@ impl MenuView {
                     h_flex()
                         .gap_1()
                         .child(slack_logo())
-                        .child(small("Slack draft only · No connectors or delivery")),
+                        .child(small("Review in the artifact before saving or sending")),
                 );
             } else if codex && self.steering.is_none() && instruction.trim().is_empty() {
                 panel = panel.child(slack_button("draft-slack", "Draft Slack message").on_click(
@@ -2314,7 +2295,7 @@ impl MenuView {
         let mut strip = tile_strip("workers")
             .gap(CARD_GAP)
             .track_scroll(&self.worker_scroll);
-        let mut cards = 0;
+        let mut cards = 0usize;
         let queued = tasks
             .iter()
             .copied()
@@ -2324,6 +2305,7 @@ impl MenuView {
             .copied()
             .filter(|work| matches!(work.status, Status::Failed | Status::Stopped));
         for work in running.into_iter().chain(queued).chain(last_finished) {
+            let id = work.id;
             let card_index = cards;
             cards += 1;
             let status = if self.dot_pending_stops.contains(&work.id) {
@@ -2387,16 +2369,28 @@ impl MenuView {
                             ),
                     )
                     .child(
-                        Label::new(work.title.clone())
-                            .size(LabelSize::Default)
-                            .weight(gpui::FontWeight::SEMIBOLD)
-                            .truncate(),
-                    )
-                    .child(
-                        div()
-                            .h(gpui::rems(39. / 16.))
-                            .overflow_hidden()
-                            .child(small(milestone).color(Color::Default).line_clamp(2)),
+                        v_flex()
+                            .id(("open-running", card_index))
+                            .w_full()
+                            .when(codex, |body| {
+                                body.cursor_pointer()
+                                    .tooltip(ui::Tooltip::text("Open task"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_result(id, window, cx)
+                                    }))
+                            })
+                            .child(
+                                Label::new(work.title.clone())
+                                    .size(LabelSize::Default)
+                                    .weight(gpui::FontWeight::SEMIBOLD)
+                                    .truncate(),
+                            )
+                            .child(
+                                div()
+                                    .h(gpui::rems(39. / 16.))
+                                    .overflow_hidden()
+                                    .child(small(milestone).color(Color::Default).line_clamp(2)),
+                            ),
                     )
                     .when(
                         !codex || !matches!(work.worker.as_deref(), Some("Codex" | "Claude")),

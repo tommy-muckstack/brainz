@@ -8,6 +8,8 @@ pub(super) struct Record {
     surfaced: u32,
     quiet: u32,
     last: Option<DateTime<Utc>>,
+    #[serde(default)]
+    last_routine: Option<DateTime<Utc>>,
     pending: Option<Finding>,
     outcomes: HashMap<String, bool>,
 }
@@ -191,10 +193,19 @@ pub(super) fn deliver(queue: &mut Queue, now: DateTime<Utc>) -> bool {
     for job in &queue.jobs {
         for part in &job.work.sections {
             let Some(watch) = &part.watch else { continue };
+            // Older records predate the separate blocker budget.
+            let routine = watch.record.last_routine.or_else(|| {
+                watch
+                    .record
+                    .last
+                    .filter(|_| !watch.findings.first().is_some_and(|item| item.urgent))
+            });
+            if routine
+                .is_some_and(|last| last.with_timezone(&Local).date_naive() == local.date_naive())
+            {
+                today += 1;
+            }
             if let Some(last) = watch.record.last {
-                if last.with_timezone(&Local).date_naive() == local.date_naive() {
-                    today += 1;
-                }
                 if last > now - Duration::days(7) {
                     for finding in &watch.findings {
                         recent.insert((watch.project.clone(), normalize(&finding.theme)));
@@ -217,9 +228,10 @@ pub(super) fn deliver(queue: &mut Queue, now: DateTime<Utc>) -> bool {
             }
             if let Some(item) = &watch.record.pending
                 && watch.due_for_delivery(now)
-                && watch.record.last.is_none_or(|time| {
-                    time.with_timezone(&Local).date_naive() != local.date_naive()
-                })
+                && (item.urgent
+                    || routine.is_none_or(|time| {
+                        time.with_timezone(&Local).date_naive() != local.date_naive()
+                    }))
             {
                 pending.push((
                     (
@@ -253,10 +265,15 @@ pub(super) fn deliver(queue: &mut Queue, now: DateTime<Utc>) -> bool {
             };
             watch.seen.push(item.signature.clone());
             watch.seen.drain(..watch.seen.len().saturating_sub(64));
-            if today >= 3 || !recent.insert((watch.project.clone(), normalize(&item.theme))) {
+            if (!item.urgent && today >= 3)
+                || !recent.insert((watch.project.clone(), normalize(&item.theme)))
+            {
                 break;
             }
-            today += 1;
+            if !item.urgent {
+                today += 1;
+                watch.record.last_routine = Some(now);
+            }
             watch.record.last = Some(now);
             watch.record.surfaced = watch.record.surfaced.saturating_add(1);
             watch.attention = true;

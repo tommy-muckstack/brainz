@@ -4,11 +4,26 @@
 
 use std::ops::Range;
 
+// Darker versions of the tab colors keep text readable on white paper.
+pub(super) const INKS: &[(u32, &str)] = &[
+    (0x926200, r##"<span style="color:#926200">"##),
+    (0xbc4736, r##"<span style="color:#bc4736">"##),
+    (0x3c7335, r##"<span style="color:#3c7335">"##),
+    (0x146c9c, r##"<span style="color:#146c9c">"##),
+    (0x7344a0, r##"<span style="color:#7344a0">"##),
+    (0xad3f74, r##"<span style="color:#ad3f74">"##),
+    (0x526171, r##"<span style="color:#526171">"##),
+    (0x08746c, r##"<span style="color:#08746c">"##),
+    (0xa34b07, r##"<span style="color:#a34b07">"##),
+    (0x4455ad, r##"<span style="color:#4455ad">"##),
+];
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Mark {
     Bold,
     Italic,
     Underline,
+    Color(Option<usize>),
 }
 
 impl Mark {
@@ -17,6 +32,7 @@ impl Mark {
             Mark::Bold => "**",
             Mark::Italic => "_",
             Mark::Underline => "<u>",
+            Mark::Color(index) => index.map_or("", |i| INKS[i].1),
         }
     }
 
@@ -25,6 +41,8 @@ impl Mark {
             Mark::Bold => "**",
             Mark::Italic => "_",
             Mark::Underline => "</u>",
+            Mark::Color(Some(_)) => "</span>",
+            Mark::Color(None) => "",
         }
     }
 }
@@ -103,7 +121,10 @@ pub(super) fn styled_runs(text: &str) -> Vec<Styled> {
     let mut runs = Vec::new();
     let mut line_start = 0;
     for line in text.split('\n') {
-        for mark in [Mark::Bold, Mark::Underline] {
+        for mark in [Mark::Bold, Mark::Underline]
+            .into_iter()
+            .chain((0..INKS.len()).map(|i| Mark::Color(Some(i))))
+        {
             let mut from = 0;
             while let Some(open) = line[from..].find(mark.open()).map(|at| from + at) {
                 let inner_start = open + mark.open().len();
@@ -137,6 +158,65 @@ pub(super) fn styled_runs(text: &str) -> Vec<Styled> {
     runs
 }
 
+fn paint(
+    text: &str,
+    selection: Range<usize>,
+    mark: Mark,
+) -> (Vec<(Range<usize>, String)>, Range<usize>) {
+    let runs = styled_runs(text);
+    let mut edits = Vec::new();
+    let mut offset = 0;
+    let mut shift = 0isize;
+    let mut first = None;
+    let mut last = 0;
+    for line in text.split('\n') {
+        let prefix = list_prefix(line).map_or_else(|| heading(line).map_or(0, |h| h.0), |p| p.len);
+        let start = selection.start.max(offset + prefix);
+        let end = selection.end.min(offset + line.len());
+        offset += line.len() + 1;
+        if start >= end {
+            continue;
+        }
+        let mut range = start..end;
+        let mut before = String::new();
+        let mut after = String::new();
+        let mut middle = text[start..end].to_owned();
+        for run in runs.iter().filter(|r| {
+            matches!(r.mark, Mark::Color(_)) && r.open.start < end && r.close.end > start
+        }) {
+            range.start = range.start.min(run.open.start);
+            range.end = range.end.max(run.close.end);
+            if run.inner.start < start {
+                before = format!(
+                    "{}{}",
+                    &text[run.open.start..start.min(run.inner.end)],
+                    run.mark.close()
+                );
+            }
+            if end < run.inner.end {
+                after = format!(
+                    "{}{}",
+                    run.mark.open(),
+                    &text[run.inner.start.max(end)..run.close.end]
+                );
+            }
+            middle = middle
+                .replace(run.mark.open(), "")
+                .replace(run.mark.close(), "");
+        }
+        if middle.trim().is_empty() {
+            continue;
+        }
+        let replacement = format!("{before}{}{middle}{}{after}", mark.open(), mark.close());
+        let inner = range.start.saturating_add_signed(shift) + before.len() + mark.open().len();
+        first.get_or_insert(inner);
+        last = inner + middle.len();
+        shift += replacement.len() as isize - range.len() as isize;
+        edits.push((range, replacement));
+    }
+    (edits, first.map_or(selection, |start| start..last))
+}
+
 /// What ⌘B, ⌘I or ⌘U does to `text` with `selection`: the edits, in order,
 /// as `(range, replacement)`, and where the selection ends up.
 ///
@@ -148,6 +228,9 @@ pub(super) fn toggle_mark(
     selection: Range<usize>,
     mark: Mark,
 ) -> (Vec<(Range<usize>, String)>, Range<usize>) {
+    if matches!(mark, Mark::Color(_)) {
+        return paint(text, selection, mark);
+    }
     if let Some(run) = styled_runs(text).into_iter().find(|run| {
         run.mark == mark && run.inner.start <= selection.start && selection.end <= run.inner.end
     }) {
@@ -240,7 +323,7 @@ pub(super) struct Prefix {
 pub(super) fn list_prefix(line: &str) -> Option<Prefix> {
     let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
     let rest = &line[indent..];
-    for bullet in ["- ", "* ", "+ "] {
+    for bullet in ["- ", "* ", "+ ", "• "] {
         if let Some(after) = rest.strip_prefix(bullet) {
             for (box_text, checked) in [("[ ] ", false), ("[x] ", true), ("[X] ", true)] {
                 if after.starts_with(box_text) {
@@ -279,12 +362,10 @@ pub(super) fn list_prefix(line: &str) -> Option<Prefix> {
 
 /// The marker a new item after `prefix` on `line` starts with.
 fn next_marker(line: &str, prefix: Prefix) -> String {
-    let indent = &line[..prefix.indent];
-    let bullet = &line[prefix.indent..prefix.indent + 2];
     match prefix.kind {
-        List::Bullet => format!("{indent}{bullet}"),
-        List::Task => format!("{indent}{bullet}[ ] "),
-        List::Numbered => format!("{indent}{}. ", prefix.number + 1),
+        List::Bullet => line[..prefix.len].to_owned(),
+        List::Task => format!("{}[ ] ", &line[..prefix.len - 4]),
+        List::Numbered => format!("{}{}. ", &line[..prefix.indent], prefix.number + 1),
     }
 }
 
@@ -317,6 +398,15 @@ pub(super) fn toggle_list(
     selection: Range<usize>,
     kind: List,
 ) -> Vec<(Range<usize>, String)> {
+    let lines = selected_lines(text, selection);
+    let all = !lines.is_empty()
+        && lines
+            .iter()
+            .all(|(_, line)| list_prefix(line).is_some_and(|prefix| prefix.kind == kind));
+    list_edits(lines, all, kind)
+}
+
+fn selected_lines(text: &str, selection: Range<usize>) -> Vec<(usize, &str)> {
     let first = text[..selection.start]
         .rfind('\n')
         .map_or(0, |index| index + 1);
@@ -332,14 +422,43 @@ pub(super) fn toggle_list(
         line_start += line.len() + 1;
     }
     let several = lines.len() > 1;
-    let lines: Vec<_> = lines
+    lines
         .into_iter()
         .filter(|(_, line)| !several || !line.trim().is_empty())
-        .collect();
-    let all = !lines.is_empty()
-        && lines
-            .iter()
-            .all(|(_, line)| list_prefix(line).is_some_and(|prefix| prefix.kind == kind));
+        .collect()
+}
+
+/// None leaves Tab to the editor. An empty edit list consumes Shift-Tab at the root.
+pub(super) fn indent_list(
+    text: &str,
+    selection: Range<usize>,
+    outdent: bool,
+) -> Option<Vec<(Range<usize>, String)>> {
+    const STEP: &str = "    ";
+    let mut edits = Vec::new();
+    let mut found = false;
+    for (start, line) in selected_lines(text, selection) {
+        let Some(prefix) = list_prefix(line) else {
+            continue;
+        };
+        found = true;
+        let end = start + prefix.indent;
+        if !outdent {
+            edits.push((end..end, STEP.to_owned()));
+        } else if prefix.indent > 0 {
+            let spaces = line[..prefix.indent]
+                .bytes()
+                .rev()
+                .take(STEP.len())
+                .take_while(|byte| *byte == b' ')
+                .count();
+            edits.push((end - spaces.max(1)..end, String::new()));
+        }
+    }
+    found.then_some(edits)
+}
+
+fn list_edits(lines: Vec<(usize, &str)>, all: bool, kind: List) -> Vec<(Range<usize>, String)> {
     let mut number = 0;
     lines
         .into_iter()
@@ -748,6 +867,24 @@ mod tests {
     }
 
     #[test]
+    fn recolor_part_of_a_run_and_clear_it_without_losing_bold() {
+        let text = "- **Keep** this";
+        let (edits, selection) = toggle_mark(text, 0..text.len(), Mark::Color(Some(1)));
+        let painted = apply(text, &edits);
+        assert_eq!(&painted[selection.clone()], "**Keep** this");
+        let (edits, selection) = toggle_mark(
+            &painted,
+            selection.end - 4..selection.end,
+            Mark::Color(Some(2)),
+        );
+        let changed = apply(&painted, &edits);
+        assert_eq!(&changed[selection], "this");
+        assert_eq!(styled_runs(&changed).len(), 3);
+        let (edits, _) = toggle_mark(&changed, 0..changed.len(), Mark::Color(None));
+        assert_eq!(apply(&changed, &edits), text);
+    }
+
+    #[test]
     fn finds_bold_italic_and_underline_without_mistaking_bullets_or_snake_case() {
         let text = "* **Bold** and _soft_ and *lean* <u>under</u> snake_case_name";
         let runs: Vec<_> = styled_runs(text)
@@ -807,6 +944,41 @@ mod tests {
         assert_eq!(apply("a\nb", &edits), "1. a\n2. b");
         let edits = toggle_list("x\ny", 2..2, List::Bullet);
         assert_eq!(apply("x\ny", &edits), "x\n- y");
+    }
+
+    #[test]
+    fn indent_mixed_lists_preserves_text_and_selection_boundaries() {
+        let text = "Intro\n• café\n- [X] Done\n\n  * Todo\n- Excluded";
+        let end = text.find("- Excluded").expect("last line");
+        let nested = apply(text, &indent_list(text, 0..end, false).expect("list"));
+        assert_eq!(
+            nested,
+            "Intro\n    • café\n    - [X] Done\n\n      * Todo\n- Excluded"
+        );
+        assert_eq!(
+            apply(
+                &nested,
+                &indent_list(&nested, 0..nested.len(), true).expect("outdent")
+            ),
+            text
+        );
+        assert!(indent_list("plain", 0..0, false).is_none());
+        assert!(indent_list("- top", 2..2, true).expect("root").is_empty());
+        assert_eq!(
+            apply(
+                "\t- [ ] ",
+                &indent_list("\t- [ ] ", 7..7, true).expect("tab")
+            ),
+            "- [ ] "
+        );
+        let next = "    • café\n";
+        assert_eq!(
+            apply(
+                next,
+                &continue_list(next.trim_end(), next, Some(next.len()))
+            ),
+            "    • café\n    • "
+        );
     }
 
     #[test]

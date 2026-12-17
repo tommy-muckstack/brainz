@@ -2509,6 +2509,7 @@ dependencies = [
  "pulldown-cmark 0.13.4",
  "rand 0.9.4",
  "raw-window-handle",
+ "resvg",
  "schemars 1.0.4",
  "security-framework",
  "serde",

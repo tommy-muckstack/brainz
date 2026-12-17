@@ -57,8 +57,13 @@ impl Status {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct MeetingRef {
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    pub(crate) event: Option<Box<crate::CalendarEvent>>,
     pub key: String,
     pub capture: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_seconds: Option<u64>,
     pub title: String,
     pub calendar: String,
     pub start: DateTime<chrono::Local>,
@@ -68,8 +73,10 @@ pub struct MeetingRef {
 impl From<&crate::CalendarEvent> for MeetingRef {
     fn from(event: &crate::CalendarEvent) -> Self {
         Self {
+            event: Some(Box::new(event.clone())),
             key: crate::codex_work::proactive::key(event),
             capture: None,
+            duration_seconds: None,
             title: event.title.to_string(),
             calendar: event.calendar.to_string(),
             start: event.start,

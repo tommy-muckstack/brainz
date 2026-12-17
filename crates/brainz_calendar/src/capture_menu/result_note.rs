@@ -167,11 +167,9 @@ impl MenuView {
     pub(super) fn open_result(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         self.delete_ready = None;
         let Some(inbox) = &self.dot_inbox else { return };
-        let Some(work) = inbox
-            .items
-            .iter()
-            .find(|work| work.id == id && work.status == Status::Ready)
-        else {
+        let Some(work) = inbox.items.iter().find(|work| {
+            work.id == id && (work.status == Status::Ready || inbox.mode == DotMode::Codex)
+        }) else {
             return;
         };
         let local = inbox.mode == DotMode::Codex;
@@ -195,8 +193,18 @@ impl MenuView {
             return;
         }
         let root = self.dot_root.clone();
+        // A live reply merges back into its parent. Keep that document open
+        // so the reply and subsequent steering stay in the same conversation.
+        let id = if local && work.approval.is_none() && work.status.active() {
+            work.meeting
+                .as_ref()
+                .and_then(codex_work::meeting::task_id)
+                .unwrap_or(id)
+        } else {
+            id
+        };
         let work = if local {
-            match codex_work::ready_result(&root, id) {
+            match codex_work::artifact(&root, id) {
                 Ok(work) => work,
                 Err(error) => {
                     self.error = Some(error.to_string());
@@ -207,6 +215,7 @@ impl MenuView {
         } else {
             work.clone()
         };
+        let ready = work.status == Status::Ready;
         let version = work.updated_at;
         let signal = Self::priority_signal(&work).map(|(key, _)| key.to_owned());
         let project = self.project_name(&work);
@@ -219,7 +228,7 @@ impl MenuView {
         if let Err(error) = opened {
             self.error = Some(format!("Could not open result. {error}"));
             cx.notify();
-        } else if local {
+        } else if local && ready {
             if let Some(key) = signal {
                 jump_to_section(&self.dot_root, id, &key, cx);
             }
@@ -245,6 +254,7 @@ pub(super) fn show_result(
 ) -> Result<()> {
     let id = work.id;
     let version = work.updated_at;
+    let ready = work.status == Status::Ready;
     let saved_root = root.clone();
     let approval = work.approval.as_ref().map(|(token, _)| *token);
     let size = if !local && work.sections.is_empty() {
@@ -269,7 +279,7 @@ pub(super) fn show_result(
         .filter_map(|handle| handle.downcast::<ResultNote>())
     {
         let note = handle.read(cx)?;
-        if note.root == root && note.id == id && note.approval == approval {
+        if note.root == root && note.id == id {
             handle.update(cx, |note, window, cx| {
                 if note.brief.is_some() {
                     note.refresh_brief(window, cx);
@@ -300,7 +310,7 @@ pub(super) fn show_result(
                 }
                 note.focus(window, cx)
             })?;
-            if local && approval.is_none() {
+            if local && ready && approval.is_none() {
                 codex_work::meeting::mark_read(&root, id, version).log_err();
             }
             return Ok(());
@@ -321,13 +331,13 @@ pub(super) fn show_result(
             let input = note
                 .brief
                 .as_ref()
-                .filter(|b| b.open && approval.is_none())
+                .filter(|b| (b.open || b.running.is_some()) && approval.is_none())
                 .map_or(&note.editor, |b| &b.input);
             focus_input_panel(input.focus_handle(cx), window, cx);
             view
         },
     )?;
-    if local && approval.is_none() {
+    if local && ready && approval.is_none() {
         codex_work::meeting::mark_read(&saved_root, id, version).log_err();
     }
     Ok(())
@@ -462,11 +472,14 @@ impl ResultNote {
             .then(|| AgentArtifact::new(&root, &work, window, cx))
             .flatten();
         let grouped = brief.is_some();
+        let mut brief = brief;
+        if let Some(artifact) = &mut brief {
+            artifact.load_attachments(&root, cx);
+        }
         let rating_key = codex_work::meeting::run_key(&work);
         let original = brief
             .as_ref()
             .and_then(AgentArtifact::body)
-            .map(str::to_owned)
             .or(work.result)
             .unwrap_or(work.milestone);
         let opening = work
@@ -474,7 +487,12 @@ impl ResultNote {
             .clone()
             .filter(|_| !grouped)
             .unwrap_or_else(|| original.clone());
-        let editor = note_editor(&opening, approval.is_some(), window, cx);
+        let editor = note_editor(
+            &opening,
+            approval.is_some() || work.status != Status::Ready,
+            window,
+            cx,
+        );
         if grouped {
             meeting_brief::paper_editor(&editor, cx);
         }
@@ -482,6 +500,8 @@ impl ResultNote {
         let (edits, selections) = Self::subscribe_editor(&editor, window, cx);
         #[cfg(target_os = "macos")]
         make_resizable(window);
+        #[cfg(target_os = "macos")]
+        chat_images::accept_text(window);
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             weak.update(cx, |this, cx| {
@@ -497,13 +517,6 @@ impl ResultNote {
             cx.spawn_in(window, async move |this, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_secs(1)).await;
-                    if let Some(token) = approval {
-                        if !codex_work::reviewing(&root, id, token) {
-                            cx.update(|window, _| window.remove_window()).log_err();
-                            break;
-                        }
-                        continue;
-                    }
                     if grouped
                         && this
                             .update_in(cx, |note, window, cx| note.refresh_brief(window, cx))
@@ -695,6 +708,27 @@ fn decorate(editor: &Entity<Editor>, paper: bool, window: &mut Window, cx: &mut 
         };
         let italic = styled(brief_format::Mark::Italic);
         let underline = styled(brief_format::Mark::Underline);
+        for (index, (shade, _)) in brief_format::INKS.iter().enumerate() {
+            let ranges = styled(brief_format::Mark::Color(Some(index)));
+            let key = editor::HighlightKey::BrainzInk(index);
+            editor.clear_highlights(key, cx);
+            if !ranges.is_empty() {
+                let color = if paper {
+                    *shade
+                } else {
+                    ui::BRAINZ_TAB_COLORS[index].1
+                };
+                editor.highlight_text(
+                    key,
+                    ranges,
+                    gpui::HighlightStyle {
+                        color: Some(gpui::rgb(color).into()),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            }
+        }
         let mut checked = Vec::new();
         let mut line_start = 0;
         for line in text.split('\n') {
@@ -709,9 +743,21 @@ fn decorate(editor: &Entity<Editor>, paper: bool, window: &mut Window, cx: &mut 
                         range,
                         Arc::new(move |_, _, _| {
                             div()
-                                .w(px(18.))
-                                .text_color(muted)
-                                .child("•")
+                                .w(px(21.))
+                                .h(px(22.))
+                                .flex()
+                                .items_center()
+                                .pl(px(3.))
+                                .child(
+                                    div()
+                                        .size(px(6.))
+                                        .rounded(px(if prefix.indent >= 8 { 1. } else { 3. }))
+                                        .border_1()
+                                        .border_color(ink.opacity(0.8))
+                                        .when(prefix.indent == 0 || prefix.indent >= 8, |dot| {
+                                            dot.bg(ink.opacity(0.8))
+                                        }),
+                                )
                                 .into_any_element()
                         }),
                     )),
@@ -830,8 +876,8 @@ fn decorate(editor: &Entity<Editor>, paper: bool, window: &mut Window, cx: &mut 
                 underline,
                 gpui::HighlightStyle {
                     underline: Some(gpui::UnderlineStyle {
-                        thickness: px(1.),
-                        color: None,
+                        thickness: px(1.4),
+                        color: Some(ink),
                         wavy: false,
                     }),
                     ..Default::default()
@@ -1589,8 +1635,17 @@ impl ResultNote {
         cx.notify();
     }
 
-    /// ⌘⇧8, ⌘⇧L or ⌘⇧7 on the selected lines.
     fn toggle_list(&mut self, kind: brief_format::List, cx: &mut Context<Self>) {
+        self.edit_list(cx, |text, selection| {
+            Some(brief_format::toggle_list(text, selection, kind))
+        });
+    }
+
+    fn edit_list(
+        &mut self,
+        cx: &mut Context<Self>,
+        transform: impl FnOnce(&str, Range<usize>) -> Option<Vec<(Range<usize>, String)>>,
+    ) -> bool {
         self.editor.update(cx, |editor, cx| {
             let text = editor.text(cx);
             let snapshot = editor.display_snapshot(cx);
@@ -1598,7 +1653,12 @@ impl ResultNote {
                 .selections
                 .newest::<MultiBufferOffset>(&snapshot)
                 .range();
-            let edits = brief_format::toggle_list(&text, selection.start.0..selection.end.0, kind);
+            let Some(edits) = transform(&text, selection.start.0..selection.end.0) else {
+                return false;
+            };
+            if edits.is_empty() {
+                return true;
+            }
             editor.edit(
                 edits.into_iter().rev().map(|(range, replacement)| {
                     (
@@ -1608,7 +1668,8 @@ impl ResultNote {
                 }),
                 cx,
             );
-        });
+            true
+        })
     }
 }
 
@@ -1761,8 +1822,70 @@ impl Render for ResultNote {
                 colors.border
             })
             .capture_any_mouse_down(activate_on_press)
+            .capture_action(
+                cx.listener(|this, _: &editor::actions::UndoSelection, window, cx| {
+                    if this.editor.focus_handle(cx).is_focused(window)
+                        && !this.viewing_original
+                        && this.insert.is_none()
+                        && this.approval.is_none()
+                        && !this.editor.read(cx).read_only(cx)
+                        && this.brief.as_ref().is_none_or(|b| b.revision.is_none())
+                    {
+                        cx.stop_propagation();
+                        this.toggle_mark(brief_format::Mark::Underline, window, cx);
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
+            .capture_action(cx.listener(|this, _: &editor::actions::Tab, window, cx| {
+                if this.editor.focus_handle(cx).is_focused(window)
+                    && !this.viewing_original
+                    && this.insert.is_none()
+                    && this.approval.is_none()
+                    && !this.editor.read(cx).read_only(cx)
+                    && this.brief.as_ref().is_none_or(|b| b.revision.is_none())
+                    && this.edit_list(cx, |text, selection| {
+                        brief_format::indent_list(text, selection, false)
+                    })
+                {
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .capture_action(
+                cx.listener(|this, _: &editor::actions::Backtab, window, cx| {
+                    if this.editor.focus_handle(cx).is_focused(window)
+                        && !this.viewing_original
+                        && this.insert.is_none()
+                        && this.approval.is_none()
+                        && !this.editor.read(cx).read_only(cx)
+                        && this.brief.as_ref().is_none_or(|b| b.revision.is_none())
+                        && this.edit_list(cx, |text, selection| {
+                            brief_format::indent_list(text, selection, true)
+                        })
+                    {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
+                if this
+                    .brief
+                    .as_ref()
+                    .and_then(|brief| brief.title_editor.as_ref())
+                    .is_some_and(|(editor, _)| editor.focus_handle(cx).is_focused(window))
+                {
+                    if matches!(key.key.as_str(), "escape" | "enter") {
+                        cx.stop_propagation();
+                        this.finish_title(key.key == "enter", cx);
+                    }
+                    return;
+                }
                 if this.insert.is_some() {
                     if key.key == "escape" || key.key == "enter" {
                         cx.stop_propagation();
@@ -1790,7 +1913,24 @@ impl Render for ResultNote {
                     }
                     return;
                 }
+                if this.brief.as_ref().is_some_and(|b| b.revision.is_some()) {
+                    return;
+                }
                 let modifiers = key.modifiers;
+                if key.key == "tab"
+                    && !modifiers.platform
+                    && !modifiers.alt
+                    && !modifiers.control
+                    && !this.viewing_original
+                    && this.approval.is_none()
+                    && this.editor.focus_handle(cx).is_focused(window)
+                    && this.edit_list(cx, |text, selection| {
+                        brief_format::indent_list(text, selection, modifiers.shift)
+                    })
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.approval.is_some()
                     || this.viewing_original
                     || !modifiers.platform
@@ -2016,6 +2156,48 @@ mod tests {
     }
 
     #[gpui::test]
+    fn live_highlights_open_alongside_the_unmodified_brief(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let work=serde_json::from_value(serde_json::json!({
+            "id":Uuid::new_v4(),"title":"Weekly","status":"ready","result":"Agenda",
+            "meeting":{"key":"one","calendar":"Work","start":Local::now(),"duration_seconds":123,"title":"Weekly"},
+            "sections":[{"key":"live:prep:a","title":"Weekly","body":"Agenda","done":false},
+            {"key":"live:research:b","title":"When?","body":"On Thursday.","done":false}],
+            "milestone":"Finished","updated_at":chrono::Utc::now()
+        })).expect("meeting");
+        let (note, cx) = cx.add_window_view(|window, cx| {
+            let mut note = ResultNote::new(
+                PathBuf::new(),
+                work,
+                "Weekly".into(),
+                worker_faces::FACES[0],
+                true,
+                window,
+                cx,
+            );
+            note.decorate(window, cx);
+            note
+        });
+        cx.simulate_resize(gpui::size(px(1080.), px(700.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("document-formatting").is_some());
+        let tab = cx.debug_bounds("brief-live-tab").expect("Live in contents");
+        cx.simulate_click(tab.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("live-highlights").is_some());
+        assert!(cx.debug_bounds("document-formatting").is_some());
+        note.read_with(cx, |note, cx| {
+            assert_eq!(note.editor.read(cx).text(cx), "Agenda")
+        });
+    }
+
+    #[gpui::test]
     fn chart_and_chat_are_interactive_without_changing_the_document(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             let settings = settings::SettingsStore::test(cx);
@@ -2078,6 +2260,210 @@ mod tests {
     }
 
     #[gpui::test]
+    fn blocked_task_accepts_guidance_and_slack_tasks_open_review(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let mut work: Work = serde_json::from_value(serde_json::json!({
+            "id":Uuid::new_v4(),"title":"Draft a Slack message to Alex","status":"ready","result":"Hi",
+            "milestone":"Finished","updated_at":chrono::Utc::now()
+        })).expect("fixture");
+        let mut blocked = work.clone();
+        blocked.status = Status::NeedsYou;
+        blocked.result = None;
+        blocked.decision = Some("Paste the relevant messages".into());
+        let (note, view) = cx.add_window_view(|window, cx| {
+            ResultNote::new(
+                PathBuf::new(),
+                blocked,
+                "".into(),
+                worker_faces::FACES[0],
+                true,
+                window,
+                cx,
+            )
+        });
+        view.simulate_resize(gpui::size(px(1000.), px(680.)));
+        view.run_until_parked();
+        let input = view.debug_bounds("active-input").expect("active composer");
+        view.simulate_click(input.center(), Default::default());
+        view.simulate_keystrokes("u s e space t h i s");
+        note.read_with(view, |note, cx| {
+            assert_eq!(
+                note.brief
+                    .as_ref()
+                    .expect("active artifact")
+                    .input
+                    .read(cx)
+                    .text(cx),
+                "use this"
+            );
+        });
+        let position = view
+            .debug_bounds("active-input")
+            .expect("input after typing")
+            .center();
+        let link = "https://workspace.slack.com/archives/C12345678/p1734331234567890";
+        view.simulate_event(gpui::FileDropEvent::EnteredText {
+            position,
+            text: link.into(),
+        });
+        note.read_with(view, |_, cx| assert!(cx.has_active_drag(), "missing drag"));
+        view.simulate_event(gpui::FileDropEvent::Pending { position });
+        view.simulate_event(gpui::FileDropEvent::Submit { position });
+        note.read_with(view, |note, cx| {
+            assert_eq!(
+                note.brief
+                    .as_ref()
+                    .expect("artifact")
+                    .input
+                    .read(cx)
+                    .text(cx),
+                format!("use this\n{link}")
+            );
+        });
+        work.id = Uuid::new_v4();
+        let (_, view) = cx.add_window_view(|window, cx| {
+            ResultNote::new(
+                PathBuf::new(),
+                work,
+                "".into(),
+                worker_faces::FACES[0],
+                true,
+                window,
+                cx,
+            )
+        });
+        view.simulate_resize(gpui::size(px(1000.), px(680.)));
+        view.run_until_parked();
+        assert!(view.debug_bounds("slack-review").is_some());
+        let title = view.debug_bounds("task-title").expect("editable title");
+        view.simulate_click(title.center(), Default::default());
+        view.run_until_parked();
+        assert!(view.debug_bounds("task-title-editor").is_some());
+        view.simulate_keystrokes("x escape");
+        view.run_until_parked();
+        assert!(view.debug_bounds("task-title").is_some());
+    }
+
+    #[gpui::test]
+    fn proposed_edits_need_consent_and_preserve_sources(cx: &mut gpui::TestAppContext) {
+        use codex_work::meeting::{self, tests};
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let directory = tempfile::tempdir().expect("temporary task store");
+        let root = directory.path();
+        let original = "Try a pilot\n\nSources — plan.md";
+        let id = Uuid::new_v4();
+        let work: Work = serde_json::from_value(serde_json::json!({
+            "id":id,"title":"Activation","status":"ready","result":original,
+            "milestone":"Finished","updated_at":chrono::Utc::now()
+        }))
+        .expect("fixture");
+        tests::install_artifact(root, work.clone()).expect("task store");
+        let (note, cx) = cx.add_window_view(|window, cx| {
+            ResultNote::new(
+                root.to_owned(),
+                work,
+                "Growth".into(),
+                worker_faces::FACES[0],
+                true,
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(px(1000.), px(680.)));
+        let key = format!("live:task:{id}");
+        note.update_in(cx, |note, window, cx| {
+            assert_eq!(note.editor.read(cx).text(cx), "Try a pilot");
+            note.preview_revision(
+                key.clone(),
+                original.into(),
+                "Try a smaller pilot".into(),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(850));
+        cx.run_until_parked();
+        assert!(
+            codex_work::ready_result(root, id)
+                .expect("original")
+                .edited_result
+                .is_none()
+        );
+        note.update_in(cx, |note, window, cx| {
+            let preview = &note
+                .brief
+                .as_ref()
+                .expect("artifact")
+                .revision
+                .as_ref()
+                .expect("pending")
+                .editor;
+            let snapshot = preview.update(cx, |editor, cx| editor.display_snapshot(cx));
+            use editor::display_map::DisplayRow;
+            assert!(
+                snapshot
+                    .chunks(
+                        DisplayRow(0)..DisplayRow(1),
+                        language::LanguageAwareStyling {
+                            tree_sitter: true,
+                            diagnostics: true
+                        },
+                        Default::default()
+                    )
+                    .any(|chunk| chunk.highlight_style.is_some_and(
+                        |style| style.background_color == Some(gpui::rgb(0xffed91).into())
+                    ))
+            );
+            note.finish_revision(true, window, cx);
+            assert_eq!(note.editor.read(cx).text(cx), "Try a smaller pilot");
+        });
+        let saved = codex_work::ready_result(root, id).expect("accepted");
+        let part = saved.sections.first().expect("saved section");
+        assert_eq!(part.body, "Try a smaller pilot\n\n## Sources\n- plan.md");
+        assert_eq!(part.history.first().expect("undo").body, original);
+        note.update_in(cx, |note, window, cx| {
+            note.preview_revision(
+                key.clone(),
+                part.body.clone(),
+                "New suggestion".into(),
+                window,
+                cx,
+            )
+        });
+        meeting::edit(
+            root,
+            id,
+            &key,
+            meeting::Change::Type("Newer manual edit".into()),
+        )
+        .expect("concurrent edit");
+        note.update_in(cx, |note, window, cx| {
+            note.finish_revision(true, window, cx)
+        });
+        assert_eq!(
+            codex_work::ready_result(root, id)
+                .expect("concurrent")
+                .edited_result
+                .as_deref(),
+            Some("Newer manual edit")
+        );
+        tests::uninstall_artifact(root).expect("remove task fixture");
+    }
+
+    #[gpui::test]
     fn task_chat_is_responsive_and_keeps_unsent_text_separate(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             let settings = settings::SettingsStore::test(cx);
@@ -2103,6 +2489,32 @@ mod tests {
         });
         cx.simulate_resize(gpui::size(px(1000.), px(680.)));
         cx.run_until_parked();
+        note.update_in(cx, |note, window, cx| {
+            let section = note
+                .brief
+                .as_ref()
+                .and_then(AgentArtifact::current)
+                .expect("selected section");
+            note.preview_revision(
+                section.key.clone(),
+                section.body.clone(),
+                "Try a smaller pilot 🧭".into(),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("proposed-edit").is_some());
+        cx.executor().advance_clock(Duration::from_millis(850));
+        cx.run_until_parked();
+        note.update_in(cx, |note, window, cx| {
+            assert_eq!(note.editor.read(cx).text(cx), "Try a pilot");
+            assert!(!note.dirty);
+            note.finish_revision(false, window, cx);
+            assert_eq!(note.editor.read(cx).text(cx), "Try a pilot");
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("proposed-edit").is_none());
         let input = cx
             .debug_bounds("result-input")
             .expect("chat visible beside document");
@@ -2234,6 +2646,11 @@ mod tests {
     #[gpui::test]
     fn command_b_bolds_the_selected_words(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("cmd-u", editor::actions::UndoSelection, Some("Editor")),
+                gpui::KeyBinding::new("tab", editor::actions::Tab, Some("Editor")),
+                gpui::KeyBinding::new("shift-tab", editor::actions::Backtab, Some("Editor")),
+            ]);
             let settings = settings::SettingsStore::test(cx);
             cx.set_global(settings);
             cx.set_global(db::AppDatabase::test_new());
@@ -2266,6 +2683,12 @@ mod tests {
             });
         });
         cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-u");
+        cx.run_until_parked();
+        note.read_with(cx, |note, cx| {
+            assert_eq!(note.editor.read(cx).text(cx), "Ship it <u>Friday</u>")
+        });
+        cx.simulate_keystrokes("cmd-u");
         cx.simulate_keystrokes("cmd-b");
         cx.run_until_parked();
         note.read_with(cx, |note, cx| {
@@ -2299,6 +2722,12 @@ mod tests {
         note.read_with(cx, |note, cx| {
             assert_eq!(note.editor.read(cx).text(cx), "- Ship it **Friday**");
         });
+        cx.simulate_keystrokes("tab tab shift-tab");
+        cx.run_until_parked();
+        note.read_with(cx, |note, cx| {
+            assert_eq!(note.editor.read(cx).text(cx), "    - Ship it **Friday**")
+        });
+        cx.simulate_keystrokes("shift-tab");
         cx.write_to_clipboard(ClipboardItem::new_string(
             "https://github.com/acme/site/pull/7".into(),
         ));

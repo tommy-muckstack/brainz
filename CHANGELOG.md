@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Improved
+
+- Expand Work, Calendar, Sticky Notes and Captures independently. Brainz remembers your layout on this Mac and shows recording and screenshot shortcuts on hover.
+- See the recording timer, live suggestions and completed work alongside the meeting brief. The invite reminder clears after 90 seconds of recording.
+- Draw and connect shapes directly on a canvas, then copy the diagram as a PNG. The formatting bar stays visible while editing.
+- Review highlighted edits before accepting them. Format nested lists, checkboxes, text colors and underlines in artifacts.
+- Pick up a recurring meeting with previous notes, linked agendas and a shortcut to its invitation.
+- Ask Brainz routes requests automatically. Open an active run to steer it, answer blockers and rename the finished task.
+- Drop a Slack thread into a task or review a message for a verified recipient. Sending requires confirmation.
+- [GPUI] Support external text and URL drops in Mac windows that register for them.
+
 ## 0.1.122 (2026-12-17)
 
 ### Added

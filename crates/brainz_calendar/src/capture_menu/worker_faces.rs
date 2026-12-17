@@ -879,18 +879,17 @@ mod tests {
         assert_eq!(moved.origin.y, second.origin.y);
         // Idle capacity no longer competes with the private role picker.
         assert!(cx.debug_bounds("crew-idle-1").is_none());
-        let picker = cx.debug_bounds("choose-role").expect("automatic routing");
-        cx.simulate_click(picker.center(), Default::default());
-        cx.run_until_parked();
-        let strategy = cx.debug_bounds("agent-Strategy").expect("strategy role");
-        cx.simulate_click(strategy.center(), Default::default());
-        cx.run_until_parked();
+        assert!(cx.debug_bounds("choose-role").is_none());
+        let avatar = cx.debug_bounds("ask-avatar").expect("avatar");
+        let prompt = cx.debug_bounds("ask-prompt").expect("prompt");
+        assert!(avatar.right() <= prompt.left());
+        cx.simulate_click(prompt.center(), Default::default());
         cx.simulate_keystrokes("p l a n");
         menu.update(cx, |menu, cx| {
             assert_eq!(menu.requested_slot, None);
             assert_eq!(menu.editor.read(cx).text(cx), "plan");
             assert_eq!(
-                menu.command.plan("plan").lead,
+                menu.command.plan("prioritize a roadmap").lead,
                 codex_work::specialists::Role::Strategy
             );
             menu.dot_online = false;

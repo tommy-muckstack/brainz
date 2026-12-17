@@ -29,6 +29,7 @@ pub(crate) enum Site {
     PostHog,
     Jira,
     Loom,
+    ClaudeArtifact,
     Web,
 }
 
@@ -47,6 +48,7 @@ impl Site {
     pub(crate) fn icon(self) -> ui::IconName {
         match self {
             Site::GitHub => ui::IconName::Github,
+            Site::ClaudeArtifact => ui::IconName::BrainzClaude,
             Site::GoogleDoc | Site::GoogleSheet | Site::GoogleSlides => ui::IconName::File,
             _ => ui::IconName::Link,
         }
@@ -159,6 +161,14 @@ pub(crate) fn describe(link: &str) -> (Site, String) {
         .unwrap_or_default();
     let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
 
+    if host == "claude.ai"
+        && matches!(
+            segments.as_slice(),
+            ["artifact", _] | ["public", "artifacts", _] | ["artifacts", _]
+        )
+    {
+        return (Site::ClaudeArtifact, "Claude Artifact".into());
+    }
     if host == "github.com" {
         return (
             Site::GitHub,
@@ -353,6 +363,9 @@ pub(crate) fn label(link: &str, name: Option<&str>) -> (Site, String) {
         .lock()
         .ok()
         .and_then(|titles| titles.get(link).cloned().flatten());
+    let fetched = fetched
+        .map(|title| clean_title(site, &title))
+        .filter(|title| !is_generic(site, title));
     (site, fetched.unwrap_or(fallback))
 }
 
@@ -494,7 +507,14 @@ fn page_title(link: &str) -> Option<String> {
 }
 
 pub(crate) fn title_from_html(html: &str) -> Option<String> {
-    let og = html.find("property=\"og:title\"").and_then(|at| {
+    let og = [
+        "property=\"og:title\"",
+        "name=\"twitter:title\"",
+        "property=\"twitter:title\"",
+    ]
+    .iter()
+    .find_map(|pattern| {
+        let at = html.find(pattern)?;
         let tag_start = html[..at].rfind('<')?;
         let tag_end = at + html[at..].find('>')?;
         let tag = &html[tag_start..tag_end];
@@ -503,7 +523,7 @@ pub(crate) fn title_from_html(html: &str) -> Option<String> {
         Some(tag[content..end].to_owned())
     });
     let title = og.or_else(|| {
-        let lower = html.to_lowercase();
+        let lower = html.to_ascii_lowercase();
         let open = lower.find("<title")?;
         let start = open + lower[open..].find('>')? + 1;
         let end = start + lower[start..].find("</title>")?;
@@ -535,6 +555,13 @@ fn clean_title(site: Site, title: &str) -> String {
         Site::Linear => &[" - Linear", " | Linear"],
         Site::Notion => &[" | Notion"],
         Site::Loom => &[" | Loom"],
+        Site::ClaudeArtifact => &[
+            " | Claude",
+            " - Claude",
+            " · Claude",
+            " | Claude Artifact",
+            " – Claude",
+        ],
         _ => &[],
     };
     let mut title = title.trim();
@@ -567,6 +594,10 @@ fn is_generic(site: Site, title: &str) -> bool {
             Site::GoogleDoc | Site::GoogleSheet | Site::GoogleSlides => {
                 lower.starts_with("google ")
             }
+            Site::ClaudeArtifact => matches!(
+                lower.as_str(),
+                "claude" | "artifact" | "claude artifact" | "claude artifacts" | "just a moment..."
+            ),
             Site::Linear => lower == "linear",
             Site::Figma => lower == "figma",
             Site::Notion => lower == "notion",
@@ -646,6 +677,16 @@ mod tests {
             describe("https://us.posthog.com/project/1/insights/abc").0,
             Site::PostHog
         );
+    }
+
+    #[test]
+    fn artifact_titles_prefer_specific_metadata() {
+        let (site, fallback) = describe("https://claude.ai/artifact/example#page");
+        assert_eq!(site, Site::ClaudeArtifact);
+        assert_eq!(fallback, "Claude Artifact");
+        assert!(is_generic(site, "Claude Artifact"));
+        let name = title_from_html(r#"<title>Claude Artifact</title><meta name="twitter:title" content="Launch plan | Claude">"#).expect("metadata");
+        assert_eq!(clean_title(site, &name), "Launch plan");
     }
 
     #[test]

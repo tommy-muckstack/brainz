@@ -230,6 +230,52 @@ pub(super) fn paste<V: Chat>(
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn accept_text(window: &Window) {
+    use cocoa::{
+        appkit::{NSFilenamesPboardType, NSPasteboardTypeString},
+        base::{id, nil},
+        foundation::NSArray,
+    };
+    use objc::{class, msg_send, sel, sel_impl};
+    let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let raw_window_handle::RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: Called on the main thread while the window owns its AppKit view.
+    unsafe {
+        let view = appkit.ns_view.as_ptr() as id;
+        let native: id = msg_send![view, window];
+        if native == nil {
+            return;
+        }
+        let url: id = msg_send![class!(NSString), stringWithUTF8String:c"public.url".as_ptr()];
+        let types =
+            NSArray::arrayWithObjects(nil, &[NSFilenamesPboardType, url, NSPasteboardTypeString]);
+        let () = msg_send![native,registerForDraggedTypes:types];
+    }
+}
+
+pub(super) fn drop_text<V: Chat>(
+    view: &mut V,
+    text: &gpui::ExternalText,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    cx.stop_propagation();
+    view.field().update(cx, |editor, cx| {
+        let mut content = editor.text(cx);
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        content.push_str(text.0.trim());
+        editor.set_text(content, window, cx);
+    });
+    window.focus(&view.field().focus_handle(cx), cx);
+}
+
 pub(super) fn drop_files<V: Chat>(
     view: &mut V,
     paths: &ExternalPaths,

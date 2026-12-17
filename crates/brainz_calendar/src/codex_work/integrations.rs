@@ -30,8 +30,10 @@ const BROWSER: &str = "brainz:browser";
 const NOTES: &str = "brainz:notes";
 const DECISIONS: &str = "brainz:decisions";
 pub(super) const LOOKER: &str = "brainz:looker";
-const SERVICES: [&str; 11] = [
-    DECISIONS, NOTES, CALENDAR, MAIL, DRIVE, SLIDES, SHEETS, SALESFORCE, GITHUB, BROWSER, LOOKER,
+use super::tools::slack::THREADS;
+const SERVICES: [&str; 12] = [
+    THREADS, DECISIONS, NOTES, CALENDAR, MAIL, DRIVE, SLIDES, SHEETS, SALESFORCE, GITHUB, BROWSER,
+    LOOKER,
 ];
 
 pub(crate) fn label(server: &str) -> &str {
@@ -40,6 +42,7 @@ pub(crate) fn label(server: &str) -> &str {
         "mixpanel" => "Mixpanel",
         "looker" => "Looker",
         LOOKER => "Looker API",
+        THREADS => "Slack threads",
         NOTES => "Brain notes",
         DECISIONS => "Decision history",
         CALENDAR => "Google Calendar",
@@ -88,7 +91,7 @@ pub(super) fn installed() -> Vec<&'static str> {
     SERVICES
         .into_iter()
         .filter(|name| {
-            matches!(*name, NOTES | DECISIONS)
+            matches!(*name, NOTES | DECISIONS | THREADS)
                 || (*name == LOOKER && crate::looker::revision().is_some())
                 || executable(name).is_some()
         })
@@ -98,6 +101,9 @@ pub(super) fn installed() -> Vec<&'static str> {
 pub(super) fn fingerprint(server: &str) -> Option<String> {
     if server == LOOKER {
         return crate::looker::revision();
+    }
+    if server == THREADS {
+        return Some("explicit-slack-thread-v1".into());
     }
     if server == DECISIONS {
         return Some("project-decisions-v1".into());
@@ -680,9 +686,197 @@ fn github_result(tool: &str, result: Value) -> Result<Value> {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Invite {
+    pub url: Option<String>,
+    pub files: Vec<(String, String)>,
+}
+
+fn match_invite(data: &Value, uid: &str, start: DateTime<Utc>) -> Option<Invite> {
+    if data.get("nextPageToken").is_some() {
+        return None;
+    }
+    let mut matches = data["items"].as_array()?.iter().filter(|event| {
+        event["iCalUID"].as_str() == Some(uid)
+            && event["status"] != "cancelled"
+            && event["start"]["dateTime"]
+                .as_str()
+                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                .is_some_and(|time| time == start)
+    });
+    let event = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let url = event["htmlLink"]
+        .as_str()
+        .filter(|value| {
+            url::Url::parse(value).is_ok_and(|url| {
+                url.scheme() == "https"
+                    && matches!(
+                        url.host_str(),
+                        Some("calendar.google.com" | "www.google.com")
+                    )
+            })
+        })
+        .map(str::to_owned);
+    let files = event["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(25)
+        .filter_map(|item| {
+            Some((
+                item["title"].as_str().unwrap_or("Attachment").to_owned(),
+                item["fileUrl"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    Some(Invite { url, files })
+}
+
+pub(crate) async fn meeting_invite(root: &Path, event: &crate::CalendarEvent) -> Option<Invite> {
+    lookup_invite(root, event, None).await
+}
+
+pub(super) async fn lookup_invite(
+    root: &Path,
+    event: &crate::CalendarEvent,
+    job: Option<&Job>,
+) -> Option<Invite> {
+    let uid = event.external_uid.as_deref()?.strip_suffix("@google.com")?;
+    if uid.is_empty()
+        || !uid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return None;
+    }
+    let uid = format!("{uid}@google.com");
+    let granted = || {
+        let provider = job.map_or_else(brainz_ai::AvatarProvider::current, |j| j.provider);
+        grants::Grants::load_for(root, provider).is_ok_and(|g| {
+            g.access(CALENDAR) == Some(grants::Access::Research) && g.current_native(CALENDAR)
+        })
+    };
+    if !granted() {
+        return None;
+    }
+    let start = event.start.to_utc();
+    let query = json!({
+        "calendarId":"primary", "iCalUID":uid, "singleEvents":true, "timeMin":start.to_rfc3339(),
+        "timeMax":(start+Duration::seconds(1)).to_rfc3339(), "fields":"nextPageToken,items(iCalUID,status,start,htmlLink,attachments(fileUrl,title))"
+    });
+    let response = Invocation {
+        root,
+        job,
+        server: CALENDAR,
+    }
+    .google("calendar events list", query, Value::Null)
+    .await
+    .ok()?;
+    if !granted() {
+        return None;
+    }
+    match_invite(&response, &uid, start)
+}
+
+pub(super) fn prep_enabled(grants: &grants::Grants) -> bool {
+    [CALENDAR, DRIVE, SLIDES, SHEETS].iter().any(|server| {
+        grants.access(server) == Some(grants::Access::Research) && grants.current_native(server)
+    })
+}
+
+pub(super) fn google_file(link: &str) -> Option<(&'static str, String)> {
+    let url = url::Url::parse(link).ok()?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("docs.google.com")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return None;
+    }
+    let path = url.path_segments()?.collect::<Vec<_>>();
+    let (kind, id) = match path.as_slice() {
+        [kind, "d", id, ..] | [kind, "u", _, "d", id, ..] => (*kind, *id),
+        _ => return None,
+    };
+    let server = match kind {
+        "document" => DRIVE,
+        "presentation" => SLIDES,
+        "spreadsheets" => SHEETS,
+        _ => return None,
+    };
+    Some((server, segment(id).ok()?.to_owned()))
+}
+
+pub(super) async fn prep_file(root: &Path, job: &Job, server: &str, id: &str) -> Option<String> {
+    let permitted = || {
+        super::proactive::Settings::load(root).is_ok_and(|s| s.connected_prep)
+            && grants::Grants::load_for(root, job.provider).is_ok_and(|g| {
+                g.access(server) == Some(grants::Access::Research) && g.current_native(server)
+            })
+    };
+    if !permitted() {
+        return None;
+    }
+    let tool = match server {
+        DRIVE => "read_document",
+        SLIDES => "read_presentation",
+        SHEETS => "read_sheet",
+        _ => return None,
+    };
+    super::stage(root, job, "Reading attachment", Some(server)).ok()?;
+    let value = Invocation {
+        root,
+        job: Some(job),
+        server,
+    }
+    .run(tool, &json!({"id":id,"range":"A1:J40"}))
+    .await
+    .ok()?;
+    if !permitted() {
+        return None;
+    }
+    let body = match server {
+        DRIVE => value["body"].as_str()?.trim().to_owned(),
+        SLIDES => value["slides"]
+            .as_array()?
+            .iter()
+            .filter_map(|s| s["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        SHEETS => serde_json::to_string(value["rows"].as_array()?).ok()?,
+        _ => return None,
+    };
+    if body.trim().is_empty() {
+        return None;
+    }
+    let title = value["title"].as_str().unwrap_or("Spreadsheet");
+    Some(format!("{title}\n{body}"))
+}
+
+#[test]
+fn links_only_the_requested_occurrence() {
+    let time = Utc::now();
+    let event = json!({"start":{"dateTime":time.to_rfc3339()},"iCalUID":"abc","htmlLink":"https://calendar.google.com/event?eid=abc","attachments":[{"title":"Agenda","fileUrl":"https://docs.google.com/document/d/example"}]});
+    let data = json!({"items":[event]});
+    assert_eq!(
+        match_invite(&data, "abc", time)
+            .expect("matched invite")
+            .files[0]
+            .0,
+        "Agenda"
+    );
+    assert!(match_invite(&data, "other", time).is_none());
+    assert!(match_invite(&data, "abc", time + Duration::days(7)).is_none());
+    assert!(match_invite(&json!({"items":[event,event]}), "abc", time).is_none());
+}
+
 struct Invocation<'a> {
     root: &'a Path,
-    job: &'a Job,
+    job: Option<&'a Job>,
     server: &'a str,
 }
 impl Invocation<'_> {
@@ -706,9 +900,16 @@ impl Invocation<'_> {
             .env("GH_HOST", "github.com")
             .env_remove("NODE_OPTIONS");
         let check = || -> Result<()> {
+            let Some(job) = self.job else {
+                ensure!(
+                    self.server == CALENDAR
+                        && args.starts_with(&["calendar".into(), "events".into(), "list".into()]),
+                    "Only invite lookup is allowed"
+                );
+                return Ok(());
+            };
             ensure!(
-                with_job(self.root, self.job.work.id, |j| j.revision
-                    == self.job.revision
+                with_job(self.root, job.work.id, |j| j.revision == job.revision
                     && j.work.status == Status::Working
                     && !j.dismissed)?,
                 "Request cancelled"
@@ -996,6 +1197,9 @@ fn decisions(
                 "updated": part.at,
                 "review_on": part.review_on,
                 "reviewed": part.done,
+                "observations": part.watch.iter().flat_map(|watch| watch.findings.iter().map(|finding| json!({
+                    "theme":finding.theme, "feedback":finding.vote, "worked":watch.outcome(finding)
+                }))).take(3).collect::<Vec<_>>(),
                 "excerpt": excerpt
             })
         })
@@ -1006,6 +1210,9 @@ fn decisions(
 pub(super) async fn discover(root: &Path, job: &mut Job, entries: &mut Vec<Value>) -> Result<()> {
     let grants = grants::Grants::load_for(root, job.provider)?;
     for name in installed() {
+        if name == THREADS {
+            continue;
+        }
         if grants.access(name).is_some() && grants.current_native(name) {
             entries.extend(catalog(name));
         }
@@ -1082,7 +1289,13 @@ pub(super) async fn discover(root: &Path, job: &mut Job, entries: &mut Vec<Value
             json!({"excerpts":super::proactive::matching_notes(brain,query)?})
         }
     } else {
-        Invocation { job, root, server }.run(tool, input).await?
+        Invocation {
+            job: Some(job),
+            root,
+            server,
+        }
+        .run(tool, input)
+        .await?
     };
     super::stage(root, job, "Reading result", None)?;
     ensure!(response.to_string().len() <= 64000, "Result too large");

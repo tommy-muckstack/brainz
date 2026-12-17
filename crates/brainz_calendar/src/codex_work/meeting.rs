@@ -80,10 +80,12 @@ pub(super) fn upgrade(job: &mut Job) {
     }
     work.title = title.clone();
     work.meeting = Some(MeetingRef {
+        event: None,
         key,
         title,
         calendar: String::new(),
         capture: None,
+        duration_seconds: None,
         start: start.with_timezone(&Local),
     });
     work.sections.push(prep);
@@ -92,6 +94,58 @@ pub(super) fn upgrade(job: &mut Job) {
 
 // A task uses the same document and reply pipeline as a topic. The parent
 // keeps its own identity and original result, with no calendar association.
+pub(crate) fn original_request(root: &Path, id: Uuid) -> Option<String> {
+    let queues = queues().ok()?;
+    queues
+        .get(root)?
+        .jobs
+        .iter()
+        .find(|job| job.work.id == id && !job.dismissed && job.work.meeting.is_none())?
+        .instructions
+        .first()
+        .cloned()
+}
+
+pub(crate) fn rename_task(root: &Path, id: Uuid, expected: &str, title: &str) -> Result<String> {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    ensure!(
+        !title.is_empty() && title.chars().count() <= 180,
+        "Enter a title of 1–180 characters."
+    );
+    let mut queues = queues()?;
+    let queue = queues.get_mut(root).context("Task unavailable")?;
+    let mut jobs = queue.jobs.clone();
+    let job = jobs
+        .iter_mut()
+        .find(|job| {
+            job.work.id == id
+                && !job.dismissed
+                && job.work.status == Status::Ready
+                && job.work.meeting.is_none()
+        })
+        .context("Task unavailable")?;
+    ensure!(
+        task_ref(&job.display_work()).title == expected,
+        "Task title changed. Reopen to edit."
+    );
+    job.work.title = title;
+    let display = task_ref(&job.work).title;
+    for part in job
+        .work
+        .sections
+        .iter_mut()
+        .filter(|part| part.kind() == "Task")
+    {
+        part.title = display.clone();
+    }
+    let before = std::mem::replace(&mut queue.jobs, jobs);
+    if let Err(error) = queue.save(root) {
+        queue.jobs = before;
+        return Err(error);
+    }
+    Ok(display)
+}
+
 pub(crate) fn task_ref(work: &Work) -> MeetingRef {
     let label = work
         .title
@@ -107,10 +161,12 @@ pub(crate) fn task_ref(work: &Work) -> MeetingRef {
         .collect::<Vec<_>>()
         .join(" ");
     MeetingRef {
+        event: None,
         key: format!("task:{}", work.id),
         title: label,
         calendar: String::new(),
         capture: None,
+        duration_seconds: None,
         start: work.updated_at.with_timezone(&Local),
     }
 }
@@ -308,11 +364,21 @@ fn combine(jobs: &mut Vec<Job>, id: Uuid) -> Result<Uuid> {
         part.title = incoming.work.title.clone();
     }
     let permanent = incoming.automatic.is_none();
+    let receipts = std::mem::take(&mut incoming.receipts);
     let parent = if let Some(parent) = jobs
         .iter_mut()
         .find(|item| !item.dismissed && same(&item.work, &meeting))
     {
-        if meeting.capture.is_some() {
+        if parent.work.series_key.is_none() {
+            parent.work.series_key = incoming.work.series_key.take();
+        }
+        if meeting.capture.is_some()
+            && parent
+                .work
+                .meeting
+                .as_ref()
+                .is_none_or(|current| current.duration_seconds.is_none())
+        {
             parent.work.meeting = Some(meeting.clone());
         }
         parent
@@ -327,6 +393,11 @@ fn combine(jobs: &mut Vec<Job>, id: Uuid) -> Result<Uuid> {
         jobs.push(incoming);
         jobs.last_mut().context("Missing meeting brief")?
     };
+    for receipt in receipts {
+        if parent.receipts.len() < 32 && !parent.receipts.contains(&receipt) {
+            parent.receipts.push(receipt);
+        }
+    }
     if permanent && parent.automatic.is_some() {
         parent.automatic = None;
         parent.work.temporary_until = None;
@@ -541,7 +612,15 @@ fn change_section(work: &mut Work, key: &str, change: Change) -> Result<Section>
             part.body == previous,
             "You edited this section. The revision is in chat."
         );
-        Change::Replace(body)
+        if let Some(extra) = body
+            .strip_prefix(&previous)
+            .and_then(|suffix| suffix.strip_prefix("\n\n"))
+            && !previous.is_empty()
+        {
+            Change::Append(extra.to_owned())
+        } else {
+            Change::Replace(body)
+        }
     } else {
         change
     };
@@ -698,6 +777,9 @@ pub(crate) fn attach_recording(root: &Path, meeting: MeetingRef, notes: String) 
     }
     parent.automatic = None;
     parent.work.temporary_until = None;
+    if parent.work.series_key.is_none() {
+        parent.work.series_key = meeting.event.as_deref().and_then(proactive::series_key);
+    }
     parent.work.meeting = Some(meeting);
     if !notes.trim().is_empty()
         || !parent
@@ -779,8 +861,10 @@ pub(crate) fn new_topic(root: &Path, brain: &Path, title: &str) -> Result<Work> 
     let id = job.work.id;
     job.brain = Some(brain.into());
     job.work.meeting = Some(MeetingRef {
+        event: None,
         key: format!("topic:{id}"),
         capture: None,
+        duration_seconds: None,
         title: title.to_owned(),
         calendar: String::new(),
         start: Local::now(),
@@ -831,7 +915,16 @@ pub(crate) fn mark_read(root: &Path, id: Uuid, version: chrono::DateTime<Utc>) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    pub(crate) fn install_artifact(root: &Path, work: Work) -> Result<()> {
+        let mut task = Job::new(work.title.clone(), None, None);
+        task.work = work;
+        install(root, vec![task])
+    }
+    pub(crate) fn uninstall_artifact(root: &Path) -> Result<()> {
+        queues()?.remove(root).context("fixture queue")?;
+        Ok(())
+    }
     use super::super::{delete_ready, summarize};
     use super::*;
     use std::{collections::HashMap, fs, time::Instant};
@@ -839,10 +932,12 @@ mod tests {
     fn result(key: &str, category: &str, body: &str) -> Job {
         let mut job = Job::new("request".into(), None, None);
         job.work.meeting = Some(MeetingRef {
+            event: None,
             key: key.into(),
             title: "Weekly".into(),
             calendar: "Team".into(),
             capture: None,
+            duration_seconds: None,
             start: Local::now(),
         });
         job.work.prep_key = Some(format!("live:{category}:{}", job.work.id));
@@ -1144,6 +1239,62 @@ mod tests {
         };
         queue.save(root)?;
         queues()?.insert(root.into(), queue);
+        Ok(())
+    }
+
+    #[test]
+    fn opening_and_steering_a_blocked_task_preserves_identity_through_rename() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let question = "Summarize the thread";
+        let mut task = Job::new(question.into(), None, None);
+        let id = task.work.id;
+        task.update(Status::NeedsYou, "Check Slack");
+        task.work.decision = Some("Paste the relevant messages".into());
+        install(root, vec![task])?;
+        let open = || crate::codex_work::artifact(root, id);
+        assert_eq!(open()?.status, Status::NeedsYou);
+        assert!(rename_task(root, id, question, "premature").is_err());
+        {
+            let mut queues = queues()?;
+            let job = queues
+                .get_mut(root)
+                .and_then(|queue| queue.jobs.first_mut())
+                .context("job")?;
+            assert!(job.edit(Some("Here are the messages".into()))?);
+            assert_eq!(job.work.status, Status::Queued);
+            job.update(Status::Working, "Writing");
+        }
+        assert_eq!(open()?.milestone, "Writing");
+        {
+            let mut queues = queues()?;
+            let job = queues
+                .get_mut(root)
+                .and_then(|queue| queue.jobs.first_mut())
+                .context("job")?;
+            job.work.result = Some("Proposed decision".into());
+            job.update(Status::Ready, "Done");
+            prepare_document(&mut job.work);
+        }
+        assert!(rename_task(root, id, question, "  ").is_err());
+        assert_eq!(
+            rename_task(root, id, question, "Updated  title")?,
+            "Updated title"
+        );
+        assert!(rename_task(root, id, question, "stale").is_err());
+        assert_eq!(original_request(root, id).as_deref(), Some(question));
+        let updated = open()?;
+        assert_eq!(
+            updated.sections.first().context("section")?.title,
+            "Updated title"
+        );
+        assert_eq!(updated.result.as_deref(), Some("Proposed decision"));
+        queues()?.remove(root);
+        let persisted: Vec<Job> = serde_json::from_slice(&fs::read(root.join("tasks.json"))?)?;
+        assert_eq!(
+            persisted.first().context("saved")?.work.title,
+            "Updated title"
+        );
         Ok(())
     }
 

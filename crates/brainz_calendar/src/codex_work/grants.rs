@@ -307,7 +307,17 @@ mod tests {
                             .history
                             .iter()
                             .any(|item| item["call"]["tool"] == "search_notes"
-                                && item["response"]["excerpts"].is_string()),
+                                && item["response"]["excerpts"].as_str().is_some_and(|notes| {
+                                    notes
+                                        .lines()
+                                        .filter(|line| line.ends_with(".md"))
+                                        .any(|line| {
+                                            std::path::Path::new(line)
+                                                .file_name()
+                                                .and_then(|name| name.to_str())
+                                                .is_some_and(|name| answer.result.contains(name))
+                                        })
+                                })),
                         "Missing Brain evidence"
                     );
                     ensure!(
@@ -337,8 +347,31 @@ mod tests {
                             .context("No saved report response")?,
                     )?;
                     ensure!(!report_data["results"].is_null(), "Report metadata only");
+                    let funnel = report_data["results"]
+                        .as_object()
+                        .and_then(|results| results.values().next())
+                        .context("Missing funnel")?;
+                    let index = funnel["headers"]
+                        .as_array()
+                        .and_then(|headers| headers.iter().position(|field| field == "count"))
+                        .context("Missing count column")?;
+                    let rows = funnel["rows"].as_array().context("Missing funnel rows")?;
+                    ensure!(rows.len() >= 2, "Incomplete funnel");
+                    let digits = answer.result.replace(',', "");
+                    for row in rows.iter().take(2) {
+                        let count = row
+                            .get(index)
+                            .and_then(Value::as_u64)
+                            .context("Missing step count")?
+                            .to_string();
+                        ensure!(
+                            digits
+                                .split(|ch: char| !ch.is_ascii_digit())
+                                .any(|value| value == count),
+                            "Missing live step count"
+                        );
+                    }
                     if let Ok(expected) = std::env::var("BRAINZ_TEST_COUNTS") {
-                        let digits = answer.result.replace(',', "");
                         for count in expected.split_whitespace() {
                             ensure!(
                                 digits

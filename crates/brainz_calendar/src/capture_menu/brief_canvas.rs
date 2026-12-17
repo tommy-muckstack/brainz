@@ -1,9 +1,11 @@
 //! A small whiteboard inside a brief: boxes, lines between them, free text
-//! and a few colors. Pick Box and click (or drag) to drop one, type into it,
+//! and a few colors. Drag empty space for a box, double-click to type,
 //! drag from a box's side dots to another box to connect them. The drawing
 //! lives in the brief's text as a fenced JSON block.
 
 use super::*;
+#[path = "canvas_png.rs"]
+mod png;
 use editor::display_map::{BlockPlacement, BlockProperties, BlockStyle};
 use serde::{Deserialize, Serialize};
 use std::{cell::Cell, rc::Rc};
@@ -49,6 +51,16 @@ impl Node {
         x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + self.h
     }
 
+    fn ports(&self) -> [(f32, f32); 4] {
+        let (x, y) = self.center();
+        [
+            (x, self.y),
+            (self.x + self.w, y),
+            (x, self.y + self.h),
+            (self.x, y),
+        ]
+    }
+
     fn center(&self) -> (f32, f32) {
         (self.x + self.w / 2., self.y + self.h / 2.)
     }
@@ -59,6 +71,7 @@ impl Node {
 #[serde(untagged)]
 enum End {
     Node(usize),
+    Port { node: usize, side: usize },
     Point([f32; 2]),
 }
 
@@ -135,6 +148,7 @@ impl Drawing {
         let in_range = |value: f32| (0.0..=MAX_COORDINATE).contains(&value);
         let end_valid = |end: &End| match end {
             End::Node(index) => *index < nodes.len(),
+            End::Port { node, side } => *node < nodes.len() && *side < 4,
             End::Point([x, y]) => in_range(*x) && in_range(*y),
         };
         let valid = nodes.len() <= MAX_NODES
@@ -159,7 +173,7 @@ impl Drawing {
         self.nodes.remove(index);
         self.edges.retain_mut(|edge| {
             for end in [&mut edge.from, &mut edge.to] {
-                if let End::Node(at) = end {
+                if let End::Node(at) | End::Port { node: at, .. } = end {
                     if *at == index {
                         return false;
                     }
@@ -177,10 +191,78 @@ impl Drawing {
         self.nodes.iter().rposition(|node| node.contains(point))
     }
 
+    // A nearby side handle wins even just outside the box. Dropping inside
+    // the body connects on the side facing the source.
+    fn target(&self, from: End, point: (f32, f32)) -> End {
+        let origin = self.center_of(from);
+        let mut best = End::Point([point.0, point.1]);
+        let mut radius = 13.;
+        for (index, item) in self.nodes.iter().enumerate().rev() {
+            if matches!(from,End::Port{node,..} if node==index) {
+                continue;
+            }
+            let ports = item.ports();
+            let distance = |(x, y): (f32, f32)| (point.0 - x).hypot(point.1 - y);
+            for (side, port) in ports.into_iter().enumerate() {
+                let d = distance(port);
+                if d < radius {
+                    radius = d;
+                    best = End::Port { node: index, side };
+                }
+            }
+            if item.contains(point) {
+                if radius < 13. {
+                    return best;
+                }
+                let (x, y) = item.center();
+                let (dx, dy) = (origin.0 - x, origin.1 - y);
+                let side = if dx.abs() * item.h >= dy.abs() * item.w {
+                    if dx > 0. { 1 } else { 3 }
+                } else if dy > 0. {
+                    2
+                } else {
+                    0
+                };
+                return End::Port { node: index, side };
+            }
+        }
+        best
+    }
+
+    fn aligned(&self, index: usize, mut position: (f32, f32)) -> (f32, f32) {
+        let Some(item) = self.nodes.get(index) else {
+            return position;
+        };
+        let mut delta = (6_f32, 6_f32);
+        for (other, node) in self.nodes.iter().enumerate() {
+            if other == index {
+                continue;
+            }
+            for fraction in [0., 0.5, 1.] {
+                let dx = node.x - position.0 + (node.w - item.w) * fraction;
+                let dy = node.y - position.1 + (node.h - item.h) * fraction;
+                if dx.abs() < delta.0.abs() {
+                    delta.0 = dx;
+                }
+                if dy.abs() < delta.1.abs() {
+                    delta.1 = dy;
+                }
+            }
+        }
+        if delta.0.abs() < 6. {
+            position.0 += delta.0;
+        }
+        if delta.1.abs() < 6. {
+            position.1 += delta.1;
+        }
+        position
+    }
+
     /// Where a line's end sits: on the edge of its box, facing `toward`.
     fn point(&self, end: End, toward: (f32, f32)) -> (f32, f32) {
         match end {
             End::Point([x, y]) => (x, y),
+            End::Port { .. } => self.center_of(end),
             End::Node(index) => {
                 let Some(node) = self.nodes.get(index) else {
                     return toward;
@@ -200,6 +282,11 @@ impl Drawing {
     fn center_of(&self, end: End) -> (f32, f32) {
         match end {
             End::Point([x, y]) => (x, y),
+            End::Port { node, side } => self
+                .nodes
+                .get(node)
+                .and_then(|item| item.ports().get(side).copied())
+                .unwrap_or_default(),
             End::Node(index) => self.nodes.get(index).map(Node::center).unwrap_or_default(),
         }
     }
@@ -229,7 +316,7 @@ impl Drawing {
                     .into_iter()
                     .filter_map(|end| match end {
                         End::Point([_, y]) => Some(y),
-                        End::Node(_) => None,
+                        End::Node(_) | End::Port { .. } => None,
                     })
             }))
             .fold(0., f32::max);
@@ -254,14 +341,6 @@ fn block_lines(drawing: &Drawing) -> u32 {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tool {
-    Select,
-    Box,
-    Text,
-    Line,
-}
-
-#[derive(Clone, Copy, PartialEq)]
 enum Selection {
     Node(usize),
     Edge(usize),
@@ -281,7 +360,9 @@ struct Board {
     offset: usize,
     original: String,
     width: f32,
-    tool: Tool,
+    hovered: Option<usize>,
+    armed: bool,
+    export: Option<&'static str>,
     color: u8,
     selected: Option<Selection>,
     drag: Option<Drag>,
@@ -379,7 +460,9 @@ pub(super) fn blocks(
                             offset: start,
                             original: raw.clone(),
                             width,
-                            tool: Tool::Select,
+                            hovered: None,
+                            armed: false,
+                            export: None,
                             color: 0,
                             selected: None,
                             drag: None,
@@ -506,7 +589,7 @@ impl Board {
         window.focus(&field.focus_handle(cx), cx);
         self.field = Some((index, field));
         self.selected = Some(Selection::Node(index));
-        self.drag = None;
+        self.cancel_drag();
         cx.notify();
     }
 
@@ -530,11 +613,18 @@ impl Board {
             boxed,
             color: self.color,
         });
-        self.tool = Tool::Select;
-        self.edit_label(self.drawing.nodes.len() - 1, window, cx);
+
+        let index = self.drawing.nodes.len() - 1;
+        if boxed {
+            self.selected = Some(Selection::Node(index));
+            self.commit(window, cx);
+        } else {
+            self.edit_label(index, window, cx);
+        }
     }
 
     fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_drag();
         match self.selected.take() {
             Some(Selection::Node(index)) => {
                 self.field = None;
@@ -579,33 +669,67 @@ impl Board {
         }
         window.focus(&self.focus, cx);
         self.confirm_remove = false;
-        match self.tool {
-            Tool::Select => {
-                self.selected = self.drawing.edge_at(point).map(Selection::Edge);
-            }
-            Tool::Box => {
-                self.drag = Some(Drag::Create {
-                    from: point,
-                    to: point,
-                })
-            }
-            Tool::Text => {
+        if self.finish_armed(point, window, cx) {
+            return;
+        }
+        self.selected = self.drawing.edge_at(point).map(Selection::Edge);
+        if self.selected.is_none() {
+            if event.click_count > 1 {
                 self.add_node(
                     (point.0, point.1 - TEXT_HEIGHT / 2., TEXT_WIDTH, TEXT_HEIGHT),
                     false,
                     window,
                     cx,
                 );
-            }
-            Tool::Line => {
-                let from = self
-                    .drawing
-                    .node_at(point)
-                    .map(End::Node)
-                    .unwrap_or(End::Point([point.0, point.1]));
-                self.drag = Some(Drag::Line { from, to: point });
+            } else if event.modifiers.shift {
+                self.drag = Some(Drag::Line {
+                    from: End::Point([point.0, point.1]),
+                    to: point,
+                });
+            } else {
+                self.drag = Some(Drag::Create {
+                    from: point,
+                    to: point,
+                });
             }
         }
+        cx.notify();
+    }
+
+    fn finish_armed(
+        &mut self,
+        point: (f32, f32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.armed
+            && let Some(Drag::Line { from, .. }) = self.drag
+        {
+            self.armed = false;
+            self.drag = Some(Drag::Line { from, to: point });
+            self.release(window, cx);
+            return true;
+        }
+        false
+    }
+
+    fn cancel_drag(&mut self) {
+        self.drag = None;
+        self.armed = false;
+    }
+
+    fn begin_connector(
+        &mut self,
+        from: End,
+        to: (f32, f32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.finish_armed(to, window, cx) {
+            return;
+        }
+        window.focus(&self.focus, cx);
+        self.drag = Some(Drag::Line { from, to });
         cx.notify();
     }
 
@@ -626,15 +750,9 @@ impl Board {
         window.focus(&self.focus, cx);
         self.confirm_remove = false;
         let point = self.local(event.position);
-        if self.tool == Tool::Line {
-            self.drag = Some(Drag::Line {
-                from: End::Node(index),
-                to: point,
-            });
-            cx.notify();
+        if self.finish_armed(point, window, cx) {
             return;
         }
-        self.tool = Tool::Select;
         if event.click_count > 1 {
             self.edit_label(index, window, cx);
             return;
@@ -650,16 +768,33 @@ impl Board {
     }
 
     fn pointer_moved(&mut self, event: &gpui::MouseMoveEvent, cx: &mut Context<Self>) {
+        let point = self.local(event.position);
+        let hovered = self.drawing.node_at(point).or_else(|| {
+            self.hovered.filter(|index| {
+                self.drawing.nodes.get(*index).is_some_and(|node| {
+                    node.ports()
+                        .iter()
+                        .any(|(x, y)| (point.0 - x).hypot(point.1 - y) <= 9.)
+                })
+            })
+        });
+        if self.hovered != hovered {
+            self.hovered = hovered;
+            cx.notify();
+        }
         let Some(drag) = self.drag else {
             return;
         };
-        let point = self.local(event.position);
         let width = self.width;
         match drag {
             Drag::Move { index, grab } => {
+                let mut position = (point.0 - grab.0, point.1 - grab.1);
+                if !event.modifiers.alt {
+                    position = self.drawing.aligned(index, position);
+                }
                 if let Some(node) = self.drawing.nodes.get_mut(index) {
-                    node.x = (point.0 - grab.0).clamp(0., (width - node.w).max(0.));
-                    node.y = (point.1 - grab.1).clamp(0., MAX_COORDINATE - node.h);
+                    node.x = position.0.clamp(0., (width - node.w).max(0.));
+                    node.y = position.1.clamp(0., MAX_COORDINATE - node.h);
                 }
             }
             Drag::Resize { index } => {
@@ -687,26 +822,19 @@ impl Board {
             }
             Drag::Create { from, to } => {
                 let (w, h) = ((to.0 - from.0).abs(), (to.1 - from.1).abs());
-                let rect = if w < 12. && h < 12. {
-                    (
-                        from.0 - BOX_WIDTH / 2.,
-                        (from.1 - BOX_HEIGHT / 2.).max(0.),
-                        BOX_WIDTH,
-                        BOX_HEIGHT,
-                    )
-                } else {
-                    (from.0.min(to.0), from.1.min(to.1), w.max(48.), h.max(28.))
-                };
-                self.add_node(rect, true, window, cx);
+                if w >= 6. || h >= 6. {
+                    let rect = (from.0.min(to.0), from.1.min(to.1), w.max(48.), h.max(28.));
+                    self.add_node(rect, true, window, cx);
+                }
             }
             Drag::Line { from, to } => {
-                let target = self.drawing.node_at(to);
-                let to_end = match target {
-                    Some(index) if End::Node(index) != from => End::Node(index),
-                    _ => End::Point([to.0, to.1]),
-                };
+                let to_end = self.drawing.target(from, to);
                 let start = self.drawing.center_of(from);
-                let long_enough = (to.0 - start.0).hypot(to.1 - start.1) > 12. || target.is_some();
+                let long_enough = (to.0 - start.0).hypot(to.1 - start.1) > 7.;
+                if !long_enough && matches!(from, End::Port { .. }) {
+                    self.armed = true;
+                    self.drag = Some(Drag::Line { from, to });
+                }
                 if long_enough && to_end != from && self.drawing.edges.len() < MAX_EDGES {
                     self.drawing.edges.push(Edge {
                         from,
@@ -714,7 +842,7 @@ impl Board {
                         color: self.color,
                     });
                     self.selected = Some(Selection::Edge(self.drawing.edges.len() - 1));
-                    self.tool = Tool::Select;
+
                     self.commit(window, cx);
                 }
             }
@@ -742,7 +870,7 @@ impl Board {
             }
             "escape" => {
                 self.selected = None;
-                self.tool = Tool::Select;
+                self.cancel_drag();
                 true
             }
             "enter" => match self.selected {
@@ -752,22 +880,6 @@ impl Board {
                 }
                 _ => false,
             },
-            "v" => {
-                self.tool = Tool::Select;
-                true
-            }
-            "r" | "b" => {
-                self.tool = Tool::Box;
-                true
-            }
-            "t" => {
-                self.tool = Tool::Text;
-                true
-            }
-            "l" => {
-                self.tool = Tool::Line;
-                true
-            }
             _ => false,
         };
         if handled {
@@ -778,20 +890,6 @@ impl Board {
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors();
-        let tool = |id: &'static str, label: &'static str, which: Tool| {
-            Button::new(id, label)
-                .size(ButtonSize::Compact)
-                .label_size(LabelSize::Small)
-                .toggle_state(self.tool == which)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if this.field.is_some() {
-                        this.commit(window, cx);
-                    }
-                    this.tool = which;
-                    this.confirm_remove = false;
-                    cx.notify();
-                }))
-        };
         let swatches = (0..PALETTE.len() as u8).map(|color| {
             let current = self.color == color;
             div()
@@ -816,13 +914,25 @@ impl Board {
             .border_b_1()
             .border_color(colors.border_variant)
             .bg(colors.elevated_surface_background)
-            .child(tool("canvas-select", "Select", Tool::Select))
-            .child(tool("canvas-box", "Box", Tool::Box))
-            .child(tool("canvas-text", "Text", Tool::Text))
-            .child(tool("canvas-line", "Line", Tool::Line))
-            .child(div().w_px().h_4().mx_1().bg(colors.border_variant))
             .child(h_flex().gap_1().children(swatches))
             .child(div().flex_1())
+            .child(
+                IconButton::new(
+                    "copy-canvas",
+                    if self.export == Some("PNG copied") {
+                        IconName::Check
+                    } else {
+                        IconName::Copy
+                    },
+                )
+                .aria_label("Copy PNG")
+                .tooltip(ui::Tooltip::text(self.export.unwrap_or("Copy PNG")))
+                .disabled(
+                    self.drawing.nodes.is_empty() && self.drawing.edges.is_empty()
+                        || self.export == Some("Copying…"),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.copy_png(window, cx))),
+            )
             .when(self.selected.is_some() && self.field.is_none(), |row| {
                 row.child(
                     IconButton::new("canvas-delete-selected", IconName::Trash)
@@ -878,7 +988,11 @@ impl Render for Board {
             _ => None,
         };
         let preview = match self.drag {
-            Some(Drag::Line { from, to }) => Some((drawing.point(from, to), to, self.color)),
+            Some(Drag::Line { from, to }) => Some((
+                drawing.point(from, to),
+                drawing.center_of(drawing.target(from, to)),
+                self.color,
+            )),
             _ => None,
         };
         let ghost = match self.drag {
@@ -953,11 +1067,14 @@ impl Render for Board {
             .h(px(height))
             .overflow_hidden()
             .bg(surface)
-            .cursor(match self.tool {
-                Tool::Select => gpui::CursorStyle::Arrow,
-                Tool::Text => gpui::CursorStyle::IBeam,
-                Tool::Box | Tool::Line => gpui::CursorStyle::Crosshair,
-            })
+            .cursor(gpui::CursorStyle::Crosshair)
+            .debug_selector(|| "canvas-area".into())
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                if !over {
+                    this.hovered = None;
+                    cx.notify();
+                }
+            }))
             .child(paint)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
             .on_mouse_move(cx.listener(|this, event, _, cx| this.pointer_moved(event, cx)))
@@ -978,7 +1095,10 @@ impl Render for Board {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(Label::new("Pick Box, then click to drop one").color(Color::Muted)),
+                    .child(
+                        Label::new("Drag to draw a box · Double-click for text")
+                            .color(Color::Muted),
+                    ),
             );
         }
 
@@ -1002,7 +1122,8 @@ impl Render for Board {
                 .items_center()
                 .text_size(px(13.))
                 .line_height(px(17.))
-                .cursor(if self.tool == Tool::Line {
+                .debug_selector(move || format!("canvas-node-{index}"))
+                .cursor(if self.armed {
                     gpui::CursorStyle::Crosshair
                 } else {
                     gpui::CursorStyle::PointingHand
@@ -1055,20 +1176,16 @@ impl Render for Board {
             };
             area = area.child(item);
 
-            if selected && self.field.is_none() {
-                // Dots on each side start a line from this box, and the
-                // corner handle resizes it.
-                let (cx_, cy_) = node.center();
-                let dots = [
-                    (cx_, node.y - 10.),
-                    (node.x + node.w + 10., cy_),
-                    (cx_, node.y + node.h + 10.),
-                    (node.x - 10., cy_),
-                ];
-                for (side, (x, y)) in dots.into_iter().enumerate() {
+            if self.field.is_none()
+                && (selected
+                    || self.hovered == Some(index)
+                    || matches!(self.drag,Some(Drag::Line{from:End::Port{node,..},..}) if node==index))
+            {
+                for (side, (x, y)) in node.ports().into_iter().enumerate() {
                     area = area.child(
                         div()
                             .id(("canvas-connect", index * 4 + side))
+                            .debug_selector(move || format!("port-{index}-{side}"))
                             .absolute()
                             .left(px(x - 5.))
                             .top(px(y - 5.))
@@ -1080,18 +1197,23 @@ impl Render for Board {
                             .cursor(gpui::CursorStyle::Crosshair)
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    let to = this.local(event.position);
-                                    this.drag = Some(Drag::Line {
-                                        from: End::Node(index),
-                                        to,
-                                    });
-                                    cx.notify();
-                                }),
+                                cx.listener(
+                                    move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        let to = this.local(event.position);
+                                        this.begin_connector(
+                                            End::Port { node: index, side },
+                                            to,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ),
                             ),
                     );
                 }
+            }
+            if selected && self.field.is_none() && !self.armed {
                 area = area.child(
                     div()
                         .id(("canvas-resize", index))
@@ -1136,6 +1258,7 @@ impl Render for Board {
             .key_context("BriefCanvas")
             .on_key_down(cx.listener(Self::key))
             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                this.cancel_drag();
                 if this.field.is_some() {
                     this.commit(window, cx);
                 }
@@ -1168,6 +1291,98 @@ impl Render for Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn drawing_connecting_and_moving_boxes_in_a_brief(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let work = serde_json::from_value(serde_json::json!({
+            "id":Uuid::new_v4(),"title":"Canvas","status":"ready","result":EMPTY,
+            "sections":[{"key":"live:task:1","title":"Canvas","body":EMPTY,"done":false}],
+            "milestone":"Finished","updated_at":chrono::Utc::now()
+        }))
+        .expect("canvas fixture");
+        let (note, cx) = cx.add_window_view(|window, cx| {
+            let mut note = ResultNote::new(
+                PathBuf::new(),
+                work,
+                "Canvas".into(),
+                worker_faces::FACES[0],
+                true,
+                window,
+                cx,
+            );
+            note.decorate(window, cx);
+            note
+        });
+        cx.simulate_resize(gpui::size(px(1080.), px(760.)));
+        cx.run_until_parked();
+        let origin = cx.debug_bounds("canvas-area").expect("visible tile").origin;
+        let at = |x, y| origin + point(px(x), px(y));
+        for x in [40., 250.] {
+            cx.simulate_mouse_down(at(x, 42.), MouseButton::Left, Default::default());
+            cx.simulate_mouse_move(at(x + 100., 102.), MouseButton::Left, Default::default());
+            cx.simulate_mouse_up(at(x + 100., 102.), MouseButton::Left, Default::default());
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_move(at(90., 72.), None, Default::default());
+        cx.run_until_parked();
+        let dot = cx
+            .debug_bounds("port-0-1")
+            .expect("right port on hover")
+            .center();
+        cx.simulate_click(dot, Default::default());
+        cx.simulate_mouse_move(at(300., 72.), None, Default::default());
+        cx.simulate_click(at(300., 72.), Default::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_down(at(300., 72.), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(at(317., 76.), MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(at(317., 76.), MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        let mut drawing = note
+            .read_with(cx, |note, cx| {
+                Drawing::parse(note.editor.read(cx).text(cx).trim())
+            })
+            .expect("saved drawing");
+        assert_eq!(drawing.nodes.len(), 2);
+        assert_eq!(drawing.edges.len(), 1);
+        let edge = &drawing.edges[0];
+        assert_eq!(edge.from, End::Port { node: 0, side: 1 });
+        assert_eq!(edge.to, End::Port { node: 1, side: 3 });
+        let (from, to) = drawing.segment(edge);
+        assert_eq!(from.1, to.1);
+        assert!((to.0 - 267.).abs() < 2.);
+        for (position, text) in [(at(90., 72.), "a"), (at(150., 160.), "b")] {
+            cx.simulate_event(gpui::MouseDownEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 2,
+                ..Default::default()
+            });
+            cx.simulate_mouse_up(position, MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            cx.simulate_keystrokes(text);
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+        }
+        let labeled = note
+            .read_with(cx, |note, cx| {
+                Drawing::parse(note.editor.read(cx).text(cx).trim())
+            })
+            .expect("edited drawing");
+        assert_eq!(labeled.nodes[0].label, "a");
+        assert_eq!(labeled.nodes[2].label, "b");
+        assert!(!labeled.nodes[2].boxed);
+        let free = drawing.target(edge.from, (165., 160.));
+        assert!(matches!(free, End::Point(_)));
+        drawing.remove_node(0);
+        assert!(drawing.edges.is_empty());
+    }
 
     #[test]
     fn first_saved_canvases_still_open_and_removing_a_box_keeps_other_lines() -> Result<()> {

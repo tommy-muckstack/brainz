@@ -1,9 +1,17 @@
 use super::*;
+#[path = "brief_attachments.rs"]
+mod attachments;
+#[path = "brief_live.rs"]
+mod live;
+#[path = "brief_revision.rs"]
+mod revision;
 use crate::dot_work::{MeetingRef, Section};
 use codex_work::meeting::{self, Change, Related};
 use codex_work::ownership;
 use codex_work::specialists::{Plan, Role};
+use codex_work::tools::slack;
 use gpui::{ScrollHandle, rgb};
+use revision::{Page, Revision};
 use ui::Tooltip;
 
 const INK: u32 = 0x1b2733;
@@ -51,9 +59,14 @@ pub(super) fn paper_editor(editor: &Entity<Editor>, cx: &mut App) {
     })
 }
 
-fn slack_review(text: &str, window: &mut Window, cx: &mut App) -> Entity<brain_lookup::SlackDraft> {
+fn slack_review(
+    text: &str,
+    request: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<brain_lookup::SlackDraft> {
     let brain = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
-    cx.new(|cx| brain_lookup::SlackDraft::new(brain, text, window, cx))
+    cx.new(|cx| brain_lookup::SlackDraft::new(brain, text, request, window, cx))
 }
 
 fn selectable(
@@ -116,6 +129,7 @@ enum Panel {
     Chat,
     Activity,
     Signals,
+    Live,
 }
 
 #[derive(Default)]
@@ -132,8 +146,10 @@ struct SignalPanel {
 }
 
 pub(super) struct AgentArtifact {
+    pub(super) running: Option<Work>,
     review: Option<(String, String, bool)>,
     meeting: MeetingRef,
+    attachments: attachments::Attachments,
     parts: Vec<Section>,
     selected: String,
     // Preserve a generated title exactly when displaying it in the page header.
@@ -145,16 +161,18 @@ pub(super) struct AgentArtifact {
     signals: SignalPanel,
     outline: bool,
     more: bool,
-    formatting: bool,
     reviewer: Option<Role>,
     reviewers_open: bool,
     waiting: Option<String>,
     edit_target: Option<(String, String)>,
     slack: Option<Entity<brain_lookup::SlackDraft>>,
-    review_slack: bool,
+    review_slack: Option<String>,
+    original_request: String,
+    pub(super) title_editor: Option<(Entity<Editor>, gpui::Subscription)>,
     related: Vec<Related>,
     message: Option<String>,
     chat_scroll: ScrollHandle,
+    pub(super) revision: Option<Revision>,
     preview: Option<(String, usize)>,
     project: Option<String>,
 }
@@ -191,9 +209,9 @@ impl AgentArtifact {
             .iter()
             .find(|part| matches!(part.kind(), "Pre-meeting brief" | "Task" | "Discovery"))
             .or_else(|| work.sections.iter().find(|part| part.kind() == "Notes"))
-            .or_else(|| work.sections.last())?
-            .key
-            .clone();
+            .or_else(|| work.sections.last())
+            .map(|part| part.key.clone())
+            .or_else(|| (work.status != Status::Ready).then(String::new))?;
         let prefix = if review.is_some() {
             String::new()
         } else {
@@ -232,31 +250,51 @@ impl AgentArtifact {
                         || job.key.starts_with("live:action:"))
             })
             .map(|job| job.key.clone());
+        let original_request = if task {
+            meeting::original_request(root, work.id).unwrap_or_else(|| work.title.clone())
+        } else {
+            String::new()
+        };
+        let slack = work
+            .sections
+            .iter()
+            .find(|part| {
+                part.kind() == "Task"
+                    && review.is_none()
+                    && work.status == Status::Ready
+                    && waiting.is_none()
+                    && slack::compose_request(&original_request)
+            })
+            .map(|part| slack_review(&part.body, &original_request, window, cx));
         let chat_scroll = ScrollHandle::new();
         chat_scroll.scroll_to_bottom();
         Some(Self {
+            running: (work.status != Status::Ready && review.is_none()).then(|| work.clone()),
             review,
             meeting,
             selected,
             prefix,
+            attachments: Default::default(),
             parts: work.sections.clone(),
             input,
-            open: task && !compact(window),
-            auto_chat: task,
+            open: slack.is_some() || task && !compact(window),
+            auto_chat: task && slack.is_none(),
             outline: !task && window.bounds().size.width >= px(620.),
             more: false,
-            formatting: false,
             reviewer: None,
             reviewers_open: false,
             panel: Panel::Chat,
             signals: Default::default(),
             waiting,
             edit_target: None,
-            slack: None,
-            review_slack: false,
+            slack,
+            original_request,
+            title_editor: None,
+            review_slack: None,
             related,
             message: None,
             chat_scroll,
+            revision: None,
             preview: None,
             project: work.project_id.clone(),
         })
@@ -308,9 +346,28 @@ impl AgentArtifact {
             - 64.)
             .clamp(180., 740.)
     }
-    pub(super) fn body(&self) -> Option<&str> {
-        self.current()
-            .map(|part| part.body.strip_prefix(&self.prefix).unwrap_or(&part.body))
+    fn page(&self) -> Option<Page> {
+        self.current().map(|part| {
+            let text = part.body.strip_prefix(&self.prefix).unwrap_or(&part.body);
+            if self.review.is_some() {
+                Page {
+                    text: text.to_owned(),
+                    ..Default::default()
+                }
+            } else {
+                Page::parse(text)
+            }
+        })
+    }
+    pub(super) fn body(&self) -> Option<String> {
+        self.page().map(|p| p.text)
+    }
+    fn markdown(&self, text: String) -> String {
+        let page = Page {
+            text,
+            sources: self.page().unwrap_or_default().sources,
+        };
+        format!("{}{}", self.prefix, page.markdown())
     }
     pub(super) fn clear_suggestion(&mut self) {
         if let Some(part) = self.parts.iter_mut().find(|part| part.key == self.selected) {
@@ -336,7 +393,7 @@ impl AgentArtifact {
             root,
             id,
             &self.selected.clone(),
-            Change::Type(format!("{}{text}", self.prefix)),
+            Change::Type(self.markdown(text)),
         )
     }
 }
@@ -355,7 +412,26 @@ fn title_prefix(part: &Section, title: &str) -> String {
             .trim_matches('*')
             .replace(['—', '–'], "-")
     };
-    if normalize(first) != normalize(title) {
+    let heading = normalize(first);
+    let title = normalize(title);
+    let names = |text: &str| {
+        text.trim_end_matches(" [w]")
+            .trim_end_matches(" [W]")
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>()
+    };
+    let dated = heading.split_once(" · ").is_some_and(|(subject, date)| {
+        let terms = names(subject);
+        !terms.is_empty()
+            && terms == names(&title)
+            && date.split_whitespace().any(|word| {
+                word.parse::<u16>()
+                    .is_ok_and(|year| (2000..2100).contains(&year))
+            })
+    });
+    if heading != title && !dated {
         return String::new();
     }
     let rest = rest.trim_start_matches(['\n', '\r']);
@@ -431,7 +507,9 @@ impl ResultNote {
             codex_work::meeting::mark_read(&self.root, self.id, work.updated_at).log_err();
         }
         brief.prefix = title_prefix(part, &brief.meeting.title);
-        let body = part.body.strip_prefix(&brief.prefix).unwrap_or(&part.body);
+        let page = Page::parse(part.body.strip_prefix(&brief.prefix).unwrap_or(&part.body));
+        let body = page.text.as_str();
+        brief.revision = None;
         if brief.selected != key && brief.panel == Panel::Signals {
             brief.panel = Panel::Chat;
             brief.signals = Default::default();
@@ -463,10 +541,63 @@ impl ResultNote {
     }
 
     pub(super) fn refresh_brief(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.approval.is_some() {
+        if let Some(token) = self.approval
+            && codex_work::reviewing(&self.root, self.id, token)
+        {
             return;
         }
         let Some(brief) = &mut self.brief else { return };
+        if !brief.task()
+            && cx
+                .try_global::<MenuState>()
+                .and_then(|state| state.recorder.live_for(&self.root, &brief.meeting))
+                .is_some()
+        {
+            cx.notify();
+        }
+        if brief.running.is_some() || self.approval.is_some() {
+            let Ok(work) = codex_work::artifact(&self.root, self.id) else {
+                return;
+            };
+            if self.approval.is_none() && work.status != Status::Ready && work.approval.is_none() {
+                brief.running = Some(work);
+                cx.notify();
+                return;
+            }
+            let input = brief.input.read(cx).text(cx);
+            let focused = brief.input.focus_handle(cx).is_focused(window);
+            if work.status == Status::Ready {
+                meeting::mark_read(&self.root, self.id, work.updated_at).log_err();
+            }
+            let mut finished = Self::new(
+                self.root.clone(),
+                work,
+                self.project.clone(),
+                self.face,
+                self.local,
+                window,
+                cx,
+            );
+            if let Some(artifact) = &mut finished.brief {
+                if !input.is_empty() {
+                    artifact
+                        .input
+                        .update(cx, |field, cx| field.set_text(input, window, cx));
+                    artifact.slack = None;
+                    artifact.open = true;
+                    artifact.auto_chat = false;
+                }
+                if focused {
+                    window.focus(&artifact.input.focus_handle(cx), cx);
+                }
+            }
+            finished.images = std::mem::take(&mut self.images);
+            finished.pinned = self.pinned;
+            *self = finished;
+            self.decorate(window, cx);
+            cx.notify();
+            return;
+        }
         let Ok(mut work) = codex_work::ready_result(&self.root, self.id) else {
             return;
         };
@@ -477,7 +608,8 @@ impl ResultNote {
             cx.notify();
         }
         if let Some(meeting) = work.meeting
-            && meeting.capture != brief.meeting.capture
+            && (meeting.capture != brief.meeting.capture
+                || meeting.duration_seconds != brief.meeting.duration_seconds)
         {
             brief.meeting = meeting;
             cx.notify();
@@ -565,8 +697,8 @@ impl ResultNote {
             let target = brief.edit_target.take();
             let review_slack = std::mem::take(&mut brief.review_slack);
             if let Some(reply) = reply {
-                if review_slack && reply.replace_selection {
-                    brief.slack = Some(slack_review(&reply.body, window, cx));
+                if let Some(request) = review_slack {
+                    brief.slack = Some(slack_review(&reply.body, &request, window, cx));
                 }
                 if let Some((key, previous)) = target
                     && reply.replace_selection
@@ -576,15 +708,7 @@ impl ResultNote {
                         && brief.current().is_some_and(|part| part.body == previous)
                     {
                         brief.chat_scroll.scroll_to_bottom();
-                        self.update_part(
-                            key,
-                            Change::Revise {
-                                previous,
-                                body: reply.body,
-                            },
-                            window,
-                            cx,
-                        );
+                        self.preview_revision(key, previous, reply.body, window, cx);
                         return;
                     }
                     brief.message = Some("The document changed. Your revision is in chat.".into());
@@ -605,7 +729,11 @@ impl ResultNote {
             return;
         }
         let Some(brief) = &mut self.brief else { return };
-        let steerable = brief.steerable();
+        let steerable = brief
+            .running
+            .as_ref()
+            .map(|work| work.id)
+            .or_else(|| brief.steerable());
         if brief.waiting.is_some() && steerable.is_none() {
             return;
         }
@@ -624,20 +752,11 @@ impl ResultNote {
             window.focus(&brief.input.focus_handle(cx), cx);
             return;
         }
-        let normalized = question.to_ascii_lowercase();
-        let wants_slack = normalized.contains("slack") && normalized.contains("draft");
-        if wants_slack
+        let wants_slack = slack::compose_request(question);
+        if brief.running.is_none()
             && brief.waiting.is_none()
             && self.images.items.is_empty()
-            && matches!(
-                normalized.trim_end_matches(['.', '!', '?']),
-                "draft in slack"
-                    | "drafted in slack"
-                    | "draft it in slack"
-                    | "draft this in slack"
-                    | "save draft in slack"
-                    | "save it as a draft in slack"
-            )
+            && slack::reuse_message(question)
             && let Some(text) = brief
                 .parts
                 .iter()
@@ -646,7 +765,20 @@ impl ResultNote {
                 .or_else(|| brief.current())
                 .map(|part| part.body.clone())
         {
-            brief.slack = Some(slack_review(&text, window, cx));
+            let recipient = slack::recipient(&brief.original_request).unwrap_or_default();
+            brief.slack = Some(slack_review(
+                &text,
+                &format!(
+                    "{} a Slack message to {recipient}",
+                    if slack::send_request(question) {
+                        "Send"
+                    } else {
+                        "Draft"
+                    }
+                ),
+                window,
+                cx,
+            ));
             brief
                 .input
                 .update(cx, |editor, cx| editor.set_text("", window, cx));
@@ -683,6 +815,13 @@ impl ResultNote {
                 "Switch back to this document’s Brain."
             );
             if let Some(task_id) = steerable {
+                if brief.running.is_some() {
+                    let latest = codex_work::artifact(&self.root, task_id)?;
+                    anyhow::ensure!(
+                        latest.status != Status::Ready && latest.approval.is_none(),
+                        "Task changed. Review it and try again."
+                    );
+                }
                 return codex_work::submit_chat(
                     &self.root,
                     DotCommand::Steer {
@@ -776,7 +915,7 @@ impl ResultNote {
                         })
                         .map(|part| (part.key.clone(), part.body.clone()));
                 }
-                brief.review_slack = wants_slack;
+                brief.review_slack = wants_slack.then(|| question.to_owned());
                 brief.reviewer = None;
                 brief.reviewers_open = false;
                 brief.related = meeting::related(&self.root, &brief.meeting).unwrap_or_default();
@@ -796,6 +935,113 @@ impl ResultNote {
     ) -> AnyElement {
         if let Some((title, reason, can_revise)) = &brief.review {
             return self.approval_body(brief, title, reason, *can_revise, cx);
+        }
+        if let Some(work) = &brief.running {
+            let detail = if work.status == Status::NeedsYou {
+                work.decision.as_ref().unwrap_or(&work.milestone)
+            } else {
+                &work.milestone
+            };
+            let status = work.status.label();
+            return v_flex()
+                .size_full()
+                .bg(gpui::white())
+                .text_color(rgb(INK))
+                .debug_selector(|| "active-artifact".into())
+                .child(
+                    h_flex()
+                        .p_3()
+                        .gap_2()
+                        .child(self.face.portrait(None).render(28.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .id("moving-task")
+                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                    window.start_window_move()
+                                })
+                                .child(status),
+                        )
+                        .child(
+                            icon("close-running", IconName::Close, "Close", false).on_click(
+                                cx.listener(|this, _, window, cx| this.close(window, cx)),
+                            ),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .id("task-progress")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p_5()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(26.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(brief.meeting.title.clone()),
+                        )
+                        .child(div().text_size(px(17.)).child(detail.clone()))
+                        .children(
+                            work.reason
+                                .clone()
+                                .filter(|_| work.status == Status::NeedsYou)
+                                .map(|reason| div().text_color(rgb(MUTED)).child(reason)),
+                        )
+                        .children(
+                            work.result
+                                .clone()
+                                .filter(|text| !text.trim().is_empty())
+                                .map(|text| selectable("partial", &text, false, window, cx)),
+                        ),
+                )
+                .children(
+                    brief
+                        .message
+                        .clone()
+                        .map(|message| div().px_3().text_color(rgb(0xac3636)).child(message)),
+                )
+                .children(self.images.row(cx))
+                .child(
+                    h_flex()
+                        .m_3()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(18.))
+                        .border_1()
+                        .border_color(rgb(0xdbe1e9))
+                        .id("running-composer")
+                        .on_drop(cx.listener(chat_images::drop_text))
+                        .on_drop(cx.listener(chat_images::drop_files))
+                        .capture_action(cx.listener(chat_images::paste))
+                        .child(chat_images::picker(&self.images, cx))
+                        .child(
+                            div()
+                                .debug_selector(|| "active-input".into())
+                                .flex_1()
+                                .min_w_0()
+                                .child(brief.input.clone()),
+                        )
+                        .child(
+                            Button::new(
+                                "steer-running",
+                                if work.status == Status::NeedsYou {
+                                    "Answer"
+                                } else {
+                                    "Steer"
+                                },
+                            )
+                            .color(ink(0x3455ae))
+                            .disabled(work.status == Status::Stopping)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.ask_brief(false, window, cx)
+                                }),
+                            ),
+                        ),
+                )
+                .into_any_element();
         }
         let meeting = &brief.meeting;
         let kind = brief.current().map_or("Meeting", Section::kind);
@@ -839,20 +1085,9 @@ impl ResultNote {
                                 .child(kind),
                         ),
                 )
-                .child(
-                    icon(
-                        "formatting",
-                        IconName::Pencil,
-                        "Formatting tools",
-                        brief.formatting,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(b) = &mut this.brief {
-                            b.formatting = !b.formatting;
-                        }
-                        cx.notify();
-                    })),
-                )
+                .when_some(self.call_status(brief, cx), |row, status| {
+                    row.child(status.button(brief, false, cx))
+                })
                 .child(
                     icon(
                         "history",
@@ -1005,11 +1240,11 @@ impl ResultNote {
                         false,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(format!(
-                            "{}{}",
-                            this.brief.as_ref().map_or("", |b| b.prefix.as_str()),
-                            this.editor.read(cx).text(cx)
-                        )));
+                        if let Some(brief) = &this.brief {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                brief.markdown(this.editor.read(cx).text(cx)),
+                            ));
+                        }
                         this.copied = true;
                         cx.notify();
                     })),
@@ -1073,6 +1308,7 @@ impl ResultNote {
                         Panel::Chat => self.chat(brief, window, cx),
                         Panel::Activity => self.activity(brief, cx),
                         Panel::Signals => self.signals(brief, cx),
+                        Panel::Live => self.live_panel(brief, window, cx),
                     }),
             );
         }
@@ -1089,6 +1325,23 @@ impl ResultNote {
             })
             .child(body)
             .into_any_element()
+    }
+
+    fn jump_in_document(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(brief) = &mut self.brief else { return };
+        if window.bounds().size.width < px(620.) {
+            brief.outline = false;
+        }
+        let editor = brief.revision.as_ref().map_or(&self.editor, |r| &r.editor);
+        editor.update(cx, |ed, cx| {
+            let pos = MultiBufferOffset(at);
+            ed.change_selections(Default::default(), window, cx, |s| {
+                s.select_ranges([pos..pos])
+            });
+            ed.request_autoscroll(editor::scroll::Autoscroll::top(), cx);
+        });
+        window.focus(&editor.focus_handle(cx), cx);
+        cx.notify();
     }
 
     fn contents(
@@ -1130,46 +1383,30 @@ impl ResultNote {
                 .tooltip(Tooltip::text(label.clone()))
                 .child(div().truncate().child(label))
         };
-        let headings = outline(&self.last_text);
+        let headings = if brief.revision.is_none() {
+            outline(&self.last_text)
+        } else {
+            Vec::new()
+        };
         let current = headings
             .iter()
-            .rposition(|(at, _)| *at <= self.selection.start)
-            .unwrap_or_default();
-        for (i, (at, label)) in headings.iter().enumerate() {
-            let at = *at;
-            nav = nav.child(
-                entry(format!("heading-{i}").into(), label.clone(), current == i).on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        if window.bounds().size.width < px(620.)
-                            && let Some(b) = &mut this.brief
-                        {
-                            b.outline = false;
-                        }
-                        this.editor.update(cx, |ed, cx| {
-                            let pos = MultiBufferOffset(at);
-                            ed.change_selections(Default::default(), window, cx, |s| {
-                                s.select_ranges([pos..pos])
-                            });
-                            ed.request_autoscroll(editor::scroll::Autoscroll::top(), cx);
-                        });
-                        this.focus(window, cx);
-                        cx.notify();
-                    }),
-                ),
-            );
-        }
-        if !headings.is_empty() {
-            nav = nav.child(div().my_3().w(px(64.)).h_px().bg(rgb(RULE)));
-        }
+            .rposition(|(at, _)| *at <= self.selection.start && self.selection.start != 0);
         for kind in [
             "Task",
             "Discovery",
             "Pre-meeting brief",
+            "Live",
             "Notes",
             "Q&A",
             "Follow-up",
             "Decision",
         ] {
+            if kind == "Live" {
+                if let Some(status) = self.call_status(brief, cx) {
+                    nav = nav.child(status.button(brief, true, cx));
+                }
+                continue;
+            }
             let items = brief
                 .parts
                 .iter()
@@ -1199,19 +1436,85 @@ impl ResultNote {
                 } else {
                     label
                 };
+                let selected = brief.selected == key;
                 nav = nav.child(
                     entry(
                         format!("open-{key}").into(),
                         label,
-                        headings.is_empty() && brief.selected == key,
+                        selected && current.is_none(),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_part(key.clone(), window, cx)
+                        if selected {
+                            this.jump_in_document(0, window, cx);
+                        } else {
+                            this.select_part(key.clone(), window, cx);
+                        }
                     })),
                 );
+                if selected {
+                    for (i, (at, label)) in headings.iter().enumerate() {
+                        let at = *at;
+                        nav = nav.child(
+                            entry(
+                                format!("heading-{i}").into(),
+                                label.clone(),
+                                current == Some(i),
+                            )
+                            .ml_3()
+                            .py_1()
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| this.jump_in_document(at, window, cx),
+                            )),
+                        );
+                    }
+                }
             }
         }
-        nav.into_any_element()
+        self.attachment_rows(nav, brief, cx).into_any_element()
+    }
+
+    fn begin_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(brief) = &mut self.brief else { return };
+        if !brief.task() || brief.review.is_some() || brief.title_editor.is_some() {
+            return;
+        }
+        let field = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            paper_text(&mut editor, 25., cx);
+            editor.set_text(brief.meeting.title.clone(), window, cx);
+            editor.select_all(&Default::default(), window, cx);
+            editor
+        });
+        let focus = field.focus_handle(cx);
+        let blur = cx.on_blur(&focus, window, |this, _, cx| this.finish_title(true, cx));
+        brief.title_editor = Some((field, blur));
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn finish_title(&mut self, save: bool, cx: &mut Context<Self>) {
+        let Some(brief) = &mut self.brief else { return };
+        let Some((field, subscription)) = brief.title_editor.take() else {
+            return;
+        };
+        let title = field.read(cx).text(cx);
+        if save && title.trim() != brief.meeting.title {
+            match meeting::rename_task(&self.root, self.id, &brief.meeting.title, &title) {
+                Ok(title) => {
+                    brief.meeting.title = title.clone();
+                    for part in brief.parts.iter_mut().filter(|part| part.kind() == "Task") {
+                        part.title = title.clone();
+                    }
+                    brief.message = None;
+                    cx.defer(quick_capture::refresh_avatar);
+                }
+                Err(error) => {
+                    brief.message = Some(error.to_string());
+                    brief.title_editor = Some((field, subscription));
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn document(
@@ -1229,17 +1532,42 @@ impl ResultNote {
         } else {
             39.
         };
-        let mut doc = v_flex().w(px(width)).min_w_0().h_full().child(
-            div()
-                .text_size(px(size))
-                .line_height(gpui::relative(1.18))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .id("brief-title")
-                .max_h(px(size * 2.4))
-                .overflow_hidden()
-                .tooltip(Tooltip::text(meeting.title.clone()))
-                .child(meeting.title.clone()),
-        );
+        let mut doc = v_flex().w(px(width)).min_w_0().h_full();
+        if let Some((field, _)) = &brief.title_editor {
+            doc = doc.child(
+                div()
+                    .debug_selector(|| "task-title-editor".into())
+                    .w_full()
+                    .h(px(44.))
+                    .border_b_1()
+                    .border_color(rgb(0x3455ae))
+                    .child(field.clone()),
+            );
+        } else {
+            doc = doc.child(
+                div()
+                    .text_size(px(size))
+                    .line_height(gpui::relative(1.18))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .id("brief-title")
+                    .max_h(px(size * 2.4))
+                    .overflow_hidden()
+                    .when_else(
+                        brief.task() && brief.review.is_none(),
+                        |title| {
+                            title
+                                .debug_selector(|| "task-title".into())
+                                .cursor_text()
+                                .tooltip(Tooltip::text("Click to rename"))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.begin_title(window, cx)),
+                                )
+                        },
+                        |title| title.tooltip(Tooltip::text(meeting.title.clone())),
+                    )
+                    .child(meeting.title.clone()),
+            );
+        }
         let date = meeting.start.format("%a, %b %-d · %-I:%M %p");
         let calendar = if brief.task() {
             self.project.clone()
@@ -1278,6 +1606,19 @@ impl ResultNote {
                         })
                         .child(div().truncate().child(calendar)),
                 );
+            if part.kind() == "Task"
+                && let Some(reads) = codex_work::tools::research_reads(&self.root, self.id)
+            {
+                meta = meta.child(
+                    Button::new("source-checks", format!("Checks · {}", reads.len()))
+                        .size(ButtonSize::Compact)
+                        .color(ink(MUTED))
+                        .tooltip(Tooltip::text("Show completed source checks"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_panel(Panel::Activity, window, cx)
+                        })),
+                );
+            }
             if part.kind() == "Follow-up" {
                 let key = part.key.clone();
                 let done = part.done;
@@ -1303,7 +1644,34 @@ impl ResultNote {
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_signals(window, cx))),
                 );
             } else if part.kind() == "Task" {
-                meta = meta.child(feedback_on_paper(&self.root, &self.rating_key, window, cx));
+                meta = meta
+                    .child(
+                        ui::ButtonLike::new("task-slack")
+                            .size(ButtonSize::Compact)
+                            .aria_label("Draft in Slack")
+                            .tooltip(Tooltip::text("Draft in Slack"))
+                            .child(slack_logo())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if !this.save(cx) {
+                                    return;
+                                }
+                                if let Some(brief) = &mut this.brief {
+                                    let recipient = slack::recipient(&brief.original_request)
+                                        .unwrap_or_default();
+                                    brief.slack = Some(slack_review(
+                                        &this.last_text,
+                                        &format!("Draft in Slack to {recipient}"),
+                                        window,
+                                        cx,
+                                    ));
+                                    brief.open = true;
+                                    brief.panel = Panel::Chat;
+                                    brief.auto_chat = false;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(feedback_on_paper(&self.root, &self.rating_key, window, cx));
             } else if !matches!(part.kind(), "Notes" | "Decision")
                 && !(brief.open && brief.panel == Panel::Chat && part.kind() != "Pre-meeting brief")
             {
@@ -1406,12 +1774,82 @@ impl ResultNote {
         {
             doc = doc.child(self.suggestion_view(s, cx));
         }
-        doc.child(div().flex_1().min_h_0().child(self.editor.clone()))
-            .when(
-                brief.formatting || !self.selection.is_empty() || self.insert.is_some(),
-                |doc| doc.child(self.format_bar(cx)),
-            )
-            .into_any_element()
+        let sources = if let Some(proposal) = &brief.revision {
+            doc = doc
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .mb_2()
+                        .px_3()
+                        .py_1()
+                        .bg(rgb(0xfff7cc))
+                        .rounded_lg()
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(13.))
+                                .text_color(rgb(0x694b04))
+                                .child("Proposed edit"),
+                        )
+                        .child(Button::new("deny-edit", "Deny").color(ink(INK)).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.finish_revision(false, window, cx)
+                            }),
+                        ))
+                        .child(
+                            Button::new("accept-edit", "Accept")
+                                .color(ink(0x285337))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.finish_revision(true, window, cx)
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "proposed-edit".into())
+                        .flex_1()
+                        .min_h_0()
+                        .child(proposal.editor.clone()),
+                );
+            proposal.sources.clone()
+        } else {
+            doc = doc
+                .child(div().flex_1().min_h_0().child(self.editor.clone()))
+                .child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "document-formatting".into())
+                        .child(self.format_bar(cx)),
+                );
+            brief.page().unwrap_or_default().sources
+        };
+        if !sources.is_empty() {
+            doc = doc.child(
+                v_flex()
+                    .id("brief-sources")
+                    .flex_none()
+                    .mt_2()
+                    .px_3()
+                    .py_2()
+                    .max_h(px(84.))
+                    .overflow_y_scroll()
+                    .rounded_lg()
+                    .bg(rgb(TINT))
+                    .gap_1()
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(INK))
+                            .child("Sources"),
+                    )
+                    .children(sources.into_iter().map(|s| div().flex_none().child(s))),
+            );
+        }
+        doc.into_any_element()
     }
     fn chat(
         &self,
@@ -1421,6 +1859,7 @@ impl ResultNote {
     ) -> AnyElement {
         if let Some(draft) = &brief.slack {
             return v_flex()
+                .debug_selector(|| "slack-review".into())
                 .size_full()
                 .rounded_lg()
                 .bg(cx.theme().colors().editor_background)
@@ -1428,7 +1867,7 @@ impl ResultNote {
                     h_flex()
                         .p_2()
                         .justify_between()
-                        .child(Label::new("Unsent Slack draft"))
+                        .child(Label::new("Slack review"))
                         .child(Button::new("back-to-chat", "Back").on_click(cx.listener(
                             |this, _, _, cx| {
                                 if let Some(brief) = &mut this.brief {
@@ -1490,19 +1929,15 @@ impl ResultNote {
                         .child(slack_logo())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(brief) = &mut this.brief {
-                                brief.slack = Some(slack_review(&draft, window, cx));
+                                brief.slack = Some(slack_review(&draft, "", window, cx));
                             }
                             cx.notify();
                         })),
                 );
-            if brief.selected != part.key {
+            if brief.selected != part.key && brief.revision.is_none() {
                 for (append, glyph, label) in [
                     (true, IconName::Plus, "Append to current section"),
-                    (
-                        false,
-                        IconName::Pencil,
-                        "Replace current section and keep its previous version",
-                    ),
+                    (false, IconName::Pencil, "Preview replacement"),
                 ] {
                     let key = brief.selected.clone();
                     let text = part.body.clone();
@@ -1515,16 +1950,26 @@ impl ResultNote {
                         )
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
-                                this.update_part(
-                                    key.clone(),
-                                    if append {
-                                        Change::Append(text.clone())
+                                if this.save(cx)
+                                    && let Some(previous) = this
+                                        .brief
+                                        .as_ref()
+                                        .and_then(AgentArtifact::current)
+                                        .map(|p| p.body.clone())
+                                {
+                                    let proposed = if append {
+                                        format!("{previous}\n\n{text}")
                                     } else {
-                                        Change::Replace(text.clone())
-                                    },
-                                    window,
-                                    cx,
-                                )
+                                        text.clone()
+                                    };
+                                    this.preview_revision(
+                                        key.clone(),
+                                        previous,
+                                        proposed,
+                                        window,
+                                        cx,
+                                    );
+                                }
                             },
                         )),
                     );
@@ -1621,6 +2066,7 @@ impl ResultNote {
             .id("artifact-composer")
             .capture_action(cx.listener(chat_images::paste))
             .on_drop(cx.listener(chat_images::drop_files))
+            .on_drop(cx.listener(chat_images::drop_text))
             .children(self.images.row(cx))
             .flex_none()
             .m_2()
@@ -1959,6 +2405,15 @@ mod tests {
         let prefix = title_prefix(&part, "Design - Review");
         assert_eq!(format!("{prefix}Discuss"), part.body);
         assert!(title_prefix(&part, "Other").is_empty());
+        let part = Section {
+            body: "**Alex <> Sam · May 3, 2026 · 3 PM**\n\n## Where we left off".into(),
+            ..part
+        };
+        let prefix = title_prefix(&part, "👋 Alex <> Sam [w]");
+        assert_eq!(
+            part.body.strip_prefix(&prefix),
+            Some("## Where we left off")
+        );
     }
 }
 
@@ -2576,7 +3031,15 @@ impl ResultNote {
             codex_work::revise(&self.root, self.id, token, text.trim().to_owned(), brain)
         })();
         match result {
-            Ok(()) => window.remove_window(),
+            Ok(()) if accept == Some(false) => window.remove_window(),
+            Ok(()) => {
+                if accept.is_none() {
+                    brief
+                        .input
+                        .update(cx, |input, cx| input.set_text("", window, cx));
+                }
+                self.refresh_brief(window, cx);
+            }
             Err(error) => {
                 brief.message = Some(error.to_string());
                 cx.notify();

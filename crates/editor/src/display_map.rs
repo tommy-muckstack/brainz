@@ -166,6 +166,8 @@ pub enum HighlightKey {
     ColorizeBracket(usize),
     SemanticToken(u32),
     // below is sorted lexicographically, as there is no relevant ordering for these aside from coming after the above
+    /// Inline palette text in Brainz artifacts.
+    BrainzInk(usize),
     /// Brainz: bold words in a sticky.
     BrainzStickyBold,
     /// Brainz: sticky checkbox glyphs, hidden under drawn checkboxes.

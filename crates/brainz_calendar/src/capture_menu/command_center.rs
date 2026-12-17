@@ -111,17 +111,36 @@ fn requests_research(text: &str) -> bool {
         "no tools",
         "without tools",
         "no external",
-        "offline only",
+        "offline",
+        "no connectors",
+        "without external",
+        "use only",
+        "based only",
+        "only use",
+        "hypothetical",
+        "synthetic",
+        "fictional",
+        "mock data",
         "do not use",
         "don't use",
         "don’t use",
         "never use",
         "only the supplied",
         "only the provided",
+        "from this",
+        "attached only",
+        "these notes",
+        "using this",
+        "no other sources",
+        "do not access",
+        "without accessing",
     ]
     .iter()
     .any(|limit| text.contains(limit))
     {
+        return false;
+    }
+    if text.contains("slack.com/archives/") || codex_work::tools::slack::compose_request(&text) {
         return false;
     }
     text.split(['.', '!', '?', '\n', ';']).any(|sentence| {
@@ -145,7 +164,34 @@ fn requests_research(text: &str) -> bool {
         }) {
             return false;
         }
-        if codex_work::prompts::growth_update(sentence) {
+        let has = |terms: &[&str]| words.iter().any(|word| terms.contains(word));
+        let discovery = has(&[
+            "research",
+            "investigate",
+            "find",
+            "prioritize",
+            "analyze",
+            "identify",
+        ]) && has(&[
+            "adoption",
+            "expansion",
+            "activation",
+            "retention",
+            "churn",
+            "roadmap",
+            "opportunities",
+            "opportunity",
+        ]) && !has(&[
+            "draft",
+            "rewrite",
+            "brainstorm",
+            "template",
+            "explain",
+            "define",
+            "example",
+            "examples",
+        ]);
+        if discovery || codex_work::prompts::growth_update(sentence) {
             return true;
         }
         words.iter().enumerate().any(|(index, verb)| {
@@ -171,21 +217,74 @@ fn requests_research(text: &str) -> bool {
     })
 }
 
+fn requests_action(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    if [
+        "slack",
+        "no tools",
+        "without",
+        "offline",
+        "no external",
+        "don't",
+        "don’t",
+        "do not",
+        "only",
+        "example",
+        "hypothetical",
+        "draft",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+    {
+        return false;
+    }
+    let request = lower
+        .strip_prefix("can you ")
+        .or_else(|| lower.strip_prefix("could you "))
+        .unwrap_or(&lower);
+    let request = request.strip_prefix("please ").unwrap_or(request);
+    [
+        "create a jira ticket",
+        "file a jira issue",
+        "open a github issue",
+        "create a google doc",
+        "create a google sheet",
+        "schedule a meeting",
+        "schedule a follow-up",
+        "schedule a follow up",
+        "watch this pr",
+        "remind me ",
+    ]
+    .iter()
+    .any(|intent| request.starts_with(intent))
+}
+
 impl Composer {
     pub(super) fn plan(&self, text: &str) -> Plan {
-        if !self.quick_chat
+        self.route(text, true)
+    }
+
+    fn route(&self, text: &str, paired: bool) -> Plan {
+        if paired
+            && !self.quick_chat
             && !self.actions
             && self.lead.is_none()
             && self.reviewer.is_none()
             && !self.sources.auto
             && self.sources.selected.is_empty()
-            && requests_research(text)
         {
-            return Plan {
-                actions: true,
-                lead: Role::Strategy,
-                reviewer: None,
-            };
+            let writing = requests_action(text);
+            if writing || requests_research(text) {
+                return Plan {
+                    actions: true,
+                    lead: if writing {
+                        Role::Brainz
+                    } else {
+                        Role::Strategy
+                    },
+                    reviewer: None,
+                };
+            }
         }
         let lead = self.lead.unwrap_or_else(|| Role::infer(text));
         Plan {
@@ -240,7 +339,7 @@ impl MenuView {
         self.submit_dot_command(
             DotMode::Codex,
             DotCommand::Start {
-                plan: Some(self.command.plan(&text)),
+                plan: Some(self.command.route(&text, self.brain.is_some())),
                 worker_slot: None,
                 meeting: None,
                 prep_key: None,
@@ -503,23 +602,10 @@ impl MenuView {
             return self.role_editor(*role, ed, cx);
         }
         let text = self.editor.read(cx).text(cx);
-        let plan = self.command.plan(&text);
+        let plan = self.command.route(&text, self.brain.is_some());
         let colors = cx.theme().colors();
         let attached = !self.images.items.is_empty();
         let quick = attached || !local || self.command.quick_chat;
-        let label = if quick {
-            "Quick chat".into()
-        } else if plan.actions {
-            plan.label()
-        } else if self.command.lead.is_none() {
-            if text.is_empty() {
-                "Auto".into()
-            } else {
-                format!("Auto · {}", plan.lead.name())
-            }
-        } else {
-            plan.label()
-        };
         let mut panel =
             v_flex()
                 .gap_2()
@@ -531,37 +617,61 @@ impl MenuView {
                 .id("quick-chat-composer")
                 .capture_action(cx.listener(chat_images::paste))
                 .on_drop(cx.listener(chat_images::drop_files))
+                .on_drop(cx.listener(chat_images::drop_text))
                 .children(self.images.row(cx))
-                .child(div().px_1().pt_1().child(self.editor.clone()))
+                .child(
+                    h_flex()
+                        .items_start()
+                        .gap_2()
+                        .px_1()
+                        .pt_1()
+                        .child(
+                            div()
+                                .debug_selector(|| "ask-avatar".into())
+                                .child(Role::Brainz.face().portrait(None).render(24.)),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "ask-prompt".into())
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.editor.clone()),
+                        ),
+                )
                 .child(
                     h_flex()
                         .gap_1()
-                        .child(
-                            if quick { Role::Brainz } else { plan.lead }
-                                .face()
-                                .portrait(None)
-                                .render(26.),
-                        )
-                        .child(
-                            div().debug_selector(|| "choose-role".to_owned()).child(
-                                Button::new("route", label)
-                                    .disabled(!local || attached)
+                        .when(
+                            local
+                                && !attached
+                                && (self.command.quick_chat
+                                    || self.command.actions
+                                    || self.command.lead.is_some()),
+                            |row| {
+                                row.child(
+                                    Button::new(
+                                        "clear-override",
+                                        if quick {
+                                            "Quick chat".to_owned()
+                                        } else {
+                                            plan.label()
+                                        },
+                                    )
                                     .size(ButtonSize::Compact)
-                                    .label_size(LabelSize::Small)
-                                    .when(local, |b| {
-                                        b.end_icon(
-                                            Icon::new(IconName::ChevronDown).size(IconSize::XSmall),
-                                        )
-                                    })
-                                    .tooltip(Tooltip::text(
-                                        "Choose a specialist, reviewer or quick chat",
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.command.sources.open = false;
-                                        this.command.expanded = !this.command.expanded;
-                                        cx.notify();
-                                    })),
-                            ),
+                                    .end_icon(Icon::new(IconName::Close).size(IconSize::XSmall))
+                                    .tooltip(Tooltip::text("Return to automatic routing"))
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            let sources = std::mem::take(&mut this.command.sources);
+                                            this.command = Composer {
+                                                sources,
+                                                ..Default::default()
+                                            };
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            },
                         )
                         .child(div().flex_1())
                         .child(chat_images::picker(&self.images, cx))
@@ -620,9 +730,31 @@ impl MenuView {
                 .child(self.source_picker(quick, cx))
                 .into_any_element();
         }
-        if attached || !local || !self.command.expanded {
+        panel.into_any_element()
+    }
+
+    pub(super) fn agent_settings(&self, cx: &Context<Self>) -> AnyElement {
+        let mut panel = v_flex().gap_1().child(
+            Button::new("agent-settings", "Agents and prompts")
+                .end_icon(
+                    Icon::new(if self.command.expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size(IconSize::XSmall),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.command.expanded = !this.command.expanded;
+                    cx.notify();
+                })),
+        );
+        if !self.command.expanded {
             return panel.into_any_element();
         }
+        let colors = cx.theme().colors();
+        let quick = self.command.quick_chat;
+        let plan = self.command.plan(&self.editor.read(cx).text(cx));
         panel = panel.child(
             h_flex()
                 .gap_1()
@@ -799,8 +931,30 @@ impl MenuView {
 mod tests {
     use super::*;
     #[test]
+    fn action_requests_require_a_paired_brain_and_respect_private_work() {
+        let composer = Composer::default();
+        for prompt in [
+            "Please create a Jira ticket for login",
+            "Can you schedule a follow-up with Alex?",
+        ] {
+            assert_eq!(composer.route(prompt, true).label(), "Actions");
+            assert!(!composer.route(prompt, false).actions);
+        }
+        for prompt in [
+            "Explain how to create a Jira ticket",
+            "Draft a Slack message",
+            "Schedule a meeting without tools",
+            "Create a Google doc offline",
+        ] {
+            assert!(!composer.route(prompt, true).actions);
+        }
+    }
+
+    #[test]
     fn explicit_source_requests_route_to_read_only_research() {
         for prompt in [
+            "Find the biggest opportunity to grow add-on adoption",
+            "Investigate churn across existing shops",
             "Give me my growth metrics update",
             "Use Mixpanel Get_Projects",
             "Find expansion opportunities. Use available Mixpanel reports.",
@@ -813,6 +967,9 @@ mod tests {
             assert_eq!(Composer::default().plan(prompt).label(), "Research");
         }
         for prompt in [
+            "Analyze adoption using synthetic numbers",
+            "Find an opportunity based only on this table",
+            "Brainstorm a roadmap",
             "Define growth metrics",
             "Explain Mixpanel",
             "Do not use Looker",

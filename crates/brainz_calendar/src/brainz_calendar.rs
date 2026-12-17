@@ -171,6 +171,7 @@ struct HelperEvent {
     #[serde(default)]
     color: Option<String>,
     #[serde(default)]
+    external_uid: Option<String>,
     url: Option<String>,
     #[serde(default)]
     notes: Option<String>,
@@ -182,7 +183,7 @@ struct HelperEvent {
     attendee_emails: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CalendarEvent {
     pub id: String,
     pub title: SharedString,
@@ -195,6 +196,7 @@ pub struct CalendarEvent {
     pub has_other_attendees: Option<bool>,
     pub location: Option<SharedString>,
     pub color: Option<Hsla>,
+    pub external_uid: Option<String>,
     pub url: Option<String>,
     pub notes: Option<String>,
     pub attendee_names: Vec<String>,
@@ -318,6 +320,7 @@ fn load_events_with_request(request_access: bool) -> Result<(LoadState, Vec<Cale
                 has_other_attendees: event.has_other_attendees,
                 location: event.location.map(Into::into),
                 color: event.color.as_deref().and_then(parse_hex),
+                external_uid: event.external_uid,
                 url: event.url,
                 notes: event.notes,
                 attendee_names: event.attendee_names,
