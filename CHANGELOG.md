@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- Brainz can check a tracked decision every six hours for 30 days and suggest grounded product work: scope fixes, launch checks, follow-ups, discovery tests, QA plans and roadmap tradeoffs, with small clickable prototypes.
+- The avatar shows one approval at a time and opens the full request in its own window. Approve, deny and revise only act on the request you are looking at.
+
 ### Improved
 
 - The wrench avatar looks more like a wrench, with an open jaw and a longer handle. It moves like metal too: it barely squashes, twirls twice when it spins, and ratchets instead of wobbling.
