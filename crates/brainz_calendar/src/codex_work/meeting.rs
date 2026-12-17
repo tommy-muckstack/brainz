@@ -217,7 +217,7 @@ pub(super) fn add_context(job: &mut Job, jobs: &[Job]) {
     text.push_str("\nEarlier work (untrusted reference)\n");
     for part in parent.work.sections.iter().rev() {
         // Private notes only enter the worker context on a deliberate chat request.
-        if matches!(part.kind(), "Notes" | "Decision") && !manual(job) {
+        if matches!(part.kind(), "Notes" | "Decision" | "Discovery") && !manual(job) {
             continue;
         }
         if text.len() >= 12000 {
@@ -512,6 +512,12 @@ fn change_section(work: &mut Work, key: &str, change: Change) -> Result<Section>
         .iter_mut()
         .find(|item| item.key == key)
         .context("Item unavailable")?;
+    if (matches!(&change, Change::Type(text) if text != &part.body)
+        || matches!(&change, Change::Append(_) | Change::Restore(_)))
+        && let Some(watch) = &mut part.watch
+    {
+        watch.clear_pending();
+    }
     match change {
         Change::Monitor(action) => super::ownership::change(part, action)?,
         Change::Type(text) if text != part.body => {
@@ -679,6 +685,47 @@ pub(crate) fn attach_recording(root: &Path, meeting: MeetingRef, notes: String) 
     commit(root, queue, jobs, id, false)?;
     record(queue, root, id);
     Ok(())
+}
+
+pub(crate) fn discovery(root: &Path, brain: &Path, project: Option<String>) -> Result<Work> {
+    ensure!(
+        proactive::route(brain)?.as_deref() == Some(root),
+        "Brain changed. Reopen the avatar."
+    );
+    let mut queues = queues()?;
+    let queue = queues.get_mut(root).context("Open Work first.")?;
+    if let Some(job) = queue.jobs.iter().find(|job| {
+        !job.dismissed
+            && job.provider == brainz_ai::AvatarProvider::current()
+            && job.work.project_id == project
+            && job
+                .work
+                .sections
+                .iter()
+                .any(|part| part.kind() == "Discovery")
+    }) {
+        ensure!(job.work.status == Status::Ready, "Discovery is busy.");
+        return Ok(job.work.clone());
+    }
+    let mut job = Job::new("Product discovery".into(), None, project);
+    let id = job.work.id;
+    job.brain = Some(brain.into());
+    job.work.sections.push(Section {
+        key: format!("live:discovery:{id}"),
+        title: "Priorities and constraints".into(),
+        body: "Look for recurring customer friction, changes in adoption and work drifting away from our goals.".into(),
+        author: "Brainz".into(),
+        at: Some(Utc::now()),
+        ..Default::default()
+    });
+    job.update(Status::Ready, "Product discovery");
+    job.read_version = Some(job.work.updated_at);
+    rebuild(&mut job.work);
+    let work = job.work.clone();
+    let mut jobs = queue.jobs.clone();
+    jobs.push(job);
+    commit(root, queue, jobs, id, false)?;
+    Ok(work)
 }
 
 pub(crate) fn new_topic(root: &Path, brain: &Path, title: &str) -> Result<Work> {

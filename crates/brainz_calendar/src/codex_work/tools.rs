@@ -442,9 +442,14 @@ async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
             }
         }
     }
-    if job.actions() {
-        catalog.retain(super::integrations::allowed_remote);
-    }
+    catalog.retain(|entry| {
+        let name = entry["server"].as_str().unwrap_or_default().to_lowercase();
+        if name.contains("mobbin") && (job.automatic.is_some() || job.monitor.is_some()) {
+            return false;
+        }
+        !(job.actions() || name.contains("mobbin") || name.contains("looker"))
+            || super::integrations::allowed_remote(entry)
+    });
     if matches!(job.automatic, Some(super::proactive::Origin::Meeting(_))) || job.product_research()
     {
         let grants = super::grants::Grants::load_for(root, job.provider)?;
@@ -507,7 +512,9 @@ async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
                 call["tool"].as_str().unwrap_or_default()
             ),
         );
+        super::stage(root, job, "Using tool", call["server"].as_str())?;
         let result=server.request(root,job,"mcpServer/tool/call",json!({"threadId":id,"server":call["server"],"tool":call["tool"],"arguments":call["arguments"]})).await?;
+        super::stage(root, job, "Reading result", None)?;
         ensure!(result["isError"] != true, "Connector returned an error");
         job.record(root, "MCP response");
         let text = result["content"]

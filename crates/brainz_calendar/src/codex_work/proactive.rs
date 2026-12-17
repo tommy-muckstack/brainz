@@ -422,6 +422,31 @@ pub(crate) fn matching_excerpts(brain: &Path, question: &str) -> Result<Vec<Stri
     excerpts(brain, question, 3)
 }
 
+pub(super) fn recent(brain: &Path) -> Result<Vec<String>> {
+    ensure!(brain.is_dir(), "Brain unavailable");
+    let mut files = notes(brain, &preferences_for(brain)?);
+    files.sort_unstable_by(|left, right| right.cmp(left));
+    let now = SystemTime::now();
+    let mut distinct = HashSet::new();
+    Ok(files
+        .into_iter()
+        .take(100)
+        .filter_map(|(modified, path)| {
+            if now.duration_since(modified).ok()?.as_secs() > 30 * 86400 {
+                return None;
+            }
+            let text = read(&brain.join(&path))?;
+            let text = text.trim().chars().take(1800).collect::<String>();
+            if text.is_empty() || !distinct.insert(digest(&text)) {
+                return None;
+            }
+            let date = DateTime::<Utc>::from(modified).date_naive();
+            Some(format!("{}\nModified {date}\n{text}", path.display()))
+        })
+        .take(16)
+        .collect())
+}
+
 pub(super) fn excerpts(brain: &Path, question: &str, limit: usize) -> Result<Vec<String>> {
     let config = preferences_for(brain)?;
     let mut keys = terms(question);
@@ -1280,6 +1305,12 @@ mod tests {
             .is_none()
         );
         assert!(read(&brain.join("Pilot link.md")).is_none());
+        fs::write(brain.join(CONFIG_FILE), "exclude_prefixes = ['excluded']")?;
+        fs::write(brain.join("duplicate.md"), "Approved 24 customers.")?;
+        fs::write(brain.join("Recipes.md"), "Separate note")?;
+        let ambient = recent(&brain)?;
+        assert_eq!(ambient.len(), 2);
+        assert!(ambient.iter().all(|excerpt| !excerpt.contains("hidden")));
         fs::write(brain.join("Pilot.md"), "# Pilot review\n#growth")?;
         fs::write(brain.join("Recipes.md"), "# Other\nPilot review #brainz")?;
         let mut evidence = Vec::new();

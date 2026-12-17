@@ -124,6 +124,7 @@ impl Section {
     pub fn kind(&self) -> &'static str {
         match self.key.split(':').nth(1) {
             Some("task") => "Task",
+            Some("discovery") => "Discovery",
             Some("decision") => "Decision",
             Some("prep") => "Pre-meeting brief",
             Some("notes") => "Notes",

@@ -136,6 +136,13 @@ pub(super) fn recognized_read(call: &Value, catalog: &[Value]) -> bool {
     {
         return false;
     }
+    if name.to_lowercase().contains("looker") || name.to_lowercase().contains("mobbin") {
+        return super::integrations::allowed_remote(entry)
+            && call["arguments"]
+                .as_object()
+                .is_some_and(|args| args.len() <= 10)
+            && call["arguments"].to_string().len() <= 512;
+    }
     matches!(
         entry["tool"].as_str(),
         Some(
@@ -196,6 +203,8 @@ pub(super) fn lookup_session(root: &Path, phrase: &str) -> Result<Session> {
                 "atlassian",
                 "notion",
                 "mixpanel",
+                "looker",
+                "mobbin",
                 "granola",
                 "github",
                 "pendo",
