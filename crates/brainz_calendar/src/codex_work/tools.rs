@@ -444,9 +444,6 @@ async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
     }
     catalog.retain(|entry| {
         let name = entry["server"].as_str().unwrap_or_default().to_lowercase();
-        if name.contains("mobbin") && (job.automatic.is_some() || job.monitor.is_some()) {
-            return false;
-        }
         !(job.actions() || name.contains("mobbin") || name.contains("looker"))
             || super::integrations::allowed_remote(entry)
     });

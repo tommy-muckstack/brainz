@@ -61,7 +61,7 @@ Open **Work → Crew settings → Product discovery** with a paired Brain. Edit 
 
 Use **Brainz → Connectors** for Mixpanel and Mobbin. The agent bridge uses Codex MCP connections including when Claude reasons about the results. For Looker, configure your organization's read-only Looker MCP server in Codex with a name containing `looker`. Watches support `run_look`, `run_dashboard` and `query`. Auto-read requires compatible read-only tool annotations and bounded arguments.
 
-For design inspiration, connect Mobbin and ask a worker to search screens, flows or sections with generic UI terms. Brainz passes text or structured results to the worker. It does not forward image-only previews. Mobbin is excluded from automatic discovery and meeting prep. App patterns are design references and carry no weight in customer counts.
+For design inspiration, connect Mobbin and ask a worker to search screens, flows or sections with generic UI terms. Brainz passes text or structured results to the worker. It does not forward image-only previews. Automatic jobs can use the same read-only searches, and a successful Mobbin search can be picked as a discovery source. App patterns are design references: findings cite them but they never count toward customer demand.
 
 While work is running, click the activity beside **Work** and pick a worker to see its current step. The monitor only displays a role, a phase and a recognized connector name. Short calls may finish between refreshes. It never takes a screenshot.
 
