@@ -948,6 +948,14 @@ pub const HOSTED_CONNECTORS: &[HostedConnector] = &[
         blurb: "Pages, databases, and search in your Notion workspace",
     },
     HostedConnector {
+        name: "atlassian",
+        label: "Jira",
+        transport: HostedTransport::Http {
+            url: "https://mcp.atlassian.com/v2/mcp",
+        },
+        blurb: "Search and update Jira issues through Atlassian Rovo",
+    },
+    HostedConnector {
         name: "miro",
         label: "Miro",
         // Miro's OAuth-enabled remote MCP endpoint, scoped to the team
@@ -1024,10 +1032,15 @@ impl HostedConnector {
         logo_for(self.name)
     }
 
+    fn is_jira(server: &str) -> bool {
+        matches!(Connector::key(server).as_str(), "jira" | "atlassian")
+    }
+
     fn is_configured(&self, configured: &[String]) -> bool {
-        configured
-            .iter()
-            .any(|server| Connector::key(server) == Connector::key(self.name))
+        configured.iter().any(|server| {
+            Connector::key(server) == Connector::key(self.name)
+                || (self.name == "atlassian" && Self::is_jira(server))
+        })
     }
 
     pub fn mentioned_needing_setup(
@@ -2041,14 +2054,15 @@ impl McpView {
     fn connect_hosted(
         &mut self,
         hosted: &'static HostedConnector,
+        client: McpClient,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let myman = hosted.is_myman().then(|| self.myman(cx)).flatten();
-        match hosted.add(McpClient::Claude, myman.as_ref()) {
+        match hosted.add(client, myman.as_ref()) {
             Ok(()) if hosted.needs_login() => {
                 self.error = None;
-                self.reconnect(McpClient::Claude, hosted.name.to_owned(), window, cx);
+                self.reconnect(client, hosted.name.to_owned(), window, cx);
             }
             Ok(()) => {
                 self.error = None;
@@ -2130,6 +2144,32 @@ impl McpView {
                         cx.theme().colors().text_accent,
                     ))
                     .into_any_element()
+            } else if hosted.name == "atlassian" {
+                h_flex()
+                    .gap_2()
+                    .children(
+                        [McpClient::Claude, McpClient::Codex]
+                            .into_iter()
+                            .map(|client| {
+                                Button::new(
+                                    format!("brainz-add-jira-{}", client.name()),
+                                    client.name(),
+                                )
+                                .style(ButtonStyle::Filled)
+                                .label_size(LabelSize::Small)
+                                .tooltip(Tooltip::text(format!(
+                                    "Connect Jira to {}",
+                                    client.name()
+                                )))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.connect_hosted(hosted, client, window, cx);
+                                    },
+                                ))
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .into_any_element()
             } else {
                 Button::new(("brainz-mcp-hosted-connect", ix), "Connect")
                     .style(ButtonStyle::Filled)
@@ -2143,7 +2183,7 @@ impl McpView {
                         format!("Add {} to Claude", hosted.title())
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.connect_hosted(hosted, window, cx);
+                        this.connect_hosted(hosted, McpClient::Claude, window, cx);
                     }))
                     .into_any_element()
             })
@@ -2310,6 +2350,33 @@ impl McpView {
         }));
     }
 
+    #[cfg(target_os = "macos")]
+    fn jira_settings(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let helper = std::env::current_exe()?.with_file_name("brainz-capture");
+                    smol::process::Command::new(helper)
+                        .arg("jira-settings")
+                        .status()
+                        .await
+                })
+                .await;
+            if !matches!(result, Ok(status) if status.success()) {
+                if let Err(error) = this.update(cx, |view, cx| {
+                    view.error = Some(
+                        "Couldn’t open screenshot settings. Check your Brainz installation.".into(),
+                    );
+                    cx.notify();
+                }) {
+                    log::error!("Jira settings unavailable: {error:#}");
+                }
+            }
+        })
+        .detach();
+    }
+
     fn render_connector_menu(
         &self,
         ix: usize,
@@ -2325,13 +2392,24 @@ impl McpView {
                 IconButton::new(("brainz-mcp-more", ix), IconName::Ellipsis)
                     .icon_size(IconSize::Small)
                     .icon_color(Color::Muted)
-                    .tooltip(Tooltip::text("Reconnect or sign in again")),
+                    .tooltip(Tooltip::text("Connector settings")),
             )
             .anchor(gpui::Anchor::TopRight)
             .menu(move |window, cx| {
                 let view = view.clone();
                 let name = name.clone();
                 Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                    #[cfg(target_os = "macos")]
+                    if HostedConnector::is_jira(&name) {
+                        let settings_view = view.clone();
+                        menu = menu.entry("Screenshot attachments…", None, move |_, cx| {
+                            if let Err(error) = settings_view.update(cx, |view, cx| {
+                                view.jira_settings(cx);
+                            }) {
+                                log::error!("Jira settings unavailable: {error:#}");
+                            }
+                        });
+                    }
                     menu = menu.header("Sign in again");
                     for (client, present) in [
                         (McpClient::Claude, has_claude),
@@ -2437,8 +2515,12 @@ impl McpView {
                         h_flex()
                             .gap_2()
                             .child(
-                                Label::new(connector.name.clone())
-                                    .weight(gpui::FontWeight::SEMIBOLD),
+                                Label::new(if connector.name == "atlassian" {
+                                    "Jira · Atlassian".to_owned()
+                                } else {
+                                    connector.name.clone()
+                                })
+                                .weight(gpui::FontWeight::SEMIBOLD),
                             )
                             .when(!connector.transport.is_empty(), |this| {
                                 this.child(
@@ -2701,6 +2783,27 @@ mod tests {
         assert!(
             HostedConnector::mentioned_missing("Install Granola", &["notion".into()]).is_some()
         );
+    }
+
+    #[test]
+    fn jira_setup_recognizes_atlassian_without_duplicating_existing_connections() -> Result<()> {
+        for text in ["Connect Jira", "Install Atlassian MCP"] {
+            let jira =
+                HostedConnector::mentioned_missing(text, &[]).context("Missing Jira connector")?;
+            assert_eq!(jira.label, "Jira");
+            assert_eq!(jira.logo(), Some("icons/brainz/logos/atlassian.png"));
+            assert_eq!(
+                jira.transport,
+                HostedTransport::Http {
+                    url: "https://mcp.atlassian.com/v2/mcp"
+                }
+            );
+            for existing in ["Jira", "atlassian-mcp", "jira_mcp"] {
+                assert!(HostedConnector::mentioned_missing(text, &[existing.into()]).is_none());
+            }
+        }
+        assert!(HostedConnector::mentioned_missing("Show Jira issues", &[]).is_none());
+        Ok(())
     }
 
     #[test]

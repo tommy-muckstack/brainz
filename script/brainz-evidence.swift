@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import Security
 import ScreenCaptureKit
 
 typealias JSONObject = [String: Any]
@@ -26,7 +27,7 @@ enum Evidence {
                  object(["before":id,"after":id,"marks":["type":"array","maxItems":16,"items":mark]], ["after"])),
             tool("evidence_copy", "Preview and copy a rendered PNG for manual paste into a PR or Slack draft. Never sends or uploads.",
                  object(["id":id], ["id"])),
-            tool("evidence_attach", "Preview and ask the user to upload one rendered PNG to an existing Jira Cloud or Linear issue. Requires local API setup and exact issue key. Never retry an uncertain upload.",
+            tool("evidence_attach", "Preview and ask the user to upload one rendered PNG to an existing Jira Cloud or Linear issue. Use evidence_markup first. Jira setup opens locally if needed. Requires exact issue key. Never ask for credentials or retry an uncertain upload.",
                  object(["id":id, "destination":choice(["jira","linear"]), "issue":["type":"string","pattern":"^[A-Z][A-Z0-9_]{0,30}-[1-9][0-9]{0,10}$"]], ["id","destination","issue"]))
         ]
     }()
@@ -295,8 +296,8 @@ enum Evidence {
             return try save(root,result,phase:"rendered")
         }
         let data = try source(root,identifier("id"),rendered:true)
-        let preview = NSImage(cgImage:try image(data),size:.zero)
         if name == "evidence_copy" {
+            let preview = NSImage(cgImage:try image(data),size:.zero)
             guard confirm("Copy this image?", "Paste it into a draft or pull request yourself. Nothing will be sent.", "Copy image", image:preview) else { return ["status":"cancelled"] }
             NSPasteboard.general.clearContents()
             guard NSPasteboard.general.setData(data,forType:.png) else { throw CaptureError.interrupted }
@@ -304,10 +305,128 @@ enum Evidence {
         }
         guard name == "evidence_attach", let issue = args["issue"] as? String,
               let destination = args["destination"] as? String else { throw CaptureError.invalidCommand }
-        return await EvidenceUpload().submit(data, preview, destination, issue)
+        return await EvidenceUpload().submit(data, destination, issue)
     }
 }
 
+
+struct JiraAccount: Codable {
+    let host: String
+    let email: String
+    let token: String
+
+    static func site(_ input: String) -> String? {
+        var host = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("https://") { host.removeFirst(8) }
+        if host.hasSuffix("/") { host.removeLast() }
+        guard host.range(of: #"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.atlassian\.net\z"#,
+                         options: .regularExpression) != nil else { return nil }
+        return host
+    }
+
+    private static var key: [String:Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "app.brainz.desktop.capture.jira",
+         kSecAttrAccount as String: "attachments",
+         kSecAttrSynchronizable as String: false]
+    }
+
+    static func load() throws -> JiraAccount? {
+        var query = key
+        query[kSecReturnData as String] = true
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = item as? Data else { throw CaptureError.permissionDenied }
+        return try JSONDecoder().decode(Self.self, from: data)
+    }
+
+    private func save() throws {
+        let value: [String:Any] = [kSecValueData as String: try JSONEncoder().encode(self),
+                                   kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+        var status = SecItemUpdate(Self.key as CFDictionary, value as CFDictionary)
+        if status == errSecItemNotFound {
+            status = SecItemAdd(Self.key.merging(value) { _, new in new } as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw CaptureError.permissionDenied }
+    }
+
+    @MainActor static func settings(existing: JiraAccount?) throws -> JiraAccount? {
+        // The accessory helper has no Edit menu, so standard paste shortcuts
+        // would otherwise be unavailable in the secure token field.
+        let menu = NSMenu()
+        let edit = NSMenu(title: "Edit")
+        for (title, selector, key) in [("Cut", #selector(NSText.cut(_:)), "x"),
+                                       ("Copy", #selector(NSText.copy(_:)), "c"),
+                                       ("Paste", #selector(NSText.paste(_:)), "v"),
+                                       ("Select All", #selector(NSText.selectAll(_:)), "a")] {
+            edit.addItem(withTitle: title, action: selector, keyEquivalent: key)
+        }
+        menu.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = edit
+        NSApp.mainMenu = menu
+        let alert = NSAlert()
+        alert.messageText = "Jira screenshot attachments"
+        alert.informativeText = "Create a Jira token with write:attachment:jira, read:attachment:jira, read:user:jira and read:avatar:jira. It stays in Keychain on this Mac. Review every image before upload."
+        let site = NSTextField(string: existing?.host ?? "")
+        let email = NSTextField(string: existing?.email ?? "")
+        let token = NSSecureTextField()
+        site.placeholderString = "your-team.atlassian.net"
+        email.placeholderString = "Atlassian account email"
+        token.placeholderString = existing == nil ? "Scoped API token" : "New API token to replace saved settings"
+        let fields = NSStackView()
+        fields.orientation = .vertical
+        fields.alignment = .leading
+        fields.spacing = 8
+        for field in [site, email, token] {
+            field.bezelStyle = .roundedBezel
+            fields.addArrangedSubview(field)
+            field.widthAnchor.constraint(equalToConstant: 364).isActive = true
+        }
+        let link = NSTextField(labelWithString: "")
+        link.allowsEditingTextAttributes = true
+        link.isSelectable = true
+        link.attributedStringValue = NSAttributedString(string: "Manage Atlassian API tokens ↗",
+            attributes: [.link: "https://id.atlassian.com/manage-profile/security/api-tokens"])
+        fields.addArrangedSubview(link)
+        fields.frame.size = fields.fittingSize
+        alert.accessoryView = fields
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.addButton(withTitle: "Save").keyEquivalent = "\r"
+        if existing != nil { alert.addButton(withTitle: "Remove").hasDestructiveAction = true }
+        alert.window.initialFirstResponder = site
+        NSApp.activate(ignoringOtherApps: true)
+        while true {
+            switch alert.runModal() {
+            case .alertSecondButtonReturn:
+                let address = email.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                let secret = token.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let host = Self.site(site.stringValue),
+                      address.range(of: #"^[^\s@:]+@[^\s@:]+\z"#, options: .regularExpression) != nil,
+                      !secret.isEmpty else {
+                    alert.informativeText = "Enter a site such as team.atlassian.net, your email and an API token."
+                    continue
+                }
+                let account = JiraAccount(host: host, email: address, token: secret)
+                try account.save()
+                return account
+            case .alertThirdButtonReturn where existing != nil:
+                guard SecItemDelete(key as CFDictionary) == errSecSuccess else { throw CaptureError.permissionDenied }
+                return nil
+            default: return nil
+            }
+        }
+    }
+
+    @MainActor static func configure() {
+        do { _ = try settings(existing: load()) }
+        catch {
+            let alert = NSAlert()
+            alert.messageText = "Can’t access Jira settings"
+            alert.informativeText = "Unlock your login keychain and try again."
+            alert.runModal()
+        }
+    }
+}
 
 final class EvidenceUpload: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -323,15 +442,17 @@ final class EvidenceUpload: NSObject, URLSessionTaskDelegate, @unchecked Sendabl
         let session = URLSession(configuration:config,delegate:self,delegateQueue:nil)
         defer { session.finishTasksAndInvalidate() }
         let (data,response) = try await session.data(for:request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode)
-        else { throw CaptureError.interrupted }
+        guard let http = response as? HTTPURLResponse else { throw CaptureError.interrupted }
+        if http.statusCode == 401 || http.statusCode == 403 { throw CaptureError.permissionDenied }
+        guard (200..<300).contains(http.statusCode) else { throw CaptureError.interrupted }
         return data
     }
 
-    static func jira(host:String, issue:String, email:String, token:String, image:Data) throws -> URLRequest {
-        guard host.range(of:#"^[a-zA-Z0-9-]+\.atlassian\.net\z"#, options:.regularExpression) != nil,
+    static func jira(host:String, issue:String, email:String, token:String, image:Data, cloudID: UUID? = nil) throws -> URLRequest {
+        let base = cloudID.map { "https://api.atlassian.com/ex/jira/\($0.uuidString.lowercased())" } ?? "https://\(host)"
+        guard JiraAccount.site(host) == host,
               issue.range(of:#"^[A-Z][A-Z0-9_]{0,30}-[1-9][0-9]{0,10}\z"#,options:.regularExpression) != nil,
-              let url = URL(string:"https://\(host)/rest/api/3/issue/\(issue)/attachments"),
+              let url = URL(string:"\(base)/rest/api/3/issue/\(issue)/attachments"),
               !email.isEmpty, !token.isEmpty else { throw CaptureError.invalidCommand }
         var request = URLRequest(url:url)
         request.httpMethod = "POST"
@@ -383,31 +504,82 @@ final class EvidenceUpload: NSObject, URLSessionTaskDelegate, @unchecked Sendabl
         guard (linked["attachmentCreate"] as? JSONObject)?["success"] as? Bool == true else { throw CaptureError.interrupted }
     }
 
-    @MainActor func submit(_ data:Data, _ preview:NSImage, _ destination:String, _ issue:String) async -> JSONObject {
-        let env = ProcessInfo.processInfo.environment
+    @MainActor static func submitJira(
+        data: Data, issue: String, account: JiraAccount, scoped: Bool,
+        approve: (String, String, NSImage) -> Bool,
+        send: (URLRequest) async throws -> Data
+    ) async -> JSONObject {
         var attempted = false
         do {
-            if destination == "jira" {
-                guard let host = env["BRAINZ_JIRA_SITE"], let request = try? Self.jira(host:host,issue:issue,
-                        email:env["BRAINZ_JIRA_EMAIL"] ?? "",token:env["BRAINZ_JIRA_TOKEN"] ?? "",image:data)
-                else { return ["status":"configure_jira"] }
-                guard Evidence.confirm("Attach to Jira?", "\(host) / \(issue)\nAnyone with ticket access may see this image. Zoom to check redactions.", "Upload PNG", image:preview)
-                else { return ["status":"cancelled"] }
-                attempted = true
-                let response = try await transfer(request)
-                guard let files = try JSONSerialization.jsonObject(with:response) as? [JSONObject], files.count == 1,
-                      files.first?["id"] != nil else { throw CaptureError.interrupted }
-            } else {
-                guard let key = env["LINEAR_API_KEY"], !key.isEmpty else { return ["status":"configure_linear"] }
-                let resolved = try await linear("query($key:String!) { issue(id:$key) { id identifier url } }",["key":issue],key)
-                guard let item = resolved["issue"] as? JSONObject, let id = item["id"] as? String, UUID(uuidString:id) != nil,
-                      item["identifier"] as? String == issue, let url = item["url"] as? String, URL(string:url)?.host == "linear.app"
-                else { throw CaptureError.invalidCommand }
-                guard Evidence.confirm("Attach to Linear?", "\(issue) · \(url)\nUpload one PNG and link it to this issue. Zoom to check redactions.", "Upload PNG",image:preview)
-                else { return ["status":"cancelled"] }
-                attempted = true
-                try await sendLinear(data,key,id)
+            guard JiraAccount.site(account.host) == account.host,
+                  issue.range(of: #"^[A-Z][A-Z0-9_]{0,30}-[1-9][0-9]{0,10}\z"#, options: .regularExpression) != nil,
+                  !account.email.isEmpty, !account.token.isEmpty else { return ["status":"configure_jira"] }
+            let preview = NSImage(cgImage: try Evidence.image(data), size: .zero)
+            let message = "\(account.host) · \(account.email)\nAnyone with ticket access may see this image. Zoom to check redactions."
+            guard approve("Attach screenshot to \(issue)?", message, preview) else { return ["status":"cancelled"] }
+            var cloudID: UUID?
+            if scoped {
+                guard let url = URL(string: "https://\(account.host)/_edge/tenant_info") else { throw CaptureError.invalidCommand }
+                let tenant = try await send(URLRequest(url: url))
+                guard let result = try JSONSerialization.jsonObject(with: tenant) as? JSONObject,
+                      let raw = result["cloudId"] as? String, let id = UUID(uuidString: raw) else { throw CaptureError.interrupted }
+                cloudID = id
             }
+            let request = try jira(host: account.host, issue: issue, email: account.email, token: account.token,
+                                   image: data, cloudID: cloudID)
+            attempted = true
+            let response = try await send(request)
+            guard let files = try JSONSerialization.jsonObject(with: response) as? [JSONObject], files.count == 1,
+                  let raw = files.first?["id"], CFGetTypeID(raw as CFTypeRef) != CFBooleanGetTypeID(),
+                  let id = (raw as? String) ?? (raw as? Int).map(String.init),
+                  id.range(of: #"^[0-9]+\z"#, options: .regularExpression) != nil
+            else { throw CaptureError.interrupted }
+            return ["status":"attached","destination":"jira","issue":issue,"sha256":Evidence.digest(data),"attachmentId":id]
+        } catch CaptureError.permissionDenied {
+            return ["status":"jira_access_denied","message":"Check issue permissions and the API token in Connectors > Jira > Screenshot attachments."]
+        } catch {
+            return ["status":attempted ? "unconfirmed_check_issue_before_retry" : "issue_or_account_unavailable"]
+        }
+    }
+
+    @MainActor func attachJira(_ data: Data, issue: String, environment: [String:String]) async -> JSONObject {
+        let account: JiraAccount
+        let scoped: Bool
+        do {
+            if let saved = try JiraAccount.load() {
+                account = saved
+                scoped = true
+            } else if let host = environment["BRAINZ_JIRA_SITE"], let email = environment["BRAINZ_JIRA_EMAIL"],
+                      let token = environment["BRAINZ_JIRA_TOKEN"] {
+                account = JiraAccount(host: host, email: email, token: token)
+                scoped = false
+            } else {
+                guard let saved = try JiraAccount.settings(existing: nil) else { return ["status":"cancelled"] }
+                account = saved
+                scoped = true
+            }
+        } catch { return ["status":"jira_keychain_unavailable"] }
+        return await Self.submitJira(data: data, issue: issue, account: account, scoped: scoped, approve: {
+            Evidence.confirm($0, $1, "Upload PNG", image: $2)
+        }, send: transfer)
+    }
+
+    @MainActor func submit(_ data:Data, _ destination:String, _ issue:String) async -> JSONObject {
+        let env = ProcessInfo.processInfo.environment
+        if destination == "jira" { return await attachJira(data, issue: issue, environment: env) }
+        guard destination == "linear" else { return ["status":"invalid_destination"] }
+        var attempted = false
+        do {
+            let preview = NSImage(cgImage: try Evidence.image(data), size: .zero)
+            guard let key = env["LINEAR_API_KEY"], !key.isEmpty else { return ["status":"configure_linear"] }
+            let resolved = try await linear("query($key:String!) { issue(id:$key) { id identifier url } }",["key":issue],key)
+            guard let item = resolved["issue"] as? JSONObject, let id = item["id"] as? String, UUID(uuidString:id) != nil,
+                  item["identifier"] as? String == issue, let url = item["url"] as? String, URL(string:url)?.host == "linear.app"
+            else { throw CaptureError.invalidCommand }
+            guard Evidence.confirm("Attach to Linear?", "\(issue) · \(url)\nUpload one PNG and link it to this issue. Zoom to check redactions.", "Upload PNG",image:preview)
+            else { return ["status":"cancelled"] }
+            attempted = true
+            try await sendLinear(data,key,id)
             return ["status":"attached","destination":destination,"issue":issue,"sha256":Evidence.digest(data)]
         } catch {
             return ["status":attempted ? "unconfirmed_check_issue_before_retry" : "issue_or_account_unavailable"]

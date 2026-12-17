@@ -1399,7 +1399,7 @@ async fn execute_pass(
         .iter()
         .any(|tool| tool["server"] == "brainz:evidence")
     {
-        "Use only Brainz evidence tools for screenshots and attachments. Capture before the change and after verification. Ask for missing context instead of inventing a before state. If cancelled, stop. If a transfer is uncertain, have the user verify it before retrying. Slack is always a draft, never send or schedule. A clipboard copy requires the user to paste."
+        "Use only Brainz evidence tools for screenshots and attachments. For one screenshot use the after phase. For comparisons capture before the change and after verification. Render with evidence_markup even without marks. Only offer evidence_attach when asked to share with a specific issue. Never request credentials or run upload commands. Ask for missing context instead of inventing a before state. If cancelled, stop. If a transfer is uncertain, have the user verify it before retrying. Slack is always a draft, never send or schedule. A clipboard copy requires the user to paste."
     } else {
         ""
     };
