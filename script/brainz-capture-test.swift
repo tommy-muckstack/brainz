@@ -528,10 +528,13 @@ struct CaptureChecks {
         paired.shareMeeting = false
         precondition(!paired.publishMeeting && paired.sharedShots.isEmpty)
         let saving = MeetingWidget(folder: root, started: now, status: "", stop: {})
+        saving.title = " Weekly  planning "
         saving.edit("Last edit before Stop")
         saving.beginSaving()
         let flushed = try String(contentsOf: root.appendingPathComponent("Notes.md"), encoding: .utf8)
         precondition(saving.saving && flushed == saving.note)
+        try await saving.finish()
+        precondition(saving.preamble.hasPrefix("# Weekly planning\n\n## My notes"))
         let pipe = Pipe()
         let session = UUID()
         let reader = Task { await widget.receiveNotices(from: pipe.fileHandleForReading, session: session) }
@@ -549,6 +552,9 @@ struct CaptureChecks {
         precondition(widget.brief == nil && widget.notice == nil)
         try pipe.fileHandleForWriting.close()
         await reader.value
+        precondition(widget.suggestions.count == 1)
+        let tips = try String(contentsOf: meeting.appendingPathComponent("Suggestions.txt"), encoding: .utf8)
+        precondition(tips.contains("Private answer"))
         print("PASS live notices from a private pipe, session isolation and clearing")
         widget.edit("First note")
         widget.flush()
@@ -560,6 +566,7 @@ struct CaptureChecks {
         try await widget.finish()
         let document = try String(contentsOf: transcript, encoding: .utf8)
         precondition(document.contains("My edited note") && !document.contains("First note"))
+        precondition(!document.contains("Private answer"))
         precondition(document.contains("Existing transcript") && document.contains("Shot-1.png"))
         precondition(document.contains("We agreed to a pilot on Tuesday"))
         print("PASS meeting notes, highlights, screenshot links, transcript retention and nudge limits")

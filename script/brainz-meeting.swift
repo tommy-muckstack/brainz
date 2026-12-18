@@ -104,7 +104,7 @@ struct MeetingSignals {
 }
 
 enum MeetingPage: String, CaseIterable {
-    case transcript = "Live", notes = "Notes", highlights = "Highlights", shots = "Shots"
+    case transcript = "Live", notes = "Notes", highlights = "Highlights", shots = "Shots", suggestions = "Tips"
 }
 
 struct MeetingLine: Equatable, Codable {
@@ -140,6 +140,8 @@ enum MeetingBriefAction: String, Decodable {
 }
 
 struct MeetingNotice: Decodable, Equatable {
+    var id: UUID?
+    var working: Bool?
     let label: String
     let excerpt: String
 
@@ -154,6 +156,30 @@ struct MeetingNotice: Decodable, Equatable {
 @MainActor
 final class MeetingWidget: NSObject, ObservableObject {
     @Published var notice: MeetingNotice?
+    struct Suggestion: Identifiable {
+        let id: UUID
+        let time: String
+        let notice: MeetingNotice
+    }
+    @Published private(set) var suggestions = [Suggestion]()
+    @Published private(set) var historyError = false
+
+    func saveSuggestions() {
+        guard !suggestions.isEmpty else { return }
+        let text = suggestions.map { "\($0.time) · \($0.notice.label)\n\($0.notice.excerpt)" }
+            .joined(separator: "\n\n")
+        do {
+            try Data(text.utf8).write(to: folder.appendingPathComponent("Suggestions.txt"), options: .atomic)
+            historyError = false
+        } catch { historyError = true }
+    }
+
+    private func remember(_ item: MeetingNotice) {
+        guard item.working != true, !item.excerpt.isEmpty,
+              !suggestions.contains(where: { $0.notice == item }) else { return }
+        suggestions.append(Suggestion(id: item.id ?? UUID(), time: elapsed, notice: item))
+        saveSuggestions()
+    }
     @Published private(set) var brief: MeetingBriefAction?
     @Published private(set) var briefFailed = false
     private var briefSession: UUID?
@@ -169,7 +195,7 @@ final class MeetingWidget: NSObject, ObservableObject {
     }
 
     // Only the managed recording reads this private stream. Notices are
-    // transient and never enter the transcript, highlights or shared notes.
+    // saved separately on this Mac and never enter the transcript or shared notes.
     func receiveNotices(from input: FileHandle, session: UUID) async {
         defer {
             notice = nil
@@ -182,6 +208,7 @@ final class MeetingWidget: NSObject, ObservableObject {
                 guard let frame = try? JSONDecoder().decode(MeetingNotice.Frame.self, from: Data(line.utf8)),
                       frame.session == session else { continue }
                 notice = frame.notice
+                if let notice { remember(notice) }
                 briefSession = session
                 brief = frame.brief
                 briefFailed = frame.briefFailed ?? false
@@ -192,7 +219,7 @@ final class MeetingWidget: NSObject, ObservableObject {
     }
 
     @Published var page = MeetingPage.transcript
-    @Published var title = "Meeting"
+    @Published var title = ""
     @Published var note = ""
     let brainName: String?
     @Published var shareMeeting: Bool
@@ -338,6 +365,7 @@ final class MeetingWidget: NSObject, ObservableObject {
 
     func beginSaving() {
         saving = true
+        if historyError { saveSuggestions() }
         close()
         pending?.cancel()
         flush()
@@ -352,8 +380,14 @@ final class MeetingWidget: NSObject, ObservableObject {
         let highlights = MeetingSignals.highlights(snapshot.lines.map(\.text))
         if !highlights.isEmpty { sections.append("## Highlights\n\n" + highlights.map { "- " + $0 }.joined(separator: "\n")) }
         if !shots.isEmpty { sections.append("## Screenshots\n\n" + shots.map { "![Meeting screenshot](\($0.lastPathComponent))" }.joined(separator: "\n")) }
-        if !sections.isEmpty {
-            preamble = "# Meeting\n\n" + sections.joined(separator: "\n\n") + "\n\n"
+        let heading = title.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(120)
+        if !heading.isEmpty {
+            do { try Data(heading.utf8).write(to: folder.appendingPathComponent("Title.txt"), options: .atomic) }
+            catch { NSLog("Could not save the recording label.") }
+        }
+        if !sections.isEmpty || !heading.isEmpty {
+            preamble = "# " + (heading.isEmpty ? "Meeting" : String(heading)) + "\n\n"
+            if !sections.isEmpty { preamble += sections.joined(separator: "\n\n") + "\n\n" }
             document = preamble + document
             try Data(document.utf8).write(to: url, options: .atomic)
         }
@@ -594,6 +628,20 @@ struct MeetingPanel: View {
     @ObservedObject var model: MeetingWidget
     @FocusState private var focused: Bool
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private func statusLabel(_ notice: MeetingNotice) -> some View {
+        HStack(spacing: 2) {
+            Text(notice.label).lineLimit(1)
+            if notice.working == true {
+                TimelineView(.periodic(from: .now, by: 0.35)) { tick in
+                    let count = reduceMotion ? 3 : Int(tick.date.timeIntervalSinceReferenceDate / 0.35) % 3 + 1
+                    Text(String(repeating: ".", count: count)).frame(width: 13, alignment: .leading)
+                }.accessibilityHidden(true)
+            }
+        }
+    }
+
     private var latest: MeetingLine? { model.snapshot.partials.last ?? model.snapshot.lines.last }
 
     private func line(_ item: MeetingLine) -> some View {
@@ -630,7 +678,7 @@ struct MeetingPanel: View {
                 Circle().fill(.red).frame(width: 8, height: 8)
                 Text(model.elapsed).font(BrainzFont.font(13, .medium).monospacedDigit())
                 if model.compact, let notice = model.notice {
-                    Label(notice.label, systemImage: "sparkles")
+                    statusLabel(notice)
                         .font(BrainzFont.font(12, .semibold)).lineLimit(1)
                         .foregroundStyle(Color.accentColor)
                 } else if model.compact, let name = model.brainName {
@@ -640,8 +688,19 @@ struct MeetingPanel: View {
                         .foregroundStyle(.secondary)
                         .help(model.publishMeeting ? "Notes and transcript will go to \(name) on stop" : "Saved only on this Mac")
                 } else if !model.compact {
-                    TextField("Meeting", text: $model.title).textFieldStyle(.plain).focused($focused)
-                        .accessibilityLabel("Meeting title").disabled(model.saving)
+                    HStack(spacing: 5) {
+                        Image(systemName: "pencil").foregroundStyle(.secondary).accessibilityHidden(true)
+                        TextField("Add title", text: $model.title)
+                            .textFieldStyle(.plain).focused($focused)
+                            .accessibilityLabel("Meeting title").accessibilityIdentifier("meeting-title")
+                            .onSubmit { focused = false }
+                            .onChange(of: model.title) { _, title in
+                                if title.count > 120 { model.title = String(title.prefix(120)) }
+                            }
+                    }
+                    .padding(.horizontal, 7).padding(.vertical, 4)
+                    .background(.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
+                    .help("Name this recording and its notes").disabled(model.saving)
                 }
                 Spacer(minLength: 0)
                 if !model.compact, let brief = model.brief {
@@ -658,10 +717,10 @@ struct MeetingPanel: View {
                     Label(model.saving ? "Saving…" : "Stop", systemImage: "stop.fill")
                 }.disabled(model.saving).accessibilityLabel("Stop and save meeting")
             }
-            if let notice = model.notice {
+            if let notice = model.notice, model.compact || model.page != .suggestions {
                 VStack(alignment: .leading, spacing: 3) {
                     if !model.compact {
-                        Label(notice.label, systemImage: "sparkles")
+                        statusLabel(notice)
                             .font(BrainzFont.font(12, .semibold)).foregroundStyle(Color.accentColor).lineLimit(1)
                     }
                     Text(notice.excerpt).font(BrainzFont.font(12))
@@ -670,12 +729,37 @@ struct MeetingPanel: View {
             } else if model.compact { ticker }
             if !model.compact {
                 Picker("Recording details", selection: $model.page) {
-                    ForEach(MeetingPage.allCases, id: \.self) { page in Text(page.rawValue).tag(page) }
+                    ForEach(MeetingPage.allCases, id: \.self) { page in
+                        Text(page == .suggestions && !model.suggestions.isEmpty ? "Tips \(model.suggestions.count)" : page.rawValue).tag(page) }
                 }.pickerStyle(.segmented).labelsHidden()
                 if let warning = model.snapshot.warning, model.page != .transcript {
                     Text(warning).font(BrainzFont.font(11)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 switch model.page {
+                case .suggestions:
+                    HStack {
+                        Text("Suggestions").font(BrainzFont.font(12, .semibold))
+                        Spacer()
+                        if model.historyError { Button("Retry saving") { model.saveSuggestions() } }
+                        else { Text("Only on this Mac").foregroundStyle(.secondary) }
+                    }
+                    if model.suggestions.isEmpty {
+                        Text("Questions and suggestions will stay here during the call.")
+                            .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ScrollView {
+                            LazyVStack(spacing: 8) {
+                                ForEach(model.suggestions.reversed()) { tip in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("\(tip.time) · \(tip.notice.label)")
+                                            .font(BrainzFont.font(11, .semibold)).foregroundStyle(.secondary)
+                                        Text(tip.notice.excerpt).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                    }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                                }
+                            }
+                        }
+                    }
                 case .notes:
                     notesPanel
                 case .transcript:
