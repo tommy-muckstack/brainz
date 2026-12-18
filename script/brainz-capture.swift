@@ -654,6 +654,10 @@ struct BrainzCapture {
             openEditor(URL(fileURLWithPath: arguments[1]))
             return
         }
+        if arguments.count == 2, arguments[0] == "pin" {
+            PinnedShot.open(URL(fileURLWithPath: arguments[1]))
+            return
+        }
         if arguments.count == 2, arguments[0] == "edit-video" {
             if #available(macOS 15.0, *) { VideoEditor.open(URL(fileURLWithPath: arguments[1])) }
             return
@@ -1023,3 +1027,130 @@ enum TranscriptJob {
         try? files.removeItem(at: folder.appendingPathComponent("transcribe.lock"))
     }
 }
+
+#if !CAPTURE_TEST
+/// A screenshot floating above every window, as CleanShot and Shottr pin
+/// them. Drag to move, scroll or pinch to resize, double-click to edit,
+/// Esc or the close button to put it away. Lives until closed.
+@MainActor
+enum PinnedShot {
+    static func open(_ file: URL) {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        guard regular(file), let image = NSImage(contentsOf: file) else {
+            FileHandle.standardError.write(Data("unreadableImage\n".utf8))
+            exit(1)
+        }
+        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let fit = min(1, min(screen.width * 0.4 / image.size.width, screen.height * 0.5 / image.size.height))
+        let size = NSSize(width: max(80, image.size.width * fit), height: max(60, image.size.height * fit))
+        let panel = PinPanel(contentRect: NSRect(x: screen.maxX - size.width - 24, y: screen.minY + 24,
+                                                 width: size.width, height: size.height),
+                             styleMask: [.borderless, .nonactivatingPanel, .resizable], backing: .buffered, defer: false)
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isMovableByWindowBackground = true
+        panel.hasShadow = true
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.contentAspectRatio = size
+        let view = PinView(image: image, file: file)
+        view.frame = NSRect(origin: .zero, size: size)
+        panel.contentView = view
+        panel.orderFrontRegardless()
+        withExtendedLifetime(panel) { app.run() }
+    }
+}
+
+final class PinPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { exit(0) }
+        if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "c",
+           let view = contentView as? PinView {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.writeObjects([view.image])
+            return
+        }
+        super.keyDown(with: event)
+    }
+}
+
+final class PinView: NSView {
+    let image: NSImage
+    let file: URL
+    private let close = NSButton()
+    private var tracking: NSTrackingArea?
+
+    init(image: NSImage, file: URL) {
+        self.image = image
+        self.file = file
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.masksToBounds = true
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.25).cgColor
+        close.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Close pinned screenshot")
+        close.isBordered = false
+        close.contentTintColor = .white
+        close.target = self
+        close.action = #selector(dismiss)
+        close.isHidden = true
+        close.autoresizingMask = [.minYMargin, .maxXMargin]
+        addSubview(close)
+        setAccessibilityLabel("Pinned screenshot")
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        close.frame = NSRect(x: 6, y: bounds.height - 26, width: 20, height: 20)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSGraphicsContext.current?.imageInterpolation = .high
+        image.draw(in: bounds)
+    }
+
+    override func updateTrackingAreas() {
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { close.isHidden = false }
+    override func mouseExited(with event: NSEvent) { close.isHidden = true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeKey()
+        if event.clickCount == 2 {
+            let helper = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+            let editor = Process()
+            editor.executableURL = helper
+            editor.arguments = ["edit", file.path]
+            try? editor.run()
+            exit(0)
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func scrollWheel(with event: NSEvent) { resize(by: 1 + event.scrollingDeltaY / 200) }
+    override func magnify(with event: NSEvent) { resize(by: 1 + event.magnification) }
+
+    private func resize(by factor: CGFloat) {
+        guard let window else { return }
+        var frame = window.frame
+        let width = min(max(80, frame.width * factor), (window.screen?.visibleFrame.width ?? 3000))
+        let height = width * image.size.height / max(1, image.size.width)
+        frame.origin.y += frame.height - height
+        frame.size = NSSize(width: width, height: height)
+        window.setFrame(frame, display: true)
+    }
+
+    @objc private func dismiss() { exit(0) }
+}
+#endif

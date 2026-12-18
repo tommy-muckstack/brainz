@@ -579,25 +579,77 @@ fn guest_names(event: &CalendarEvent) -> String {
         .join(", ")
 }
 
-fn recap_prompt(event: &CalendarEvent) -> String {
+/// Notetakers connected to Brainz's assistant, by the names people use.
+fn notetakers() -> Vec<&'static str> {
+    let names = [crate::mcp::McpClient::Claude, crate::mcp::McpClient::Codex]
+        .into_iter()
+        .flat_map(crate::mcp::server_names_for)
+        .map(|name| crate::mcp::connector_key(&name))
+        .collect::<Vec<_>>();
+    notetakers_in(&names)
+}
+
+fn notetakers_in(keys: &[String]) -> Vec<&'static str> {
+    [
+        ("granola", "Granola"),
+        ("wispr", "Wispr Flow"),
+        ("myman", "My Man"),
+    ]
+    .into_iter()
+    .filter(|(key, _)| {
+        keys.iter()
+            .any(|name| name.replace(['-', '_', ' '], "").contains(key))
+    })
+    .map(|(_, label)| label)
+    .collect()
+}
+
+fn listed(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
+}
+
+fn recap_prompt(event: &CalendarEvent, notetakers: &[&str]) -> String {
     let names = guest_names(event);
     let people = if names.is_empty() {
         String::new()
     } else {
         format!(
-            " The people on the invite were {names}: use their names for owners and speakers, not \"Call\"."
+            " The people on the invite were {names}: use their names for owners and speakers instead of \"Call\". Where the transcript says \"Speaker 2\", \"Speaker 3\" and so on, those are different voices on the call: work out who each is from introductions, names used and context, rename them in the note and transcript where you're confident, and leave the rest as they are."
+        )
+    };
+    let merge = if notetakers.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " If {} also has notes for this meeting, use them to fill gaps and cite them.",
+            listed(notetakers)
         )
     };
     format!(
-        "Brainz recorded my \"{}\" meeting ({}) and saved its note in my Brain under meetings/. Open that note and add, at the top under the title: ## Summary (3-5 bullets), ## Decisions, and ## Action items as checkboxes, \"- [ ] Owner — task (due date if said)\". Use only what the transcript and my notes say and mark anything unclear. Keep everything already in the note as it is.{people}",
+        "Brainz recorded my \"{}\" meeting ({}) and saved its note in my Brain under meetings/. Open that note and add, at the top under the title: ## Summary (3-5 bullets), ## Decisions, and ## Action items as checkboxes, \"- [ ] Owner — task (due date if said)\". Use only what the transcript, my notes and cited sources say, and mark anything unclear. Keep everything already in the note as it is.{people}{merge}",
         event.title.trim(),
         event.start.format("%a %b %-d, %-I:%M %p"),
     )
 }
 
-fn save_notes_prompt(event: &CalendarEvent) -> String {
+fn save_notes_prompt(event: &CalendarEvent, notetakers: &[&str]) -> String {
+    let source = if notetakers.is_empty() {
+        "Find its notes and transcript in whichever notetaker has them (Granola, Wispr Flow or My Man)".to_owned()
+    } else {
+        format!("Get its notes and transcript from {}", listed(notetakers))
+    };
+    let names = guest_names(event);
+    let people = if names.is_empty() {
+        String::new()
+    } else {
+        format!(" The people on the invite were {names}; use their names for owners.")
+    };
     format!(
-        "Brainz didn't record my \"{}\" meeting ({}). Find its notes and transcript in Granola, Wispr Flow or My Man, whichever has them, and save a dated meeting note to my Brain beside my other notes for this meeting: summary, decisions, action items with owners, and links to the source notes. If a note for this meeting is already in my Brain, add what's missing instead of making another.",
+        "Brainz didn't record my \"{}\" meeting ({}). {source} and save a dated meeting note to my Brain beside my other notes for this meeting: summary, decisions, action items with owners as \"- [ ] Owner — task (due date if said)\", and links to the source notes. If a note for this meeting is already in my Brain, add what's missing instead of making another.{people}",
         event.title.trim(),
         event.start.format("%a %b %-d, %-I:%M %p"),
     )
@@ -3977,7 +4029,7 @@ impl NoticeView {
     }
 
     fn save_notes(&mut self, event: &CalendarEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let text = save_notes_prompt(event);
+        let text = save_notes_prompt(event, &notetakers());
         in_workspace(cx, |window, cx| {
             window.dispatch_action(Box::new(crate::prep::OpenClaudePrefilled { text }), cx)
         });
@@ -3985,7 +4037,7 @@ impl NoticeView {
     }
 
     fn recap(&mut self, event: &CalendarEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let text = recap_prompt(event);
+        let text = recap_prompt(event, &notetakers());
         in_workspace(cx, |window, cx| {
             window.dispatch_action(Box::new(crate::prep::OpenClaudePrefilled { text }), cx)
         });
@@ -5136,7 +5188,8 @@ mod tests {
             panic!("expected save notes");
         };
         assert_eq!(missed.title, call.title);
-        assert!(save_notes_prompt(&missed).contains("Ada & Grace"));
+        assert!(save_notes_prompt(&missed, &[]).contains("Ada & Grace"));
+        assert!(save_notes_prompt(&missed, &["Granola"]).contains("from Granola and save"));
         let recorded = HashSet::from([notice_key(&call)]);
         let Some(NoticeKind::SaveNotes {
             event: done,
@@ -5146,7 +5199,14 @@ mod tests {
         else {
             panic!("expected a recap");
         };
-        let recap = recap_prompt(&done);
+        let recap = recap_prompt(&done, &["Granola", "My Man"]);
+        assert!(recap.contains("If Granola or My Man also has notes"));
+        assert!(recap.contains("\"Speaker 2\""));
+        assert_eq!(
+            notetakers_in(&["granola".into(), "my-man".into(), "linear".into()]),
+            ["Granola", "My Man"]
+        );
+        assert_eq!(listed(&["A", "B", "C"]), "A, B or C");
         assert!(recap.contains("Ada Lovelace, Grace Hopper:"));
         assert!(recap.contains("## Action items"));
         let dismissed = HashSet::from([key]);
