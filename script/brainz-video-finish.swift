@@ -27,6 +27,51 @@ struct VideoSpan: Codable, Equatable {
         }
         return time - removed
     }
+
+    /// Sorted, with overlapping or touching spans joined.
+    static func merged(_ spans: [VideoSpan]) -> [VideoSpan] {
+        var result = [VideoSpan]()
+        for span in spans.filter({ $0.length > 0 }).sorted(by: { $0.start < $1.start }) {
+            if let last = result.last, span.start <= last.end + 0.01 {
+                result[result.count - 1].end = max(last.end, span.end)
+            } else {
+                result.append(span)
+            }
+        }
+        return result
+    }
+}
+
+/// One spoken word of a recording, in master time, for editing by text.
+struct VideoWord: Codable, Equatable {
+    var start: Double
+    var end: Double
+    var text: String
+
+    /// Sounds people say while thinking, never words with meaning.
+    var isFiller: Bool {
+        let bare = text.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
+        return ["um", "umm", "uh", "uhh", "uhm", "erm", "er", "ah", "hmm", "mm", "mhm"].contains(bare)
+    }
+
+    /// The stretches to cut for the chosen words, padded a little so no
+    /// half-syllable is left, but never into the words either side.
+    static func cuts(_ words: [VideoWord], removing chosen: Set<Int>, pad: Double = 0.06) -> [VideoSpan] {
+        VideoSpan.merged(chosen.sorted().compactMap { index in
+            guard let word = words[safe: index] else { return nil }
+            let before = index > 0 && !chosen.contains(index - 1) ? words[index - 1].end : -Double.infinity
+            let after = index + 1 < words.count && !chosen.contains(index + 1) ? words[index + 1].start : .infinity
+            return VideoSpan(start: max(0, max(before, word.start - pad)), end: min(after, word.end + pad))
+        })
+    }
+
+    /// Which words a saved set of cuts removed.
+    static func chosen(_ words: [VideoWord], by cuts: [VideoSpan]) -> Set<Int> {
+        Set(words.indices.filter { index in
+            let middle = (words[index].start + words[index].end) / 2
+            return cuts.contains { $0.start <= middle && middle <= $0.end }
+        })
+    }
 }
 
 /// Clicks inside the area, as fractions (top-left origin) and seconds.
@@ -34,6 +79,38 @@ struct VideoClick: Codable, Equatable {
     var time: Double
     var x: Double
     var y: Double
+}
+
+/// The pointer, recorded as positions instead of pixels so the finished
+/// video can draw it larger and gliding instead of jittering.
+struct VideoPointer: Codable, Equatable {
+    /// Where the pointer was, as fractions (top-left origin) and seconds.
+    var moves: [VideoClick]
+    /// Drawn cursor height as a fraction of the video's height.
+    var height: Double
+
+    /// Positions eased by a critically damped spring, one per frame from
+    /// the start: quick to follow, with no jitter or overshoot.
+    func smoothed(fps: Double = 60, stiffness omega: Double = 20) -> [(Double, Double, Bool)] {
+        let sorted = moves.sorted { $0.time < $1.time }
+        guard let first = sorted.first, let last = sorted.last else { return [] }
+        let dt = 1 / fps
+        var x = first.x, y = first.y, vx = 0.0, vy = 0.0
+        var index = 0
+        var result: [(Double, Double, Bool)] = []
+        for frame in 0...Int(((last.time + 1) * fps).rounded(.up)) {
+            let time = Double(frame) * dt
+            while index + 1 < sorted.count, sorted[index + 1].time <= time { index += 1 }
+            let target = sorted[index]
+            vx += (omega * omega * (target.x - x) - 2 * omega * vx) * dt
+            vy += (omega * omega * (target.y - y) - 2 * omega * vy) * dt
+            x += vx * dt
+            y += vy * dt
+            let inside = time >= first.time && (-0.02...1.02).contains(target.x) && (-0.02...1.02).contains(target.y)
+            result.append((x, y, inside))
+        }
+        return result
+    }
 }
 
 /// The microphone take that goes under the video.
@@ -56,11 +133,15 @@ struct VideoEdit: Codable, Equatable {
     var zoom = false
     var trim: VideoSpan?
     var clicks: [VideoClick] = []
+    /// Set when the master was recorded without the system cursor.
+    var pointer: VideoPointer? = nil
+    /// Stretches taken out of the master, such as filler words, in master time.
+    var cuts: [VideoSpan]? = nil
 
     var style: VideoStyle {
         VideoStyle(backdrop: VideoBackdrop(rawValue: backdrop) ?? .none,
                    custom: NSColor(srgbRed: custom[safe: 0] ?? 1, green: custom[safe: 1] ?? 1, blue: custom[safe: 2] ?? 1, alpha: 1),
-                   zoom: zoom)
+                   zoom: zoom, pointer: pointer)
     }
 
     static func load(beside movie: URL) -> VideoEdit {
@@ -83,7 +164,9 @@ struct VideoStyle {
     var backdrop: VideoBackdrop
     var custom: NSColor
     var zoom: Bool
-    var restyles: Bool { backdrop != .none || zoom }
+    /// Draws the recorded pointer; the master has none of its own.
+    var pointer: VideoPointer? = nil
+    var restyles: Bool { backdrop != .none || zoom || pointer != nil }
 }
 
 enum VideoBackdrop: String, CaseIterable, Identifiable {
@@ -402,11 +485,42 @@ enum VideoFinish {
 
     /// Writes `source` styled and trimmed to `output`. With no style and no
     /// trim it is a straight copy, so quality never drops for nothing.
-    static func render(_ source: URL, style: VideoStyle, clicks: [VideoClick], trim: VideoSpan?, to output: URL) async throws {
-        let asset = AVURLAsset(url: source)
+    /// The master with `cuts` taken out, and the clicks and pointer moved to
+    /// match. Trims then apply to the cut timeline.
+    static func cut(_ asset: AVAsset, style: VideoStyle, clicks: [VideoClick],
+                    removing cuts: [VideoSpan]) async throws -> (AVAsset, VideoStyle, [VideoClick]) {
+        let cuts = VideoSpan.merged(cuts)
+        guard !cuts.isEmpty else { return (asset, style, clicks) }
+        let length = try await asset.load(.duration).seconds
+        let composition = AVMutableComposition()
+        var start = 0.0
+        var at = CMTime.zero
+        for span in cuts + [VideoSpan(start: length, end: length)] {
+            let end = min(span.start, length)
+            if end - start > 0.01 {
+                let range = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600),
+                                        end: CMTime(seconds: end, preferredTimescale: 600))
+                try await composition.insertTimeRange(range, of: asset, at: at)
+                at = composition.duration
+            }
+            start = max(start, span.end)
+        }
+        func shift(_ points: [VideoClick]) -> [VideoClick] {
+            points.compactMap { point in
+                VideoSpan.shifted(point.time, removing: cuts).map { VideoClick(time: $0, x: point.x, y: point.y) }
+            }
+        }
+        var style = style
+        style.pointer = style.pointer.map { VideoPointer(moves: shift($0.moves), height: $0.height) }
+        return (composition, style, shift(clicks))
+    }
+
+    static func render(_ source: URL, style: VideoStyle, clicks: [VideoClick], trim: VideoSpan?,
+                       cuts: [VideoSpan] = [], to output: URL) async throws {
+        let (asset, style, clicks) = try await cut(AVURLAsset(url: source), style: style, clicks: clicks, removing: cuts)
         let staging = output.deletingLastPathComponent().appendingPathComponent(".render-\(UUID().uuidString).mp4")
         defer { try? files.removeItem(at: staging) }
-        if !style.restyles && trim == nil {
+        if !style.restyles && trim == nil && cuts.isEmpty {
             try files.copyItem(at: source, to: staging)
         } else {
             guard let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality) else {
@@ -461,21 +575,37 @@ enum VideoZoom {
     }
 
     /// Scale and centre (top-left fractions) at a moment; 1 means no zoom.
-    static func zoom(at time: Double, _ windows: [Window], scale: Double = 1.7, ease: Double = 0.4) -> (Double, Double, Double) {
+    /// Between windows less than `glide` seconds apart the view stays zoomed
+    /// and pans across, as a camera would, instead of popping out and in.
+    static func zoom(at time: Double, _ windows: [Window], scale: Double = 1.7, ease: Double = 0.4,
+                     glide: Double = 2.2) -> (Double, Double, Double) {
         func smooth(_ value: Double) -> Double { let clamped = min(1, max(0, value)); return clamped * clamped * (3 - 2 * clamped) }
-        var best = (1.0, 0.5, 0.5)
-        for window in windows {
-            let amount = min(smooth((time - window.start) / ease), smooth((window.end - time) / ease))
-            let current = 1 + (scale - 1) * amount
-            if amount > 0, current > best.0 { best = (current, window.x, window.y) }
+        let sorted = windows.sorted { $0.start < $1.start }
+        for (index, window) in sorted.enumerated() {
+            let previous = index > 0 ? sorted[index - 1] : nil
+            let next = index + 1 < sorted.count ? sorted[index + 1] : nil
+            let joinedBefore = previous.map { window.start - $0.end < glide } ?? false
+            let joinedAfter = next.map { $0.start - window.end < glide } ?? false
+            if let next, joinedAfter, time > window.end, time < next.start {
+                let amount = smooth((time - window.end) / max(0.001, next.start - window.end))
+                return (scale, window.x + (next.x - window.x) * amount, window.y + (next.y - window.y) * amount)
+            }
+            guard time >= window.start - (joinedBefore ? 0 : ease), time <= window.end + (joinedAfter ? 0 : ease) else { continue }
+            let rise = joinedBefore ? 1 : smooth((time - window.start) / ease)
+            let fall = joinedAfter ? 1 : smooth((window.end - time) / ease)
+            let amount = min(rise, fall)
+            if amount > 0 { return (1 + (scale - 1) * amount, window.x, window.y) }
         }
-        return best
+        return (1.0, 0.5, 0.5)
     }
 }
 
 final class VideoStyler: @unchecked Sendable {
     let size: CGSize
     private let windows: [VideoZoom.Window]
+    private let track: [(Double, Double, Bool)]
+    private let cursor: CIImage?
+    private let hotSpot: CGPoint
     private let backdrop: CIImage?
     private let mask: CIImage?
     private let shadow: CIImage?
@@ -484,6 +614,23 @@ final class VideoStyler: @unchecked Sendable {
     init(size: CGSize, style: VideoStyle, clicks: [VideoClick]) {
         self.size = size
         windows = style.zoom ? VideoZoom.windows(clicks) : []
+        track = style.pointer?.smoothed() ?? []
+        if let pointer = style.pointer {
+            let arrow = NSCursor.arrow
+            let image = arrow.image
+            let height = max(16, size.height * pointer.height)
+            let scale = height / max(1, image.size.height)
+            let drawn = NSImage(size: CGSize(width: image.size.width * scale, height: height), flipped: false) { rect in
+                NSGraphicsContext.current?.imageInterpolation = .high
+                image.draw(in: rect)
+                return true
+            }
+            cursor = drawn.cgImage(forProposedRect: nil, context: nil, hints: nil).map { CIImage(cgImage: $0) }
+            hotSpot = CGPoint(x: arrow.hotSpot.x * scale, y: arrow.hotSpot.y * scale)
+        } else {
+            cursor = nil
+            hotSpot = .zero
+        }
         let canvas = CGRect(origin: .zero, size: size)
         guard style.backdrop != .none else {
             backdrop = nil; mask = nil; shadow = nil; card = canvas
@@ -517,6 +664,17 @@ final class VideoStyler: @unchecked Sendable {
     func render(_ image: CIImage, at time: Double) -> CIImage {
         let bounds = CGRect(origin: .zero, size: size)
         var frame = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
+        // The pointer goes on before the zoom, so it sits on what it points at.
+        if let cursor, !track.isEmpty {
+            let (x, y, shown) = track[min(track.count - 1, max(0, Int((time * 60).rounded())))]
+            if shown {
+                // The hot spot is top-left based; Core Image is bottom-left.
+                let placed = cursor.transformed(by: CGAffineTransform(
+                    translationX: size.width * x - hotSpot.x,
+                    y: size.height * (1 - y) - (cursor.extent.height - hotSpot.y)))
+                frame = placed.composited(over: frame).cropped(to: bounds)
+            }
+        }
         let (scale, x, y) = VideoZoom.zoom(at: time, windows)
         if scale > 1.001 {
             let width = size.width / scale, height = size.height / scale
@@ -570,11 +728,42 @@ enum VideoTranscript {
         try srt(cues).write(to: folder.appendingPathComponent("Captions.srt"), atomically: true, encoding: .utf8)
     }
 
+    /// Every word with its time, for editing a video by its text. Nil
+    /// before macOS 26 or when nothing was said.
+    static func words(in movie: URL) async throws -> [VideoWord]? {
+        guard #available(macOS 26.0, *) else { return nil }
+        let audio = movie.deletingLastPathComponent().appendingPathComponent(".words-\(UUID().uuidString).m4a")
+        defer { try? files.removeItem(at: audio) }
+        let asset = AVURLAsset(url: movie)
+        guard try await !asset.loadTracks(withMediaType: .audio).isEmpty,
+              let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else { return nil }
+        try await export.export(to: audio, as: .m4a)
+        var words = [VideoWord]()
+        try await analyze(audio) { result in
+            for run in result.text.runs {
+                guard let range = run.audioTimeRange else { continue }
+                let text = String(result.text[run.range].characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { words.append(VideoWord(start: range.start.seconds, end: range.end.seconds, text: text)) }
+            }
+        }
+        return words.isEmpty ? nil : words.sorted { $0.start < $1.start }
+    }
+
     @available(macOS 26.0, *)
     static func transcribe(_ url: URL) async throws -> [Cue] {
+        var cues = [Cue]()
+        try await analyze(url) { result in
+            let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { cues.append(Cue(start: result.range.start.seconds, end: result.range.end.seconds, text: text)) }
+        }
+        return cues
+    }
+
+    @available(macOS 26.0, *)
+    private static func analyze(_ url: URL, _ each: @escaping (SpeechTranscriber.Result) -> Void) async throws {
         var locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current)
         if locale == nil { locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US")) }
-        guard let locale else { return [] }
+        guard let locale else { return }
         let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [],
                                             attributeOptions: [.audioTimeRange])
         if let install = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
@@ -583,19 +772,14 @@ enum VideoTranscript {
         let analyzer = SpeechAnalyzer(modules: [transcriber])
         let file = try AVAudioFile(forReading: url)
         let collected = Task {
-            var cues = [Cue]()
-            for try await result in transcriber.results {
-                let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !text.isEmpty { cues.append(Cue(start: result.range.start.seconds, end: result.range.end.seconds, text: text)) }
-            }
-            return cues
+            for try await result in transcriber.results { each(result) }
         }
         if let end = try await analyzer.analyzeSequence(from: file) {
             try await analyzer.finalizeAndFinish(through: end)
         } else {
             await analyzer.cancelAndFinishNow()
         }
-        return try await collected.value
+        try await collected.value
     }
 
     static func text(_ cues: [Cue]) -> String {

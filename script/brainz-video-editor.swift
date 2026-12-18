@@ -16,8 +16,15 @@ final class VideoEditorModel: ObservableObject {
     let movie: URL
     let master: URL
     let player: AVPlayer
-    let item: AVPlayerItem
+    private(set) var item: AVPlayerItem
     weak var playerView: AVPlayerView?
+    /// Every spoken word, once the transcript is ready (macOS 26 or later).
+    @Published var words: [VideoWord]?
+    @Published var transcribing = false
+    /// Words taken out of the video.
+    @Published var removed: Set<Int> = []
+    private var savedCuts: [VideoSpan]
+    private var recutting: Task<Void, Never>?
     @Published var backdrop: VideoBackdrop
     @Published var custom: Color
     @Published var zoom: Bool
@@ -26,6 +33,7 @@ final class VideoEditorModel: ObservableObject {
     @Published var saving = false
     @Published var problem: String?
     let clicks: [VideoClick]
+    let pointer: VideoPointer?
     private var styling: Task<Void, Never>?
 
     init(movie: URL) {
@@ -41,6 +49,8 @@ final class VideoEditorModel: ObservableObject {
         zoom = restored.zoom
         trim = regular(kept) ? restored.trim : nil
         clicks = edit.clicks
+        pointer = regular(kept) ? edit.pointer : nil
+        savedCuts = regular(kept) ? edit.cuts ?? [] : []
         item = AVPlayerItem(asset: AVURLAsset(url: master))
         player = AVPlayer(playerItem: item)
         if let trim {
@@ -53,18 +63,89 @@ final class VideoEditorModel: ObservableObject {
             if let trim = self.trim { await self.player.seek(to: CMTime(seconds: trim.start, preferredTimescale: 600)) }
         }
         restyle()
+        transcribe()
+        if !savedCuts.isEmpty { recut() }
+    }
+
+    var cuts: [VideoSpan] {
+        guard let words else { return savedCuts }
+        return VideoWord.cuts(words, removing: removed)
+    }
+
+    var fillers: [Int] { words?.indices.filter { words?[$0].isFiller == true } ?? [] }
+
+    /// Reads the master's words in the background, kept beside the master
+    /// so the next edit opens instantly.
+    func transcribe() {
+        let cache = master.deletingLastPathComponent().appendingPathComponent(".master-words.json")
+        if master != movie, regular(cache), let data = try? Data(contentsOf: cache),
+           let saved = try? JSONDecoder().decode([VideoWord].self, from: data) {
+            words = saved
+            removed = VideoWord.chosen(saved, by: savedCuts)
+            return
+        }
+        transcribing = true
+        let master = self.master, keep = master != movie
+        Task {
+            let found = try? await VideoTranscript.words(in: master)
+            transcribing = false
+            guard let found else { return }
+            if keep { try? JSONEncoder().encode(found).write(to: cache, options: .atomic) }
+            words = found
+            removed = VideoWord.chosen(found, by: savedCuts)
+        }
+    }
+
+    func toggle(_ index: Int) {
+        if removed.contains(index) { removed.remove(index) } else { removed.insert(index) }
+        recut()
+    }
+
+    func removeFillers() {
+        let all = Set(fillers)
+        if all.isSubset(of: removed) { removed.subtract(all) } else { removed.formUnion(all) }
+        recut()
+    }
+
+    /// Plays the video with the chosen words taken out.
+    func recut() {
+        recutting?.cancel()
+        let cuts = self.cuts, master = self.master
+        recutting = Task {
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled,
+                  let (asset, _, _) = try? await VideoFinish.cut(AVURLAsset(url: master), style: style, clicks: [], removing: cuts),
+                  !Task.isCancelled else { return }
+            let time = player.currentTime()
+            let next = AVPlayerItem(asset: asset)
+            item = next
+            if let length = try? await asset.load(.duration) { duration = length.seconds }
+            // A trim stays on the shorter cut as long as it still fits.
+            if let trim, trim.end <= duration + 0.05 {
+                next.reversePlaybackEndTime = CMTime(seconds: trim.start, preferredTimescale: 600)
+                next.forwardPlaybackEndTime = CMTime(seconds: trim.end, preferredTimescale: 600)
+            } else {
+                trim = nil
+            }
+            player.replaceCurrentItem(with: next)
+            await player.seek(to: min(time, CMTime(seconds: duration, preferredTimescale: 600)))
+            restyle()
+        }
     }
 
     var style: VideoStyle {
-        VideoStyle(backdrop: backdrop, custom: NSColor(custom), zoom: zoom && !clicks.isEmpty)
+        VideoStyle(backdrop: backdrop, custom: NSColor(custom), zoom: zoom && !clicks.isEmpty, pointer: pointer)
     }
 
     /// Re-applies the style to the live preview.
     func restyle() {
         styling?.cancel()
-        let style = self.style, clicks = self.clicks, item = self.item
+        let style = self.style, clicks = self.clicks, item = self.item, cuts = self.cuts
         styling = Task {
-            let composition = try? await VideoFinish.composition(for: item.asset, style: style, clicks: clicks)
+            // The item already has the cuts; only the clicks and pointer move.
+            let shifted = try? await VideoFinish.cut(AVURLAsset(url: master), style: style, clicks: clicks, removing: cuts)
+            let composition = try? await VideoFinish.composition(for: item.asset, style: shifted?.1 ?? style,
+                                                                  clicks: shifted?.2 ?? clicks)
             guard !Task.isCancelled else { return }
             item.videoComposition = composition
         }
@@ -96,9 +177,10 @@ final class VideoEditorModel: ObservableObject {
             let kept = folder.appendingPathComponent(VideoEdit.master)
             // The first edit keeps the original as the master for later ones.
             if master == movie { try files.copyItem(at: movie, to: kept) }
-            try await VideoFinish.render(kept, style: style, clicks: clicks, trim: trim, to: movie)
+            try await VideoFinish.render(kept, style: style, clicks: clicks, trim: trim, cuts: cuts, to: movie)
             let components = NSColor(custom).usingColorSpace(.sRGB).map { [Double($0.redComponent), Double($0.greenComponent), Double($0.blueComponent)] }
-            try VideoEdit(backdrop: backdrop.rawValue, custom: components ?? [0.98, 0.95, 0.89], zoom: zoom, trim: trim, clicks: clicks)
+            try VideoEdit(backdrop: backdrop.rawValue, custom: components ?? [0.98, 0.95, 0.89], zoom: zoom, trim: trim, clicks: clicks, pointer: pointer,
+                          cuts: cuts.isEmpty ? nil : cuts)
                 .save(beside: movie)
             VideoFinish.poster(for: movie, to: folder.appendingPathComponent("Poster.png"))
             let item = NSPasteboardItem()
@@ -175,6 +257,7 @@ private struct VideoEditorView: View {
             PlayerView(model: model)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .padding(.horizontal, 16).padding(.top, 36)
+            transcript.padding(.horizontal, 16).padding(.top, 12)
             controls.padding(16)
         }
         .background(Color(white: 0.07))
@@ -183,6 +266,54 @@ private struct VideoEditorView: View {
         .onChange(of: model.backdrop) { model.restyle() }
         .onChange(of: model.custom) { model.restyle() }
         .onChange(of: model.zoom) { model.restyle() }
+    }
+
+    /// The words, to cut by clicking: struck through when removed.
+    @ViewBuilder private var transcript: some View {
+        if let words = model.words {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Transcript · click a word to cut it").font(BrainzFont.font(12, .medium))
+                        .foregroundStyle(.white.opacity(0.55))
+                    Spacer()
+                    if !model.fillers.isEmpty {
+                        let all = Set(model.fillers).isSubset(of: model.removed)
+                        Button(action: model.removeFillers) {
+                            Label(all ? "Keep filler words" : "Remove \(model.fillers.count) filler word\(model.fillers.count == 1 ? "" : "s")",
+                                  systemImage: "scissors")
+                                .font(BrainzFont.font(12, .semibold))
+                                .padding(.horizontal, 10).frame(height: 26)
+                                .background(.white.opacity(0.08), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                ScrollView {
+                    WordFlow(spacing: 4) {
+                        ForEach(Array(words.enumerated()), id: \.offset) { index, word in
+                            let cut = model.removed.contains(index)
+                            Text(word.text)
+                                .font(BrainzFont.font(13))
+                                .strikethrough(cut, color: .white.opacity(0.5))
+                                .foregroundStyle(cut ? .white.opacity(0.35) : word.isFiller ? honey : .white.opacity(0.9))
+                                .padding(.horizontal, 3).padding(.vertical, 1)
+                                .background(cut ? Color.white.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: 4))
+                                .contentShape(Rectangle())
+                                .onTapGesture { model.toggle(index) }
+                                .accessibilityAddTraits(.isButton)
+                                .accessibilityLabel(cut ? "\(word.text), cut" : word.text)
+                        }
+                    }
+                }
+                .frame(maxHeight: 120)
+            }
+        } else if model.transcribing {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Reading the transcript…").font(BrainzFont.font(12)).foregroundStyle(.white.opacity(0.55))
+                Spacer()
+            }
+        }
     }
 
     private var controls: some View {
@@ -245,5 +376,34 @@ private struct VideoEditorView: View {
     private func clock(_ seconds: Double) -> String {
         let whole = max(0, Int(seconds.rounded()))
         return String(format: "%d:%02d", whole / 60, whole % 60)
+    }
+}
+
+/// Lays words out left to right, wrapping like a paragraph.
+@available(macOS 15.0, *)
+private struct WordFlow: Layout {
+    var spacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 600
+        var x = 0.0, y = 0.0, line = 0.0
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > width { x = 0; y += line + spacing; line = 0 }
+            x += size.width + spacing
+            line = max(line, size.height)
+        }
+        return CGSize(width: width, height: y + line)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX, y = bounds.minY, line = 0.0
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > bounds.minX, x + size.width > bounds.maxX { x = bounds.minX; y += line + spacing; line = 0 }
+            view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            line = max(line, size.height)
+        }
     }
 }

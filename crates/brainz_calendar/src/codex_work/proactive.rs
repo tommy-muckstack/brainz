@@ -1789,6 +1789,7 @@ mod tests {
             notes: Some("private".into()),
             attendee_names: vec![],
             attendee_emails: vec![],
+            guest_names: vec![],
             organizer: None,
         };
         assert!(!due(&event, now - chrono::Duration::seconds(1)));

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Improved
+
+- Permission setup checks again by itself while you're in System Settings: each row ticks off as you switch Brainz on, with a progress bar showing how many are ready. Screen Recording no longer needs a restart.
+- After a recorded call, a card offers Recap call. It asks Brainz to add a summary, decisions and action items with owners to the call's Brain note.
+- On a call with one other person, transcripts and Brain notes name them instead of "Call", and notes list who was on the invite.
+- Video click zooms glide from one click to the next instead of zooming out and back in.
+- Smooth cursor for videos (on by default, a new button in recording setup): the pointer is drawn larger and glides instead of jittering, and follows zooms and backgrounds.
+- Edit a video by its words: the editor shows the transcript (macOS 26 and later). Click a word to cut it, or remove every "um" and "uh" with one button. Cuts preview live and can be undone.
+- Scrolling screenshots: press S while selecting an area, then scroll. Brainz stitches the page together until you press Done.
+
 ## 0.1.127 (2026-12-18)
 
 ### Improved

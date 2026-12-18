@@ -510,6 +510,7 @@ mod tests {
             attendee_names: Vec::new(),
             organizer: None,
             attendee_emails: Vec::new(),
+            guest_names: Vec::new(),
         }
     }
 
