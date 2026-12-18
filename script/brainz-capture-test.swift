@@ -253,7 +253,8 @@ struct CaptureChecks {
             process.waitUntilExit()
         }
         for style in [VideoStyle(backdrop: .none, custom: .white, zoom: false),
-                      VideoStyle(backdrop: .ocean, custom: .white, zoom: true)] {
+                      VideoStyle(backdrop: .ocean, custom: .white, zoom: true),
+                      VideoStyle(backdrop: .custom, custom: .green, zoom: false)] {
             let output = root.appendingPathComponent("Screen-\(style.backdrop.rawValue).mp4")
             try await VideoFinish.finish(capture: movie, narration: VideoNarration(url: narration, offset: 0.2, gain: 2,
                                                                                     mutes: [VideoSpan(start: 1, end: 1.4)]),
@@ -271,6 +272,8 @@ struct CaptureChecks {
             guard let pixels = NSBitmapImageRep(cgImage: image).colorAt(x: 2, y: 2) else { throw CaptureError.recordingFailed }
             let red = pixels.redComponent > 0.6 && pixels.blueComponent < 0.3
             precondition(style.backdrop == .none ? red : !red, "\(style.backdrop): corner \(pixels)")
+            if style.backdrop == .custom { precondition(pixels.greenComponent > 0.7 && pixels.blueComponent < 0.3) }
+            if style.backdrop == .ocean { precondition(pixels.blueComponent > 0.6) }
             VideoFinish.poster(for: output, to: root.appendingPathComponent("Poster.png"))
             precondition(regular(root.appendingPathComponent("Poster.png")))
         }
@@ -304,7 +307,30 @@ struct CaptureChecks {
         print("PASS video finish: single H.264 + AAC, narration levelled and muted, pauses cut, master kept, trim, edits, captions, poster, pixel sizing")
     }
 
+    @MainActor static func setupChecks() throws {
+        let suite = "BrainzVideoChecks-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else { throw CaptureError.recordingFailed }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let options = VideoOptions(defaults: defaults)
+        precondition(options.needsCameraChoice && !options.camera && options.cameraShape == .rounded)
+        options.camera = false
+        precondition(!VideoOptions(defaults: defaults).needsCameraChoice)
+        options.camera = true
+        options.cameraShape = .circle
+        options.backdrop = .custom
+        let restored = VideoOptions(defaults: defaults)
+        precondition(restored.camera && restored.cameraShape == .circle && restored.backdrop == .custom)
+        let bubble = CGRect(x: 12, y: 15, width: 232, height: 232)
+        precondition(CameraBubble.fitted(bubble, in: CGRect(x: 0, y: 0, width: 800, height: 600)) == bubble)
+        for height in [24, 75, 123, 480] {
+            let area = CGRect(x: -400, y: -100, width: 202, height: height)
+            let fitted = CameraBubble.fitted(bubble, in: area)
+            precondition(area.contains(fitted) && fitted.width == fitted.height)
+        }
+    }
+
     @MainActor static func main() async throws {
+        try setupChecks()
         if let folder = ProcessInfo.processInfo.environment["BRAINZ_CHROME_IMAGES"] {
             VideoChromeImages.write(to: URL(fileURLWithPath: folder))
             return

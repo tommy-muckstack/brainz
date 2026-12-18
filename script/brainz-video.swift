@@ -60,7 +60,8 @@ enum CameraShape: String, CaseIterable, Identifiable {
 /// Choices carry over between recordings.
 @MainActor
 final class VideoOptions: ObservableObject {
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+    var needsCameraChoice: Bool { defaults.object(forKey: "BrainzVideo.camera") == nil }
     @Published var source: VideoSource { didSet { defaults.set(source.rawValue, forKey: "BrainzVideo.source") } }
     @Published var camera: Bool { didSet { defaults.set(camera, forKey: "BrainzVideo.camera") } }
     @Published var microphone: Bool { didSet { defaults.set(microphone, forKey: "BrainzVideo.microphone") } }
@@ -79,14 +80,15 @@ final class VideoOptions: ObservableObject {
         }
     }
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         source = VideoSource(rawValue: defaults.string(forKey: "BrainzVideo.source") ?? "") ?? .area
         camera = defaults.bool(forKey: "BrainzVideo.camera")
         microphone = defaults.bool(forKey: "BrainzVideo.microphone")
         cameraID = defaults.string(forKey: "BrainzVideo.cameraID")
         microphoneID = defaults.string(forKey: "BrainzVideo.microphoneID")
         cameraSize = CameraSize(rawValue: defaults.string(forKey: "BrainzVideo.cameraSize") ?? "") ?? .medium
-        cameraShape = CameraShape(rawValue: defaults.string(forKey: "BrainzVideo.cameraShape") ?? "") ?? .circle
+        cameraShape = CameraShape(rawValue: defaults.string(forKey: "BrainzVideo.cameraShape") ?? "") ?? .rounded
         clicks = defaults.object(forKey: "BrainzVideo.clicks") as? Bool ?? true
         zoom = defaults.object(forKey: "BrainzVideo.zoom") as? Bool ?? false
         backdrop = VideoBackdrop(rawValue: defaults.string(forKey: "BrainzVideo.backdrop") ?? "") ?? .none
@@ -153,6 +155,16 @@ enum VideoDevices {
 /// Device lists and the live microphone level, shared by setup and the bar.
 @MainActor
 final class VideoLive: ObservableObject {
+    enum CameraState { case ready, starting, blocked, unavailable }
+    @Published var cameraState: CameraState = .ready
+
+    func cameraStarted(_ enabled: Bool) {
+        if enabled {
+            cameraState = .ready
+        } else {
+            cameraState = AVCaptureDevice.authorizationStatus(for: .video) == .denied ? .blocked : .unavailable
+        }
+    }
     @Published var cameras: [AVCaptureDevice] = VideoDevices.cameras()
     @Published var microphones: [AVCaptureDevice] = VideoDevices.microphones()
     @Published var level: Float = 0
@@ -172,10 +184,14 @@ final class CameraBubble: NSObject {
     /// The bubble stays inside this rect (the recorded area, once chosen).
     var bounds: CGRect?
     var isOn: Bool { panel != nil }
+    private var request = 0
     var onMove: (() -> Void)?
 
     func show(_ options: VideoOptions, near anchor: CGRect) async {
-        guard !isOn, await VideoDevices.allowed(.video), let device = VideoDevices.camera(options.cameraID),
+        guard !isOn else { return }
+        request += 1
+        let pending = request
+        guard await VideoDevices.allowed(.video), request == pending, let device = VideoDevices.camera(options.cameraID),
               let input = try? AVCaptureDeviceInput(device: device) else { return }
         let session = AVCaptureSession()
         session.beginConfiguration()
@@ -192,7 +208,9 @@ final class CameraBubble: NSObject {
         let view = CameraView(side: side, session: session, shape: options.cameraShape)
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: side, height: side),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isFloatingPanel = true
         panel.level = chromeLevel
+        panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -211,6 +229,7 @@ final class CameraBubble: NSObject {
     }
 
     func hide() {
+        request += 1 // Invalidate a pending permission request on cancel or stop.
         guard let panel else { return }
         NotificationCenter.default.removeObserver(self, name: NSWindow.didMoveNotification, object: panel)
         panel.orderOut(nil)
@@ -224,8 +243,9 @@ final class CameraBubble: NSObject {
     /// Switches camera, keeping the bubble where it is.
     func use(_ options: VideoOptions) async {
         guard let frame = panel?.frame else { return }
+        let anchor = panel?.screen?.visibleFrame ?? frame
         hide()
-        await show(options, near: frame.offsetBy(dx: -24, dy: -24))
+        await show(options, near: anchor)
         if let panel { panel.setFrameOrigin(frame.origin); keepInside() }
     }
 
@@ -244,15 +264,20 @@ final class CameraBubble: NSObject {
     func place(in rect: CGRect) {
         bounds = rect
         guard let panel else { return }
-        if panel.frame.width > rect.width * 0.6 || panel.frame.height > rect.height * 0.6 {
-            let side = max(96, min(rect.width, rect.height) * 0.4)
-            panel.setFrame(NSRect(x: panel.frame.minX, y: panel.frame.minY, width: side, height: side), display: true)
-            view?.resize(side)
+        let frame = Self.fitted(panel.frame, in: rect)
+        panel.setFrame(frame, display: true)
+        view?.resize(frame.width)
+    }
+
+    static func fitted(_ frame: CGRect, in rect: CGRect) -> CGRect {
+        let shortEdge = min(rect.width, rect.height)
+        let side = frame.width > shortEdge * 0.6 ? min(shortEdge, max(64, floor(shortEdge * 0.4))) : frame.width
+        var fitted = CGRect(origin: frame.origin, size: CGSize(width: side, height: side))
+        if !rect.contains(fitted) {
+            let inset = min(20, (shortEdge - side) / 2)
+            fitted.origin = CGPoint(x: rect.minX + inset, y: rect.minY + inset)
         }
-        if !rect.contains(panel.frame) {
-            panel.setFrame(NSRect(x: rect.minX + 20, y: rect.minY + 20, width: panel.frame.width, height: panel.frame.height),
-                           display: true, animate: true)
-        }
+        return fitted
     }
 
     func showEffects() {
@@ -309,7 +334,8 @@ private final class CameraView: NSView {
         setFrameSize(NSSize(width: side, height: side))
         let inset = bounds.insetBy(dx: 8, dy: 8)
         preview.frame = inset
-        preview.cornerRadius = shape == .circle ? inset.width / 2 : inset.width * 0.22
+        preview.cornerCurve = shape == .circle ? .circular : .continuous
+        preview.cornerRadius = shape == .circle ? inset.width / 2 : inset.width * 0.27
         layer?.shadowPath = CGPath(roundedRect: inset, cornerWidth: preview.cornerRadius, cornerHeight: preview.cornerRadius, transform: nil)
     }
 
@@ -407,6 +433,8 @@ final class VideoSetup {
         choices = await Self.windowChoices()
         let pointer = NSEvent.mouseLocation
         let home = NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main ?? NSScreen.screens[0]
+        if options.microphone { await startMicrophone() }
+        if options.camera { await enableCamera() }
         for screen in NSScreen.screens {
             let window = KeyWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
             window.level = overlayLevel
@@ -424,8 +452,6 @@ final class VideoSetup {
         }
         windows.first { $0.frame.contains(pointer) }?.makeKey()
         showToolbar(on: home)
-        if options.microphone { await startMicrophone() }
-        if options.camera { await camera.show(options, near: home.visibleFrame) }
         refreshHighlight(at: pointer)
         return await withCheckedContinuation { continuation = $0 }
     }
@@ -435,6 +461,7 @@ final class VideoSetup {
         let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = chromeLevel
+        panel.hidesOnDeactivate = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -455,21 +482,25 @@ final class VideoSetup {
         refreshHighlight(at: NSEvent.mouseLocation)
     }
 
-    func pickCamera(_ device: AVCaptureDevice?) async {
-        guard let device else {
-            options.camera = false
-            camera.hide()
-            return
-        }
-        options.cameraID = device.uniqueID
-        options.camera = true
+    func screenOnly() {
+        options.camera = false
+        live.cameraState = .ready
+        camera.hide()
+    }
+
+    func enableCamera(_ device: AVCaptureDevice? = nil) async {
+        guard live.cameraState != .starting else { return }
+        live.cameraState = .starting
+        if let device { options.cameraID = device.uniqueID }
         if camera.isOn {
             await camera.use(options)
         } else {
             let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.screens[0]
             await camera.show(options, near: screen.visibleFrame)
         }
-        if !camera.isOn { options.camera = false }
+        live.cameras = VideoDevices.cameras()
+        if camera.isOn { options.camera = true }
+        live.cameraStarted(camera.isOn)
     }
 
     func pickMicrophone(_ device: AVCaptureDevice?) async {
@@ -518,6 +549,7 @@ final class VideoSetup {
     }
 
     func choose(at point: NSPoint, on screen: NSScreen) {
+        guard live.cameraState == .ready else { return }
         switch options.source {
         case .area:
             if let drag, drag.width >= 24, drag.height >= 24 {
@@ -668,7 +700,7 @@ private struct SetupToolbar: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            HStack(spacing: 10) {
+            HStack(spacing: 7) {
                 sourcePicker
                 divider
                 cameraMenu
@@ -691,7 +723,34 @@ private struct SetupToolbar: View {
             .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.12)))
             .shadow(color: .black.opacity(0.35), radius: 18, y: 8)
-            Text(options.source.hint + " · Esc to cancel")
+            HStack(spacing: 14) {
+                switch live.cameraState {
+                case .ready:
+                    Text(options.source.hint + " · Esc to cancel")
+                    if options.needsCameraChoice {
+                        Divider().frame(height: 14)
+                        Text("Include your camera?")
+                        Button("Enable camera") { Task { await setup.enableCamera() } }.foregroundStyle(honey)
+                        Button("Screen only", action: setup.screenOnly)
+                    }
+                case .starting:
+                    Text("Starting camera… Allow camera access if macOS asks.")
+                case .blocked:
+                    Text("Camera access is off")
+                    Button("Open Camera Settings") {
+                        setup.cancel()
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }.foregroundStyle(honey)
+                    Button("Screen only", action: setup.screenOnly)
+                case .unavailable:
+                    Text("Camera unavailable")
+                    Button("Retry") { Task { await setup.enableCamera() } }.foregroundStyle(honey)
+                    Button("Screen only", action: setup.screenOnly)
+                }
+            }
+                .buttonStyle(.plain)
                 .font(BrainzFont.font(12, .medium))
                 .padding(.horizontal, 12).padding(.vertical, 5)
                 .background(Capsule().fill(Color.black.opacity(0.6)))
@@ -735,7 +794,7 @@ private struct SetupToolbar: View {
     private var cameraMenu: some View {
         Menu {
             ForEach(live.cameras, id: \.uniqueID) { device in
-                Button { Task { await setup.pickCamera(device) } } label: {
+                Button { Task { await setup.enableCamera(device) } } label: {
                     if options.camera && VideoDevices.camera(options.cameraID)?.uniqueID == device.uniqueID {
                         Label(device.localizedName, systemImage: "checkmark")
                     } else {
@@ -743,7 +802,10 @@ private struct SetupToolbar: View {
                     }
                 }
             }
-            Button("No camera") { Task { await setup.pickCamera(nil) } }
+            if live.cameras.isEmpty {
+                Button("Enable camera") { Task { await setup.enableCamera() } }
+            }
+            Button("Screen only", action: setup.screenOnly)
             Divider()
             Picker("Size", selection: Binding(get: { options.cameraSize }, set: { options.cameraSize = $0; setup.restyleCamera() })) {
                 ForEach(CameraSize.allCases) { Text($0.rawValue.capitalized).tag($0) }
@@ -755,12 +817,14 @@ private struct SetupToolbar: View {
             Divider()
             Button("Video effects…") { setup.camera.showEffects() }
         } label: {
-            chip(symbol: options.camera ? "video.fill" : "video.slash.fill", on: options.camera,
-                 title: options.camera ? name(VideoDevices.camera(options.cameraID), off: "Camera") : "No camera")
+            let enabled = options.camera && live.cameraState == .ready
+            chip(symbol: enabled ? "video.fill" : "video.slash.fill", on: enabled,
+                 title: enabled ? name(VideoDevices.camera(options.cameraID), off: "Camera") : "Camera off")
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
-        .fixedSize()
+        .frame(maxWidth: 158)
+        .disabled(live.cameraState == .starting)
         .accessibilityLabel("Camera")
     }
 
@@ -783,7 +847,7 @@ private struct SetupToolbar: View {
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
-        .fixedSize()
+        .frame(maxWidth: 158)
         .accessibilityLabel("Microphone")
     }
 
@@ -814,18 +878,28 @@ private struct SetupToolbar: View {
     }
 
     private var backgroundMenu: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(options.backdrop == .none ? "Backdrop" : "Backdrop · \(options.backdrop.label)")
+                .font(BrainzFont.font(11, .medium)).foregroundStyle(.white.opacity(0.8)).lineLimit(1)
+            swatches
+        }
+        .fixedSize()
+    }
+
+    private var swatches: some View {
         HStack(spacing: 4) {
             ForEach(VideoBackdrop.allCases.filter { $0 != .custom }) { backdrop in
                 Button { options.backdrop = backdrop } label: { BackdropSwatch(backdrop: backdrop, selected: options.backdrop == backdrop) }
                     .buttonStyle(.plain)
-                    .help(backdrop.label)
+                    .help("Backdrop · \(backdrop.label)")
                     .accessibilityLabel(backdrop.label)
             }
             ColorPicker("", selection: Binding(get: { options.custom }, set: { options.custom = $0; options.backdrop = .custom }),
                         supportsOpacity: false)
                 .labelsHidden()
-                .frame(width: 24)
-                .overlay(Circle().strokeBorder(options.backdrop == .custom ? honey : .clear, lineWidth: 2).allowsHitTesting(false))
+                .frame(width: 48)
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(options.backdrop == .custom ? honey : .clear, lineWidth: 2).allowsHitTesting(false))
+                .help("Choose a custom backdrop color")
                 .accessibilityLabel("Custom background color")
         }
     }
@@ -1038,6 +1112,7 @@ final class RecordingBar: ObservableObject {
         let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = chromeLevel
+        panel.hidesOnDeactivate = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -1067,6 +1142,7 @@ final class RecordingBar: ObservableObject {
         }
         let border = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         border.level = .statusBar
+        border.hidesOnDeactivate = false
         border.isOpaque = false
         border.backgroundColor = .clear
         border.hasShadow = false
@@ -1111,7 +1187,6 @@ private final class AreaBorder: NSView {
 private struct RecordingBarView: View {
     @ObservedObject var bar: RecordingBar
     @ObservedObject var live: VideoLive
-    @State private var hovering = false
 
     var body: some View {
         HStack(spacing: 4) {
@@ -1119,16 +1194,18 @@ private struct RecordingBarView: View {
                 ProgressView().controlSize(.small).padding(.leading, 4)
                 Text("Saving…").font(BrainzFont.font(12, .medium))
             } else {
-                if hovering {
-                    Group {
-                        icon(bar.microphone ? "mic.fill" : "mic.slash.fill", bar.microphone ? "Mute microphone" : "Unmute microphone",
-                             tint: bar.microphone ? honey : .white.opacity(0.6), action: bar.onMicrophone)
-                        icon(bar.camera ? "video.fill" : "video.slash.fill", bar.camera ? "Hide camera" : "Show camera",
-                             tint: bar.camera ? honey : .white.opacity(0.6), action: bar.onCamera)
-                        Rectangle().fill(.white.opacity(0.14)).frame(width: 1, height: 18).padding(.horizontal, 2)
-                    }
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                icon(bar.microphone ? "mic.fill" : "mic.slash.fill", bar.microphone ? "Mute microphone" : "Unmute microphone",
+                     tint: bar.microphone ? honey : .white.opacity(0.6), action: bar.onMicrophone)
+                if live.cameraState == .blocked || live.cameraState == .unavailable {
+                    icon("exclamationmark.triangle.fill", live.cameraState == .blocked
+                         ? "Allow camera access in System Settings → Privacy & Security → Camera, then retry" : "Camera unavailable · Retry",
+                         tint: honey, action: bar.onCamera)
+                } else {
+                    icon(bar.camera ? "video.fill" : "video.slash.fill", bar.camera ? "Hide camera" : "Show camera",
+                         tint: bar.camera ? honey : .white.opacity(0.6), action: bar.onCamera)
+                        .disabled(live.cameraState == .starting)
                 }
+                Rectangle().fill(.white.opacity(0.14)).frame(width: 1, height: 18).padding(.horizontal, 2)
                 status
                 icon(bar.paused ? "play.fill" : "pause.fill", bar.paused ? "Resume" : "Pause", action: bar.onPause)
                 icon("arrow.counterclockwise", "Restart", action: bar.onRestart)
@@ -1149,7 +1226,6 @@ private struct RecordingBarView: View {
         .background(Color.black.opacity(0.62), in: Capsule())
         .overlay(Capsule().strokeBorder(.white.opacity(0.12)))
         .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
-        .onHover { inside in withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) { hovering = inside } }
         .frame(width: RecordingBar.size.width, height: RecordingBar.size.height, alignment: .trailing)
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
@@ -1480,9 +1556,13 @@ extension Recorder {
             Task { @MainActor in
                 if camera.isOn {
                     camera.hide()
+                    options.camera = false
                 } else {
+                    live.cameraState = .starting
                     await camera.show(options, near: area)
+                    live.cameraStarted(camera.isOn)
                     camera.place(in: area)
+                    if camera.isOn { options.camera = true }
                 }
                 bar.camera = camera.isOn
                 if case .window = target { try? await stream.updateContentFilter(try await filter()) }
@@ -1584,9 +1664,11 @@ extension Recorder {
 @MainActor
 enum VideoChromeImages {
     static func write(to folder: URL) {
-        let options = VideoOptions()
+        let suite = "BrainzChrome-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else { return }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let options = VideoOptions(defaults: defaults)
         options.microphone = true
-        options.camera = true
         let live = VideoLive()
         live.level = 0.3
         let setup = VideoSetup(options: options, live: live, camera: CameraBubble(), narration: Narration(url: folder.appendingPathComponent("n.caf")))
@@ -1598,15 +1680,24 @@ enum VideoChromeImages {
         paused.started = Date().addingTimeInterval(-200)
         paused.pausedAt = Date().addingTimeInterval(-20)
         let views: [(String, AnyView)] = [
+            ("toolbar-first", AnyView(SetupToolbar(options: options, live: live, setup: setup))),
             ("toolbar", AnyView(SetupToolbar(options: options, live: live, setup: setup))),
             ("bar", AnyView(RecordingBarView(bar: bar, live: live))),
             ("bar-paused", AnyView(RecordingBarView(bar: paused, live: live))),
             ("countdown", AnyView(CountdownView(model: CountdownModel()))),
         ]
         for (name, view) in views {
-            let renderer = ImageRenderer(content: view.padding(20).background(LinearGradient(colors: [.blue, .purple], startPoint: .top, endPoint: .bottom)))
-            renderer.scale = 2
-            if let image = renderer.cgImage, let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) {
+            if name == "toolbar" {
+                options.camera = true
+                options.backdrop = .ocean
+            }
+            // ImageRenderer draws placeholders for native menus and color wells.
+            let host = NSHostingView(rootView: view.padding(20).background(LinearGradient(colors: [.blue, .purple], startPoint: .top, endPoint: .bottom)))
+            host.setFrameSize(host.fittingSize)
+            host.layoutSubtreeIfNeeded()
+            guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { continue }
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            if let data = bitmap.representation(using: .png, properties: [:]) {
                 try? data.write(to: folder.appendingPathComponent("\(name).png"))
             }
         }

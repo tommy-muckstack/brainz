@@ -2,7 +2,15 @@
 
 Pair a Brain and sign in to your chosen AI provider. Open the avatar and type directly into **Ask Brainz**. Brainz routes the request automatically. The avatar previews the lead as you type. Hover to see its name and specialty. Meetings uses a blue cloud, Strategy a coral cat, Coding a green bunny, and Brainz a yellow gumdrop. To choose a specialist, change local prompts, or override the mode, open **Crew settings → Agents and prompts**. The input stays at the top as you scroll. You can still create a sticky from the plus tile in Sticky Notes.
 
+On Mac, **⌥ Space** opens the avatar menu and focuses Ask Brainz. Press it again to close. If another app already owns the shortcut, change that binding and relaunch Brainz.
+
 Click the name or chevron on **Work**, **Calendar**, **Sticky Notes** or **Captures** to fold just that section. Each starts expanded. Brainz remembers your choices on this Mac across restarts. Captures appears when there are recent items. Hover over a capture button to see the action and shortcut.
+
+## Screen recording
+
+Press **⌃⌥V** or choose the video camera. On first use choose **Enable camera** and allow access in macOS, or choose **Screen only**. If access is blocked, choose **Open Camera Settings**, allow the recorder and start again. The camera menu lets you choose a device, size and shape. Drag the rounded square to position it. The camera and microphone controls remain visible while recording.
+
+Choose a **Backdrop** swatch or the custom color well during setup. The first swatch removes the backdrop. Brainz remembers your choice and applies it to the saved video. You can change it again in the video editor.
 
 ## Capture storage
 
@@ -11,6 +19,8 @@ On Mac, the native screenshot tool stores the PNG, metadata and any OCR text und
 ## Adding context
 
 Open **+** in Ask Brainz. Choose **Meeting notes** for recent briefs or **Brain notes** to find excerpts matching your prompt. An empty prompt shows recent Brain notes. Select up to three excerpts. Click the note count to review the text or remove a selection. Escape or a click outside dismisses the menu.
+
+For direct questions such as “When is Alex back from PTO?”, the task worker searches for time off and coverage dates in the paired Brain. The Brain notes connector controls access. Review asks first and Off prevents the read. The worker receives up to three matching lines. A coverage plan can suggest a return date without confirming it. This lookup does not check a calendar or open a recording.
 
 ## Images in Quick chat
 
