@@ -68,6 +68,8 @@ fn direct(text: &str) -> Option<Destination> {
 
 enum Action<'a> {
     Profile,
+    FindMember(&'a str),
+    Member(&'a str),
     Upload(usize),
     Complete(&'a str),
     WithImage(&'a str, &'a str, &'a str),
@@ -81,6 +83,14 @@ enum Action<'a> {
 impl Action<'_> {
     fn request(&self) -> (&'static str, Value) {
         match self {
+            Self::FindMember(email) => (
+                "slack.slack_search_users",
+                json!({"keywords":[email],"natural_language_query":"","limit":2,"response_format":"detailed"}),
+            ),
+            Self::Member(id) => (
+                "slack.slack_read_user_profile",
+                json!({"user_id":id,"response_format":"detailed"}),
+            ),
             Self::Profile => ("slack.slack_read_user_profile", json!({})),
             Self::Upload(size) => (
                 "slack.slack_get_file_upload_url",
@@ -692,6 +702,100 @@ fn payload(response: &Value) -> Result<Value> {
         .as_str()
         .context("Missing response")?;
     Ok(serde_json::from_str(text).unwrap_or_else(|_| json!({"result":text})))
+}
+
+pub(crate) struct Colleague {
+    pub id: String,
+    pub name: String,
+    pub handle: String,
+    pub title: String,
+}
+
+fn unique_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let mut hits = text
+        .lines()
+        .filter_map(|line| line.strip_prefix(key).map(str::trim));
+    let value = hits.next()?;
+    hits.next().is_none().then_some(value)
+}
+
+fn active_member(email: &str, id: &str, data: &Value) -> Option<Colleague> {
+    let user = &data["user"];
+    let (name, handle, title) = if let Some(text) = data["result"].as_str() {
+        if unique_field(text, "User ID:")? != id
+            || !unique_field(text, "Email:")?.eq_ignore_ascii_case(email)
+            || unique_field(text, "Bot:")? != "No"
+            || unique_field(text, "Restricted:")? != "No"
+            || text.contains("Deactivated: Yes")
+            || text.contains("Deleted: Yes")
+            || text.contains("Ultra Restricted: Yes")
+        {
+            return None;
+        }
+        (
+            unique_field(text, "Real Name:")?,
+            unique_field(text, "Display Name:").unwrap_or_default(),
+            unique_field(text, "Title:").unwrap_or_default(),
+        )
+    } else {
+        let profile = &user["profile"];
+        if user["id"] != id
+            || !profile["email"].as_str()?.eq_ignore_ascii_case(email)
+            || user["is_bot"] != false
+            || user["deleted"] != false
+            || user["is_restricted"] != false
+            || user["is_ultra_restricted"] == true
+        {
+            return None;
+        }
+        (
+            profile["real_name"].as_str()?,
+            profile["display_name"].as_str().unwrap_or_default(),
+            profile["title"].as_str().unwrap_or_default(),
+        )
+    };
+    if name.is_empty() || !valid_id(id, &['U']) {
+        return None;
+    }
+    Some(Colleague {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        handle: handle.to_owned(),
+        title: title.to_owned(),
+    })
+}
+
+pub(crate) async fn colleague(email: &str) -> Result<Option<Colleague>> {
+    let data = payload(&call(Action::FindMember(email)).await?)?;
+    let id = if let Some(results) = data["results"].as_str() {
+        unique_field(results, "User ID:")
+    } else {
+        data["users"]
+            .as_array()
+            .and_then(|users| match users.as_slice() {
+                [user] => user["id"].as_str(),
+                _ => None,
+            })
+    };
+    let Some(id) = id.filter(|id| valid_id(id, &['U'])) else {
+        return Ok(None);
+    };
+    let profile = payload(&call(Action::Member(id)).await?)?;
+    Ok(active_member(email, id, &profile))
+}
+
+#[test]
+fn refuses_mismatched_guest_and_bot_profiles() {
+    let email = "sample@tekmetric.com";
+    let id = "U12345678";
+    let mut user = json!({"user":{"id":id,"profile":{"real_name":"Someone","email":email},"deleted":false,"is_bot":false,"is_restricted":false}});
+    assert!(active_member(email, id, &user).is_some());
+    assert!(active_member("other@tekmetric.com", id, &user).is_none());
+    for key in ["deleted", "is_bot", "is_restricted", "is_ultra_restricted"] {
+        user["user"][key] = json!(true);
+        assert!(active_member(email, id, &user).is_none());
+        user["user"][key] = json!(false);
+    }
 }
 
 fn own_profile(data: &Value) -> Result<(String, String)> {
