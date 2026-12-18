@@ -63,6 +63,8 @@ const NOTICE_WIDTH: Pixels = px(244.);
 const NOTICE_HEIGHT: Pixels = px(84.);
 /// How often the avatar rereads the to-do board and its suggestions.
 const SNAPSHOT_REFRESH: Duration = Duration::from_secs(60);
+/// How long after a call Brainz didn't record it offers to save notes.
+const SAVE_NOTES_MINUTES: i64 = 45;
 const WRAP_UP_PROMPT: &str = "Help me wrap up today. Look at my to-do board, today's calendar, and the notes I changed today. Tell me what got done and what's still open, then suggest my top three for tomorrow.";
 const GAP: Pixels = px(8.);
 const CAPTURE_LIMIT: usize = 8;
@@ -198,6 +200,9 @@ struct MenuState {
     needs_permission: bool,
     /// Notices that were dismissed; each later event still gets one.
     dismissed: HashSet<String>,
+    /// Meetings Brainz recorded this session, by notice key, so only the
+    /// ones it missed get a Save call notes card afterwards.
+    recorded: HashSet<String>,
     /// Events the avatar already chimed for, so a notice that is hidden and
     /// shown again (behind the menu) does not chime twice.
     chimed: HashSet<String>,
@@ -469,6 +474,12 @@ fn notice_event<'a>(
 enum NoticeKind {
     Call(crate::call_cards::Card, usize, usize),
     Meeting(Arc<CalendarEvent>),
+    /// A call just ended that Brainz didn't record: offer to pull its notes
+    /// into the Brain from whichever notetaker has them.
+    SaveNotes {
+        key: String,
+        event: Arc<CalendarEvent>,
+    },
     /// Just out of a meeting with time to spare, and the to-do to spend it on.
     Free {
         key: String,
@@ -486,7 +497,9 @@ impl NoticeKind {
         match self {
             Self::Meeting(event) => notice_key(event),
             Self::Call(card, index, count) => format!("call-{}-{index}-{count}", card.id),
-            Self::Free { key, .. } | Self::WrapUp { key } => key.clone(),
+            Self::Free { key, .. } | Self::WrapUp { key } | Self::SaveNotes { key, .. } => {
+                key.clone()
+            }
         }
     }
 }
@@ -498,9 +511,16 @@ fn pick_notice(
     top_today: Option<&str>,
     now: DateTime<Local>,
     dismissed: &HashSet<String>,
+    recorded: &HashSet<String>,
 ) -> Option<NoticeKind> {
     if let Some(event) = notice_event(events, now, dismissed) {
         return Some(NoticeKind::Meeting(Arc::new(event.clone())));
+    }
+    if let Some((key, event)) = unrecorded_call(events, now, dismissed, recorded) {
+        return Some(NoticeKind::SaveNotes {
+            key,
+            event: Arc::new(event.clone()),
+        });
     }
     if let Some(todo) = top_today
         && let Some((key, until)) = avatar_help::free_time(events, now)
@@ -515,6 +535,42 @@ fn pick_notice(
     avatar_help::wrap_up(events, now)
         .filter(|key| !dismissed.contains(key))
         .map(|key| NoticeKind::WrapUp { key })
+}
+
+/// The latest call with guests that ended in the last few minutes, when
+/// Brainz didn't record it and no meeting is on now.
+fn unrecorded_call<'a>(
+    events: &'a [CalendarEvent],
+    now: DateTime<Local>,
+    dismissed: &HashSet<String>,
+    recorded: &HashSet<String>,
+) -> Option<(String, &'a CalendarEvent)> {
+    if events
+        .iter()
+        .any(|event| !event.all_day && event.start <= now && now < event.end)
+    {
+        return None;
+    }
+    events
+        .iter()
+        .filter(|event| {
+            !event.all_day
+                && event.has_guests()
+                && event.end <= now
+                && now - event.end < chrono::Duration::minutes(SAVE_NOTES_MINUTES)
+                && !recorded.contains(&notice_key(event))
+        })
+        .max_by_key(|event| event.end)
+        .map(|event| (format!("notes@{}", notice_key(event)), event))
+        .filter(|(key, _)| !dismissed.contains(key))
+}
+
+fn save_notes_prompt(event: &CalendarEvent) -> String {
+    format!(
+        "Brainz didn't record my \"{}\" meeting ({}). Find its notes and transcript in Granola, Wispr Flow or My Man, whichever has them, and save a dated meeting note to my Brain beside my other notes for this meeting: summary, decisions, action items with owners, and links to the source notes. If a note for this meeting is already in my Brain, add what's missing instead of making another.",
+        event.title.trim(),
+        event.start.format("%a %b %-d, %-I:%M %p"),
+    )
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -598,6 +654,7 @@ pub fn sync_notice(cx: &mut App) {
                 state.top_today.as_deref(),
                 Local::now(),
                 &state.dismissed,
+                &state.recorded,
             )
         })
         .flatten();
@@ -1263,6 +1320,7 @@ impl MenuView {
     ) -> Self {
         #[cfg(target_os = "macos")]
         chat_images::accept_text(window);
+        native_capture::refresh_permissions(cx);
         let editor = cx.new(|cx| {
             let mut editor = Editor::auto_height(2, 4, window, cx);
             editor.set_placeholder_text("Ask Brainz…", window, cx);
@@ -3647,6 +3705,7 @@ impl Render for MenuView {
                     .px_3()
                     .pt_2()
                     .pb_3()
+                    .children(native_capture::permission_rows(cx))
                     .child(native_capture::toolbar(self.hovered_capture, cx)),
             );
         // The panel slides out of the avatar like a drawer: a clip anchored
@@ -3867,6 +3926,14 @@ impl NoticeView {
     fn open_todo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         in_workspace(cx, |window, cx| {
             window.dispatch_action(Box::new(crate::todo::OpenTodo), cx)
+        });
+        self.dismiss(window, cx);
+    }
+
+    fn save_notes(&mut self, event: &CalendarEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let text = save_notes_prompt(event);
+        in_workspace(cx, |window, cx| {
+            window.dispatch_action(Box::new(crate::prep::OpenClaudePrefilled { text }), cx)
         });
         self.dismiss(window, cx);
     }
@@ -4175,9 +4242,22 @@ impl Render for NoticeView {
             NoticeKind::Meeting(event) => (
                 IconName::BrainzCalendar,
                 event.title.clone(),
-                // A failed Join and record must say so here, where it was clicked.
+                // A failed Join and record must say so here, where it was
+                // clicked, and a call without Screen Recording says so first.
                 native_capture::recorder_error(cx)
-                    .map_or_else(|| countdown_label(event, now).into(), SharedString::from),
+                    .map(SharedString::from)
+                    .or_else(|| {
+                        (self.actions.join.is_some()
+                            && !native_capture::recording(cx)
+                            && !native_capture::screen_recording_allowed())
+                        .then(|| "Screen Recording is off · Brainz records only your mic".into())
+                    })
+                    .unwrap_or_else(|| countdown_label(event, now).into()),
+            ),
+            NoticeKind::SaveNotes { event, .. } => (
+                IconName::BrainzMeeting,
+                event.title.clone(),
+                "Brainz didn't record this call".into(),
             ),
             NoticeKind::Free { until, todo, .. } => (
                 IconName::Clock,
@@ -4240,6 +4320,23 @@ impl Render for NoticeView {
                         cx,
                     ));
                 }
+                if self.actions.join.is_some()
+                    && !native_capture::recording(cx)
+                    && !native_capture::screen_recording_allowed()
+                {
+                    buttons.push(
+                        Button::new("brainz-notice-screen", "Allow")
+                            .style(ButtonStyle::Subtle)
+                            .size(ButtonSize::Compact)
+                            .label_size(LabelSize::Small)
+                            .aria_label("Open Screen Recording settings to record the call's audio")
+                            .tab_index(0_isize)
+                            .cursor_style(gpui::CursorStyle::PointingHand)
+                            .on_click(|_, _, cx| {
+                                native_capture::open_screen_recording_settings(cx)
+                            }),
+                    );
+                }
                 if self.brief.is_some() {
                     buttons.push(
                         Button::new("brainz-notice-brief", "Open brief")
@@ -4270,6 +4367,19 @@ impl Render for NoticeView {
                     .label_size(LabelSize::Small)
                     .on_click(cx.listener(|this, _, window, cx| this.open_todo(window, cx))),
             ),
+            NoticeKind::SaveNotes { event, .. } => {
+                let event = event.clone();
+                buttons.push(
+                    Button::new("brainz-notice-save-notes", "Save call notes")
+                        .style(ButtonStyle::Filled)
+                        .size(ButtonSize::Compact)
+                        .label_size(LabelSize::Small)
+                        .aria_label("Save this call's notes from your notetaker to your Brain")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.save_notes(&event, window, cx)
+                        })),
+                )
+            }
             NoticeKind::WrapUp { .. } => buttons.push(
                 Button::new("brainz-notice-wrap", "Wrap up")
                     .style(ButtonStyle::Filled)
@@ -4910,6 +5020,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unrecorded_calls_offer_to_save_notes() {
+        let mut call = event("Ada & Grace", at(9, 0), 45, false);
+        call.attendees = 2;
+        call.has_other_attendees = Some(true);
+        let events = [call.clone()];
+        let none = HashSet::new();
+        let after = at(9, 50);
+        let kind = pick_notice(&events, None, after, &none, &none).expect("save notes");
+        let NoticeKind::SaveNotes { key, event: missed } = kind else {
+            panic!("expected save notes");
+        };
+        assert_eq!(missed.title, call.title);
+        assert!(save_notes_prompt(&missed).contains("Ada & Grace"));
+        let recorded = HashSet::from([notice_key(&call)]);
+        assert!(pick_notice(&events, None, after, &none, &recorded).is_none());
+        let dismissed = HashSet::from([key]);
+        assert!(pick_notice(&events, None, after, &dismissed, &none).is_none());
+        assert!(pick_notice(&events, None, at(10, 50), &none, &none).is_none());
+        let solo = [event("Focus", at(9, 0), 45, false)];
+        assert!(pick_notice(&solo, None, after, &none, &none).is_none());
+    }
+
     #[gpui::test]
     fn reminders_still_notify_without_meeting_actions(cx: &mut gpui::TestAppContext) {
         let mut reminder = event("Focus time", at(9, 0), 30, false);
@@ -4919,6 +5052,7 @@ mod tests {
                 std::slice::from_ref(event),
                 None,
                 at(8, 55),
+                &HashSet::new(),
                 &HashSet::new(),
             )
             .expect("countdown")
@@ -4967,7 +5101,9 @@ mod tests {
         let review = event("review", at(11, 0), 30, false);
         let events = vec![standup, review];
         let dismissed = HashSet::new();
-        let kind = |now, todo| pick_notice(&events, todo, now, &dismissed).map(|kind| kind.key());
+        let kind = |now, todo| {
+            pick_notice(&events, todo, now, &dismissed, &HashSet::new()).map(|kind| kind.key())
+        };
         // Just out of standup with the review well off: free time, if there
         // is something to do.
         assert!(

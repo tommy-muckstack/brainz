@@ -262,6 +262,11 @@ final class AudioTrack {
         guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0,
                 frameCount: Int32(sample.numSamples), into: buffer.mutableAudioBufferList) == noErr
         else { throw CaptureError.badAudio }
+        try append(pcm: buffer)
+    }
+
+    func append(pcm buffer: AVAudioPCMBuffer) throws {
+        let format = buffer.format
         if writer == nil {
             writer = try AVAudioFile(forWriting: url, settings: format.settings,
                                      commonFormat: format.commonFormat, interleaved: format.isInterleaved)
@@ -355,7 +360,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         if !defaults.bool(forKey: "BrainzMeeting.agreed") {
             let confirm = NSAlert()
             confirm.messageText = "Record meetings with Brainz?"
-            confirm.informativeText = "Brainz saves your microphone and all Mac audio on this Mac. Make sure everyone agrees. Stop from the meeting window, the menu bar or the avatar.\n\nNotes and transcripts stay on this Mac unless you choose to share them for an individual meeting."
+            confirm.informativeText = "Brainz saves your microphone, all Mac audio and a screenshot whenever your screen changes, on this Mac. Make sure everyone agrees. Stop from the meeting window, the menu bar or the avatar.\n\nNotes and transcripts stay on this Mac unless you choose to share them for an individual meeting."
             confirm.addButton(withTitle: "Start recording")
             confirm.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
             confirm.showsSuppressionButton = true
@@ -390,26 +395,56 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
                 }
             }
         }
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else {
-            throw CaptureError.noDisplay
-        }
-        let filter = SCContentFilter(display: display, excludingWindows: [])
-        let config = SCStreamConfiguration()
-        config.capturesAudio = true
-        config.captureMicrophone = true
-        config.sampleRate = 48000
-        config.channelCount = 2
-        config.excludesCurrentProcessAudio = true
-        config.showsCursor = false
-        // No screen output is registered for a meeting.
-        config.width = 16
-        config.height = 16
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
-        let stream = SCStream(filter: filter, configuration: config, delegate: self)
+        // Without Screen Recording, macOS gives no call audio. Record the
+        // microphone on its own rather than nothing.
+        let micOnly = meeting && !CGPreflightScreenCaptureAccess()
+        var stream: SCStream?
+        var engine: AVAudioEngine?
+        var shotSource: (SCContentFilter, SCStreamConfiguration)?
         let output = folder.appendingPathComponent(entry.kind.file)
-        try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
-        try stream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue)
+        if micOnly {
+            let input = AVAudioEngine()
+            let node = input.inputNode
+            node.installTap(onBus: 0, bufferSize: 4096, format: node.outputFormat(forBus: 0)) { [weak self] buffer, _ in
+                guard let self else { return }
+                self.queue.sync {
+                    guard self.failure == nil else { return }
+                    do { try self.microphone.append(pcm: buffer) } catch { self.failure = error }
+                }
+            }
+            engine = input
+        } else {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else {
+                throw CaptureError.noDisplay
+            }
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let config = SCStreamConfiguration()
+            config.capturesAudio = true
+            config.captureMicrophone = true
+            config.sampleRate = 48000
+            config.channelCount = 2
+            config.excludesCurrentProcessAudio = true
+            config.showsCursor = false
+            // No screen output is registered for a meeting.
+            config.width = 16
+            config.height = 16
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+            let capture = SCStream(filter: filter, configuration: config, delegate: self)
+            try capture.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
+            try capture.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue)
+            stream = capture
+            // Screenshots leave out Brainz's own windows, such as the meeting panel.
+            let own = content.applications.filter {
+                $0.processID == getpid() || $0.bundleIdentifier == "app.brainz.desktop"
+            }
+            let shots = SCStreamConfiguration()
+            let scale = min(1, 1600 / Double(max(display.width, 1)))
+            shots.width = Int(Double(display.width) * scale)
+            shots.height = Int(Double(display.height) * scale)
+            shots.showsCursor = false
+            shotSource = (SCContentFilter(display: display, excludingApplications: own, exceptingWindows: []), shots)
+        }
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         status.button?.title = "● Brainz · Stop"
         status.button?.target = self
@@ -417,14 +452,23 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         defer { NSStatusBar.system.removeStatusItem(status) }
         let live = root.appendingPathComponent("active.json")
         let signal = folder.appendingPathComponent("stop")
-        try await stream.startCapture()
-        let widget = meeting ? MeetingWidget(folder: folder, started: Date(), status: captionStatus,
+        if let stream { try await stream.startCapture() }
+        if let engine { try engine.start() }
+        let widgetStatus = micOnly
+            ? "Your mic only · Turn on Screen Recording for call audio"
+            : captionStatus
+        let widget = meeting ? MeetingWidget(folder: folder, started: Date(), status: widgetStatus,
                                              stop: { [weak self] in self?.stopRecording() }) : nil
         if let title = ProcessInfo.processInfo.environment["BRAINZ_MEETING_TITLE"] {
             widget?.title = String(title.prefix(120))
         }
         widget?.brainName = destination?.root.lastPathComponent
         widget?.show()
+        let autoShots: Task<Void, Never>? = (meeting && shotSource != nil && widget != nil) ? Task { @MainActor in
+            guard let (filter, config) = shotSource, let widget else { return }
+            await MeetingShots.watch(filter: filter, config: config, folder: folder, widget: widget)
+        } : nil
+        defer { autoShots?.cancel() }
         defer {
             widget?.close()
             try? files.removeItem(at: live)
@@ -467,13 +511,21 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
                 try? JSONEncoder().encode(status).write(to: live, options: .atomic)
             }
         } catch {
-            try? await stream.stopCapture()
+            try? await stream?.stopCapture()
+            engine?.inputNode.removeTap(onBus: 0)
+            engine?.stop()
             throw error
         }
         status.button?.title = "Brainz · Saving…"
 
+        autoShots?.cancel()
+        await autoShots?.value
         widget?.saving = true
-        try await stream.stopCapture()
+        try await stream?.stopCapture()
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+        }
         if meeting {
             queue.sync { microphone.close(); system.close() }
             // The full-call pass takes about as long as the call on slow Macs, so it
@@ -495,7 +547,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
             if let widget, widget.shareMeeting, let destination {
                 do {
                     saved = try destination.saveRendered(entry: entry, title: widget.title,
-                                                         notes: widget.note, lines: widget.snapshot.lines)
+                                                         notes: widget.note, lines: widget.snapshot.lines,
+                                                         shots: widget.shots)
                     if let name = saved?.name {
                         try Data(name.utf8).write(to: folder.appendingPathComponent("BrainNote.txt"), options: .atomic)
                     }
@@ -527,6 +580,47 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         }
         if let error = queue.sync(execute: { failure }) { throw error }
         return true
+    }
+}
+
+/// What macOS allows Brainz to use, for the app's permissions checklist:
+/// "on", "off" (denied: only System Settings can change it) or "ask" (never
+/// asked, so a request shows the system prompt).
+enum Permissions {
+    static func media(_ type: AVMediaType) -> String {
+        switch AVCaptureDevice.authorizationStatus(for: type) {
+        case .authorized: return "on"
+        case .notDetermined: return "ask"
+        default: return "off"
+        }
+    }
+
+    static func speech() -> String {
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .authorized: return "on"
+        case .notDetermined: return "ask"
+        default: return "off"
+        }
+    }
+
+    static func status() -> [String: String] {
+        ["screen": CGPreflightScreenCaptureAccess() ? "on" : "off",
+         "microphone": media(.audio), "camera": media(.video), "speech": speech()]
+    }
+
+    /// Shows the system prompt when macOS still allows one, then reports.
+    static func request(_ name: String) async -> [String: String] {
+        switch name {
+        case "screen": _ = CGRequestScreenCaptureAccess()
+        case "microphone": _ = await AVCaptureDevice.requestAccess(for: .audio)
+        case "camera": _ = await AVCaptureDevice.requestAccess(for: .video)
+        case "speech":
+            _ = await withCheckedContinuation { continuation in
+                SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
+            }
+        default: break
+        }
+        return status()
     }
 }
 
@@ -631,6 +725,10 @@ struct BrainzCapture {
         case "read":
             guard args.count == 2, let id = UUID(uuidString: args[1]) else { throw CaptureError.invalidCommand }
             try emit(try readCapture(root, id))
+        case "permissions": try emit(Permissions.status())
+        case "request":
+            guard args.count == 2 else { throw CaptureError.invalidCommand }
+            try emit(await Permissions.request(args[1]))
         case "status": try emit(try recordingStatus(root, stop: nil))
         case "stop":
             guard args.count == 2, let id = UUID(uuidString: args[1]) else { throw CaptureError.invalidCommand }

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Improved
+
+- Meeting recordings take a screenshot whenever your screen changes, such as a new slide or a shared prototype, and leave out Brainz's own windows.
+- Meeting notes in your Brain include the call's screenshots as small images beside the note.
+- After a call Brainz didn't record, a card offers Save call notes. It opens a chat asking to pull the notes from Granola, Wispr Flow or My Man into your Brain.
+
+- When a permission Brainz needs is off, the Brainz menu lists it above the capture buttons. Each row says what it's for and has one button: Allow when macOS can still ask, or Open Settings on the exact page. After Screen Recording it offers a restart, which macOS needs.
+
+### Fixed
+
+- When Screen Recording is off, meeting recordings save your microphone instead of nothing, and the meeting card says so with an Allow button that opens the setting.
+- Failed recordings no longer leave empty folders behind.
+
 ## 0.1.126 (2026-12-18)
 
 ### Improved
