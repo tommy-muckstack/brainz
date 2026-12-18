@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.133 (2026-12-18)
+
 ### Improved
 
 - Meeting notes finish saving in the background after you stop, and your choice to share or keep them on this Mac is respected.
