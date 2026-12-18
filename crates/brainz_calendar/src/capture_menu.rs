@@ -2882,6 +2882,34 @@ impl MenuView {
                                 .color(Color::Muted),
                         )
                     })
+                    .when_some(
+                        capture
+                            .file
+                            .parent()
+                            .map(|folder| folder.join("Suggestions.txt"))
+                            .filter(|path| {
+                                path.symlink_metadata()
+                                    .is_ok_and(|metadata| metadata.is_file())
+                            }),
+                        |tile, path| {
+                            tile.child(
+                                Button::new(("meeting-tips", index), "Suggestions")
+                                    .tab_index(0_isize)
+                                    .size(ButtonSize::Compact)
+                                    .label_size(LabelSize::XSmall)
+                                    .on_click(cx.listener(move |menu, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if menu.same_brain(cx)
+                                            && path
+                                                .symlink_metadata()
+                                                .is_ok_and(|metadata| metadata.is_file())
+                                        {
+                                            cx.open_with_system(&path);
+                                        }
+                                    })),
+                            )
+                        },
+                    )
                     .when_some(capture.transcript.clone(), |tile, note| {
                         tile.child(
                             Button::new(("meeting-text", index), "Notes")

@@ -125,8 +125,9 @@ impl WidgetNotices {
                 None => &card.title,
             };
             serde_json::json!({
+                "id": card.id, "working": matches!(card.live, Some(Live::Working { .. })),
                 "label": label.chars().take(80).collect::<String>(),
-                "excerpt": card.excerpt.chars().take(240).collect::<String>()
+                "excerpt": card.excerpt.chars().take(2000).collect::<String>()
             })
         });
         let frame = serde_json::json!({"session": session, "notice": notice, "brief": brief, "briefFailed": failed});
@@ -499,7 +500,14 @@ fn tile(folder: &Path) -> Option<Capture> {
         file,
         kind,
         thumbnail: None,
-        title: title.into(),
+        title: if entry.kind == Kind::Meeting {
+            read_private(&folder.join("Title.txt"), 512)
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or_else(|| title.to_owned())
+                .into()
+        } else {
+            title.into()
+        },
         ocr_text,
         captured: entry.captured,
     })
