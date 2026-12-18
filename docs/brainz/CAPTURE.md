@@ -89,8 +89,10 @@ one for a meeting with guests and a signed-in worker. Neither action requires
 live captions or changes the sharing checkbox.
 
 - **Notes** shows recent speech above a Markdown editor. Personal notes
-  autosave on this Mac as you type. You can select a screenshot without
-  leaving the notes view.
+  autosave on this Mac as you type. Choose bullets or numbers for selected
+  lines, or type a marker like `* `, `- ` or `1. `. Return continues a list.
+  Press Return on an empty item to finish. Wrapped lines align with the text
+  and the saved file keeps your Markdown. You can take a screenshot here too.
 - **Transcript** shows time-stamped microphone and system captions when
   supported. Recognition can miss words. Check the recording when uncertain.
 - **Highlights** extracts candidate decisions and requests from English
