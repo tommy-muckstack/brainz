@@ -2514,6 +2514,70 @@ mod tests {
     }
 
     #[gpui::test]
+    fn three_chat_wireframes_scroll_and_insert_only_the_selected_preview(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        use crate::codex_work::meeting::tests;
+        let directory = tempfile::tempdir().expect("temp fixture");
+        let root = directory.path();
+        let reply = "- **Task-based home** — Help new users discover what they can do.\n- **Decision inbox** — Unblock agents across multiple tasks.\n- **Contextual assistant** — Investigate issues alongside the ticket.";
+        let request = "can you maake me 3 ideas in wireframes ?";
+        let images = codex_work::wireframe::recover(request, reply);
+        assert_eq!(images.len(), 3);
+        let work: crate::dot_work::Work = serde_json::from_value(serde_json::json!({
+            "id":Uuid::new_v4(),"title":"UX ideas","status":"ready","result":"Original",
+            "milestone":"Finished","updated_at":chrono::Utc::now(),
+            "sections":[{"key":"live:task:one","title":"UX ideas","body":"Original","done":false},
+                {"key":"live:question:two","title":request,"body":reply,"author":"Brainz","done":false,
+                 "images":images}]
+        })).expect("fixture");
+        let id = work.id;
+        tests::install_artifact(root, work.clone()).expect("task store");
+        let (_note, cx) = cx.add_window_view(|window, cx| {
+            ResultNote::new(
+                root.to_owned(),
+                work,
+                "Growth".into(),
+                worker_faces::FACES[0],
+                true,
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(px(1000.), px(680.)));
+        cx.run_until_parked();
+        let panel = cx.debug_bounds("result-conversation").expect("chat panel");
+        let image = cx.debug_bounds("concept-image").expect("image in reply");
+        assert!(image.left() >= panel.left() && image.right() <= panel.right());
+        assert!(cx.debug_bounds("remove-concept").is_none());
+        for _ in 0..2 {
+            let next = cx.debug_bounds("next-concept").expect("next");
+            assert!(panel.contains(&next.center()));
+            cx.simulate_click(next.center(), Default::default());
+            cx.run_until_parked();
+        }
+        let saved = codex_work::ready_result(root, id).expect("task");
+        assert!(saved.sections[0].images.is_empty());
+        let insert = cx.debug_bounds("insert-concept").expect("insert");
+        cx.simulate_click(insert.center(), Default::default());
+        cx.run_until_parked();
+        let saved = codex_work::ready_result(root, id).expect("task");
+        assert_eq!(saved.sections[0].body, "Original");
+        assert_eq!(
+            saved.sections[0].images,
+            vec![saved.sections[1].images[2].clone()]
+        );
+        tests::uninstall_artifact(root).expect("remove fixture");
+    }
+
+    #[gpui::test]
     fn opportunity_steps_are_local_and_leave_the_brief_intact(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             let settings = settings::SettingsStore::test(cx);
@@ -2528,7 +2592,7 @@ mod tests {
         let work: crate::dot_work::Work = serde_json::from_value(serde_json::json!({
             "id":Uuid::new_v4(),"title":"Increase texting adoption","status":"ready","worker":"Research","result":"Test an inline prompt",
             "milestone":"Finished","updated_at":chrono::Utc::now(),
-            "wireframes":[{"layout":"sidebar","title":"Review text","caption":"Sidebar","detail":"","primary":"Review","secondary":"","labels":[],"callout":""},{"layout":"inline","title":"Ready to send","caption":"Inline prompt","detail":"Repair order","primary":"Preview","secondary":"","labels":[],"callout":""}],
+            "wireframes":[{"layout":"sidebar","title":"Review text","caption":"Sidebar","detail":"","primary":"Review","secondary":"","labels":[],"callout":""},{"layout":"inline","title":"Ready to send","caption":"Inline prompt","detail":"Repair order","primary":"Preview","secondary":"","labels":[],"callout":""},{"layout":"workspace","title":"Text a customer","caption":"Home","detail":"Start typing","primary":"","secondary":"","labels":[],"callout":""}],
             "prototype":[{"title":"Send an update","body":"Example repair order","choices":[{"label":"Preview text","target":1}]},
                          {"title":"Preview","body":"Nothing sent","choices":[]}]
         })).expect("fixture");
@@ -2551,9 +2615,11 @@ mod tests {
         assert!(preview.origin.x > px(600.));
         assert!(cx.debug_bounds("insert-concept").is_some());
         assert!(cx.debug_bounds("remove-concept").is_none());
-        let next = cx.debug_bounds("next-concept").expect("carousel");
-        cx.simulate_click(next.center(), Default::default());
-        cx.run_until_parked();
+        for _ in 0..2 {
+            let next = cx.debug_bounds("next-concept").expect("carousel");
+            cx.simulate_click(next.center(), Default::default());
+            cx.run_until_parked();
+        }
         cx.simulate_click(preview.center(), Default::default());
         cx.run_until_parked();
         assert!(
@@ -2582,7 +2648,7 @@ mod tests {
         cx.simulate_click(insert.center(), Default::default());
         cx.run_until_parked();
         let saved = codex_work::ready_result(root, id).expect("saved");
-        assert_eq!(saved.sections[0].images, vec![saved.wireframes[1].clone()]);
+        assert_eq!(saved.sections[0].images, vec![saved.wireframes[2].clone()]);
         assert!(cx.debug_bounds("insert-concept").is_none());
         let remove = cx.debug_bounds("remove-concept").expect("document image");
         assert!(remove.center().x < preview.origin.x);
