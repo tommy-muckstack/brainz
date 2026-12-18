@@ -60,12 +60,15 @@ pub(crate) struct Scorecard {
     evidence: [Vec<Evidence>; 4],
     attributes: Vec<String>,
     measured: bool,
+    pub(crate) followups: Vec<Probe>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) struct Probe {
+#[derive(Clone, PartialEq)]
+pub(crate) struct Probe {
     pub topic: &'static str,
-    pub question: &'static str,
+    pub question: String,
+    pub time: String,
+    pub excerpt: String,
 }
 
 impl Scorecard {
@@ -152,6 +155,10 @@ impl Scorecard {
     pub(crate) fn sample() -> Self {
         let mut draft = Self::default();
         draft.caption("**Call · 00:04**  I led the migration.", Some(5));
+        draft.caption(
+            "**Call · 00:06**  We saw some visual design issues.",
+            Some(7),
+        );
         draft
     }
 
@@ -172,20 +179,29 @@ impl Scorecard {
         if seconds >= 60 || now.is_some_and(|seconds| at > seconds + 5) {
             return None;
         }
+        // Legacy recognition batches up to 48 seconds under the start timestamp.
+        let fresh = now.is_some_and(|now| now - at <= 55) && !answer.trim_end().ends_with('?');
         let mut probe = None;
         for sentence in answer
             .split_inclusive(". ")
             .flat_map(|part| part.split_inclusive(['?', '!']))
             .map(str::trim)
         {
-            if sentence.ends_with('?') || sentence.is_empty() {
+            if sentence.ends_with('?') {
+                probe = None;
                 continue;
             }
-            probe = self.answer(speaker, time, sentence);
+            if !sentence.is_empty()
+                && let Some(next) = self.answer(speaker, time, sentence)
+                && fresh
+            {
+                self.followups.retain(|prior| prior.topic != next.topic);
+                self.followups.insert(0, next.clone());
+                self.followups.truncate(3);
+                probe = Some(next);
+            }
         }
-        // Legacy recognition batches up to 48 seconds under the start timestamp.
-        let now = now?;
-        probe.filter(|_| now - at <= 55 && !answer.trim_end().ends_with('?'))
+        probe.filter(|next| self.followups.contains(next))
     }
 
     fn answer(&mut self, speaker: &str, time: &str, sentence: &str) -> Option<Probe> {
@@ -196,10 +212,10 @@ impl Scorecard {
         );
         let team = has("we|our team|my team|the team")
             && has(
-                "shipped|built|delivered|launched|decided|released|designed|owned|rolled out|implemented|led|ran|created|put together|went live|came up with|made",
+                "shipped|built|delivered|launched|decided|released|designed|owned|rolled out|implemented|led|ran|created|put together|went live|came up with|made|put out|introduced|migrated|took over|reworked|revamped|redesigned",
             );
         let conflict = has(
-            "disagreed|pushback|pushed back|conflict|opposed|skeptical|resistance|wasn t convinced",
+            "disagreed|pushback|pushed back|conflict|opposed|skeptical|resistance|wasn t convinced|didn t agree|not on board|hard sell|different opinions",
         );
         let collaboration = conflict
             || has(
@@ -212,10 +228,10 @@ impl Scorecard {
             "failed|didn t work|missed our|fell short|mistake|went wrong|backfired|did not work",
         );
         let discovery = has(
-            "customer feedback|user feedback|talked to customers|customer interviews|user interviews|talked to users|heard from customers|interviewed users|interviewed customers|customers told us",
+            "customer feedback|user feedback|talked to customers|customer interviews|user interviews|talked to users|spoke to users|spoke with customers|heard from customers|interviewed users|interviewed customers|customers told us",
         );
         let uncertainty = has(
-            "ambiguous|unclear|uncertainty|limited data|without data|no data|not enough data|didn t have data",
+            "ambiguous|unclear|uncertainty|limited data|without data|no data|not enough data|didn t have data|didn t know|wasn t sure",
         );
         let outcome = has(
             "grew|increased|decreased|dropped|improved|reduced|doubled|tripled|saved|lift|cut|went up|went down|rose|fell|moved from|went from|resulted|impact|outcome|successful|worked well|exceeded",
@@ -308,53 +324,154 @@ impl Scorecard {
             .retain_best(bucket);
         }
         self.measured |= measured;
-        let (topic, question) = if setback && !has("learned|next time|in hindsight") {
+        let isolated = has("control group|holdout|a b test|randomized|isolated|control cohort");
+        let learned = has("learned|next time|in hindsight|lesson was|would do differently");
+        let changed = has("changed|reversed|reconsidered|surprised|pivoted|scrapped");
+        let validated = has("tested|validated|experiment|pilot|ran a test");
+        let benchmark = has("baseline|started at|doubled|tripled|halved")
+            || (number && (baseline || has("previously|before")));
+        let design = has(
+            "design quality|visual design|visual craft|design craft|paper cuts|papercuts|quality bar|polish|visual hierarchy|design feedback|design critique",
+        );
+        let coaching = has(
+            "built a team|grew the team|managed a team|managed designers|direct reports|coached|mentored|hiring designers|hired a team|leadership span|managed a group",
+        );
+        let ai = has("ai|artificial intelligence|llm|generative model|machine learning|copilot");
+        let risk = has("risk|risks|risky|downside|high stakes|reputational damage");
+        let checked = has("guardrails|safeguard|rollback|rolled back|safety net|kill switch");
+        let example = has("for example|for instance|one example|specifically|we changed|i changed");
+        let coaching_result = has("promoted|grew into|improved their");
+        let quality_signal = has(
+            "false positives|accuracy|evals|error rate|failure rate|human review|human in the loop",
+        );
+        let cost = has("gave up|sacrificed|downside|deprioritized");
+        self.followups.retain(|prior| !match prior.topic {
+            "Ownership" => owned,
+            "Baseline" => benchmark,
+            "Attribution" => isolated,
+            "Impact" => measured,
+            "Disagreement" => resolution,
+            "Learning" => learned,
+            "Customer insight" => changed,
+            "Uncertainty" => validated,
+            "Trade-offs" => alternatives || rationale,
+            "Collaboration" => collaboration,
+            "Design craft" => design && example,
+            "AI quality" => quality_signal,
+            "Trade-off cost" => cost,
+            "Coaching" => coaching_result,
+            "Risk" => checked,
+            _ => false,
+        });
+        let (topic, question) = if setback && !learned {
             (
                 "Learning",
-                "What was the first sign it was failing, and what did you change next?",
+                "What did you change after the first sign that it wasn’t working?",
             )
-        } else if conflict && !has("resolved|agreed on|compromised") {
+        } else if conflict && !resolution {
             (
                 "Disagreement",
-                "What was their strongest argument? How did you respond?",
+                "What was the strongest argument against your approach?",
             )
-        } else if team && self.evidence[0].is_empty() {
-            ("Ownership", AREAS[0].1)
-        } else if measured && !has("from|baseline|previously|before|doubled|tripled|halved") {
+        } else if measured && !benchmark {
             (
                 "Baseline",
-                "Where did that metric start, over what period, and for which customers?",
+                "What was the starting value for that same group of customers?",
             )
-        } else if measured && !has("control group|holdout|a b test|experiment|isolated") {
+        } else if measured && !isolated {
             (
                 "Attribution",
-                "How did you isolate your impact from other things moving that number?",
+                "How did you rule out other explanations for that change?",
             )
-        } else if discovery && !has("changed|reversed|reconsidered|surprised") {
+        } else if discovery && !changed {
             (
                 "Customer insight",
                 "What did a customer say that changed the direction of the work?",
             )
-        } else if uncertainty && !has("tested|validated|experiment|pilot") {
+        } else if coaching && !coaching_result {
+            (
+                "Coaching",
+                "Can you walk me through one person’s work before and after your coaching?",
+            )
+        } else if design && !example {
+            (
+                "Design craft",
+                "Which specific detail would you change first?",
+            )
+        } else if ai && !quality_signal {
+            (
+                "AI quality",
+                "What’s one case where you’d want a person to override the AI?",
+            )
+        } else if risk && !checked {
+            (
+                "Risk",
+                "What early signal would make you pause the rollout?",
+            )
+        } else if team && !owned {
+            (
+                "Ownership",
+                "Which decision did you personally make on that project?",
+            )
+        } else if uncertainty && !validated {
             (
                 "Uncertainty",
-                "Which assumption was riskiest, and how did you test it cheaply?",
+                "How did you test the assumption you were least sure about?",
             )
-        } else if outcome && !self.measured {
+        } else if alternatives && !cost {
+            (
+                "Trade-off cost",
+                "What did you give up by choosing that approach?",
+            )
+        } else if outcome && !measured {
             (
                 "Impact",
-                "How did you know it worked? What did you measure before and after?",
+                "What changed for customers that you could actually measure?",
             )
-        } else if owned && self.evidence[2].is_empty() {
+        } else if owned && !rationale && !measured {
             ("Trade-offs", AREAS[2].1)
-        } else if (owned || team) && self.evidence[3].is_empty() {
+        } else if owned && !measured {
             ("Impact", AREAS[3].1)
-        } else if rationale && self.evidence[1].is_empty() {
+        } else if rationale && !collaboration && !owned && !measured {
             ("Collaboration", AREAS[1].1)
         } else {
             return None;
         };
-        Some(Probe { topic, question })
+        let question = if matches!(topic, "Baseline" | "Attribution") {
+            let metric = [
+                "conversion",
+                "retention",
+                "activation",
+                "churn",
+                "revenue",
+                "adoption",
+                "engagement",
+                "satisfaction",
+            ]
+            .into_iter()
+            .find(|metric| has(metric));
+            match (topic, metric) {
+                ("Baseline", Some(metric)) => {
+                    format!("What was {metric} for that same group before the change?")
+                }
+                (_, Some(metric)) => {
+                    format!("How did you rule out other causes for the change in {metric}?")
+                }
+                _ => question.to_owned(),
+            }
+        } else {
+            question.to_owned()
+        };
+        let mut excerpt = sentence.chars().take(140).collect::<String>();
+        if excerpt.len() < sentence.len() {
+            excerpt.push('…');
+        }
+        Some(Probe {
+            topic,
+            question,
+            time: time.to_owned(),
+            excerpt,
+        })
     }
 }
 
@@ -444,6 +561,8 @@ mod tests {
             coach.observe(&text, now);
             assert_eq!(coach.due(now).is_some(), minute < 13);
         }
+        assert_eq!(coach.scorecard.followups.len(), 3);
+        assert_eq!(coach.scorecard.followups[0].topic, "Baseline");
         let draft = coach.scorecard.draft();
         assert!(draft.contains("15 percent"));
         assert!(
@@ -484,10 +603,57 @@ mod tests {
     }
 
     #[test]
+    fn brief_keeps_open_questions_during_cooldown_and_retires_answered_ones() {
+        let mut coach = Coach::new(2700, None);
+        assert!(coach.due(10).is_some());
+        let mut text = String::from("**Call · 00:14**  We rolled out a new flow. Yeah.\n\n");
+        coach.observe(&text, 16);
+        assert_eq!(coach.scorecard.followups[0].topic, "Ownership");
+        assert!(coach.due(16).is_none());
+        text.push_str("**Call · 00:17**  I designed that flow.\n\n");
+        coach.observe(&text, 18);
+        assert_eq!(coach.scorecard.followups.len(), 1);
+        assert_eq!(coach.scorecard.followups[0].topic, "Trade-offs");
+        text.push_str("**Call · 00:20**  Conversion increased by 15%.\n\n");
+        coach.observe(&text, 21);
+        let probe = &coach.scorecard.followups[0];
+        assert!(probe.question.contains("conversion"));
+        assert_eq!(probe.time, "00:20");
+        assert_eq!(probe.excerpt, "Conversion increased by 15%.");
+        text.push_str("**Call · 00:22**  We started at 12%.\n\n");
+        coach.observe(&text, 23);
+        assert_eq!(coach.scorecard.followups.len(), 1);
+        assert_eq!(coach.scorecard.followups[0].topic, "Trade-offs");
+        assert!(coach.due(31).is_none());
+    }
+
+    #[test]
+    fn a_short_continuation_does_not_erase_a_fresh_probe_or_extend_its_lifetime() {
+        for (now, expected) in [(42, true), (59, false)] {
+            let mut coach = Coach::new(600, None);
+            assert!(coach.due(10).is_some());
+            let mut text = String::from("**Call · 00:40**  There was some pushback.\n\n");
+            coach.observe(&text, 40);
+            text.push_str("**Call · 00:41**  It was complicated.\n\n");
+            coach.observe(&text, now);
+            assert_eq!(coach.due(now).is_some(), expected);
+        }
+    }
+
+    #[test]
     fn prompts_are_specific_and_superseded_by_new_turns() {
         for (answer, topic) in [
             ("I led the migration.", "Trade-offs"),
             ("We disagreed over the deadline.", "Disagreement"),
+            ("The visual craft needs work.", "Design craft"),
+            ("I built a team of designers.", "Coaching"),
+            ("I developed AI features.", "AI quality"),
+            ("Consumer apps are high risk.", "Risk"),
+            ("We shipped this instead of a redesign.", "Ownership"),
+            (
+                "I chose a pilot instead of a full launch.",
+                "Trade-off cost",
+            ),
             ("The launch failed.", "Learning"),
             ("We talked to users.", "Customer insight"),
             ("We had limited data.", "Uncertainty"),

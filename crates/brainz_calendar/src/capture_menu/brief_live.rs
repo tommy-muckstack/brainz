@@ -267,6 +267,10 @@ impl ResultNote {
         let status = self
             .call_status(brief, cx)
             .unwrap_or(CallStatus::Highlights);
+        let draft = cx
+            .try_global::<MenuState>()
+            .and_then(|state| state.recorder.scorecard_for(&self.root, &brief.meeting));
+        let mut next_question = None;
         let mut feed = v_flex()
             .id("live-highlights")
             .debug_selector(|| "live-highlights".into())
@@ -282,6 +286,7 @@ impl ResultNote {
             && let Some(call) = state.recorder.live_for(&self.root, &brief.meeting)
             && call.stopped.is_none()
             && let Some(card) = state.calls.current_for(call.session, Instant::now())
+            && !(draft.is_some() && card.title.starts_with("Dig deeper · "))
             && matches!(
                 card.live,
                 None | Some(crate::call_cards::Live::Suggestion { .. })
@@ -311,10 +316,7 @@ impl ResultNote {
                     }),
             );
         }
-        if let Some(draft) = cx
-            .try_global::<MenuState>()
-            .and_then(|state| state.recorder.scorecard_for(&self.root, &brief.meeting))
-        {
+        if let Some(draft) = draft {
             empty = false;
             let mut evidence = v_flex()
                 .debug_selector(|| "live-scorecard".into())
@@ -324,6 +326,78 @@ impl ResultNote {
                 cx.global::<MenuState>()
                     .recorder
                     .captions_for(&self.root, &brief.meeting, cx);
+            if let Some(latest) = draft.followups.first() {
+                let count = draft.followups.len();
+                let key = format!("{}:{}", latest.time, latest.topic);
+                let index = brief
+                    .probe_page
+                    .as_ref()
+                    .filter(|(seen, _)| seen == &key)
+                    .map_or(0, |(_, page)| *page % count);
+                let probe = &draft.followups[index];
+                let name = frame.map_or("Call", |frame| frame.speakers.remote(&probe.time));
+                let source = format!("{name} · {}   “{}”", probe.time, probe.excerpt);
+                let header = h_flex()
+                    .gap_1()
+                    .text_size(px(12.))
+                    .text_color(rgb(0x3855ad))
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(format!("Ask next · {}", probe.topic)),
+                    )
+                    .when(count > 1, |row| {
+                        row.child(format!("{}/{count}", index + 1)).child(
+                            div().debug_selector(|| "next-probe".into()).child(
+                                icon(
+                                    "next-probe",
+                                    IconName::ChevronRight,
+                                    "Next follow-up",
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        if let Some(brief) = &mut this.brief {
+                                            brief.probe_page =
+                                                Some((key.clone(), (index + 1) % count));
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            ),
+                        )
+                    });
+                next_question = Some(
+                    v_flex()
+                        .debug_selector(|| "ask-next".into())
+                        .flex_none()
+                        .mx_3()
+                        .mb_2()
+                        .p_2()
+                        .gap_1()
+                        .rounded_lg()
+                        .bg(rgb(0xe8eefb))
+                        .child(header)
+                        .child(
+                            div()
+                                .debug_selector(move || format!("probe-question-{index}"))
+                                .text_size(px(14.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(probe.question.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("probe-evidence")
+                                .w_full()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(rgb(MUTED))
+                                .tooltip(Tooltip::text(source.clone()))
+                                .child(source),
+                        ),
+                );
+            }
             for (area, (title, question, lines)) in draft.areas().enumerate() {
                 let mut group = v_flex()
                     .flex_none()
@@ -547,6 +621,7 @@ impl ResultNote {
                         ),
                     ),
             )
+            .children(next_question)
             .when(listening, |panel| {
                 let frame = cx
                     .try_global::<MenuState>()

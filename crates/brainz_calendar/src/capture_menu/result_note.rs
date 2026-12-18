@@ -2243,6 +2243,12 @@ mod tests {
         assert!(cx.debug_bounds("live-scorecard").is_some());
         assert!(cx.debug_bounds("scorecard-quote").is_some());
         assert!(cx.debug_bounds("evidence-summary").is_some());
+        assert!(cx.debug_bounds("ask-next").is_some());
+        assert!(cx.debug_bounds("probe-question-0").is_some());
+        let next = cx.debug_bounds("next-probe").expect("next question");
+        cx.simulate_click(next.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("probe-question-1").is_some());
         for selector in ["brief-speaker", "assign-speaker", "quote-speaker"] {
             let label = cx.debug_bounds(selector).expect("clickable speaker");
             cx.simulate_click(label.center(), Default::default());

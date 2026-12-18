@@ -349,15 +349,20 @@ to tie the call to that invite. The recording shortcut can also match a single
 active meeting. With live captions, open **Scorecard** in the brief to follow
 the evidence as it comes in.
 
-- The widget and live panel suggest follow-ups based on completed call captions.
-  For example, “we launched” can prompt a question about individual ownership.
-  A measured change can prompt a question about the baseline or other causes.
-  The local rules also look for disagreements, trade-offs and setbacks.
-- Brainz shows an opening reminder after ten seconds unless a follow-up came
-  first. It spaces follow-ups at least 75 seconds apart, skips repeated topics
-  and limits them to six per recording. This includes a possible midpoint
+- **Ask next** stays above the transcript in the live scorecard. Each question
+  shows the speaker, time and a short excerpt. Use the chevron to cycle through
+  up to three recent topics. New answers can replace a suggestion or retire it
+  when the missing detail comes up.
+- For example, “we launched” can prompt a question about individual ownership.
+  “Conversion rose 15%” can prompt a question about the starting conversion
+  rate. With a baseline, Brainz can ask what else might explain the change.
+  Other cues include design critique, coaching, AI quality and rollout risks.
+- The widget shows an opening reminder after ten seconds unless a follow-up came
+  first. It spaces follow-up popups at least 75 seconds apart, skips repeated
+  topics and limits them to six per recording. This includes a possible midpoint
   question about missing results for interviews scheduled for ten minutes or
-  longer. Dismiss or snooze the cards using the usual call controls.
+  longer. Dismiss or snooze popups using the usual call controls. The brief
+  can keep updating between popups and after the last one.
 - Brainz uses local English phrase matching. It can miss answers or misread a
   caption. The Call track may include several people or other system audio.
   Check speaker and wording against the recording.
