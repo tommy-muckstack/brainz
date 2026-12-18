@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Improved
+
+- Brainz shows saving progress and playable video thumbnails, keeps framed recordings aligned on Retina displays, and keeps meeting screenshots at full resolution.
+
 ## 0.1.134 (2026-12-18)
 
 ### Improved
