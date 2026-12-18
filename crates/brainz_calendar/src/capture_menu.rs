@@ -212,6 +212,7 @@ impl Global for MenuState {}
 /// Keeps the calendar and the to-do board fresh, and keeps a notice beside
 /// `avatar` (the avatar's window, when it is on screen) for what is next.
 pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
+    native_capture::LAUNCHED.get_or_init(std::time::SystemTime::now);
     native_capture::listen(cx);
     let state = cx.default_global::<MenuState>();
     state.avatar = Some(avatar);
@@ -4169,7 +4170,9 @@ impl Render for NoticeView {
             NoticeKind::Meeting(event) => (
                 IconName::BrainzCalendar,
                 event.title.clone(),
-                countdown_label(event, now).into(),
+                // A failed Join and record must say so here, where it was clicked.
+                native_capture::recorder_error(cx)
+                    .map_or_else(|| countdown_label(event, now).into(), SharedString::from),
             ),
             NoticeKind::Free { until, todo, .. } => (
                 IconName::Clock,
