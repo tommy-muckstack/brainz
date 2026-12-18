@@ -471,14 +471,18 @@ struct CaptureChecks {
         let pipe = Pipe()
         let session = UUID()
         let reader = Task { await widget.receiveNotices(from: pipe.fileHandleForReading, session: session) }
-        let answer = #"{"session":"\#(session)","notice":{"label":"Answer ready","excerpt":"Private answer"}}"#
+        let answer = #"{"session":"\#(session)","brief":"open","notice":{"label":"Answer ready","excerpt":"Private answer"}}"#
         let unrelated = #"{"session":"\#(UUID())","notice":null}"#
         try pipe.fileHandleForWriting.write(contentsOf: Data("\(answer)\n\(unrelated)\n".utf8))
         for _ in 0..<100 where widget.notice == nil { try await Task.sleep(for: .milliseconds(10)) }
-        precondition(widget.notice?.excerpt == "Private answer")
+        precondition(widget.notice?.excerpt == "Private answer" && widget.brief == .open)
+        let create = #"{"session":"\#(session)","brief":"create","notice":null}"#
+        try pipe.fileHandleForWriting.write(contentsOf: Data("\(create)\n".utf8))
+        for _ in 0..<100 where widget.brief != .create { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(widget.brief == .create && widget.notice == nil)
         try pipe.fileHandleForWriting.write(contentsOf: Data("{\"session\":\"\(session)\",\"notice\":null}\n".utf8))
-        for _ in 0..<100 where widget.notice != nil { try await Task.sleep(for: .milliseconds(10)) }
-        precondition(widget.notice == nil)
+        for _ in 0..<100 where widget.brief != nil { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(widget.brief == nil && widget.notice == nil)
         try pipe.fileHandleForWriting.close()
         await reader.value
         print("PASS live notices from a private pipe, session isolation and clearing")

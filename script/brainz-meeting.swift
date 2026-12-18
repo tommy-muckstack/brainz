@@ -132,6 +132,12 @@ final class MeetingLog {
     }
 }
 
+enum MeetingBriefAction: String, Decodable {
+    case open, create
+
+    var title: String { self == .open ? "Open brief" : "Create brief" }
+}
+
 struct MeetingNotice: Decodable, Equatable {
     let label: String
     let excerpt: String
@@ -139,23 +145,45 @@ struct MeetingNotice: Decodable, Equatable {
     struct Frame: Decodable {
         let session: UUID
         let notice: MeetingNotice?
+        let brief: MeetingBriefAction?
+        let briefFailed: Bool?
     }
 }
 
 @MainActor
 final class MeetingWidget: NSObject, ObservableObject {
     @Published var notice: MeetingNotice?
+    @Published private(set) var brief: MeetingBriefAction?
+    @Published private(set) var briefFailed = false
+    private var briefSession: UUID?
+
+    func requestBrief() {
+        guard !saving, let briefSession, let brief else { return }
+        do {
+            try emit(["session": briefSession.uuidString, "brief": brief.rawValue])
+            briefFailed = false
+        } catch {
+            briefFailed = true
+        }
+    }
 
     // Only the managed recording reads this private stream. Notices are
     // transient and never enter the transcript, highlights or shared notes.
     func receiveNotices(from input: FileHandle, session: UUID) async {
-        defer { notice = nil }
+        defer {
+            notice = nil
+            brief = nil
+            briefSession = nil
+        }
         do {
             for try await line in input.bytes.lines {
                 guard !Task.isCancelled, !saving else { break }
                 guard let frame = try? JSONDecoder().decode(MeetingNotice.Frame.self, from: Data(line.utf8)),
                       frame.session == session else { continue }
                 notice = frame.notice
+                briefSession = session
+                brief = frame.brief
+                briefFailed = frame.briefFailed ?? false
             }
         } catch {
             // The parent may close its end during shutdown. Keep recording.
@@ -393,7 +421,17 @@ struct MeetingPanel: View {
                     TextField("Meeting", text: $model.title).textFieldStyle(.plain).focused($focused)
                         .accessibilityLabel("Meeting title").disabled(model.saving)
                 }
-                Spacer()
+                Spacer(minLength: 0)
+                if !model.compact, let brief = model.brief {
+                    Button(model.briefFailed ? "Retry brief" : brief.title) {
+                        model.requestBrief()
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(model.saving)
+                    .help(model.briefFailed ? "Couldn’t open the brief. Try again." : brief.title)
+                    .accessibilityIdentifier("meeting-brief")
+                }
                 Button { model.requestStop() } label: {
                     Label(model.saving ? "Saving…" : "Stop", systemImage: "stop.fill")
                 }.disabled(model.saving).accessibilityLabel("Stop and save meeting")
