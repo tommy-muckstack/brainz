@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.138 (2026-12-18)
+
 ### Improved
 
 - Interview briefs show an Ask next card with follow-up questions tied to recent answers, along with who said it and when.
