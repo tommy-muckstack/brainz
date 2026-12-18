@@ -19,9 +19,45 @@ const AREAS: [(&str, &str); 4] = [
     ),
 ];
 
+#[derive(Clone, PartialEq)]
+pub(crate) struct Evidence {
+    pub speaker: String,
+    pub time: String,
+    pub excerpt: String,
+    pub summary: &'static str,
+    specificity: u8,
+}
+
+impl Evidence {
+    fn retain_best(self, bucket: &mut Vec<Self>) {
+        let words = normalized(&self.excerpt);
+        if let Some(index) = bucket.iter().position(|previous| {
+            let earlier = normalized(&previous.excerpt);
+            earlier == words
+                || (previous.speaker == self.speaker
+                    && (earlier.starts_with(&words) || words.starts_with(&earlier)))
+        }) {
+            let previous = &bucket[index];
+            if (previous.specificity, previous.excerpt.len())
+                >= (self.specificity, self.excerpt.len())
+            {
+                return;
+            }
+            bucket.remove(index);
+        }
+        // Preserve the earlier citation on ties so the panel doesn't churn.
+        let index = bucket.partition_point(|quote| quote.specificity >= self.specificity);
+        bucket.insert(index, self);
+        bucket.truncate(2);
+        if bucket.first().is_some_and(|best| best.specificity > 1) {
+            bucket.retain(|quote| quote.specificity > 0);
+        }
+    }
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct Scorecard {
-    evidence: [Vec<String>; 4],
+    evidence: [Vec<Evidence>; 4],
     attributes: Vec<String>,
     measured: bool,
 }
@@ -61,7 +97,7 @@ impl Scorecard {
         draft
     }
 
-    pub(crate) fn areas(&self) -> impl Iterator<Item = (&'static str, &'static str, &[String])> {
+    pub(crate) fn areas(&self) -> impl Iterator<Item = (&'static str, &'static str, &[Evidence])> {
         AREAS
             .into_iter()
             .zip(&self.evidence)
@@ -81,8 +117,15 @@ impl Scorecard {
             if lines.is_empty() {
                 text.push_str(&format!("No excerpt yet. {gap}\n"));
             } else {
-                for line in lines {
-                    text.push_str(&format!("- {line}\n"));
+                for quote in lines {
+                    text.push_str(&format!(
+                        "> “{}”\n>\n> {} · {}\n\n",
+                        quote.excerpt, quote.speaker, quote.time
+                    ));
+                }
+                if let Some(best) = lines.first() {
+                    text.push_str(best.summary);
+                    text.push('\n');
                 }
             }
             text.push('\n');
@@ -106,7 +149,15 @@ impl Scorecard {
     }
 
     pub(super) fn caption(&mut self, line: &str, now: Option<i64>) -> Option<Probe> {
-        let (time, answer) = line.strip_prefix("**Call · ")?.split_once("**  ")?;
+        let (label, answer) = line.strip_prefix("**")?.split_once("**  ")?;
+        let (speaker, time) = label.split_once(" · ")?;
+        // Live processing uses the raw channel. At stop the recorder has applied
+        // the user's labels to the remote channel, but the mic remains "Me".
+        if speaker != "Call"
+            && (now.is_some() || matches!(speaker, "Me" | "You" | "") || speaker.contains('*'))
+        {
+            return None;
+        }
         let (minutes, seconds) = time.split_once(':')?;
         let minutes = minutes.parse::<u16>().ok()?;
         let seconds = seconds.parse::<u8>().ok()?;
@@ -123,14 +174,14 @@ impl Scorecard {
             if sentence.ends_with('?') || sentence.is_empty() {
                 continue;
             }
-            probe = self.answer(time, sentence);
+            probe = self.answer(speaker, time, sentence);
         }
         // Legacy recognition batches up to 48 seconds under the start timestamp.
         let now = now?;
         probe.filter(|_| now - at <= 55 && !answer.trim_end().ends_with('?'))
     }
 
-    fn answer(&mut self, time: &str, sentence: &str) -> Option<Probe> {
+    fn answer(&mut self, speaker: &str, time: &str, sentence: &str) -> Option<Probe> {
         let words = normalized(sentence);
         let has = |terms| includes(&words, terms);
         let owned = has(
@@ -171,26 +222,83 @@ impl Scorecard {
                 || has(
                     "conversion|retention|revenue|activation|churn|adoption|engagement|satisfaction|metric|time saved",
                 ));
+        let decision = has("i chose|i decided|i made the call|i prioritized|my decision");
+        let alternatives = has("instead of|rather than|tradeoff|trade off|prioritized over");
+        let resolution = has("resolved|agreed on|compromised");
+        let baseline = has("went from|moved from|baseline") || (has("from") && has("to"));
+        let detail = u8::from(words.split_whitespace().count() >= 7);
         let signals = [
-            owned,
-            collaboration || discovery,
-            rationale || uncertainty,
-            outcome || measured || setback,
+            (
+                owned,
+                u8::from(decision) + u8::from(rationale) + u8::from(measured),
+                if decision && rationale {
+                    "The speaker explained a decision and why they made it. Check who else shaped the choice."
+                } else if measured {
+                    "The speaker connected their work to a measured result. Check how much of the change came from their work."
+                } else if rationale {
+                    "The speaker described their own work and the reasoning behind it. Clarify where the team took over."
+                } else if team {
+                    "The example covers individual and team work. Clarify who made the final call."
+                } else {
+                    "The speaker described their own contribution. Ask which decisions they owned."
+                },
+            ),
+            (
+                collaboration || discovery,
+                u8::from(conflict) + u8::from(resolution) + u8::from(discovery || measured),
+                if conflict && resolution {
+                    "The speaker described a disagreement and its resolution. Ask what changed in the plan."
+                } else if conflict {
+                    "The example raises a disagreement. Ask how the team worked through it."
+                } else if discovery {
+                    "The speaker cited customer input. Ask which decision changed as a result."
+                } else {
+                    "The speaker described working with others. Ask what each person contributed."
+                },
+            ),
+            (
+                rationale || uncertainty,
+                u8::from(owned) + u8::from(alternatives) + u8::from(uncertainty && rationale),
+                if alternatives {
+                    "The speaker mentioned a trade-off. Ask what the team gave up and why."
+                } else if uncertainty {
+                    "The example involves uncertainty. Ask how the team checked its assumptions."
+                } else if decision {
+                    "The speaker gave a reason for the choice. Ask which alternative came closest."
+                } else {
+                    "The speaker gave context for the work. Ask what would have changed the decision."
+                },
+            ),
+            (
+                outcome || measured || setback,
+                2 * u8::from(measured) + u8::from(measured && baseline) + u8::from(setback),
+                if measured && baseline {
+                    "The speaker cited a measured change with a comparison point. Check the time period and attribution."
+                } else if measured {
+                    "The speaker cited a metric. Check its starting value and the period measured."
+                } else if setback {
+                    "The speaker described a setback. Ask what changed on the next attempt."
+                } else {
+                    "The speaker discussed an outcome. Ask for a before-and-after comparison."
+                },
+            ),
         ];
-        if signals.iter().any(|flag| *flag) {
+        for (bucket, (relevant, weight, summary)) in self.evidence.iter_mut().zip(signals) {
+            if !relevant {
+                continue;
+            }
             let mut excerpt = sentence.chars().take(220).collect::<String>();
             if excerpt.len() < sentence.len() {
                 excerpt.push('…');
             }
-            let quote = format!("Call · {time}   “{excerpt}”");
-            for (bucket, relevant) in self.evidence.iter_mut().zip(signals) {
-                if relevant && !bucket.contains(&quote) {
-                    if bucket.len() >= 3 {
-                        bucket.remove(1);
-                    }
-                    bucket.push(quote.clone());
-                }
+            Evidence {
+                speaker: speaker.to_owned(),
+                time: time.to_owned(),
+                excerpt,
+                summary,
+                specificity: weight + detail,
             }
+            .retain_best(bucket);
         }
         self.measured |= measured;
         let (topic, question) = if setback && !has("learned|next time|in hindsight") {
@@ -266,6 +374,9 @@ mod tests {
             "# Meeting\n\n## My notes\n\n**Call · 00:01**  I launched a dashboard.\n\n{transcript}"
         );
         assert_eq!(draft, saved.finish(&final_text));
+        let named =
+            Coach::new(2700, Some(guide)).finish(&final_text.replace("**Call ·", "**Ada ·"));
+        assert!(named.contains("Ada · 00:43") && !named.contains("dashboard"));
         assert!(draft.contains("Call · 00:43") && draft.contains("20%"));
         assert!(draft.contains("Focus · [ ] / 5") && draft.contains("Craft · [ ] / 5"));
         assert!(
@@ -334,17 +445,35 @@ mod tests {
                 .areas()
                 .all(|(_, _, lines)| lines.len() <= 3)
         );
-        assert!(draft.contains("I led the migration") && draft.contains("I launched the pilot"));
+        assert!(
+            draft.contains("I proposed a new solution") && draft.contains("I launched the pilot")
+        );
         assert!(
             !coach.scorecard.evidence[0]
                 .iter()
-                .any(|line| line.contains("prototype"))
+                .any(|quote| quote.excerpt.contains("migration"))
         );
         assert!(
             Coach::new(600, None)
                 .finish("## My notes\n\n**Call · 00:01**  I launched a dashboard.\n\n")
                 .contains("No excerpt yet.")
         );
+    }
+
+    #[test]
+    fn stronger_evidence_replaces_filler_and_updates_the_summary() {
+        let mut draft = Scorecard::default();
+        draft.answer("Call", "00:10", "It improved.");
+        draft.answer("Call", "00:20", "It improved!");
+        assert_eq!(draft.evidence[3].len(), 1);
+        draft.answer("Call", "00:30", "Retention increased by 15 percent.");
+        draft.answer("Call", "00:40", "Conversion went from 20% to 27%.");
+        draft.answer("Call", "00:50", "It worked well.");
+        let saved = draft.draft();
+        assert!(saved.contains("> “Conversion went from 20% to 27%.”"));
+        assert!(saved.contains("comparison point") && saved.contains("15 percent"));
+        assert!(!saved.contains("It improved") && !saved.contains("It worked well"));
+        assert_eq!(draft.evidence[3][0].time, "00:40");
     }
 
     #[test]
@@ -360,7 +489,10 @@ mod tests {
             ("I chose the pilot because of cost.", "Impact"),
         ] {
             let mut draft = Scorecard::default();
-            assert_eq!(draft.answer("00:32", answer).expect("probe").topic, topic);
+            assert_eq!(
+                draft.answer("Call", "00:32", answer).expect("probe").topic,
+                topic
+            );
         }
         let mut coach = Coach::new(600, None);
         assert!(coach.due(10).is_some());

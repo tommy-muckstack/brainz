@@ -608,6 +608,31 @@ struct CaptureChecks {
             partials: [MeetingLine(speaker: "Me", time: "00:09", text: "I'll tell the team")]))
         precondition(grouped.count == 2 && grouped[0].text == "Can we ship Friday? QA signed off."
                      && grouped[1].pending == "I'll tell the team" && TranscriptRow.label("Me") == "You")
+        do {
+            let speakerFolder = root.appendingPathComponent("Manual-speaker")
+            try privateFolder(speakerFolder)
+            let named = MeetingWidget(folder: speakerFolder, started: now, status: "", stop: {})
+            let phrases = [MeetingLine(speaker: "Call", time: "07:19", text: "I led the project."),
+                           MeetingLine(speaker: "Call", time: "07:24", text: "We ran a pilot."),
+                           MeetingLine(speaker: "Me", time: "07:35", text: "What changed?"),
+                           MeetingLine(speaker: "Call", time: "07:42", text: "Conversion doubled.")]
+            named.speakers.assign("Ada", at: 439, entireCall: false, lines: Array(phrases.prefix(2)))
+            precondition(named.speakers.name(at: "07:24") == "Ada")
+            named.snapshot = MeetingSnapshot(lines: phrases)
+            named.speakers.closeTurns(phrases)
+            let encodedNames = try JSONEncoder().encode(named.speakers)
+            let restored = try JSONDecoder().decode(SpeakerLabels.self, from: encodedNames)
+            precondition(restored == named.speakers && restored.name(at: "07:42") == nil)
+            precondition(SpeakerLabels.clean("Me") == nil && SpeakerLabels.clean("Ada · 02:19") == nil)
+            try await named.finish()
+            let savedText = try String(contentsOf: speakerFolder.appendingPathComponent("Text.md"), encoding: .utf8)
+            precondition(savedText.contains("**Ada · 07:19**") && savedText.contains("**Ada · 07:24**"))
+            precondition(savedText.contains("**Me · 07:35**") && savedText.contains("**Call · 07:42**"))
+            named.speakers.assign("Sam", at: 439, entireCall: true, lines: phrases)
+            precondition(phrases.map(named.speakers.apply).map(\.speaker) == ["Sam", "Sam", "Me", "Sam"])
+            named.speakers.assign(nil, at: 439, entireCall: true, lines: phrases)
+            precondition(named.speakers == SpeakerLabels())
+        }
         let meeting = root.appendingPathComponent("meeting")
         try privateFolder(meeting)
         meetingNoteChecks()

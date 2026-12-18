@@ -56,10 +56,64 @@ pub(super) struct Caption {
 
 #[derive(Clone, Deserialize)]
 pub(super) struct CaptionFrame {
-    session: Uuid,
+    pub session: Uuid,
+    #[serde(default)]
+    pub speakers: SpeakerLabels,
     pub start: usize,
     pub lines: Vec<Caption>,
     pub partials: Vec<Caption>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+pub(super) struct SpeakerLabels {
+    all: Option<String>,
+    #[serde(default)]
+    turns: Vec<NamedTurn>,
+}
+
+#[derive(Clone, Deserialize)]
+struct NamedTurn {
+    start: u64,
+    end: Option<u64>,
+    name: String,
+}
+
+impl SpeakerLabels {
+    pub(super) fn remote(&self, time: &str) -> &str {
+        let seconds = time.split_once(':').and_then(|(minutes, seconds)| {
+            minutes
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(60)?
+                .checked_add(seconds.parse().ok()?)
+        });
+        self.turns
+            .iter()
+            .rev()
+            .find(|turn| {
+                seconds.is_some_and(|at| at >= turn.start && turn.end.is_none_or(|end| at < end))
+            })
+            .map(|turn| turn.name.as_str())
+            .or(self.all.as_deref())
+            .unwrap_or("Call")
+    }
+}
+
+pub(super) fn assign_speaker(session: Uuid, time: &str, cx: &mut App) {
+    let recorder = &mut cx.default_global::<MenuState>().recorder;
+    if !recorder.saving
+        && recorder
+            .live
+            .as_ref()
+            .is_some_and(|call| call.session == session && call.stopped.is_none())
+        && let Some(notices) = &recorder.notices
+    {
+        let request = serde_json::json!({"session":session,"assignSpeaker":time});
+        if notices.sender.try_send(format!("{request}\n")).is_err() {
+            recorder.error = Some("Couldn’t open the speaker picker. Try again.");
+            cx.refresh_windows();
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Deserialize, serde::Serialize)]
@@ -836,7 +890,7 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
     recorder.error = None;
     let stream = if kind == Kind::Meeting && !stop && brain.is_some() {
         let (frames, sender) = caption_stream(cx);
-        let (outgoing, notices) = smol::channel::bounded(1);
+        let (outgoing, notices) = smol::channel::bounded(8);
         let recorder = &mut cx.default_global::<MenuState>().recorder;
         recorder.captions = Some(frames);
         recorder.notices = Some(WidgetNotices {

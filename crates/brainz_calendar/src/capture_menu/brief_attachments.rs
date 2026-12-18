@@ -356,6 +356,9 @@ impl ResultNote {
         let row = |index: usize, label: String, icon: IconName, detail: Option<String>| {
             h_flex()
                 .id(("brief-link", index))
+                .w_full()
+                .min_w_0()
+                .flex_none()
                 .gap_2()
                 .rounded_md()
                 .py_1()
@@ -369,13 +372,19 @@ impl ResultNote {
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().line_clamp(2).child(label))
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .child(label.split_whitespace().collect::<Vec<_>>().join(" ")),
+                        )
                         .when_some(detail, |column, detail| {
                             column.child(
                                 div()
                                     .text_size(px(11.))
                                     .text_color(rgb(MUTED))
-                                    .line_clamp(2)
+                                    .w_full()
+                                    .truncate()
                                     .child(detail),
                             )
                         }),
@@ -445,12 +454,9 @@ impl ResultNote {
         let attachment = |index: usize, entry: Attachment| {
             let (title, detail) = entry.caption();
             let url = entry.url;
-            let host = url::Url::parse(&url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned))
-                .unwrap_or_default();
-            let tooltip = format!("{title}\n{host}");
-            row(index, title, entry.icon, detail)
+            let tooltip = format!("{title}\n{url}");
+            row(index, title.clone(), entry.icon, detail)
+                .aria_label(title)
                 .tooltip(Tooltip::text(tooltip))
                 .on_click(move |_, _, cx| cx.open_url(&url))
         };
@@ -535,6 +541,12 @@ fn attachments_preserve_labels_and_reject_non_web_targets() {
     assert_eq!(links.entries.len(), 1);
     assert_eq!(links.entries[0].label, "Agenda");
     assert!(links.missing_titles().is_empty());
+    let mut links = Links::default();
+    let kit = "https://app4.greenhouse.io/guides/123/interview?application_id=456";
+    links.add(kit, None, None);
+    let entry = links.entries.last().expect("interview kit");
+    assert_eq!(entry.url, kit);
+    assert_eq!(entry.caption().0, "app4.greenhouse.io");
 }
 
 #[test]

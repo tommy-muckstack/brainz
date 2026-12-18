@@ -113,6 +113,55 @@ struct MeetingLine: Equatable, Codable {
     let text: String
 }
 
+// Only remote speech can be named. A turn ends when the mic takes over.
+// Keep timestamps so the second transcription pass can have different breaks.
+struct SpeakerLabels: Codable, Equatable {
+    struct Turn: Codable, Equatable {
+        var start: Int
+        var end: Int?
+        let name: String
+    }
+    var all: String?
+    var turns = [Turn]()
+
+    func name(at time: String) -> String? {
+        guard let seconds = TranscriptText.seconds(time) else { return nil }
+        return turns.last(where: { $0.start <= seconds && seconds < ($0.end ?? Int.max) })?.name ?? all
+    }
+
+    func apply(_ line: MeetingLine) -> MeetingLine {
+        guard line.speaker == "Call", let name = name(at: line.time) else { return line }
+        return MeetingLine(speaker: name, time: line.time, text: line.text)
+    }
+
+    mutating func closeTurns(_ lines: [MeetingLine]) {
+        for index in turns.indices where turns[index].end == nil {
+            let start = turns[index].start
+            if let next = lines.first(where: { $0.speaker == "Me" && (TranscriptText.seconds($0.time) ?? -1) > start }) {
+                turns[index].end = TranscriptText.seconds(next.time)
+            }
+        }
+    }
+
+    static func clean(_ value: String) -> String? {
+        let name = VoiceNaming.clean(value).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !name.isEmpty, !name.contains("·"), !name.contains("*"), !name.hasPrefix("Speaker "),
+              !["me", "you", "call"].contains(name.lowercased()) else { return nil }
+        return name
+    }
+
+    mutating func assign(_ name: String?, at start: Int, entireCall: Bool, lines: [MeetingLine]) {
+        if entireCall {
+            all = name
+            turns.removeAll()
+        } else {
+            turns.removeAll { $0.start == start }
+            if let name { turns.append(Turn(start: start, name: name)) }
+            closeTurns(lines)
+        }
+    }
+}
+
 struct MeetingSnapshot: Equatable {
     var lines: [MeetingLine] = []
     var partials: [MeetingLine] = []
@@ -150,6 +199,7 @@ struct MeetingNotice: Decodable, Equatable {
         let notice: MeetingNotice?
         let brief: MeetingBriefAction?
         let briefFailed: Bool?
+        let assignSpeaker: String?
     }
 }
 
@@ -207,6 +257,10 @@ final class MeetingWidget: NSObject, ObservableObject {
                 guard !Task.isCancelled, !saving else { break }
                 guard let frame = try? JSONDecoder().decode(MeetingNotice.Frame.self, from: Data(line.utf8)),
                       frame.session == session else { continue }
+                if let time = frame.assignSpeaker {
+                    chooseSpeaker(at: time)
+                    continue
+                }
                 notice = frame.notice
                 if let notice { remember(notice) }
                 briefSession = session
@@ -237,7 +291,7 @@ final class MeetingWidget: NSObject, ObservableObject {
     weak var noteEditor: MeetingNoteText?
     var editingTitle = false { didSet { hover(hovering) } }
     var editingNote = false { didSet { hover(hovering) } }
-    private var editing: Bool { editingTitle || editingNote }
+    private var editing: Bool { editingTitle || editingNote || speakerPanel != nil }
     private var hovering = false
     private var collapseTask: Task<Void, Never>?
     @Published var saving = false
@@ -258,6 +312,57 @@ final class MeetingWidget: NSObject, ObservableObject {
         self.started = started
         self.status = status
         self.requestStop = stop
+    }
+
+    @Published var speakers = SpeakerLabels()
+    private var speakerPanel: NSPanel?
+
+    func displayName(_ line: MeetingLine) -> String {
+        TranscriptRow.label(speakers.apply(line).speaker)
+    }
+
+    func chooseSpeaker(at time: String) {
+        guard !saving, let seconds = TranscriptText.seconds(time) else { return }
+        let rows = TranscriptRow.rows(snapshot)
+        guard let row = rows.last(where: { $0.speaker == "Call" && (TranscriptText.seconds($0.time) ?? Int.max) <= seconds }),
+              let start = TranscriptText.seconds(row.time) else { return }
+        let guests = BrainDestination.guests.compactMap(SpeakerLabels.clean)
+        let name = speakers.name(at: row.time) ?? (guests.count == 1 ? guests.first : nil) ?? ""
+        let popup = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 324, height: 185),
+                           styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+        popup.titleVisibility = .hidden
+        popup.titlebarAppearsTransparent = true
+        popup.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        popup.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        popup.isReleasedWhenClosed = false
+        popup.hidesOnDeactivate = false
+        popup.isMovableByWindowBackground = true
+        popup.contentView = NSHostingView(rootView: SpeakerPicker(
+            name: name, entireCall: speakers.turns.isEmpty && (guests.count == 1 || speakers.all != nil),
+            time: row.time, guests: guests,
+            finish: { [weak self] action in
+                guard let self else { return }
+                if !saving, let (name, entireCall) = action {
+                    speakers.assign(name, at: start, entireCall: entireCall, lines: snapshot.lines)
+                }
+                speakerPanel?.orderOut(nil)
+                speakerPanel = nil
+                hover(hovering)
+            }))
+        speakerPanel?.orderOut(nil)
+        speakerPanel = popup
+        collapseTask?.cancel()
+        let pointer = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main
+        var frame = popup.frame
+        frame.origin = CGPoint(x: pointer.x - 32, y: pointer.y - frame.height - 8)
+        if let area = screen?.visibleFrame {
+            frame.origin.x = min(max(area.minX, frame.minX), area.maxX - frame.width)
+            frame.origin.y = min(max(area.minY, frame.minY), area.maxY - frame.height)
+        }
+        popup.setFrame(frame, display: true)
+        NSApp.activate(ignoringOtherApps: true)
+        popup.makeKeyAndOrderFront(nil)
     }
 
     func show() {
@@ -375,6 +480,10 @@ final class MeetingWidget: NSObject, ObservableObject {
         await captureTask?.value
         let url = folder.appendingPathComponent("Text.md")
         var document = regular(url) ? try String(contentsOf: url, encoding: .utf8) : ""
+        if speakers != SpeakerLabels() && !snapshot.lines.isEmpty {
+            document = CallTranscript.document(snapshot.lines.map(speakers.apply))
+            try Data(document.utf8).write(to: url, options: .atomic)
+        }
         var sections = [String]()
         if !note.isEmpty { sections.append("## My notes\n\n" + note) }
         let highlights = MeetingSignals.highlights(snapshot.lines.map(\.text))
@@ -394,9 +503,50 @@ final class MeetingWidget: NSObject, ObservableObject {
     }
 
     func close() {
+        speakerPanel?.orderOut(nil)
+        speakerPanel = nil
         panel?.orderOut(nil)
         panel?.contentView = nil
         panel = nil
+    }
+}
+
+private struct SpeakerPicker: View {
+    @State var name: String
+    @State var entireCall: Bool
+    let time: String
+    let guests: [String]
+    let finish: ((String?, Bool)?) -> Void
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack {
+                Text("Assign speaker").font(.headline)
+                Spacer()
+                Text(time).monospacedDigit().foregroundStyle(.secondary)
+            }
+            HStack {
+                TextField("Speaker name", text: $name).focused($focused)
+                if !guests.isEmpty {
+                    Menu("Invitees") {
+                        ForEach(guests, id: \.self) { guest in Button(guest) { name = guest } }
+                    }.fixedSize()
+                }
+            }
+            Picker("Apply to", selection: $entireCall) {
+                Text("This turn").tag(false)
+                Text("All remote speech").tag(true)
+            }.labelsHidden().pickerStyle(.segmented)
+            HStack {
+                Button("Reset") { finish((nil, entireCall)) }
+                Spacer()
+                Button("Cancel") { finish(nil) }.keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    if let clean = SpeakerLabels.clean(name) { finish((clean, entireCall)) }
+                }.keyboardShortcut(.defaultAction).disabled(SpeakerLabels.clean(name) == nil)
+            }
+        }.padding(16).onAppear { focused = true }
     }
 }
 
@@ -644,9 +794,20 @@ struct MeetingPanel: View {
 
     private var latest: MeetingLine? { model.snapshot.partials.last ?? model.snapshot.lines.last }
 
+    @ViewBuilder private func speakerButton(_ item: MeetingLine) -> some View {
+        if item.speaker == "Call" {
+            Button { model.chooseSpeaker(at: item.time) } label: {
+                HStack(spacing: 3) {
+                    Text(model.displayName(item)).lineLimit(1).truncationMode(.tail)
+                    Image(systemName: "chevron.down").font(.system(size: 8))
+                }
+            }.buttonStyle(.plain).help("Assign speaker")
+        } else { Text(model.displayName(item)) }
+    }
+
     private func line(_ item: MeetingLine) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("\(TranscriptRow.label(item.speaker))  ·  \(item.time)").font(BrainzFont.font(11)).foregroundStyle(.secondary)
+            Text("\(model.displayName(item))  ·  \(item.time)").font(BrainzFont.font(11)).foregroundStyle(.secondary)
             Text(item.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -655,7 +816,7 @@ struct MeetingPanel: View {
     private var ticker: some View {
         HStack(spacing: 6) {
             if let latest {
-                Text(TranscriptRow.label(latest.speaker)).font(BrainzFont.font(11.5, .semibold))
+                speakerButton(latest).font(BrainzFont.font(11.5, .semibold))
                 Text(latest.text).lineLimit(1).truncationMode(.head)
                     .foregroundStyle(model.snapshot.partials.isEmpty ? .secondary : .primary)
             } else {
@@ -776,7 +937,7 @@ struct MeetingPanel: View {
                             Text("Speech appears here as people talk.")
                                 .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
-                            LiveTranscriptText(rows: rows)
+                            LiveTranscriptText(rows: rows, speakers: model.speakers, assign: model.chooseSpeaker)
                         }
                     }
                     .background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
@@ -837,7 +998,7 @@ struct MeetingPanel: View {
             if let latest {
                 HStack(spacing: 6) {
                     Image(systemName: "waveform").imageScale(.small)
-                    Text(TranscriptRow.label(latest.speaker)).fontWeight(.medium)
+                    speakerButton(latest).fontWeight(.medium)
                     Text(String(latest.text.suffix(160))).truncationMode(.head)
                 }
                 .font(BrainzFont.font(12)).lineLimit(1).foregroundStyle(.secondary)
@@ -1454,7 +1615,7 @@ enum CallTranscript {
     /// learned unless every track transcribed.
     static func lines(_ sources: [Source], in folder: URL, guests: [String] = [], title: String = "",
                       voices: VoiceLibrary? = nil,
-                      corrections: [String: String] = [:]) async throws -> [MeetingLine] {
+                      corrections: [String: String] = [:], speakers: SpeakerLabels = SpeakerLabels()) async throws -> [MeetingLine] {
         guard #available(macOS 26.0, *) else { return [] }
         var lines = [(Double, MeetingLine)]()
         var resolution: Speakers.Resolution?
@@ -1466,7 +1627,7 @@ enum CallTranscript {
                 // The call side can hold several people on one track: name
                 // each voice when the separation helper tells them apart.
                 var labels: [String]?
-                if source.speaker == "Call" {
+                if source.speaker == "Call" && speakers.all == nil {
                     let resolved = Speakers.resolve(phrases, Speakers.analyze(url), guests: guests,
                                                     library: voices?.profiles ?? [])
                     labels = resolved.labels
@@ -1474,7 +1635,8 @@ enum CallTranscript {
                 }
                 for (index, (offset, _, text)) in phrases.enumerated() {
                     let at = source.offset + offset
-                    let speaker = labels?[index] ?? source.speaker
+                    let override = source.speaker == "Call" ? speakers.name(at: clock(at)) : nil
+                    let speaker = override ?? labels?[index] ?? source.speaker
                     lines.append((at, MeetingLine(speaker: speaker, time: clock(at),
                                                   text: TranscriptText.normalized(text, corrections))))
                 }
@@ -1486,7 +1648,8 @@ enum CallTranscript {
         if var library = voices, let resolution {
             for learned in resolution.learned { library.learn(learned) }
             if !resolution.learned.isEmpty { try? library.save() }
-            try? VoiceQuestions(title: title, questions: resolution.questions).store(in: folder)
+            let remaining = Set(lines.map { $0.1.speaker })
+            try? VoiceQuestions(title: title, questions: resolution.questions.filter { remaining.contains($0.label) }).store(in: folder)
         }
         return lines.sorted { $0.0 < $1.0 }.map(\.1)
     }
@@ -1660,8 +1823,18 @@ struct TranscriptRow: Equatable {
 /// picks up again once they scroll back to the end.
 struct LiveTranscriptText: NSViewRepresentable {
     let rows: [TranscriptRow]
+    let speakers: SpeakerLabels
+    let assign: (String) -> Void
 
-    final class Coordinator {
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var speakers = SpeakerLabels()
+        var assign: ((String) -> Void)?
+
+        func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+            guard let time = (link as? String) ?? (link as? URL)?.absoluteString else { return false }
+            assign?(time)
+            return true
+        }
         var rows: [TranscriptRow] = []
         var follows = true
         private var observer: NSObjectProtocol?
@@ -1693,6 +1866,8 @@ struct LiveTranscriptText: NSViewRepresentable {
         text.autoresizingMask = [.width]
         text.textContainerInset = NSSize(width: 10, height: 12)
         text.textContainer?.widthTracksTextView = true
+        text.delegate = context.coordinator
+        text.linkTextAttributes = [.foregroundColor: NSColor.linkColor]
         text.setAccessibilityLabel("Live meeting transcript")
         scroll.documentView = text
         context.coordinator.watch(scroll)
@@ -1700,7 +1875,10 @@ struct LiveTranscriptText: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let text = scroll.documentView as? NSTextView, context.coordinator.rows != rows else { return }
+        context.coordinator.assign = assign
+        guard let text = scroll.documentView as? NSTextView,
+              context.coordinator.rows != rows || context.coordinator.speakers != speakers else { return }
+        context.coordinator.speakers = speakers
         context.coordinator.rows = rows
         let font = { (size: CGFloat, weight: NSFont.Weight) -> NSFont in
             BrainzFont.family.flatMap { family in
@@ -1711,8 +1889,14 @@ struct LiveTranscriptText: NSViewRepresentable {
         let content = NSMutableAttributedString()
         for (index, row) in rows.enumerated() {
             if index > 0 { content.append(NSAttributedString(string: "\n\n")) }
-            content.append(NSAttributedString(string: TranscriptRow.label(row.speaker), attributes: [
-                .font: font(12.5, .semibold), .foregroundColor: NSColor.labelColor]))
+            let remote = row.speaker == "Call"
+            let name = remote ? speakers.name(at: row.time) ?? TranscriptRow.label("Call") : TranscriptRow.label(row.speaker)
+            var attributes: [NSAttributedString.Key: Any] = [.font: font(12.5, .semibold), .foregroundColor: NSColor.labelColor]
+            if remote {
+                attributes[.link] = row.time
+                attributes[.toolTip] = "Assign speaker"
+            }
+            content.append(NSAttributedString(string: name + (remote ? " ⌄" : ""), attributes: attributes))
             content.append(NSAttributedString(string: "  " + row.time + "\n", attributes: [
                 .font: font(11, .regular), .foregroundColor: NSColor.secondaryLabelColor]))
             content.append(NSAttributedString(string: row.text, attributes: [

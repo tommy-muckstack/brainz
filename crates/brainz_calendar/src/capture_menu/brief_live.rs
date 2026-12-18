@@ -100,6 +100,38 @@ impl CallStatus {
     }
 }
 
+fn caption_turns(
+    start: usize,
+    lines: Vec<native_capture::Caption>,
+    partials: Vec<native_capture::Caption>,
+    speakers: &native_capture::SpeakerLabels,
+) -> Vec<(usize, native_capture::Caption, String)> {
+    let mut turns: Vec<(usize, native_capture::Caption, String)> = Vec::new();
+    let count = lines.len();
+    for (index, mut caption) in lines.into_iter().chain(partials).enumerate() {
+        let pending = index >= count;
+        if let Some((_, last, partial)) = turns.last_mut()
+            && last.speaker == caption.speaker
+            && (last.speaker != "Call"
+                || speakers.remote(&last.time) == speakers.remote(&caption.time))
+        {
+            let text = if pending { partial } else { &mut last.text };
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(&caption.text);
+        } else {
+            let partial = if pending {
+                std::mem::take(&mut caption.text)
+            } else {
+                String::new()
+            };
+            turns.push((start + index, caption, partial));
+        }
+    }
+    turns
+}
+
 fn transcript(
     frame: Option<native_capture::CaptionFrame>,
     window: &mut Window,
@@ -124,36 +156,70 @@ fn transcript(
     else {
         return lines.child(div().text_color(rgb(MUTED)).child("Waiting for speech…"));
     };
-    let count = frame.lines.len();
-    for (index, caption) in frame.lines.into_iter().chain(frame.partials).enumerate() {
-        let interim = index >= count;
+    let session = frame.session;
+    let speakers = frame.speakers;
+    let turns = caption_turns(frame.start, frame.lines, frame.partials, &speakers);
+    for (index, caption, partial) in turns {
+        let remote = caption.speaker == "Call";
+        let name = match caption.speaker.as_str() {
+            "Call" => speakers.remote(&caption.time),
+            "Me" => "You",
+            other => other,
+        }
+        .to_owned();
+        let time = caption.time.clone();
         let mut row = v_flex().min_w_0().flex_none().gap_1().child(
             h_flex()
                 .gap_2()
                 .text_size(px(12.))
                 .text_color(rgb(MUTED))
                 .child(
-                    div()
+                    h_flex()
+                        .id(("speaker", index))
+                        .min_w_0()
+                        .gap_1()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(caption.speaker),
+                        .child(div().truncate().child(name))
+                        .when(remote, |label| {
+                            label
+                                .debug_selector(|| "assign-speaker".into())
+                                .cursor_pointer()
+                                .aria_label("Assign speaker")
+                                .tooltip(Tooltip::text("Assign speaker"))
+                                .text_color(rgb(0x3855ad))
+                                .child(
+                                    Icon::new(IconName::ChevronDown)
+                                        .size(IconSize::XSmall)
+                                        .color(ink(0x3855ad)),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    native_capture::assign_speaker(session, &time, cx)
+                                })
+                        }),
                 )
                 .child(caption.time)
-                .when(interim, |label| {
+                .when(!partial.is_empty(), |label| {
                     label.child(div().size(px(6.)).rounded_full().bg(rgb(0x637dcc)))
                 }),
         );
-        if interim {
+        if !caption.text.is_empty() {
+            row = row.child(selectable(
+                &format!("caption-{index}"),
+                &caption.text,
+                false,
+                window,
+                cx,
+            ));
+        }
+        if !partial.is_empty() {
             row = row.child(
                 div()
                     .debug_selector(|| "interim-caption".into())
                     .text_size(px(14.))
                     .line_height(px(23.))
                     .text_color(rgb(0x3855ad))
-                    .child(caption.text),
+                    .child(partial),
             );
-        } else {
-            let key = format!("caption-{}", frame.start + index);
-            row = row.child(selectable(&key, &caption.text, false, window, cx));
         }
         lines = lines.child(row);
     }
@@ -254,16 +320,87 @@ impl ResultNote {
                 .debug_selector(|| "live-scorecard".into())
                 .flex_none()
                 .gap_3();
-            for (title, question, lines) in draft.areas() {
+            let frame =
+                cx.global::<MenuState>()
+                    .recorder
+                    .captions_for(&self.root, &brief.meeting, cx);
+            for (area, (title, question, lines)) in draft.areas().enumerate() {
                 let mut group = v_flex()
                     .flex_none()
-                    .gap_1()
+                    .gap_2()
                     .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title));
                 if lines.is_empty() {
                     group = group.child(div().text_color(rgb(MUTED)).child(question));
                 } else {
-                    for line in lines.iter().rev() {
-                        group = group.child(div().child(line.clone()));
+                    for (index, quote) in lines.iter().enumerate() {
+                        let time = quote.time.clone();
+                        let name = frame
+                            .map_or(quote.speaker.as_str(), |frame| frame.speakers.remote(&time));
+                        let header = h_flex()
+                            .id(("quote-speaker", area * 10 + index))
+                            .gap_1()
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(name.to_owned()),
+                            )
+                            .when_some(frame.map(|frame| frame.session), |header, session| {
+                                let time = time.clone();
+                                header
+                                    .cursor_pointer()
+                                    .aria_label("Assign speaker")
+                                    .tooltip(Tooltip::text("Assign speaker"))
+                                    .text_color(rgb(0x3855ad))
+                                    .child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .size(IconSize::XSmall)
+                                            .color(ink(0x3855ad)),
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        native_capture::assign_speaker(session, &time, cx)
+                                    })
+                            })
+                            .child(
+                                div()
+                                    .ml_auto()
+                                    .flex_none()
+                                    .text_color(rgb(MUTED))
+                                    .child(time),
+                            );
+                        group = group.child(
+                            v_flex()
+                                .debug_selector(|| "scorecard-quote".into())
+                                .flex_none()
+                                .min_w_0()
+                                .gap_1p5()
+                                .p_3()
+                                .rounded_lg()
+                                .bg(gpui::white())
+                                .border_1()
+                                .border_color(rgb(RULE))
+                                .child(header)
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .line_height(px(21.))
+                                        .text_color(rgb(INK))
+                                        .child(format!("“{}”", quote.excerpt)),
+                                ),
+                        );
+                    }
+                    if let Some(best) = lines.first() {
+                        group = group.child(
+                            div()
+                                .debug_selector(|| "evidence-summary".into())
+                                .text_size(px(13.))
+                                .line_height(px(19.))
+                                .text_color(rgb(0x46556c))
+                                .child(best.summary),
+                        );
                     }
                 }
                 evidence = evidence.child(group);
@@ -452,4 +589,36 @@ fn elapsed_time_and_spoken_work_exclude_manual_chat_and_prep() {
     ] {
         assert!(!spoken(key));
     }
+}
+
+#[test]
+fn consecutive_captions_share_a_header_and_preserve_turns_and_partials() {
+    let speakers: native_capture::SpeakerLabels = serde_json::from_value(serde_json::json!({
+        "turns": [{"start":439,"end":455,"name":"Ada"}]
+    }))
+    .expect("speaker labels");
+    let caption = |speaker: &str, time: &str, text: &str| native_capture::Caption {
+        speaker: speaker.into(),
+        time: time.into(),
+        text: text.into(),
+    };
+    let turns = caption_turns(
+        42,
+        vec![
+            caption("Call", "07:19", "First."),
+            caption("Call", "07:24", "Second."),
+            caption("Me", "07:35", "Why?"),
+            caption("Call", "07:42", "Third."),
+        ],
+        vec![caption("Call", "07:45", "Still talking")],
+        &speakers,
+    );
+    assert_eq!(turns.len(), 3);
+    assert_eq!(turns[0].0, 42);
+    assert_eq!(turns[0].1.time, "07:19");
+    assert_eq!(turns[0].1.text, "First. Second.");
+    assert_eq!(speakers.remote("07:24"), "Ada");
+    assert_eq!(speakers.remote("07:42"), "Call");
+    assert_eq!(turns[1].1.speaker, "Me");
+    assert_eq!(turns[2].2, "Still talking");
 }
