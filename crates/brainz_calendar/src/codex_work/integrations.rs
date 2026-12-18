@@ -1365,7 +1365,14 @@ pub(super) async fn discover(root: &Path, job: &mut Job, entries: &mut Vec<Value
                 query,
             )
         } else {
-            json!({"excerpts":super::proactive::matching_notes(brain,query)?})
+            if grants.access(NOTES) == Some(super::grants::Access::Research)
+                && !job.tools.polling
+                && job.automatic.is_none()
+            {
+                json!({"excerpts":super::proactive::search_brains(brain,query,job.provider)?})
+            } else {
+                json!({"excerpts":super::proactive::matching_notes(brain,query)?})
+            }
         }
     } else {
         Invocation {

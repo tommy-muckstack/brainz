@@ -46,6 +46,7 @@ impl MenuView {
                 .count();
             let offset = px((open % 5) as f32 * 20.);
             bounds.origin += point(offset, offset);
+            let avatar = self.command.avatar.map(worker_faces::Face::from_look);
             let photos = self.images.items.clone();
             let opened = cx.open_window(
                 WindowOptions {
@@ -55,6 +56,7 @@ impl MenuView {
                 move |window, cx| {
                     let view = cx.new(|cx| {
                         let mut note = AnswerNote::new(brain, account, window, cx);
+                        note.avatar = avatar;
                         note.selected = selected;
                         note.auto_search = auto_search;
                         note.log_root = Some(root);
@@ -69,6 +71,7 @@ impl MenuView {
             if let Ok(handle) = opened {
                 native::keep_answer_visible(handle.into(), cx);
                 self.images = Default::default();
+                self.command.avatar = None;
                 self.command.sources = Default::default();
                 self.editor
                     .update(cx, |editor, cx| editor.set_text("", window, cx));
@@ -82,6 +85,7 @@ impl MenuView {
 }
 
 pub(super) struct AnswerNote {
+    avatar: Option<worker_faces::Face>,
     selected: Option<String>,
     auto_search: bool,
     log_root: Option<PathBuf>,
@@ -172,6 +176,7 @@ impl AnswerNote {
         });
         cx.on_release(|this, cx| this.clear(cx)).detach();
         Self {
+            avatar: None,
             selected: None,
             auto_search: false,
             log_root: None,
@@ -281,6 +286,7 @@ impl AnswerNote {
         self.slack_message |= codex_work::mentions_slack(&question);
         self.draft = None;
         self.reviewing = false;
+        let previous = self.question.clone();
         self.question = question.clone();
         self.expanded = false;
         self.sources = None;
@@ -291,12 +297,20 @@ impl AnswerNote {
             cx.notify();
         });
         if self.auto_search
+            && proactive::search_allowed(&question)
             && let Some(brain) = self.brain.clone()
             && (self.sent.is_empty() || self.question != chat_images::IMAGE_QUESTION)
         {
+            let provider = brainz_ai::AvatarProvider::current();
+            let query = format!(
+                "{question} {}",
+                previous.chars().take(300).collect::<String>()
+            );
             self.lookup = Some(cx.spawn(async move |this, cx| {
                 let result = cx
-                    .background_spawn(async move { proactive::matching_notes(&brain, &question) })
+                    .background_spawn(
+                        async move { proactive::search_brains(&brain, &query, provider) },
+                    )
                     .await;
                 if let Some(this) = this.upgrade() {
                     this.update(cx, |this, cx| {
@@ -687,6 +701,9 @@ impl Render for AnswerNote {
                             .child(
                                 h_flex()
                                     .gap_1()
+                                    .children(
+                                        self.avatar.map(|face| face.portrait(None).render(24.)),
+                                    )
                                     .when(reviewing, |row| row.child(super::slack_logo()))
                                     .child(
                                         Label::new(if reviewing {

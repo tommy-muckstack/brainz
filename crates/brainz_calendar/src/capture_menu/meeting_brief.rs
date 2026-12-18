@@ -38,6 +38,55 @@ fn icon(
         .tooltip(Tooltip::text(label))
 }
 
+fn earlier_turns(
+    key: &str,
+    turns: &[(String, Option<String>)],
+    window: &mut Window,
+    cx: &mut App,
+) -> Vec<AnyElement> {
+    let mut rows = Vec::new();
+    for (index, (message, clarification)) in turns.iter().enumerate() {
+        let id = format!("{key}-before-{index}");
+        rows.push(
+            div()
+                .w_full()
+                .min_w_0()
+                .pl_4()
+                .child(
+                    div()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(16.))
+                        .bg(rgb(0xe7edf6))
+                        .debug_selector(|| "chat-question".into())
+                        .child(selectable(&id, message, true, window, cx)),
+                )
+                .into_any_element(),
+        );
+        if let Some(reply) = clarification {
+            rows.push(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .child(selectable(&id, reply, false, window, cx))
+                    .into_any_element(),
+            );
+        }
+    }
+    rows
+}
+
+fn title_size(width: f32) -> f32 {
+    if width < 420. {
+        25.
+    } else if width < 610. {
+        31.
+    } else {
+        39.
+    }
+}
+
 fn paper_text(editor: &mut Editor, size: f32, cx: &mut Context<Editor>) {
     editor.set_text_style_refinement(gpui::TextStyleRefinement {
         font_family: Some("Google Sans".into()),
@@ -791,6 +840,7 @@ impl ResultNote {
         if brief.running.is_none()
             && brief.waiting.is_none()
             && self.images.items.is_empty()
+            && self.images.files.is_empty()
             && slack::reuse_message(question)
             && let Some(text) = brief
                 .parts
@@ -865,6 +915,7 @@ impl ResultNote {
                     },
                     brain,
                     images,
+                    self.images.files.clone(),
                 );
             }
             let (goal, request) = if brief.task() {
@@ -925,6 +976,7 @@ impl ResultNote {
                 },
                 brain,
                 images,
+                self.images.files.clone(),
             )
         })();
         match answer {
@@ -1017,7 +1069,13 @@ impl ResultNote {
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .child(brief.meeting.title.clone()),
                         )
-                        .child(div().text_size(px(17.)).child(detail.clone()))
+                        .when(work.status == Status::Working, |body| {
+                            body.child(self.face.building(cx.reduce_motion()))
+                        })
+                        .when(
+                            !detail.trim().is_empty() && !detail.eq_ignore_ascii_case(status),
+                            |body| body.child(div().text_size(px(17.)).child(detail.clone())),
+                        )
                         .children(
                             work.reason
                                 .clone()
@@ -1187,7 +1245,29 @@ impl ResultNote {
                         .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                 );
         if brief.more {
-            let mut extras = h_flex().justify_end().gap_2().flex_wrap().px_4().pb_1();
+            let mut extras = h_flex()
+                .justify_end()
+                .gap_2()
+                .flex_wrap()
+                .px_4()
+                .pb_1()
+                .child(
+                    Button::new("reviewers", "Prompts & second opinions")
+                        .label_size(LabelSize::Small)
+                        .color(ink(MUTED))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(brief) = &mut this.brief {
+                                brief.more = false;
+                                brief.panel = Panel::Chat;
+                                brief.auto_chat = false;
+                                brief.open = true;
+                                brief.reviewers_open = !brief.reviewers_open;
+                                window.focus(&brief.input.focus_handle(cx), cx);
+                            }
+                            this.refresh_tables(false, window, cx);
+                            cx.notify();
+                        })),
+                );
             if let Some(id) = meeting.capture {
                 extras = extras.child(
                     Button::new("brief-transcript", "Transcript")
@@ -1514,9 +1594,18 @@ impl ResultNote {
         if !brief.task() || brief.review.is_some() || brief.title_editor.is_some() {
             return;
         }
+        let size = title_size(brief.page_width(window));
         let field = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            paper_text(&mut editor, 25., cx);
+            paper_text(&mut editor, size, cx);
+            editor.set_text_style_refinement(gpui::TextStyleRefinement {
+                font_family: Some("Google Sans".into()),
+                font_weight: Some(gpui::FontWeight::SEMIBOLD),
+                font_size: Some(px(size).into()),
+                line_height: Some(gpui::relative(1.18)),
+                color: Some(rgb(INK).into()),
+                ..Default::default()
+            });
             editor.set_text(brief.meeting.title.clone(), window, cx);
             editor.select_all(&Default::default(), window, cx);
             editor
@@ -1770,27 +1859,20 @@ impl ResultNote {
     ) -> AnyElement {
         let meeting = &brief.meeting;
         let width = brief.page_width(window);
-        let size = if width < 420. {
-            25.
-        } else if width < 610. {
-            31.
-        } else {
-            39.
-        };
+        let size = title_size(width);
         let mut doc = v_flex().w(px(width)).min_w_0().h_full();
         if let Some((field, _)) = &brief.title_editor {
             doc = doc.child(
                 div()
                     .debug_selector(|| "task-title-editor".into())
                     .w_full()
-                    .h(px(44.))
-                    .border_b_1()
-                    .border_color(rgb(0x3455ae))
+                    .h(px(size * 1.18))
                     .child(field.clone()),
             );
         } else {
             doc = doc.child(
                 div()
+                    .font_family("Google Sans")
                     .text_size(px(size))
                     .line_height(gpui::relative(1.18))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1895,7 +1977,14 @@ impl ResultNote {
                             .size(ButtonSize::Compact)
                             .aria_label("Draft in Slack")
                             .tooltip(Tooltip::text("Draft in Slack"))
-                            .child(slack_logo())
+                            .child(
+                                h_flex()
+                                    .size(px(20.))
+                                    .rounded_md()
+                                    .justify_center()
+                                    .bg(rgb(0x4a154b))
+                                    .child(slack_logo()),
+                            )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if !this.save(cx) {
                                     return;
@@ -2067,9 +2156,10 @@ impl ResultNote {
                     h_flex()
                         .w_full()
                         .gap_2()
+                        .flex_wrap()
                         .mb_2()
                         .px_3()
-                        .py_1()
+                        .py_2()
                         .bg(rgb(0xfff7cc))
                         .rounded_lg()
                         .child(
@@ -2080,17 +2170,47 @@ impl ResultNote {
                                 .text_color(rgb(0x694b04))
                                 .child("Proposed edit"),
                         )
-                        .child(Button::new("deny-edit", "Deny").color(ink(INK)).on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.finish_revision(false, window, cx)
-                            }),
-                        ))
-                        .child(
-                            Button::new("accept-edit", "Accept")
-                                .color(ink(0x285337))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.finish_revision(true, window, cx)
-                                })),
+                        .children(
+                            [
+                                ("deny-edit", "Deny", 0xffeeee, 0x992c2c),
+                                ("append-edit", "Append to bottom", 0xffffff, 0x263d82),
+                                ("accept-edit", "Accept", 0x176644, 0xffffff),
+                            ]
+                            .into_iter()
+                            .map(
+                                |(id, label, background, foreground)| {
+                                    h_flex()
+                                        .id(id)
+                                        .tab_index(0_isize)
+                                        .cursor_pointer()
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .bg(rgb(background))
+                                        .text_color(rgb(foreground))
+                                        .border_1()
+                                        .border_color(rgb(if id == "accept-edit" {
+                                            background
+                                        } else {
+                                            foreground
+                                        }))
+                                        .text_size(px(13.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .hover(|style| style.opacity(0.82))
+                                        .child(label)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if id == "append-edit" {
+                                                this.append_revision(window, cx);
+                                            } else {
+                                                this.finish_revision(
+                                                    id == "accept-edit",
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        }))
+                                },
+                            ),
                         ),
                 )
                 .child(
@@ -2213,7 +2333,14 @@ impl ResultNote {
                         .tab_index(0_isize)
                         .tooltip(Tooltip::text("Review an unsent draft in Slack"))
                         .aria_label("Draft in Slack")
-                        .child(slack_logo())
+                        .child(
+                            h_flex()
+                                .size(px(20.))
+                                .rounded_md()
+                                .justify_center()
+                                .bg(rgb(0x4a154b))
+                                .child(slack_logo()),
+                        )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(brief) = &mut this.brief {
                                 brief.slack = Some(slack_review(&draft, "", window, cx));
@@ -2262,73 +2389,84 @@ impl ResultNote {
                     );
                 }
             }
-            thread = thread.child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .flex_none()
-                    .gap_2()
-                    .child(
-                        div().w_full().min_w_0().pl_4().child(
+            thread = thread
+                .children(earlier_turns(&part.key, &part.prior_turns, window, cx))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_none()
+                        .gap_2()
+                        .child(
+                            div().w_full().min_w_0().pl_4().child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(16.))
+                                    .bg(rgb(0xe7edf6))
+                                    .debug_selector(|| "chat-question".into())
+                                    .child(selectable(&part.key, &part.title, true, window, cx)),
+                            ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .text_size(px(12.))
+                                .text_color(rgb(MUTED))
+                                .when(part.author != "You", |row| {
+                                    let role = worker_faces::named_role(&part.author)
+                                        .unwrap_or(brief.lead);
+                                    if role == brief.lead {
+                                        row.child(self.face.portrait(None).render(20.))
+                                    } else {
+                                        row.child(role.badge(("reply-author", i), 20.))
+                                    }
+                                })
+                                .child(if part.author.is_empty() {
+                                    brief.lead.name().to_owned()
+                                } else {
+                                    part.author.clone()
+                                }),
+                        )
+                        .child(
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(16.))
-                                .bg(rgb(0xe7edf6))
-                                .debug_selector(|| "chat-question".into())
-                                .child(selectable(&part.key, &part.title, true, window, cx)),
+                                .child(selectable(&part.key, &part.body, false, window, cx)),
+                        )
+                        .when(
+                            part.suggestion.is_some() && brief.selected != part.key,
+                            |row| {
+                                let key = part.key.clone();
+                                row.child(
+                                    Button::new(("review", i), "View suggestion")
+                                        .color(ink(0x3959ad))
+                                        .size(ButtonSize::Compact)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.select_part(key.clone(), window, cx)
+                                        })),
+                                )
+                            },
+                        )
+                        .child(
+                            actions
+                                .child(div().flex_1())
+                                .child(feedback_on_paper(&self.root, &part.key, window, cx)),
                         ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .text_size(px(12.))
-                            .text_color(rgb(MUTED))
-                            .when(part.author != "You", |row| {
-                                let role =
-                                    worker_faces::named_role(&part.author).unwrap_or(brief.lead);
-                                row.child(role.badge(("reply-author", i), 20.))
-                            })
-                            .child(if part.author.is_empty() {
-                                brief.lead.name().to_owned()
-                            } else {
-                                part.author.clone()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .child(selectable(&part.key, &part.body, false, window, cx)),
-                    )
-                    .when(
-                        part.suggestion.is_some() && brief.selected != part.key,
-                        |row| {
-                            let key = part.key.clone();
-                            row.child(
-                                Button::new(("review", i), "View suggestion")
-                                    .color(ink(0x3959ad))
-                                    .size(ButtonSize::Compact)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.select_part(key.clone(), window, cx)
-                                    })),
-                            )
-                        },
-                    )
-                    .child(
-                        actions
-                            .child(div().flex_1())
-                            .child(feedback_on_paper(&self.root, &part.key, window, cx)),
-                    ),
-            );
+                );
         }
         if empty && brief.waiting.is_none() {
             thread = thread
                 .justify_center()
                 .items_center()
-                .child(brief.lead.badge("chat-lead", 48.))
+                .child(
+                    self.face
+                        .portrait(None)
+                        .render(48.)
+                        .debug_selector(|| "task-chat-avatar".into()),
+                )
                 .child(div().text_size(px(17.)).child(if brief.task() {
                     "What would you change?"
                 } else {
@@ -2338,6 +2476,7 @@ impl ResultNote {
         if let Some(key) = &brief.waiting {
             if let Some(job) = brief.related.iter().find(|job| job.key == *key) {
                 thread = thread
+                    .children(earlier_turns(&job.key, &job.prior_turns, window, cx))
                     .child(
                         div()
                             .rounded_xl()
@@ -2350,7 +2489,7 @@ impl ResultNote {
                     .child(
                         h_flex()
                             .gap_1p5()
-                            .child(brief.lead.badge("waiting-lead", 20.))
+                            .child(self.face.portrait(None).render(20.))
                             .child(
                                 div()
                                     .flex_1()
@@ -2492,20 +2631,6 @@ impl ResultNote {
             h_flex()
                 .gap_1()
                 .child(chat_images::picker(&self.images, cx))
-                .child(
-                    icon(
-                        "reviewers",
-                        IconName::Sparkle,
-                        "Prompts and second opinions",
-                        brief.reviewer.is_some(),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(b) = &mut this.brief {
-                            b.reviewers_open = !b.reviewers_open;
-                        }
-                        cx.notify();
-                    })),
-                )
                 .child(
                     div()
                         .debug_selector(|| "result-input".into())
