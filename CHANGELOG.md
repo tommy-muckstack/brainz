@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.136 (2026-12-18)
+
 ### Improved
 
 - Search your screenshots and recordings in Captures, jump to the moment something was said, copy full-size video frames, magnify selections, and control Mac audio separately.
