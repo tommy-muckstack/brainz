@@ -223,6 +223,26 @@ hex SHA-256 digest of the canonical Brain directory path bytes. Pin IDs
 remain stable across changes to order, target and color. Moving the Brain
 to another directory selects a separate set of settings.
 
+### Catch me up
+
+Select a project in the gear menu and choose **Catch me up**, or type
+“Catch me up on Growth” in Ask Brainz. With a project selected, “Catch me
+up” works too. Resume workspace still opens the saved file.
+
+The local worker checks the pinned Markdown file and project tags among
+the latest 500 eligible notes. It uses up to eight matching notes, twelve
+recent project results or requests, and three linked Slack threads. Review
+the source list in Needs you when prompted. The worker reads the approved
+threads through the final page and leaves out any it cannot finish. It
+never scans a channel. The provider gets bounded excerpts, including the
+end of long threads. Disabled and unavailable sources appear in the result.
+
+Ready shows up to three changes with a source and a suggested action.
+The first run establishes a baseline. Each successful catch-up stores source
+fingerprints with its local result. Deleting that result falls back to the
+last retained catch-up for this project. With no retained catch-up, the
+next run starts fresh. Catch-ups run only when requested.
+
 ## Run background work {#codex}
 
 With Codex selected, starting a task from **Crew** runs the [Codex CLI](https://developers.openai.com/codex/noninteractive)
