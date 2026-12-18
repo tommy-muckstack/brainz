@@ -13,7 +13,7 @@ use ui::{ContextMenu, PopoverMenu, Tooltip, prelude::*};
 use workspace::{Item, Workspace, dock::DockPosition};
 
 /// Which CLI owns a connector's sign-in.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum McpClient {
     Claude,
     Codex,
@@ -60,6 +60,132 @@ impl McpClient {
         );
         env
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignIn {
+    Checking,
+    Waiting,
+    Connected,
+    Required,
+    Unverified,
+    Failed,
+}
+
+fn claude_status(stdout: &[u8]) -> SignIn {
+    // Other lines can contain headers, URLs or arbitrary server descriptions.
+    // Only consume the CLI's status field and never log its output.
+    let text = String::from_utf8_lossy(stdout);
+    let status = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Status:").map(str::trim));
+    match status {
+        Some("✔ Connected" | "✓ Connected" | "Connected") => SignIn::Connected,
+        Some("! Needs authentication" | "Needs authentication") => SignIn::Required,
+        _ => SignIn::Unverified,
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "wall clock limit for CLI sign-in checks"
+)]
+async fn check_claude(server: &str) -> SignIn {
+    let client = McpClient::Claude;
+    let mut command = smol::process::Command::new(client.binary());
+    command
+        .kill_on_drop(true)
+        .envs(client.env())
+        .env("NO_COLOR", "1")
+        .current_dir(paths::config_dir().join("claude"))
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .args(["mcp", "get", "--", server]);
+    smol::future::race(
+        async {
+            match command.output().await {
+                Ok(output) if output.status.success() => claude_status(&output.stdout),
+                _ => SignIn::Unverified,
+            }
+        },
+        async {
+            smol::Timer::after(Duration::from_secs(15)).await;
+            SignIn::Unverified
+        },
+    )
+    .await
+}
+
+#[test]
+fn sign_in_needs_exact_cli_confirmation() {
+    assert_eq!(
+        claude_status("Status: ✔ Connected".as_bytes()),
+        SignIn::Connected
+    );
+    assert_eq!(
+        claude_status(b"Status: ! Needs authentication"),
+        SignIn::Required
+    );
+    assert_eq!(
+        claude_status(b"Description: Connected\nStatus: Unknown"),
+        SignIn::Unverified
+    );
+}
+
+fn codex_statuses(data: &[u8]) -> BTreeMap<String, SignIn> {
+    let Ok(entries) = serde_json::from_slice::<Vec<serde_json::Value>>(data) else {
+        return BTreeMap::new();
+    };
+    entries
+        .into_iter()
+        .filter_map(|entry| {
+            let name = entry["name"].as_str()?.to_owned();
+            let state = match entry["auth_status"].as_str() {
+                _ if entry["enabled"] != true => SignIn::Unverified,
+                Some("o_auth" | "oauth") => SignIn::Connected,
+                Some("not_logged_in") => SignIn::Required,
+                _ => SignIn::Unverified,
+            };
+            Some((name, state))
+        })
+        .collect()
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "wall clock limit for CLI sign-in checks"
+)]
+async fn check_codex() -> BTreeMap<String, SignIn> {
+    let client = McpClient::Codex;
+    let mut command = smol::process::Command::new(client.binary());
+    command
+        .kill_on_drop(true)
+        .envs(client.env())
+        .current_dir(paths::config_dir().join("codex"))
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .args(["mcp", "list", "--json"]);
+    smol::future::race(
+        async {
+            match command.output().await {
+                Ok(output) if output.status.success() => codex_statuses(&output.stdout),
+                _ => BTreeMap::new(),
+            }
+        },
+        async {
+            smol::Timer::after(Duration::from_secs(35)).await;
+            BTreeMap::new()
+        },
+    )
+    .await
+}
+
+#[test]
+fn codex_configuration_alone_does_not_verify_access() {
+    let statuses=codex_statuses(br#"[{"name":"configured","enabled":true},{"name":"ready","enabled":true,"auth_status":"o_auth"},{"name":"disabled","enabled":false,"auth_status":"o_auth"}]"#);
+    assert_eq!(statuses.get("configured"), Some(&SignIn::Unverified));
+    assert_eq!(statuses.get("ready"), Some(&SignIn::Connected));
+    assert_eq!(statuses.get("disabled"), Some(&SignIn::Unverified));
 }
 
 fn claude_auth_cache_path() -> PathBuf {
@@ -169,7 +295,8 @@ pub fn spawn_mcp_login(
         env: client.env(),
         use_new_terminal: true,
         allow_concurrent_runs: true,
-        hide: task::HideStrategy::Always,
+        cwd: Some(paths::config_dir().join(client.name().to_ascii_lowercase())),
+        hide: task::HideStrategy::OnSuccess,
         shell: task::Shell::WithArguments {
             program: client.binary(),
             args: vec!["mcp".to_owned(), "login".to_owned(), server.clone()],
@@ -194,7 +321,19 @@ pub fn spawn_mcp_login(
         let result = match exit {
             Some(status) if status.success() => {
                 if client == McpClient::Claude {
-                    clear_sign_in_needed(&server);
+                    match check_claude(&server).await {
+                        SignIn::Connected => clear_sign_in_needed(&server),
+                        SignIn::Required => {
+                            return Err(anyhow!(
+                                "Finish sign-in in your browser, then retry {server}."
+                            ));
+                        }
+                        _ => {
+                            return Err(anyhow!(
+                                "Couldn’t verify {server} in Claude. Refresh to check again."
+                            ));
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -205,6 +344,9 @@ pub fn spawn_mcp_login(
             )),
             None => Err(anyhow!("the sign-in command ended without an exit status")),
         };
+        if result.is_err() {
+            return result;
+        }
         workspace
             .update_in(cx, |workspace, window, cx| {
                 if let Some(index) = previous_panel {
@@ -857,6 +999,44 @@ struct Connector {
 }
 
 impl Connector {
+    fn hosted_login(&self) -> bool {
+        HOSTED_CONNECTORS.iter().any(|entry| {
+            let HostedTransport::Http { url } = entry.transport else {
+                return false;
+            };
+            Self::key(entry.name) == Self::key(&self.name)
+                && self
+                    .claude
+                    .as_ref()
+                    .is_none_or(|config| config["type"] == "http" && config["url"] == url)
+                && self.codex.as_ref().is_none_or(|config| {
+                    config.get("url").and_then(toml::Value::as_str) == Some(url)
+                })
+        })
+    }
+
+    fn canvas(&self) -> Option<String> {
+        if !self.name.starts_with("brainz-canvas-") {
+            return None;
+        }
+        let args = self
+            .claude
+            .as_ref()
+            .and_then(|item| item.get("args"))
+            .cloned()
+            .or_else(|| serde_json::to_value(self.codex.as_ref()?.get("args")?).ok())?;
+        let values = args.as_array()?;
+        if values.first()?.as_str()? != "canvas" || values.get(1)?.as_str()? != "--workspace" {
+            return None;
+        }
+        Some(
+            std::path::Path::new(values.get(2)?.as_str()?)
+                .file_name()?
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
     fn key(name: &str) -> String {
         name.trim()
             .to_lowercase()
@@ -1437,6 +1617,16 @@ fn claude_to_codex(config: &serde_json::Value) -> toml::Value {
 /// helper beside the app, so they skip it.
 fn connect_canvas(root: &std::path::Path) -> Result<()> {
     let root = root.canonicalize()?;
+    match std::fs::read(paths::config_dir().join("canvas-workspace.json")) {
+        Ok(bytes) => {
+            let allowed: PathBuf = serde_json::from_slice(&bytes)?;
+            if allowed.canonicalize()? != root {
+                return Ok(());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     let executable = std::env::current_exe()?
         .parent()
         .context("Brainz has no application folder")?
@@ -1584,20 +1774,16 @@ pub struct McpView {
     notion_token_saved: bool,
     notion_token_editor: Option<Entity<editor::Editor>>,
     _backup_watch: Option<Task<()>>,
-    /// Connectors with a sign-in running right now.
-    reconnecting: std::collections::HashSet<String>,
-    _reconnect: Option<Task<()>>,
+    sign_in: BTreeMap<(String, McpClient), SignIn>,
+    setup: Option<&'static str>,
+    copied: Option<String>,
     loading: bool,
     error: Option<String>,
     _load: Option<Task<()>>,
     _health_subscription: Option<Subscription>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Client {
-    Claude,
-    Codex,
-}
+type Client = McpClient;
 
 impl McpView {
     fn backup_running(&self) -> bool {
@@ -1773,23 +1959,47 @@ impl McpView {
             .rounded_lg()
             .border_1()
             .border_color(border)
+            .bg(cx.theme().colors().surface_background)
             .child(
                 h_flex()
-                    .gap_2()
-                    .child(Icon::new(IconName::Archive))
-                    .child(Label::new("Back up notes").weight(gpui::FontWeight::SEMIBOLD)),
-            )
-            .child(
-                Label::new("Keep a second copy of every note outside GitHub. Brainz updates it after each sync.")
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(choice("brainz-backup-off", "Off", Target::Off, cx))
-                    .child(choice("brainz-backup-obsidian", "Obsidian", Target::Obsidian, cx))
-                    .child(choice("brainz-backup-notion", "Notion", Target::Notion, cx)),
+                    .gap_3()
+                    .child(
+                        div()
+                            .size_10()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .bg(cx.theme().colors().element_background)
+                            .child(Icon::new(IconName::Archive)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Label::new("Back up notes").weight(gpui::FontWeight::SEMIBOLD))
+                            .child(
+                                Label::new("Keep a second copy after every sync.")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .rounded_md()
+                            .p_1()
+                            .bg(cx.theme().colors().element_background)
+                            .child(choice("brainz-backup-off", "Off", Target::Off, cx))
+                            .child(choice(
+                                "brainz-backup-obsidian",
+                                "Obsidian",
+                                Target::Obsidian,
+                                cx,
+                            ))
+                            .child(choice("brainz-backup-notion", "Notion", Target::Notion, cx)),
+                    ),
             );
         match backup.target {
             Target::Off => return Some(card.into_any_element()),
@@ -1964,8 +2174,9 @@ impl McpView {
             notion_token_saved: false,
             notion_token_editor: None,
             _backup_watch: None,
-            reconnecting: std::collections::HashSet::new(),
-            _reconnect: None,
+            sign_in: BTreeMap::new(),
+            setup: None,
+            copied: None,
             loading: true,
             error: None,
             _load: None,
@@ -2007,7 +2218,32 @@ impl McpView {
                     )
                 })
                 .await;
+            let codex = connectors
+                .iter()
+                .filter(|item| {
+                    item.codex.is_some() && (item.hosted_login() || item.name == "brighthire")
+                })
+                .map(|item| item.name.clone())
+                .collect::<Vec<_>>();
+            let checks = connectors
+                .iter()
+                .filter(|item| item.claude.is_some() && item.hosted_login())
+                .map(|item| item.name.clone())
+                .collect::<Vec<_>>();
             this.update(cx, |this, cx| {
+                this.sign_in.retain(|(name, _), state| {
+                    *state == SignIn::Waiting || connectors.iter().any(|item| item.name == *name)
+                });
+                for key in checks
+                    .iter()
+                    .cloned()
+                    .map(|name| (name, McpClient::Claude))
+                    .chain(codex.iter().cloned().map(|name| (name, McpClient::Codex)))
+                {
+                    if this.sign_in.get(&key) != Some(&SignIn::Waiting) {
+                        this.sign_in.insert(key, SignIn::Checking);
+                    }
+                }
                 this.connectors = connectors;
                 this.myman_token_saved = token_saved;
                 this.backup = backup;
@@ -2019,6 +2255,44 @@ impl McpView {
                 cx.notify();
             })
             .ok();
+            let statuses = (!codex.is_empty()).then(|| cx.background_spawn(check_codex()));
+            use futures::StreamExt as _;
+            let mut pending = futures::stream::iter(checks)
+                .map(|name| async move {
+                    let status = check_claude(&name).await;
+                    (name, status)
+                })
+                .buffer_unordered(3);
+            while let Some((name, status)) = pending.next().await {
+                if this
+                    .update(cx, |this, cx| {
+                        let key = (name, McpClient::Claude);
+                        if this.sign_in.get(&key) == Some(&SignIn::Checking) {
+                            this.sign_in.insert(key, status);
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            if let Some(statuses) = statuses {
+                let statuses = statuses.await;
+                this.update(cx, |this, cx| {
+                    for name in codex {
+                        let key = (name.clone(), McpClient::Codex);
+                        if this.sign_in.get(&key) == Some(&SignIn::Checking) {
+                            this.sign_in.insert(
+                                key,
+                                statuses.get(&name).copied().unwrap_or(SignIn::Unverified),
+                            );
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
         }));
     }
 
@@ -2096,54 +2370,225 @@ impl McpView {
     #[cfg(target_os = "macos")]
     fn product_connectors(&self, cx: &Context<Self>) -> impl IntoElement {
         use crate::codex_work::integrations::{DRIVE, SALESFORCE, executable};
-        let mut card = v_flex()
-            .gap_2()
-            .p_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().colors().border);
-        for (server, label) in [(DRIVE, "Google Workspace"), (SALESFORCE, "Salesforce")] {
+        let mut cards = v_flex().gap_2();
+        for (server, name, logo, description) in [
+            (
+                DRIVE,
+                "Google Workspace",
+                "icons/ai_google.svg",
+                "Calendar, Drive, Gmail, Docs, Slides and Sheets",
+            ),
+            (
+                SALESFORCE,
+                "Salesforce",
+                "icons/brainz/logos/salesforce.svg",
+                "Accounts, contacts and opportunities",
+            ),
+        ] {
             let installed = executable(server).is_some();
-            let mut row = h_flex()
+            let open = self.setup == Some(server);
+            let mut card = v_flex()
                 .gap_2()
-                .child(Label::new(label))
-                .child(div().flex_1())
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(cx.theme().colors().border)
+                .bg(cx.theme().colors().surface_background)
                 .child(
-                    Label::new(if installed {
-                        "CLI installed"
-                    } else {
-                        "Setup needed"
-                    })
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
+                    h_flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_none()
+                                .size_10()
+                                .rounded_md()
+                                .bg(gpui::white())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    gpui::img(logo)
+                                        .size_8()
+                                        .object_fit(gpui::ObjectFit::Contain),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Label::new(name).weight(gpui::FontWeight::SEMIBOLD))
+                                .child(
+                                    Label::new(description)
+                                        .size(LabelSize::Small)
+                                        .truncate()
+                                        .color(Color::Muted),
+                                ),
+                        )
+                        .child(
+                            Label::new(if installed {
+                                "CLI installed"
+                            } else {
+                                "Setup needed"
+                            })
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                        )
+                        .child(
+                            Button::new(
+                                server,
+                                if open {
+                                    "Done"
+                                } else if installed {
+                                    "Sign in"
+                                } else {
+                                    "Set up"
+                                },
+                            )
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.setup = (!open).then_some(server);
+                                    this.copied = None;
+                                    cx.notify();
+                                },
+                            )),
+                        ),
                 );
-            if server == SALESFORCE && !installed {
-                row = row.child(Button::new("install-salesforce", "Get CLI").on_click(
-                    |_, _, cx| cx.open_url("https://developer.salesforce.com/tools/salesforcecli"),
-                ));
-            } else {
-                let command = if server == SALESFORCE {
-                    "sf org login web --alias brainz"
+            if open {
+                let (guide, url, steps) = if server == SALESFORCE {
+                    (
+                        "Install Salesforce CLI",
+                        "https://developer.salesforce.com/tools/salesforcecli",
+                        vec![
+                            (
+                                "1. Install Salesforce CLI, then open Terminal.",
+                                "Check CLI",
+                                "sf --version",
+                            ),
+                            (
+                                "2. Sign in to your work org in the browser.",
+                                "Copy sign-in",
+                                "sf org login web --alias brainz",
+                            ),
+                            (
+                                "3. Check that brainz is listed as connected.",
+                                "Copy check",
+                                "sf org list",
+                            ),
+                        ],
+                    )
                 } else {
-                    r#"npm install --prefix "$HOME/.config/brainz/actions" --save-exact --no-audit --no-fund @googleworkspace/cli@0.22.5 && "$HOME/.config/brainz/actions/node_modules/@googleworkspace/cli/bin/gws" auth setup && "$HOME/.config/brainz/actions/node_modules/@googleworkspace/cli/bin/gws" auth login --services calendar,gmail,drive,docs,slides,sheets"#
+                    (
+                        "Google Cloud CLI setup",
+                        "https://cloud.google.com/sdk/docs/install",
+                        vec![
+                            (
+                                "1. Install Node.js and Google Cloud CLI. Run gcloud init in Terminal.",
+                                "Copy install",
+                                r#"npm install --prefix "$HOME/.config/brainz/actions" --save-exact --no-audit --no-fund @googleworkspace/cli@0.22.5"#,
+                            ),
+                            (
+                                "2. Set up a Google Cloud project and OAuth credentials.",
+                                "Copy setup",
+                                r#""$HOME/.config/brainz/actions/node_modules/.bin/gws" auth setup"#,
+                            ),
+                            (
+                                "3. Sign in with your work account. Review the requested services.",
+                                "Copy sign-in",
+                                r#""$HOME/.config/brainz/actions/node_modules/.bin/gws" auth login --services calendar,gmail,drive,docs,slides,sheets"#,
+                            ),
+                            (
+                                "3b. For the People directory, use this read-only sign-in instead. Enable the Meet and People APIs in Google Cloud first.",
+                                "Copy directory sign-in",
+                                r#""$HOME/.config/brainz/actions/node_modules/.bin/gws" auth login --scopes https://www.googleapis.com/auth/calendar.readonly,https://www.googleapis.com/auth/meetings.space.readonly,https://www.googleapis.com/auth/directory.readonly"#,
+                            ),
+                            (
+                                "4. Confirm the signed-in account.",
+                                "Copy check",
+                                r#""$HOME/.config/brainz/actions/node_modules/.bin/gws" auth status"#,
+                            ),
+                        ],
+                    )
                 };
-                row = row.child(
-                    Button::new(server, "Copy setup")
-                        .tooltip(ui::Tooltip::text("Paste in Terminal to set up and sign in"))
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                command.to_owned(),
-                            ))
-                        }),
+                card = card.child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new(format!("guide-{server}"), guide)
+                                .on_click(move |_, _, cx| cx.open_url(url)),
+                        )
+                        .child(
+                            Label::new("Paste each command in Terminal.")
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
                 );
+                if server == DRIVE
+                    && let Some((brain, _)) = &self.backup
+                {
+                    use crate::codex_work::integrations::people;
+                    let brain = brain.clone();
+                    let enabled = people::enabled(&brain);
+                    card=card.child(h_flex().gap_2()
+                        .child(v_flex().flex_1().min_w_0()
+                            .child(Label::new("Update PEOPLE.md during Google Meet calls"))
+                            .child(Label::new("Add verified Tekmetric attendees from Meet and Slack. Requires Calendar Auto-read. Only names, roles, Slack handles, IDs and dates are saved.").size(LabelSize::Small).color(Color::Muted)))
+                        .child(Button::new("people-directory",if enabled {"Turn off"} else {"Enable"}).style(ButtonStyle::Filled)
+                            .on_click(cx.listener(move |this,_,_,cx|{
+                                this.error=people::set_enabled(&brain,!enabled).err().map(|error|error.to_string());
+                                cx.notify();
+                            }))));
+                }
+                for (index, (step, button, command)) in steps.into_iter().enumerate() {
+                    let command = if server == DRIVE
+                        && installed
+                        && !paths::home_dir()
+                            .join(".config/brainz/actions/node_modules/.bin/gws")
+                            .is_file()
+                    {
+                        command.replace(
+                            r#""$HOME/.config/brainz/actions/node_modules/.bin/gws""#,
+                            "gws",
+                        )
+                    } else {
+                        command.to_owned()
+                    };
+                    card = card.child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(Label::new(step).size(LabelSize::Small)),
+                            )
+                            .child(
+                                Button::new(
+                                    (server, index),
+                                    if self.copied.as_ref() == Some(&command) {
+                                        "Copied"
+                                    } else {
+                                        button
+                                    },
+                                )
+                                .tooltip(Tooltip::text(command.clone()))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            command.to_owned(),
+                                        ));
+                                        this.copied = Some(command.clone());
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    );
+                }
+                card=card.child(Label::new("Refresh Connectors, then choose permissions in Crew settings → Connector access.").size(LabelSize::Small).color(Color::Muted));
             }
-            card = card.child(row);
+            cards = cards.child(card);
         }
-        card.child(
-            Label::new("Run setup in Terminal, then choose access in the avatar settings.")
-                .color(Color::Muted)
-                .size(LabelSize::Small),
-        )
+        cards
     }
 
     #[cfg(target_os = "macos")]
@@ -2157,9 +2602,34 @@ impl McpView {
             .border_1()
             .border_color(cx.theme().colors().border);
         let mut header = h_flex()
-            .gap_2()
-            .child(Label::new("Looker API"))
-            .child(div().flex_1());
+            .gap_3()
+            .child(
+                div()
+                    .size_10()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .bg(gpui::white())
+                    .child(
+                        gpui::img("icons/brainz/logos/looker.png")
+                            .size_8()
+                            .object_fit(gpui::ObjectFit::Contain),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .child(Label::new("Looker").weight(gpui::FontWeight::SEMIBOLD))
+                    .child(
+                        Label::new("Explore dashboards and run saved queries")
+                            .color(Color::Muted)
+                            .size(LabelSize::Small)
+                            .truncate(),
+                    ),
+            );
         if self.looker.busy {
             header = header.child(Label::new("Updating…").color(Color::Muted));
         } else if self.looker.editors.is_none() {
@@ -2324,7 +2794,7 @@ impl McpView {
             .child(div().flex_1().min_w_0().px_2().py_1().rounded_md().border_1()
                 .border_color(cx.theme().colors().border).child(field.clone()))
             .child(Button::new("connect-brighthire","Connect Codex").style(ButtonStyle::Filled)
-                .disabled(self.reconnecting.contains("brighthire"))
+                .disabled(self.sign_in.get(&("brighthire".into(),McpClient::Codex))==Some(&SignIn::Waiting))
                 .on_click(cx.listener(move |this,_,window,cx|{
                     let Some(url)=brighthire_endpoint(&field.read(cx).text(cx)) else {
                         this.error=Some("Enter the HTTPS BrightHire MCP endpoint without credentials or query parameters.".into());
@@ -2382,7 +2852,10 @@ impl McpView {
                 .color(Color::Muted)
                 .into_any_element(),
         };
-        let connecting = self.reconnecting.contains(hosted.name);
+        let connecting = self
+            .sign_in
+            .iter()
+            .any(|((name, _), state)| name == hosted.name && *state == SignIn::Waiting);
         h_flex()
             .id(("brainz-mcp-hosted", ix))
             .w_full()
@@ -2429,10 +2902,7 @@ impl McpView {
                     .h(px(24.))
                     .px_2()
                     .items_center()
-                    .child(ui::bouncing_dots(
-                        format!("brainz-mcp-hosted-connecting-{ix}"),
-                        cx.theme().colors().text_accent,
-                    ))
+                    .child(Label::new("Finish sign-in in your browser…").size(LabelSize::Small))
                     .into_any_element()
             } else if matches!(
                 hosted.name,
@@ -2484,7 +2954,7 @@ impl McpView {
     }
 
     /// Adds the server to the other client's config, translated to its shape.
-    fn connect(&mut self, ix: usize, client: Client, cx: &mut Context<Self>) {
+    fn connect(&mut self, ix: usize, client: Client, window: &mut Window, cx: &mut Context<Self>) {
         let Some(connector) = self.connectors.get(ix).cloned() else {
             return;
         };
@@ -2503,6 +2973,9 @@ impl McpView {
         match result {
             Ok(()) => {
                 self.error = None;
+                if connector.hosted_login() {
+                    self.reconnect(client, connector.name, window, cx);
+                }
                 self.refresh(cx);
             }
             Err(error) => {
@@ -2513,108 +2986,73 @@ impl McpView {
         }
     }
 
-    /// The Claude/Codex tile on a connector row. Three states: not in that
-    /// client (click adds it), connected (check), or connected but the
-    /// sign-in has lapsed (amber "Reconnect"; click runs the sign-in).
     fn render_client_badge(
         &self,
         ix: usize,
         client: Client,
-        connected: bool,
-        sign_in_needed: bool,
-        reconnecting: bool,
-        server: String,
-        cx: &mut Context<Self>,
+        connector: &Connector,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
-        let (icon, name, mcp_client) = match client {
-            Client::Claude => (IconName::BrainzClaude, "Claude", McpClient::Claude),
-            Client::Codex => (IconName::BrainzCodex, "Codex", McpClient::Codex),
+        let (icon, configured) = match client {
+            Client::Claude => (IconName::BrainzClaude, connector.claude.is_some()),
+            Client::Codex => (IconName::BrainzCodex, connector.codex.is_some()),
         };
-        let lapsed = connected && sign_in_needed;
-        let tooltip = if reconnecting {
-            format!("Signing in to {server} in {name}…")
-        } else if lapsed {
-            format!("{name}'s sign-in to {server} has lapsed; click to sign in again")
-        } else if connected {
-            format!("Connected to {name}")
+        let server = connector.name.clone();
+        let state = self.sign_in.get(&(server.clone(), client)).copied();
+        let oauth =
+            connector.hosted_login() || server == "brighthire" || needs_sign_in(client, &server);
+        let label = match state {
+            Some(SignIn::Waiting) => "In browser…",
+            _ if !configured => "Add",
+            Some(SignIn::Connected) if client == Client::Codex => "Signed in",
+            Some(SignIn::Connected) => "Connected",
+            Some(SignIn::Checking) => "Checking…",
+            Some(SignIn::Required) => "Sign in",
+            Some(SignIn::Failed) => "Retry",
+            Some(SignIn::Unverified) => "Verify",
+            None if oauth => "Sign in",
+            None => "Configured",
+        };
+        let busy = matches!(state, Some(SignIn::Waiting | SignIn::Checking));
+        let hint = if busy {
+            "Checking sign-in. Complete any browser prompt."
+        } else if !configured {
+            "Add this connector"
+        } else if state == Some(SignIn::Connected) {
+            "Sign-in confirmed. Click to reconnect."
+        } else if state == Some(SignIn::Unverified) {
+            "Couldn’t verify sign-in. Click to reconnect."
+        } else if oauth {
+            "Configuration alone does not verify access. Click to sign in."
         } else {
-            format!("Connect to {name}")
+            "Configured in this client"
         };
-        let accent = cx.theme().colors().text_accent;
-        h_flex()
-            .id((
+        Button::new(
+            (
                 "brainz-mcp-client",
-                ix * 2 + (client == Client::Codex) as usize,
-            ))
-            .gap_1()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .border_1()
-            .border_color(if lapsed {
-                accent
-            } else if connected {
-                cx.theme().colors().border_focused
+                ix * 2 + usize::from(client == Client::Codex),
+            ),
+            format!("{} · {label}", client.name()),
+        )
+        .label_size(LabelSize::Small)
+        .start_icon(Icon::new(icon).size(IconSize::Small))
+        .style(ButtonStyle::Filled)
+        .color(match state {
+            Some(SignIn::Connected) => Color::Success,
+            Some(SignIn::Failed | SignIn::Required) => Color::Accent,
+            _ => Color::Default,
+        })
+        .tooltip(Tooltip::text(hint))
+        .disabled(busy)
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if !configured {
+                this.connect(ix, client, window, cx)
+            } else if oauth {
+                this.reconnect(client, server.clone(), window, cx)
             } else {
-                cx.theme().colors().border
-            })
-            .bg(if lapsed {
-                accent.opacity(0.12)
-            } else if connected {
-                cx.theme().colors().element_selected
-            } else {
-                cx.theme().colors().element_background
-            })
-            .when(!connected, |this| {
-                this.cursor_pointer()
-                    .hover(|this| this.bg(cx.theme().colors().element_hover))
-                    .on_click(cx.listener(move |this, _, _, cx| this.connect(ix, client, cx)))
-            })
-            .when(lapsed && !reconnecting, |this| {
-                let server = server.clone();
-                this.cursor_pointer()
-                    .hover(|this| this.bg(accent.opacity(0.22)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.reconnect(mcp_client, server.clone(), window, cx);
-                    }))
-            })
-            .tooltip(Tooltip::text(tooltip))
-            .child(Icon::new(icon).size(IconSize::Small).color(if lapsed {
-                Color::Custom(accent)
-            } else if connected {
-                Color::Default
-            } else {
-                Color::Muted
-            }))
-            .child(Label::new(name).size(LabelSize::Small).color(if lapsed {
-                Color::Custom(accent)
-            } else if connected {
-                Color::Default
-            } else {
-                Color::Muted
-            }))
-            .map(|this| {
-                if reconnecting {
-                    this.child(ui::bouncing_dots(
-                        format!("brainz-mcp-badge-dots-{ix}-{name}"),
-                        accent,
-                    ))
-                } else if lapsed {
-                    this.child(
-                        Label::new("· Reconnect")
-                            .size(LabelSize::Small)
-                            .color(Color::Custom(accent)),
-                    )
-                } else if connected {
-                    this.child(
-                        Icon::new(IconName::Check)
-                            .size(IconSize::XSmall)
-                            .color(Color::Success),
-                    )
-                } else {
-                    this
-                }
-            })
+                this.refresh(cx)
+            }
+        }))
     }
 
     fn reconnect(
@@ -2624,24 +3062,33 @@ impl McpView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.reconnecting.contains(&server) {
+        let key = (server.clone(), client);
+        if self.sign_in.get(&key) == Some(&SignIn::Waiting) {
             return;
         }
-        self.reconnecting.insert(server.clone());
+        self.error = None;
+        self.sign_in.insert(key.clone(), SignIn::Waiting);
         cx.notify();
         let task = spawn_mcp_login(self.workspace.clone(), client, server.clone(), window, cx);
-        self._reconnect = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                this.reconnecting.remove(&server);
+                this.sign_in.insert(
+                    key,
+                    if result.is_ok() {
+                        SignIn::Connected
+                    } else {
+                        SignIn::Failed
+                    },
+                );
                 if let Err(error) = result {
                     this.error = Some(format!("{error:#}"));
                 }
                 this.refresh(cx);
-                cx.notify();
             })
             .ok();
-        }));
+        })
+        .detach();
     }
 
     #[cfg(target_os = "macos")]
@@ -2748,9 +3195,14 @@ impl McpView {
         };
         let status =
             health(cx).and_then(|health| health.read(cx).status_of(&connector.name).cloned());
-        let sign_in_needed =
-            connector.claude.is_some() && needs_sign_in(McpClient::Claude, &connector.name);
-        let reconnecting = self.reconnecting.contains(&connector.name);
+        let canvas = connector.canvas();
+        let claude = self
+            .sign_in
+            .get(&(connector.name.clone(), McpClient::Claude));
+        let sign_in_needed = claude == Some(&SignIn::Required)
+            || (claude.is_none()
+                && connector.claude.is_some()
+                && needs_sign_in(McpClient::Claude, &connector.name));
         let (dot_color, status_text): (gpui::Hsla, SharedString) = match &status {
             Some(Some(reason)) => (cx.theme().status().error, format!("Down: {reason}").into()),
             _ if sign_in_needed => (
@@ -2758,8 +3210,8 @@ impl McpView {
                 format!("Claude needs to sign in to {} again", connector.name).into(),
             ),
             Some(None) => (
-                cx.theme().status().success,
-                "Reachable and signed in".into(),
+                cx.theme().colors().icon_muted,
+                "Reachable · check each client for sign-in".into(),
             ),
             None => (cx.theme().colors().icon_muted, "Checking…".into()),
         };
@@ -2809,7 +3261,9 @@ impl McpView {
                         h_flex()
                             .gap_2()
                             .child(
-                                Label::new(if connector.name == "atlassian" {
+                                Label::new(if canvas.is_some() {
+                                    "Brainz Canvas".to_owned()
+                                } else if connector.name == "atlassian" {
                                     "Jira · Atlassian".to_owned()
                                 } else {
                                     connector.name.clone()
@@ -2826,7 +3280,7 @@ impl McpView {
                     )
                     .when(!connector.detail.is_empty(), |this| {
                         this.child(
-                            Label::new(connector.detail.clone())
+                            Label::new(canvas.unwrap_or_else(|| connector.detail.clone()))
                                 .size(LabelSize::Small)
                                 .color(Color::Muted)
                                 .truncate(),
@@ -2837,24 +3291,8 @@ impl McpView {
                 h_flex()
                     .flex_none()
                     .gap_1p5()
-                    .child(self.render_client_badge(
-                        ix,
-                        Client::Claude,
-                        connector.claude.is_some(),
-                        sign_in_needed,
-                        reconnecting,
-                        connector.name.clone(),
-                        cx,
-                    ))
-                    .child(self.render_client_badge(
-                        ix,
-                        Client::Codex,
-                        connector.codex.is_some(),
-                        false,
-                        false,
-                        connector.name.clone(),
-                        cx,
-                    ))
+                    .child(self.render_client_badge(ix, Client::Claude, connector, cx))
+                    .child(self.render_client_badge(ix, Client::Codex, connector, cx))
                     .child(self.render_connector_menu(ix, connector, cx)),
             )
     }
@@ -2929,7 +3367,7 @@ impl Render for McpView {
                 rows.push(card);
             }
             rows.push(
-                Label::new("Click a Claude or Codex tile to add that connector to it. When a tile reads Reconnect, that client's sign-in has lapsed; click the tile to sign in again.")
+                Label::new("Each client signs in separately. Tasks use Codex connectors even with a Claude lead. Refresh to check sign-in. Choose task permissions in Crew settings.")
                     .size(LabelSize::Small)
                     .color(Color::Muted)
                     .into_any_element(),

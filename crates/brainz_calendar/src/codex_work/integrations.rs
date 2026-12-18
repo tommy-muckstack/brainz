@@ -17,6 +17,9 @@ use std::{
     time::Instant,
 };
 
+#[path = "people.rs"]
+pub(crate) mod people;
+
 const CALENDAR: &str = "brainz:calendar";
 const MAIL: &str = "brainz:gmail";
 pub(crate) const DRIVE: &str = "brainz:drive";
@@ -70,6 +73,10 @@ pub(crate) fn executable(server: &str) -> Option<PathBuf> {
             .join(".config/brainz/actions/node_modules/@googleworkspace/cli/bin/gws");
         if local.is_file() {
             return Some(local);
+        }
+        let launcher = paths::home_dir().join(".config/brainz/actions/node_modules/.bin/gws");
+        if launcher.is_file() {
+            return Some(launcher);
         }
     }
     let name = match server {
@@ -967,9 +974,13 @@ impl Invocation<'_> {
             ensure!(
                 input.is_none()
                     && ((self.server == CALENDAR
-                        && args.starts_with(&["calendar".into(), "events".into(), "list".into()]))
+                        && (args.starts_with(&[
+                            "calendar".into(),
+                            "events".into(),
+                            "list".into()
+                        ]) || people::attendance_read(args)))
                         || (self.server == DRIVE && is_title_lookup(args))),
-                "Only invite and document title lookups are allowed"
+                "Only invite, attendance and document title lookups are allowed"
             );
         }
         let check = || -> Result<()> {
