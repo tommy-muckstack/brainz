@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.128 (2026-12-18)
+
 ### Improved
 
 - Permission setup checks again by itself while you're in System Settings: each row ticks off as you switch Brainz on, with a progress bar showing how many are ready. Screen Recording no longer needs a restart.
