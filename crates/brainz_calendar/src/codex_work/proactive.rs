@@ -453,8 +453,8 @@ pub(crate) fn meeting_links(brain: &Path, title: &str) -> Result<Vec<MeetingLink
     files.sort_by_cached_key(|(modified, path)| {
         std::cmp::Reverse((
             latest.as_ref() == Some(path),
-            terms(&path.to_string_lossy()).intersection(&keys).count(),
-            *modified,
+            !terms(&path.to_string_lossy()).is_disjoint(&keys),
+            note_date(path, Some(*modified)),
         ))
     });
     let owner = terms(&config.owner_label());
@@ -479,7 +479,8 @@ pub(crate) fn meeting_links(brain: &Path, title: &str) -> Result<Vec<MeetingLink
             || text
                 .lines()
                 .take(8)
-                .any(|line| line.starts_with("# ") && matches(line));
+                .any(|line| line.starts_with("# ") && matches(line))
+            || (meeting_record(path) && opens_with(&text, &keys));
         // Only a matching meeting note can date a link. Index files and
         // incidental mentions aren't evidence of the meeting date.
         let date = path
@@ -527,9 +528,11 @@ pub(super) fn prep_notes(brain: &Path, title: &str) -> Result<Option<String>> {
     let mut files = notes(brain, &config);
     files.sort_unstable_by(|left, right| right.cmp(left));
     let recaps = continuity::scan(brain, &files, &config, Local::now());
-    let mut text = continuity::previous(&recaps, title)
+    let topic = without_stop_words(title, &config);
+    let mut text = myman_meetings(&config, title, &topic)
         .into_iter()
-        .chain(context(brain, &files, title, title, &mut Vec::new()))
+        .chain(continuity::previous(&recaps, title))
+        .chain(context(brain, &files, &topic, title, &mut Vec::new()))
         .collect::<Vec<_>>()
         .join("\n\n");
     text.truncate(text.floor_char_boundary(7200));
@@ -543,7 +546,7 @@ pub(crate) fn matching_notes(brain: &Path, question: &str) -> Result<Option<Stri
 }
 
 pub(crate) fn matching_excerpts(brain: &Path, question: &str) -> Result<Vec<String>> {
-    excerpts(brain, question, 3)
+    excerpts(brain, question, 4)
 }
 
 pub(crate) fn recent(brain: &Path) -> Result<Vec<String>> {
@@ -573,7 +576,14 @@ pub(crate) fn recent(brain: &Path) -> Result<Vec<String>> {
 
 pub(super) fn excerpts(brain: &Path, question: &str, limit: usize) -> Result<Vec<String>> {
     let config = preferences_for(brain)?;
-    let mut keys = terms(question);
+    // Not `terms`, which drops meeting words like "monthly" and "review":
+    // in a question they are often what's being asked about.
+    let mut keys = question
+        .to_lowercase()
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| word.len() >= 3 && !matches!(*word, "the" | "and" | "with" | "for"))
+        .map(str::to_owned)
+        .collect::<HashSet<_>>();
     let filler = "what who which how are was were will have that this about from into our can could you please tell give show find summary summarize prepare draft brain work";
     keys.retain(|word| {
         !filler.split_whitespace().any(|filler| filler == word)
@@ -582,6 +592,8 @@ pub(super) fn excerpts(brain: &Path, question: &str, limit: usize) -> Result<Vec
                 .iter()
                 .any(|stop| stop.eq_ignore_ascii_case(word))
     });
+    // Match word forms, so "monthly pricing" finds "price" and "$30/mo".
+    let keys = keys.iter().map(|word| stem(word)).collect::<HashSet<_>>();
     if keys.is_empty() {
         return Ok(Vec::new());
     }
@@ -591,7 +603,7 @@ pub(super) fn excerpts(brain: &Path, question: &str, limit: usize) -> Result<Vec
     files.sort_by_cached_key(|(modified, path)| {
         std::cmp::Reverse((
             Some(path) == recap.as_ref(),
-            terms(&path.to_string_lossy()).intersection(&keys).count(),
+            stems(&path.to_string_lossy()).intersection(&keys).count(),
             *modified,
         ))
     });
@@ -602,7 +614,7 @@ pub(super) fn excerpts(brain: &Path, question: &str, limit: usize) -> Result<Vec
         };
         let name = path.to_string_lossy();
         let preferred = recap.as_ref() == Some(&path);
-        let title_hits = terms(&name).intersection(&keys).count();
+        let title_hits = stems(&name).intersection(&keys).count();
         let mut best = (0, 0);
         let mut found = HashSet::new();
         let lower = note.to_lowercase();
@@ -612,12 +624,10 @@ pub(super) fn excerpts(brain: &Path, question: &str, limit: usize) -> Result<Vec
         let mut hits = HashSet::new();
         for (index, line) in lower.lines().enumerate() {
             hits.clear();
-            for word in line
-                .split(|ch: char| !ch.is_alphanumeric())
-                .filter(|word| word.len() >= 3)
-            {
-                if keys.contains(word) {
-                    hits.insert(word);
+            for word in line.split(|ch: char| !ch.is_alphanumeric()) {
+                let word = stem(word);
+                if keys.contains(&word) {
+                    hits.insert(word.clone());
                     found.insert(word);
                 }
             }
@@ -663,6 +673,27 @@ pub(super) fn excerpts(brain: &Path, question: &str, limit: usize) -> Result<Vec
         .take(limit)
         .map(|(_, text)| text)
         .collect())
+}
+
+/// A rough word stem: "pricing", "priced" and "prices" become "pric";
+/// "monthly", "months" and the "mo" of "$30/mo" become "month".
+fn stem(word: &str) -> String {
+    let word = word.to_lowercase();
+    if word == "mo" {
+        return "month".to_owned();
+    }
+    for suffix in ["ing", "ly", "ed", "es", "s", "e"] {
+        if let Some(root) = word.strip_suffix(suffix)
+            && root.chars().count() >= 3
+        {
+            return root.to_owned();
+        }
+    }
+    word
+}
+
+fn stems(text: &str) -> HashSet<String> {
+    terms(text).iter().map(|word| stem(word)).collect()
 }
 
 fn signal(line: &str) -> usize {
@@ -790,6 +821,10 @@ fn context(
     }
     let mut ranked = Vec::new();
     let latest = series_note(files, meeting);
+    let modified = files
+        .iter()
+        .map(|(time, path)| (path, *time))
+        .collect::<HashMap<_, _>>();
     let candidates = latest.iter().chain(
         files
             .iter()
@@ -845,8 +880,20 @@ fn context(
             .copied()
             .collect::<Vec<_>>()
             .join("\n");
+        // A note about these people (named in its path, or in its title and
+        // opening lines) beats one that only mentions them, a dated meeting
+        // record beats a general note, and among those the newest wins: last week's notes matter more than a better-named
+        // file from months ago.
+        let about = name_hits > 0 || opens_with(body, &keys);
+        let date = note_date(relative, modified.get(relative).copied());
         ranked.push((
-            name_hits * 3 + body_hits + if is_latest { 100 } else { 0 },
+            (
+                is_latest,
+                about,
+                meeting_record(relative),
+                date,
+                name_hits * 3 + body_hits,
+            ),
             format!(
                 "{}\n{}",
                 name,
@@ -857,7 +904,7 @@ fn context(
             ),
         ));
     }
-    ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    ranked.sort_by(|(left, _), (right, _)| right.cmp(left));
     (!ranked.is_empty()).then(|| {
         ranked
             .into_iter()
@@ -866,6 +913,114 @@ fn context(
             .collect::<Vec<_>>()
             .join("\n\n")
     })
+}
+
+fn without_stop_words(title: &str, config: &BrainConfig) -> String {
+    title
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| {
+            !config
+                .stop_words
+                .iter()
+                .any(|stop| stop.eq_ignore_ascii_case(word))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether a file is a dated record (a meeting or session note).
+fn meeting_record(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.get(..10))
+        .is_some_and(|start| chrono::NaiveDate::parse_from_str(start, "%Y-%m-%d").is_ok())
+}
+
+/// My Man's own notes from the last two times this meeting happened, only
+/// when its read connector is on, since those recordings live outside the
+/// Brain. A recording counts when its title is this meeting's or every
+/// other person in the title took part.
+fn myman_meetings(config: &BrainConfig, title: &str, topic: &str) -> Vec<String> {
+    let Some(myman) = crate::myman::MyMan::detect(config) else {
+        return Vec::new();
+    };
+    let key = crate::mcp::connector_key(crate::myman::READ_CONNECTOR);
+    let connected = [crate::mcp::McpClient::Claude, crate::mcp::McpClient::Codex]
+        .into_iter()
+        .flat_map(crate::mcp::server_names_for)
+        .any(|name| crate::mcp::connector_key(&name) == key);
+    let keys = terms(topic);
+    if !connected || keys.is_empty() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(myman.root.join("meetings")) else {
+        return Vec::new();
+    };
+    let mut names = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| meeting_record(path) && path.extension().is_some_and(|ext| ext == "md"))
+        .collect::<Vec<_>>();
+    names.sort_unstable_by(|left, right| right.cmp(left));
+    let wanted = title.trim().to_lowercase();
+    names
+        .into_iter()
+        .take(200)
+        .filter_map(|path| {
+            let note = read(&path)?;
+            let (front, body) = note
+                .strip_prefix("---\n")
+                .and_then(|rest| rest.split_once("\n---\n"))
+                .unwrap_or(("", note.as_str()));
+            let heading = body
+                .lines()
+                .find_map(|line| line.strip_prefix("# "))
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase();
+            let people = front
+                .split_once("participants:")
+                .map(|(_, rest)| {
+                    rest.lines()
+                        .skip(1)
+                        .take_while(|line| line.trim_start().starts_with("- "))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            (heading == wanted || keys.is_subset(&terms(&people))).then(|| {
+                let day = path.file_stem()?.to_str()?.get(..10)?.to_owned();
+                let summary = super::prep_context::without_urls(body.trim())
+                    .chars()
+                    .take(1800)
+                    .collect::<String>();
+                Some(format!("My Man meeting notes · {day}\n{summary}"))
+            })?
+        })
+        .take(2)
+        .collect()
+}
+
+/// The day a note records: the date its file name starts with, else the
+/// day it last changed.
+fn note_date(path: &Path, modified: Option<SystemTime>) -> Option<chrono::NaiveDate> {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.get(..10))
+        .and_then(|start| chrono::NaiveDate::parse_from_str(start, "%Y-%m-%d").ok())
+        .or_else(|| modified.map(|time| DateTime::<Local>::from(time).date_naive()))
+}
+
+/// Whether every key turns up in a note's title or its opening lines, where
+/// meeting notes name who was there.
+fn opens_with(body: &str, keys: &HashSet<String>) -> bool {
+    let opening = body
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(6)
+        .collect::<Vec<_>>()
+        .join("\n");
+    keys.is_subset(&terms(&opening))
 }
 
 fn meeting_note(path: &str) -> bool {
@@ -1606,6 +1761,57 @@ mod tests {
         );
         let text = prep_notes(&brain, "👋 Alex <> Sam [w]")?.context("missing recap")?;
         assert!(text.contains("Hold rollout") && !text.contains("/d/run"));
+        Ok(())
+    }
+
+    #[test]
+    fn questions_match_other_word_forms() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let brain = folder.path().canonicalize()?;
+        let acme = brain.join("advisory/acme");
+        fs::create_dir_all(acme.join("sessions"))?;
+        for index in 0..6 {
+            fs::write(
+                acme.join(format!("plan-{index}.md")),
+                format!("# Acme plan {index}\n\nAcme roadmap and hiring."),
+            )?;
+        }
+        fs::write(
+            acme.join("sessions/2026-09-11-weekly.md"),
+            "# Weekly\n\nAcme update.\n\nPrice seen: about $30/mo per seat for teams.",
+        )?;
+        let text = matching_notes(&brain, "what is acme monthly pricing")?.context("no notes")?;
+        assert!(text.contains("$30/mo"));
+        assert_eq!(stem("pricing"), stem("prices"));
+        assert_eq!(stem("monthly"), stem("mo"));
+        Ok(())
+    }
+
+    #[test]
+    fn prep_prefers_the_newest_notes_about_the_people() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let brain = folder.path().canonicalize()?;
+        let sessions = brain.join("advisory/acme/sessions");
+        fs::create_dir_all(&sessions)?;
+        fs::write(brain.join(CONFIG_FILE), "stop_words = [\"ada\"]\n")?;
+        fs::write(
+            sessions.join("2026-10-23-grace-review.md"),
+            "# Onboarding review\n\nOctober agenda with Grace.",
+        )?;
+        for day in ["2026-11-13", "2026-11-20", "2026-12-04", "2026-12-11"] {
+            fs::write(
+                sessions.join(format!("{day}-weekly.md")),
+                format!(
+                    "# Weekly session\n\n{day}. Ada Lovelace and Grace Hopper met.\n\n- Notes from {day}"
+                ),
+            )?;
+        }
+        let text = prep_notes(&brain, "Ada & Grace")?.context("missing notes")?;
+        assert!(text.contains("Notes from 2026-12-11"));
+        assert!(!text.contains("October agenda"));
+        let newest = text.find("2026-12-11").context("newest")?;
+        let older = text.find("2026-11-20").context("older")?;
+        assert!(newest < older);
         Ok(())
     }
 

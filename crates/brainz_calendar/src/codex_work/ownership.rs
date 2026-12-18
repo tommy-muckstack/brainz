@@ -1377,8 +1377,11 @@ mod tests {
     fn a_hundred_investigations_share_one_daily_limit() -> Result<()> {
         use chrono::{Local, TimeZone as _};
         let temp = tempfile::tempdir()?;
+        // Today's afternoon: the watches compare against the real clock, so a
+        // fixed date stops passing the day after it.
+        let today = Local::now().date_naive();
         let afternoon = Local
-            .with_ymd_and_hms(2026, 12, 17, 16, 15, 0)
+            .from_local_datetime(&today.and_hms_opt(16, 15, 0).context("Time")?)
             .single()
             .context("Local time")?
             .with_timezone(&Utc);

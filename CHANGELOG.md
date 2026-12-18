@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- Meeting briefs use your newest notes about the people you're meeting. A dated note that names them in its first lines now beats an older file that only has their name in it.
+- Meeting briefs can include My Man's notes from the last two times you met, when the My Man connector is on.
+- Ask Brainz finds notes that use other forms of your words, like "price" or "$30/mo" for "monthly pricing", and reads four notes instead of three.
+- When Join and record fails, the meeting notice now says why. If Brainz was updated while open, it asks you to restart first.
+
 ## 0.1.125 (2026-12-17)
 
 ### Improved

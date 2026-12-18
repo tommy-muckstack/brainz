@@ -428,6 +428,27 @@ fn invoke(
     Ok((saved, file))
 }
 
+/// When this process started, noted at init.
+pub(super) static LAUNCHED: std::sync::OnceLock<std::time::SystemTime> = std::sync::OnceLock::new();
+
+/// Whether an update replaced the app on disk after this process started.
+/// macOS then refuses Screen Recording to the old running copy, because its
+/// code no longer matches the signed app it was granted to.
+fn replaced_since_launch() -> bool {
+    let Some(launched) = LAUNCHED.get() else {
+        return false;
+    };
+    std::env::current_exe()
+        .and_then(|exe| exe.metadata())
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|modified| modified > *launched)
+}
+
+pub(super) fn recorder_error(cx: &App) -> Option<&'static str> {
+    cx.try_global::<MenuState>()
+        .and_then(|state| state.recorder.error)
+}
+
 pub(super) fn recording(cx: &App) -> bool {
     cx.try_global::<MenuState>()
         .is_some_and(|state| state.recorder.active.is_some())
@@ -554,6 +575,7 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
                 Err(_) if kind == Kind::Screenshot => {
                     recorder.error = Some("Couldn’t freeze the screen. Check Screen Recording access for Brainz in System Settings and try again.");
                 }
+                Err(_) if replaced_since_launch() => recorder.error = Some("Brainz was updated while open, so macOS blocked recording. Restart Brainz, then record."),
                 Err(_) => recorder.error = Some("Capture failed. Check Screen Recording, Camera and Microphone access in System Settings. Recording needs macOS 15 or later."),
             }
             if kind == Kind::Meeting && !stop {
