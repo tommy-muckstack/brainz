@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Improved
+
+- Meeting notes finish saving in the background after you stop, and your choice to share or keep them on this Mac is respected.
+- The recorder keeps Brainz's suggestions in a Tips tab during the call, saved only on this Mac, and you can name a recording with Add title.
+- Add your own spellings for words transcripts mishear under `[transcript_words]` in your Brain's brainz.toml.
+- People updates: when colleagues from your own email domain join your Google Meet calls, Brainz adds them to PEOPLE.md with their role from Slack. It's on by default and can be turned off on the Google connector.
+- Connector sign-in is checked before Brainz uses a connector.
+- Task chat can search across the Brains you've authorized, keeps the avatar you picked for a task, and adds suggestions without replacing your draft.
+- Stack several Git repositories under Notes. Each has its own tree, and you can add one with the + beside Notes.
+- Copy images from chat with the context menu, see when Ask Brainz is focused, and start screenshot selection faster.
+
 ## 0.1.132 (2026-12-18)
 
 ### Improved
