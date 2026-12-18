@@ -154,6 +154,9 @@ struct Prototype {
 
 pub(super) struct AgentArtifact {
     prototype: Prototype,
+    wireframes: Vec<codex_work::wireframe::Frame>,
+    expanded_wireframe: bool,
+    copied_wireframe: bool,
     lead: Role,
     pub(super) running: Option<Work>,
     review: Option<(String, String, bool)>,
@@ -278,6 +281,9 @@ impl AgentArtifact {
         let chat_scroll = ScrollHandle::new();
         chat_scroll.scroll_to_bottom();
         Some(Self {
+            wireframes: work.wireframes.clone(),
+            expanded_wireframe: false,
+            copied_wireframe: false,
             prototype: if task && ownership::safe_flow(&work.prototype) {
                 Prototype {
                     screens: work.prototype.clone(),
@@ -621,6 +627,12 @@ impl ResultNote {
         };
         meeting::prepare_document(&mut work);
         self.rating_key = meeting::run_key(&work);
+        if brief.wireframes != work.wireframes {
+            brief.wireframes = work.wireframes;
+            brief.copied_wireframe = false;
+            brief.expanded_wireframe = false;
+            cx.notify();
+        }
         if brief.project != work.project_id {
             brief.project = work.project_id.clone();
             cx.notify();
@@ -1535,6 +1547,113 @@ impl ResultNote {
         cx.notify();
     }
 
+    fn wireframe_view(
+        &self,
+        brief: &AgentArtifact,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let expanded = brief.expanded_wireframe;
+        let frames = &brief.wireframes;
+        let (w, h) = wireframe_png::size(frames);
+        let width = brief.page_width(window);
+        let max_height = (f32::from(window.bounds().size.height) * 0.23).clamp(80., 164.);
+        let height = width * h as f32 / w as f32;
+        let preview = window.use_asset::<wireframe_png::Sheet>(frames, cx);
+        let mut bar = h_flex().w_full().gap_1().flex_none().child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(13.))
+                .text_color(rgb(MUTED))
+                .child(if frames.len() == 2 {
+                    "Compare concepts"
+                } else {
+                    "Concept wireframe"
+                }),
+        );
+        let toggle = || {
+            cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                if let Some(brief) = &mut this.brief {
+                    brief.expanded_wireframe = !expanded;
+                    cx.notify();
+                }
+            })
+        };
+        bar = bar.child(
+            div().debug_selector(|| "expand-wireframe".into()).child(
+                Button::new(
+                    "expand-concept",
+                    if expanded { "Back to brief" } else { "Expand" },
+                )
+                .size(ButtonSize::Compact)
+                .color(ink(0x14675a))
+                .on_click(toggle()),
+            ),
+        );
+        let mut view = v_flex().w_full().mb_2().when_else(
+            expanded,
+            |view| view.flex_1().min_h_0(),
+            |view| view.flex_none(),
+        );
+        if let Some(Some(image)) = preview {
+            let copy = image.clone();
+            bar = bar.child(
+                div().debug_selector(|| "copy-wireframe".into()).child(
+                    Button::new(
+                        "copy-concept",
+                        if brief.copied_wireframe {
+                            "Copied"
+                        } else {
+                            "Copy PNG"
+                        },
+                    )
+                    .size(ButtonSize::Compact)
+                    .color(ink(0x14675a))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_image(&copy));
+                        if let Some(brief) = &mut this.brief {
+                            brief.copied_wireframe = true;
+                            cx.notify();
+                        }
+                    })),
+                ),
+            );
+            let picture = div()
+                .id("wireframe-preview")
+                .debug_selector(|| "concept-image".into())
+                .w_full()
+                .flex_none()
+                .cursor_pointer()
+                .on_click(toggle())
+                .h(px(if expanded {
+                    height
+                } else {
+                    height.min(max_height)
+                }))
+                .child(img(image).object_fit(ObjectFit::Contain).size_full());
+            view = view.child(bar).child(
+                div()
+                    .id("concept-scroll")
+                    .w_full()
+                    .when(expanded, |view| view.flex_1().min_h_0().overflow_y_scroll())
+                    .child(picture),
+            );
+        } else {
+            view = view
+                .child(bar)
+                .child(div().text_color(rgb(MUTED)).text_size(px(13.)).child(
+                    if preview.is_some() {
+                        "Wireframe unavailable"
+                    } else {
+                        "Drawing concept…"
+                    },
+                ));
+        }
+        view.into_any_element()
+    }
+
     fn opportunity_screen(
         &self,
         prototype: &Prototype,
@@ -1798,6 +1917,7 @@ impl ResultNote {
                 meta = meta.child(feedback_on_paper(&self.root, &part.key, window, cx));
             }
             if part.kind() == "Task"
+                && !brief.expanded_wireframe
                 && !brief.prototype.screens.is_empty()
                 && brief.revision.is_none()
             {
@@ -1833,6 +1953,12 @@ impl ResultNote {
                 }
             }
             doc = doc.child(meta);
+            if part.kind() == "Task" && !brief.wireframes.is_empty() && brief.revision.is_none() {
+                doc = doc.child(self.wireframe_view(brief, window, cx));
+                if brief.expanded_wireframe {
+                    return doc.into_any_element();
+                }
+            }
             if let Some(day) = part.review_on {
                 let key = part.key.clone();
                 let done = part.done;

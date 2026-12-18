@@ -15,6 +15,8 @@ mod brief_canvas;
 mod brief_chart;
 #[path = "brief_tools.rs"]
 mod brief_tools;
+#[path = "wireframe_png.rs"]
+mod wireframe_png;
 use brief_tools::Insert;
 
 impl chat_images::Chat for ResultNote {
@@ -2491,6 +2493,7 @@ mod tests {
         let work = serde_json::from_value(serde_json::json!({
             "id":Uuid::new_v4(),"title":"Increase texting adoption","status":"ready","worker":"Research","result":"Test an inline prompt",
             "milestone":"Finished","updated_at":chrono::Utc::now(),
+            "wireframes":[{"layout":"inline","title":"Ready to send","caption":"Inline prompt","detail":"Repair order","primary":"Preview","secondary":"","labels":[],"callout":""}],
             "prototype":[{"title":"Send an update","body":"Example repair order","choices":[{"label":"Preview text","target":1}]},
                          {"title":"Preview","body":"Nothing sent","choices":[]}]
         })).expect("fixture");
@@ -2507,6 +2510,28 @@ mod tests {
         });
         cx.simulate_resize(gpui::size(px(1000.), px(680.)));
         cx.run_until_parked();
+        let preview = cx.debug_bounds("concept-image").expect("inline wireframe");
+        cx.simulate_click(preview.center(), Default::default());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("concept-image")
+                .expect("expanded")
+                .size
+                .height
+                > preview.size.height
+        );
+        for button in ["copy-wireframe", "expand-wireframe"] {
+            let bounds = cx.debug_bounds(button).expect("wireframe control");
+            cx.simulate_click(bounds.center(), Default::default());
+            cx.run_until_parked();
+        }
+        assert!(matches!(
+            cx.read_from_clipboard()
+                .expect("copied PNG")
+                .entries()
+                .first(),
+            Some(gpui::ClipboardEntry::Image(_))
+        ));
         for (button, screen) in [
             ("toggle-opportunity", Some("prototype-screen-0")),
             ("opportunity-choice-0", Some("prototype-screen-1")),
