@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.132 (2026-12-18)
+
 ### Improved
 
 - Brainz learns voices. After a call it recognizes people it has heard before. When one voice and one invitee are left, that's who it is, so one-to-one calls name the other person and remember their voice. For anyone it can't tell, the avatar asks "Who was Speaker 2?" with the invitees to pick from. Your answer names them in the transcript and next time. Voice fingerprints stay on this Mac.
