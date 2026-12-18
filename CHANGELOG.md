@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.127 (2026-12-18)
+
 ### Improved
 
 - Meeting recordings take a screenshot whenever your screen changes, such as a new slide or a shared prototype, and leave out Brainz's own windows.
