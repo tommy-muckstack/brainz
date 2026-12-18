@@ -240,6 +240,7 @@ pub(super) struct AgentArtifact {
     chat_scroll: ScrollHandle,
     pub(super) revision: Option<Revision>,
     preview: Option<(String, usize)>,
+    probe_page: Option<(String, usize)>,
     project: Option<String>,
 }
 
@@ -379,6 +380,7 @@ impl AgentArtifact {
             chat_scroll,
             revision: None,
             preview: None,
+            probe_page: None,
             project: work.project_id.clone(),
         })
     }
