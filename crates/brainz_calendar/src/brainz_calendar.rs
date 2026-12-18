@@ -42,6 +42,7 @@ pub mod prep;
 mod quick_capture;
 pub mod rich_note;
 pub mod sidebar_hide;
+pub mod sidebar_repositories;
 mod slash;
 pub mod status_decay;
 mod sticky;

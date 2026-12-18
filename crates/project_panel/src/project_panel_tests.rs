@@ -29,8 +29,71 @@ use workspace::{
 };
 
 #[gpui::test]
+async fn brainz_stacked_nested_repositories(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/team",
+        json!({
+            "personal": { "journal.md": "" },
+            "shared.md": ""
+        }),
+    )
+    .await;
+    let project = Project::test(fs, [Path::new("/team")], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .expect("test workspace");
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, ProjectPanel::new);
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, cx| {
+        assert!(panel.can_add_repository(cx));
+        assert_eq!(panel.brainz_roots.len(), 1);
+    });
+    let child = project
+        .update(cx, |project, cx| {
+            project.create_worktree("/team/personal", true, cx)
+        })
+        .await
+        .expect("nested worktree");
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..20, cx),
+        &[
+            "v team",
+            "      shared.md",
+            "v personal",
+            "      journal.md"
+        ]
+    );
+    project.read_with(cx, |project, cx| {
+        let path = project
+            .project_path_for_absolute_path(Path::new("/team/personal/journal.md"), cx)
+            .expect("missing journal");
+        assert_eq!(path.worktree_id, child.read(cx).id());
+        assert_eq!(path.path.as_unix_str(), "journal.md");
+    });
+    toggle_expand_dir(&panel, "team", cx);
+    let entries = visible_entries_as_strings(&panel, 0..20, cx);
+    assert_eq!(entries.len(), 3);
+    assert!(entries[0].starts_with("> team"));
+    assert_eq!(entries[1], "v personal");
+    assert_eq!(entries[2], "      journal.md");
+}
+
+#[gpui::test]
 async fn test_visible_list(cx: &mut gpui::TestAppContext) {
     init_test(cx);
+    // This test exercises row offsets with dotfiles in the list.
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project_panel.get_or_insert_default().hide_hidden = Some(false);
+            });
+        });
+    });
 
     let fs = FakeFs::new(cx.executor());
     fs.insert_tree(

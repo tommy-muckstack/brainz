@@ -3,6 +3,7 @@ mod undo;
 mod utils;
 
 use anyhow::{Context as _, Result};
+use brainz_calendar::sidebar_repositories;
 use client::{ErrorCode, ErrorExt};
 use collections::{BTreeSet, HashMap, hash_map};
 use editor::{
@@ -150,6 +151,8 @@ pub struct ProjectPanel {
     _brainz_mcp_subscription: Option<Subscription>,
     /// Brainz: reveals items hidden from the Notes tree.
     brainz_show_all: bool,
+    brainz_roots: Vec<Arc<Path>>,
+    brainz_labels: HashMap<WorktreeId, &'static str>,
     _brainz_decay_subscription: Option<Subscription>,
     rendered_entries_len: usize,
     folded_directory_drag_target: Option<FoldedDirectoryDragTarget>,
@@ -909,6 +912,8 @@ impl ProjectPanel {
                 _brainz_prep_subscription: None,
                 _brainz_mcp_subscription: None,
                 brainz_show_all: brainz_calendar::sidebar_hide::show_all(),
+                brainz_roots: Vec::new(),
+                brainz_labels: HashMap::default(),
                 _brainz_decay_subscription: None,
                 fs: workspace.app_state().fs.clone(),
                 focus_handle,
@@ -1143,6 +1148,120 @@ impl ProjectPanel {
                 .context_menu
                 .as_ref()
                 .is_some_and(|context_menu| context_menu.menu.focus_handle(cx).is_focused(window))
+    }
+
+    fn can_add_repository(&self, cx: &App) -> bool {
+        let project = self.project.read(cx);
+        project.is_local() && !project.is_shared()
+    }
+
+    fn brainz_add_repository(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_add_repository(cx) {
+            return;
+        }
+        let Some(primary) = self.brainz_roots.first().cloned() else {
+            // A fresh window has no primary folder to attach to yet.
+            self.workspace
+                .update(cx, |workspace, cx| {
+                    workspace.add_folder_to_project(&workspace::AddFolderToProject, window, cx);
+                })
+                .log_err();
+            return;
+        };
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Add repository".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Some(paths) = picker.await?? {
+                this.update(cx, |panel, cx| panel.brainz_mount(primary, Some(paths), cx))?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Use an explicit visible worktree even for a repo nested under the primary.
+    /// Normal folder opening resolves such a path inside its parent instead.
+    fn brainz_mount(
+        &self,
+        primary: Arc<Path>,
+        picked: Option<Vec<PathBuf>>,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.workspace.clone();
+        cx.spawn(async move |this, cx| {
+            let remember = picked.is_some();
+            let base = primary.clone();
+            let paths = cx
+                .background_spawn(async move {
+                    let paths = match picked {
+                        Some(paths) => paths,
+                        None => sidebar_repositories::saved(&base)?,
+                    };
+                    anyhow::Ok(
+                        paths
+                            .into_iter()
+                            .map(|path| {
+                                let root = sidebar_repositories::repository_root(&path);
+                                (path, root)
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .await?;
+            for (path, root) in paths {
+                let Some(root) = root else {
+                    if remember {
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.show_error(
+                                "Choose the root folder of an existing Git repository.",
+                                cx,
+                            )
+                        })?;
+                    }
+                    continue;
+                };
+                // Never follow a saved path that has since become a symlink.
+                if !remember && root != path {
+                    continue;
+                }
+                let task = this.update(cx, |panel, cx| {
+                    let project = panel.project.read(cx);
+                    if project.is_shared()
+                        || !project.is_local()
+                        || panel.brainz_roots.first() != Some(&primary)
+                        || project
+                            .visible_worktrees(cx)
+                            .any(|tree| tree.read(cx).abs_path().as_ref() == root)
+                    {
+                        return None;
+                    }
+                    Some(
+                        panel
+                            .project
+                            .update(cx, |project, cx| project.create_worktree(&root, true, cx)),
+                    )
+                })?;
+                if let Some(task) = task {
+                    if let Err(error) = task.await {
+                        workspace.update(cx, |workspace, cx| workspace.show_error(error, cx))?;
+                        continue;
+                    }
+                    if remember {
+                        let base = primary.clone();
+                        cx.background_spawn(async move {
+                            sidebar_repositories::set_attached(&base, &root, true)
+                        })
+                        .await?;
+                    }
+                }
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     /// Brainz: hides an entry (and everything in it) from the Notes tree.
@@ -4162,6 +4281,17 @@ impl ProjectPanel {
     ) {
         for entry in self.effective_entries().iter() {
             let worktree_id = entry.worktree_id;
+            if !self.fs.is_fake()
+                && let Some(primary) = self.brainz_roots.first().cloned()
+                && let Some(tree) = self.project.read(cx).worktree_for_id(worktree_id, cx)
+                && let path = tree.read(cx).abs_path()
+                && path != primary
+            {
+                cx.background_spawn(async move {
+                    sidebar_repositories::set_attached(&primary, &path, false)
+                })
+                .detach_and_log_err(cx);
+            }
             self.project
                 .update(cx, |project, cx| project.remove_worktree(worktree_id, cx));
         }
@@ -4654,6 +4784,47 @@ impl ProjectPanel {
             .collect();
         let hide_root = settings.hide_root && visible_worktrees.len() == 1;
         let hide_hidden = settings.hide_hidden;
+        let roots: Vec<_> = visible_worktrees
+            .iter()
+            .map(|tree| tree.abs_path().clone())
+            .collect();
+        if project.is_local() && !project.is_shared() && self.brainz_roots != roots {
+            let restore = self.brainz_roots.is_empty();
+            self.brainz_roots = roots.clone();
+            self.brainz_labels.clear();
+            if restore
+                && !self.fs.is_fake()
+                && let Some(primary) = roots.first()
+            {
+                self.brainz_mount(primary.clone(), None, cx);
+            }
+            if roots.len() > 1 && !self.fs.is_fake() {
+                let expected = roots.clone();
+                let ids: Vec<_> = visible_worktrees.iter().map(|tree| tree.id()).collect();
+                cx.spawn(async move |this, cx| {
+                    let paths = expected.clone();
+                    let labels = cx
+                        .background_spawn(async move {
+                            ids.into_iter()
+                                .zip(paths)
+                                .enumerate()
+                                .filter_map(|(i, (id, path))| {
+                                    sidebar_repositories::sync_label(&path, i == 0)
+                                        .map(|label| (id, label))
+                                })
+                                .collect()
+                        })
+                        .await;
+                    this.update(cx, |panel, cx| {
+                        if panel.brainz_roots == expected {
+                            panel.brainz_labels = labels;
+                            cx.notify();
+                        }
+                    })
+                })
+                .detach_and_log_err(cx);
+            }
+        }
         let brainz_show_all = self.brainz_show_all;
 
         let visible_entries_task = cx.spawn_in(window, async move |this, cx| {
@@ -4687,7 +4858,18 @@ impl ProjectPanel {
                             GitTraversal::new(&repo_snapshots, worktree_snapshot.entries(true, 0));
                         let mut auto_folded_ancestors = vec![];
                         let worktree_abs_path = worktree_snapshot.abs_path();
+                        // Mount each nested repository exactly once, including
+                        // when the user reveals ignored or hidden items.
+                        let nested: HashSet<_> = roots
+                            .iter()
+                            .filter_map(|path| path.strip_prefix(worktree_abs_path.as_ref()).ok())
+                            .filter(|path| !path.as_os_str().is_empty())
+                            .collect();
                         while let Some(entry) = entry_iter.entry() {
+                            if entry.kind.is_dir() && nested.contains(entry.path.as_std_path()) {
+                                entry_iter.advance_to_sibling();
+                                continue;
+                            }
                             if hide_root && Some(entry.entry) == worktree_snapshot.root_entry() {
                                 if new_entry_parent_id == Some(entry.id) {
                                     visible_worktree_entries.push(Self::create_new_git_entry(
@@ -4711,6 +4893,7 @@ impl ProjectPanel {
                                         && entry.path != root_path.path
                                         && child_entries.next().is_none()
                                         && child.kind.is_dir()
+                                        && !nested.contains(child.path.as_std_path())
                                     {
                                         entry_iter.advance();
 
@@ -6073,6 +6256,12 @@ impl ProjectPanel {
 
         // Brainz: a folder whose status callout is older than its newest
         // note is tinted amber, with the two dates in a tooltip.
+        let repo_heading = details.path.is_empty() && self.state.visible_entries.len() > 1;
+        let repo_label = self
+            .brainz_labels
+            .get(&details.worktree_id)
+            .copied()
+            .filter(|_| repo_heading);
         let brainz_decay = if kind.is_dir() && !is_sticky {
             self.project
                 .read(cx)
@@ -6577,7 +6766,8 @@ impl ProjectPanel {
                     .when(
                         canonical_path.is_some()
                             || diagnostic_count.is_some()
-                            || git_indicator.is_some(),
+                            || git_indicator.is_some()
+                            || repo_label.is_some(),
                         |this| {
                             let symlink_element = canonical_path.map(|path| {
                                 div()
@@ -6601,6 +6791,13 @@ impl ProjectPanel {
                                     .gap_1()
                                     .flex_none()
                                     .pr_3()
+                                    .when_some(repo_label, |this, label| {
+                                        this.child(
+                                            Label::new(label)
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Muted),
+                                        )
+                                    })
                                     .when_some(diagnostic_count, |this, count| {
                                         this.when(count.error_count > 0, |this| {
                                             this.child(
@@ -6757,7 +6954,9 @@ impl ProjectPanel {
                                                 .single_line()
                                                 .color(filename_text_color)
                                                 .when(
-                                                    settings.bold_folder_labels && kind.is_dir(),
+                                                    repo_heading
+                                                        || (settings.bold_folder_labels
+                                                            && kind.is_dir()),
                                                     |this| this.weight(FontWeight::SEMIBOLD),
                                                 ),
                                         )
@@ -7510,25 +7709,41 @@ impl Render for ProjectPanel {
         let brainz_nav = brainz_calendar::nav::render(&self.workspace, cx);
         let brainz_show_all = self.brainz_show_all;
         let brainz_tree_heading = brainz_calendar::nav::render_tree_heading(Some(
-            IconButton::new(
-                "brainz-toggle-hidden",
-                if brainz_show_all {
-                    IconName::EyeOff
-                } else {
-                    IconName::Eye
-                },
-            )
-            .icon_size(IconSize::XSmall)
-            .icon_color(Color::Muted)
-            .tooltip(Tooltip::text(if brainz_show_all {
-                "Hide items again"
-            } else {
-                "Show hidden items"
-            }))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.brainz_toggle_show_all(window, cx);
-            }))
-            .into_any_element(),
+            h_flex()
+                .gap_1()
+                .when(self.can_add_repository(cx), |row| {
+                    row.child(
+                        IconButton::new("brainz-add-repository", IconName::Plus)
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Muted)
+                            .aria_label("Add repository")
+                            .tooltip(Tooltip::text("Add repository"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.brainz_add_repository(window, cx)
+                            })),
+                    )
+                })
+                .child(
+                    IconButton::new(
+                        "brainz-toggle-hidden",
+                        if brainz_show_all {
+                            IconName::EyeOff
+                        } else {
+                            IconName::Eye
+                        },
+                    )
+                    .icon_size(IconSize::XSmall)
+                    .icon_color(Color::Muted)
+                    .tooltip(Tooltip::text(if brainz_show_all {
+                        "Hide items again"
+                    } else {
+                        "Show hidden items"
+                    }))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.brainz_toggle_show_all(window, cx);
+                    })),
+                )
+                .into_any_element(),
         ));
         if self._brainz_decay_subscription.is_none()
             && let Some(state) = brainz_calendar::status_decay::state(cx)

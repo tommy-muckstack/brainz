@@ -989,12 +989,8 @@ impl Render for SyncErrorModal {
 /// The banner the project panel shows above the file tree.
 pub fn render_banner(workspace: &WeakEntity<Workspace>, cx: &mut App) -> Option<gpui::AnyElement> {
     let state = state(cx)?;
-    let repo = workspace
-        .upgrade()?
-        .read(cx)
-        .root_paths(cx)
-        .first()
-        .map(|path| path.to_path_buf())?;
+    let roots = workspace.upgrade()?.read(cx).root_paths(cx);
+    let repo = roots.first()?.to_path_buf();
     state.update(cx, |state, cx| {
         state.ensure_watching(workspace.clone(), repo, cx)
     });
@@ -1031,6 +1027,13 @@ pub fn render_banner(workspace: &WeakEntity<Workspace>, cx: &mut App) -> Option<
         SyncStatus::Error(_) => ("Sync didn't finish".to_owned(), false),
         SyncStatus::Clean | SyncStatus::Unknown if leaving => ("All synced".to_owned(), false),
         SyncStatus::Clean | SyncStatus::Unknown => return None,
+    };
+    let text = if roots.len() > 1
+        && let Some(name) = roots.first()?.file_name()
+    {
+        format!("{text} · {}", name.to_string_lossy())
+    } else {
+        text
     };
     let syncing = matches!(status, SyncStatus::Syncing(_));
     let errored = matches!(status, SyncStatus::Error(_));
