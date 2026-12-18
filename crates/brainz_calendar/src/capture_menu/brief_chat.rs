@@ -101,6 +101,10 @@ fn paper_style(window: &Window, cx: &App) -> MarkdownStyle {
     style.base_text_style.font_family = "Google Sans".into();
     style.base_text_style.font_size = px(14.).into();
     style.base_text_style.color = rgb(INK).into();
+    style.container_style.text.color = Some(rgb(INK).into());
+    style.heading.text.color = Some(rgb(INK).into());
+    style.inline_code.color = Some(rgb(INK).into());
+    style.block_quote.color = Some(rgb(INK).into());
     style.base_text_style.line_height = px(21.).into();
     style.paragraph_line_height = px(21.).into();
     style.paragraph_spacing = px(9.);

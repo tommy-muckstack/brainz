@@ -211,6 +211,7 @@ impl Queue {
         for job in &mut jobs {
             durability::restore(job, Utc::now());
             meeting::upgrade(job);
+            wireframe::restore_previews(job);
         }
         Ok(Self {
             jobs,
@@ -1621,6 +1622,17 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
                     && !answer.result.trim().is_empty();
                 if current.allows_wireframes() && answer.decision.is_empty() {
                     current.work.wireframes = answer.wireframes;
+                    if current.work.wireframes.is_empty() {
+                        let request = if meeting::manual(current) {
+                            meeting::request_title(current)
+                        } else {
+                            current.instructions.last().cloned().unwrap_or_default()
+                        };
+                        current.work.wireframes = wireframe::recover(&request, &answer.result);
+                    }
+                    if !current.work.wireframes.is_empty() {
+                        current.replace_selection = false;
+                    }
                 }
                 current.work.prototype = answer.prototype;
                 current.work.result = Some(answer.result);

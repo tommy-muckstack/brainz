@@ -3306,7 +3306,12 @@ impl Element for MarkdownElement {
                         }),
                         MarkdownTag::Strong => builder.push_text_style(TextStyleRefinement {
                             font_weight: Some(FontWeight::BOLD),
-                            color: Some(cx.theme().colors().text),
+                            color: self
+                                .style
+                                .container_style
+                                .text
+                                .color
+                                .or_else(|| Some(cx.theme().colors().text)),
                             ..Default::default()
                         }),
                         MarkdownTag::Strikethrough => {
