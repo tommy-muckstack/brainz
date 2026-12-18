@@ -549,9 +549,13 @@ fn pick_notice(
     now: DateTime<Local>,
     dismissed: &HashSet<String>,
     recorded: &HashSet<String>,
+    meeting_in_progress: bool,
 ) -> Option<NoticeKind> {
     if let Some(event) = notice_event(events, now, dismissed) {
         return Some(NoticeKind::Meeting(Arc::new(event.clone())));
+    }
+    if meeting_in_progress {
+        return None;
     }
     if let Some((key, event)) = ended_call(events, now, dismissed) {
         return Some(NoticeKind::SaveNotes {
@@ -683,7 +687,7 @@ fn save_notes_prompt(event: &CalendarEvent, notetakers: &[&str]) -> String {
         format!(" The people on the invite were {names}; use their names for owners.")
     };
     format!(
-        "Brainz didn't record my \"{}\" meeting ({}). {source} and save a dated meeting note to my Brain beside my other notes for this meeting: summary, decisions, action items with owners as \"- [ ] Owner — task (due date if said)\", and links to the source notes. If a note for this meeting is already in my Brain, add what's missing instead of making another.{people}",
+        "For my \"{}\" meeting ({}), {source} and save a dated meeting note to my Brain beside my other notes for this meeting: summary, decisions, action items with owners as \"- [ ] Owner — task (due date if said)\", and links to the source notes. If a note for this meeting is already in my Brain, add what's missing instead of making another.{people}",
         event.title.trim(),
         event.start.format("%a %b %-d, %-I:%M %p"),
     )
@@ -771,6 +775,7 @@ pub fn sync_notice(cx: &mut App) {
                 Local::now(),
                 &state.dismissed,
                 &state.recorded,
+                state.recorder.meeting_in_progress(),
             )
         })
         .flatten();
@@ -4376,7 +4381,7 @@ impl Render for NoticeView {
                 if *recorded {
                     "Get a summary, decisions and action items".into()
                 } else {
-                    "Brainz didn't record this call".into()
+                    "Import notes from your notetaker".into()
                 },
             ),
             NoticeKind::Free { until, todo, .. } => (
@@ -5186,7 +5191,8 @@ mod tests {
         let events = [call.clone()];
         let none = HashSet::new();
         let after = at(9, 50);
-        let kind = pick_notice(&events, None, after, &none, &none).expect("save notes");
+        assert!(pick_notice(&events, None, after, &none, &none, true).is_none());
+        let kind = pick_notice(&events, None, after, &none, &none, false).expect("save notes");
         let NoticeKind::SaveNotes {
             key,
             event: missed,
@@ -5203,7 +5209,7 @@ mod tests {
             event: done,
             recorded: true,
             ..
-        }) = pick_notice(&events, None, after, &none, &recorded)
+        }) = pick_notice(&events, None, after, &none, &recorded, false)
         else {
             panic!("expected a recap");
         };
@@ -5218,10 +5224,10 @@ mod tests {
         assert!(recap.contains("Ada Lovelace, Grace Hopper:"));
         assert!(recap.contains("## Action items"));
         let dismissed = HashSet::from([key]);
-        assert!(pick_notice(&events, None, after, &dismissed, &none).is_none());
-        assert!(pick_notice(&events, None, at(10, 50), &none, &none).is_none());
+        assert!(pick_notice(&events, None, after, &dismissed, &none, false).is_none());
+        assert!(pick_notice(&events, None, at(10, 50), &none, &none, false).is_none());
         let solo = [event("Focus", at(9, 0), 45, false)];
-        assert!(pick_notice(&solo, None, after, &none, &none).is_none());
+        assert!(pick_notice(&solo, None, after, &none, &none, false).is_none());
     }
 
     #[gpui::test]
@@ -5235,6 +5241,7 @@ mod tests {
                 at(8, 55),
                 &HashSet::new(),
                 &HashSet::new(),
+                false,
             )
             .expect("countdown")
         };
@@ -5283,7 +5290,8 @@ mod tests {
         let events = vec![standup, review];
         let dismissed = HashSet::new();
         let kind = |now, todo| {
-            pick_notice(&events, todo, now, &dismissed, &HashSet::new()).map(|kind| kind.key())
+            pick_notice(&events, todo, now, &dismissed, &HashSet::new(), false)
+                .map(|kind| kind.key())
         };
         // Just out of standup with the review well off: free time, if there
         // is something to do.

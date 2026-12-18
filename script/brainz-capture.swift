@@ -361,22 +361,26 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         if !meeting { return try await recordVideo(entry, root: root, managed: managed, workspace: workspace) }
         // Asked once. Later recordings reuse the answers so the button just records.
         let defaults = UserDefaults.standard
-        if !defaults.bool(forKey: "BrainzMeeting.agreed") {
+        let destination = brain.flatMap(BrainDestination.init)
+        let firstRecording = !defaults.bool(forKey: "BrainzMeeting.agreed")
+        if firstRecording || (destination != nil && !defaults.bool(forKey: "BrainzMeeting.sharingNotice")) {
             let confirm = NSAlert()
             confirm.messageText = "Record meetings with Brainz?"
-            confirm.informativeText = "Brainz saves your microphone, all Mac audio and a screenshot whenever your screen changes, on this Mac. Make sure everyone agrees. Stop from the meeting window, the menu bar or the avatar.\n\nNotes and transcripts stay on this Mac unless you choose to share them for an individual meeting."
+            confirm.informativeText = "Brainz saves your microphone, all Mac audio and a screenshot whenever your screen changes, on this Mac. Make sure everyone agrees. Stop from the meeting window, the menu bar or the avatar.\n\nFor paired meetings, notes and transcripts are shared with the Brain on stop by default. Anyone with repository access can read them. Uncheck Share in the recorder to keep a meeting local. Screenshots stay local unless enabled under Shots."
+            if let destination {
+                confirm.informativeText += "\n\nThis meeting will share with \(destination.root.lastPathComponent)."
+            }
             confirm.addButton(withTitle: "Start recording")
             confirm.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
             confirm.showsSuppressionButton = true
             confirm.suppressionButton?.title = "Transcribe on this Mac"
-            confirm.suppressionButton?.state = .on
+            confirm.suppressionButton?.state = (defaults.object(forKey: "BrainzMeeting.transcribe") as? Bool ?? true) ? .on : .off
             guard confirm.runModal() == .alertFirstButtonReturn else { return false }
+            if destination != nil { defaults.set(true, forKey: "BrainzMeeting.sharingNotice") }
             defaults.set(true, forKey: "BrainzMeeting.agreed")
             defaults.set(confirm.suppressionButton?.state == .on, forKey: "BrainzMeeting.transcribe")
         }
         let wantsTranscript = defaults.object(forKey: "BrainzMeeting.transcribe") as? Bool ?? true
-        // A previous global preference cannot authorize this recording or destination.
-        let destination = brain.flatMap(BrainDestination.init)
         let log = MeetingLog()
         var captionStatus = "Transcription off · Audio only"
         var transcribe = false
@@ -462,11 +466,11 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
             ? "Your mic only · Turn on Screen Recording for call audio"
             : captionStatus
         let widget = meeting ? MeetingWidget(folder: folder, started: Date(), status: widgetStatus,
+                                             brainName: destination?.root.lastPathComponent,
                                              stop: { [weak self] in self?.stopRecording() }) : nil
         if let title = ProcessInfo.processInfo.environment["BRAINZ_MEETING_TITLE"] {
             widget?.title = String(title.prefix(120))
         }
-        widget?.brainName = destination?.root.lastPathComponent
         widget?.show()
         let autoShots: Task<Void, Never>? = (meeting && shotSource != nil && widget != nil) ? Task { @MainActor in
             guard let (filter, config) = shotSource, let widget else { return }
@@ -532,8 +536,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         status.button?.title = "Brainz · Saving…"
 
         autoShots?.cancel()
-        await autoShots?.value
-        widget?.saving = true
+        widget?.beginSaving()
         try await stream?.stopCapture()
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
@@ -541,6 +544,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         }
         if meeting {
             queue.sync { microphone.close(); system.close() }
+            await autoShots?.value
             // The full-call pass takes about as long as the call on slow Macs, so it
             // never holds up Stop. Notes and live captions are saved now; a
             // detached job swaps in the full transcript later (as My Man does).
@@ -557,11 +561,11 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
             try await widget?.finish()
             try await mixed
             var saved: BrainDestination.Rendered?
-            if let widget, widget.shareMeeting, let destination {
+            if let widget, widget.publishMeeting, let destination {
                 do {
                     saved = try destination.saveRendered(entry: entry, title: widget.title,
                                                          notes: widget.note, lines: widget.snapshot.lines,
-                                                         shots: widget.shots)
+                                                         shots: widget.sharedShots)
                     if let name = saved?.name {
                         try Data(name.utf8).write(to: folder.appendingPathComponent("BrainNote.txt"), options: .atomic)
                     }
@@ -576,7 +580,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
             }
             if let widget, !sources.isEmpty {
                 let job = PendingTranscript(entry: entry, sources: sources, title: widget.title, notes: widget.note,
-                                            preamble: widget.preamble, saveToBrain: destination != nil, saved: saved)
+                                            preamble: widget.preamble, saveToBrain: widget.publishMeeting, saved: saved)
                 do {
                     try job.store(in: folder)
                     TranscriptJob.launch(entry.id, workspace: workspace)

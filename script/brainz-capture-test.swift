@@ -468,6 +468,19 @@ struct CaptureChecks {
         let meeting = root.appendingPathComponent("meeting")
         try privateFolder(meeting)
         let widget = MeetingWidget(folder: meeting, started: now, status: "", stop: {})
+        precondition(!widget.publishMeeting)
+        let paired = MeetingWidget(folder: meeting, started: now, status: "", brainName: "Example", stop: {})
+        paired.shots = [meeting.appendingPathComponent("sample.png")]
+        precondition(paired.shareMeeting && paired.publishMeeting && paired.sharedShots.isEmpty)
+        paired.shareShots = true
+        precondition(paired.sharedShots == paired.shots)
+        paired.shareMeeting = false
+        precondition(!paired.publishMeeting && paired.sharedShots.isEmpty)
+        let saving = MeetingWidget(folder: root, started: now, status: "", stop: {})
+        saving.edit("Last edit before Stop")
+        saving.beginSaving()
+        let flushed = try String(contentsOf: root.appendingPathComponent("Notes.md"), encoding: .utf8)
+        precondition(saving.saving && flushed == saving.note)
         let pipe = Pipe()
         let session = UUID()
         let reader = Task { await widget.receiveNotices(from: pipe.fileHandleForReading, session: session) }

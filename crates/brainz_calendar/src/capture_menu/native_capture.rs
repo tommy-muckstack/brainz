@@ -252,6 +252,11 @@ pub(super) struct LiveCall {
 }
 
 impl Recorder {
+    pub(super) fn meeting_in_progress(&self) -> bool {
+        // The helper returns only after the audio export and local save finish.
+        matches!(self.active, Some((Kind::Meeting, _)))
+    }
+
     fn current_call(&self, session: Uuid, brain: &Path) -> Option<&LiveCall> {
         let call = self.live.as_ref()?;
         (!self.saving
@@ -772,6 +777,9 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
     } else {
         None
     };
+    if kind == Kind::Meeting {
+        cx.defer(sync_notice);
+    }
     cx.refresh_windows();
     let joined_notice = meeting
         .as_ref()

@@ -193,8 +193,11 @@ final class MeetingWidget: NSObject, ObservableObject {
     @Published var page = MeetingPage.transcript
     @Published var title = "Meeting"
     @Published var note = ""
-    var brainName: String?
-    @Published var shareMeeting = false
+    let brainName: String?
+    @Published var shareMeeting: Bool
+    @Published var shareShots = false
+    var publishMeeting: Bool { brainName != nil && shareMeeting }
+    var sharedShots: [URL] { publishMeeting && shareShots ? shots : [] }
     @Published var elapsed = "00:00"
     @Published var snapshot = MeetingSnapshot()
     @Published var shots = [URL]()
@@ -219,7 +222,9 @@ final class MeetingWidget: NSObject, ObservableObject {
     private var pending: Task<Void, Never>?
     var captureTask: Task<Void, Never>?
 
-    init(folder: URL, started: Date, status: String, stop: @escaping () -> Void) {
+    init(folder: URL, started: Date, status: String, brainName: String? = nil, stop: @escaping () -> Void) {
+        self.brainName = brainName
+        self.shareMeeting = brainName != nil
         self.folder = folder
         self.started = started
         self.status = status
@@ -327,10 +332,14 @@ final class MeetingWidget: NSObject, ObservableObject {
         }
     }
 
-    func finish() async throws {
+    func beginSaving() {
         saving = true
+        close()
         pending?.cancel()
         flush()
+    }
+
+    func finish() async throws {
         await captureTask?.value
         let url = folder.appendingPathComponent("Text.md")
         var document = regular(url) ? try String(contentsOf: url, encoding: .utf8) : ""
@@ -417,6 +426,12 @@ struct MeetingPanel: View {
                     Label(notice.label, systemImage: "sparkles")
                         .font(BrainzFont.font(12, .semibold)).lineLimit(1)
                         .foregroundStyle(Color.accentColor)
+                } else if model.compact, let name = model.brainName {
+                    Label(model.publishMeeting ? "Share to \(name)" : "Local only",
+                          systemImage: model.publishMeeting ? "arrow.up.doc" : "lock")
+                        .font(BrainzFont.font(11)).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(.secondary)
+                        .help(model.publishMeeting ? "Notes and transcript will go to \(name) on stop" : "Saved only on this Mac")
                 } else if !model.compact {
                     TextField("Meeting", text: $model.title).textFieldStyle(.plain).focused($focused)
                         .accessibilityLabel("Meeting title").disabled(model.saving)
@@ -503,6 +518,11 @@ struct MeetingPanel: View {
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                 case .shots:
+                    if model.publishMeeting {
+                        Toggle("Include screenshots, including automatic captures", isOn: $model.shareShots)
+                            .toggleStyle(.checkbox).font(BrainzFont.font(12)).disabled(model.saving)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     if model.shots.isEmpty {
                         Text("Choose a screen area to save with this meeting.")
                             .font(BrainzFont.font(12)).foregroundStyle(.secondary)
