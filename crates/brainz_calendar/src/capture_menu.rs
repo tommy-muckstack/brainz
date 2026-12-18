@@ -5315,7 +5315,7 @@ mod tests {
         let dismissed = HashSet::from([key]);
         assert!(pick_notice(&events, None, after, &dismissed, &none, false, &[]).is_none());
         assert!(pick_notice(&events, None, at(10, 50), &none, &none, false, &[]).is_none());
-        let solo = [event("Focus", at(9, 0), 45, false, &[])];
+        let solo = [event("Focus", at(9, 0), 45, false)];
         assert!(pick_notice(&solo, None, after, &none, &none, false, &[]).is_none());
     }
 
