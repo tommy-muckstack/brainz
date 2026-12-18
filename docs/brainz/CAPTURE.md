@@ -247,14 +247,86 @@ sign-in and **Connect ChatGPT** starts Quick Ask sign-in. Choosing either
 also selects it as the active Ask Brainz provider; change the provider later in
 **Settings → AI → Ask Brainz**.
 
-`Meeting prep.md` is the default for calendar briefs. Titles containing
-“interview” use `Interview prep.md`; titles containing “1:1”, “1-1”, or
-“one-on-one” use `1-1 prep.md`. Live research and Ask Brainz questions use
+`Meeting prep.md` is the default for calendar briefs. Hiring interviews use
+`Interview prep.md`. Titles containing “1:1”, “1-1”, or “one-on-one” use
+`1-1 prep.md`. Live research and Ask Brainz questions use
 `Data question.md` for numeric or metric questions and `Qualitative question.md`
 for questions about feedback, themes, sentiment, experience or opinions. Other
 questions use `Research question.md` or `Question.md`. `Follow-up.md` guides
 meeting follow-up drafts. The files change agent guidance; Brainz still applies
 its built-in privacy and action restrictions.
+
+### Interview prep
+
+Automatic calendar prep and **Create brief** use the same local rules. A
+candidate interview, phone screen, technical screen or hiring panel can match
+by title. A generic title can match through the invite stage, a Greenhouse kit
+or a scheduling address with corroborating meeting details. Interview training,
+debriefs and customer research have separate cues. Edit or disable the personal
+**Interview prep** prompt to change the guidance or switch off this route.
+
+The interviewer guide uses the invite and the paired Brain’s playbook. Brainz
+checks `wiki/management/interviewing/interviewing.md`, `wiki/interviewing.md`,
+`Interviewing playbook.md` and `Interviewing.md` in that order, respecting
+excluded folders. Absent a playbook, questions are suggestions. The guide
+asks for concrete work, decisions, motivation and measurable results.
+
+### During an interview
+
+Keep meeting prep and **Interview prep** enabled. Record from the calendar tile
+to tie the call to that invite. The recording shortcut can also match a single
+active meeting. With live captions, open **Scorecard** in the brief to follow
+the evidence as it comes in.
+
+- The widget and live panel suggest follow-ups based on completed call captions.
+  For example, “we launched” can prompt a question about individual ownership.
+  A measured change can prompt a question about the baseline or other causes.
+  The local rules also look for disagreements, trade-offs and setbacks.
+- Brainz shows an opening reminder after ten seconds unless a follow-up came
+  first. It spaces follow-ups at least 75 seconds apart, skips repeated topics
+  and limits them to six per recording. This includes a possible midpoint
+  question about missing results for interviews scheduled for ten minutes or
+  longer. Dismiss or snooze the cards using the usual call controls.
+- Brainz uses local English phrase matching. It can miss answers or misread a
+  caption. The Call track may include several people or other system audio.
+  Check speaker and wording against the recording.
+
+When recording saves, reopen the meeting artifact or choose **Review interview
+scorecard** in the ended call panel. The editable draft groups up to three
+timestamped excerpts per area and flags gaps. Without usable captions it
+provides an empty template. The draft uses the saved captions available at
+Stop. Later transcription never overwrites edits.
+
+The playbook’s “Attributes rated on a five-point scale” line can supply
+comma-separated rating fields. Otherwise the draft uses the four evidence
+areas. Fill in your own ratings, takeaways and overall assessment. Brainz
+doesn't grade candidates or submit feedback. The draft lives in the local
+artifact. Asking Brainz a question with that section selected includes its
+text in the request.
+
+### Optional recruiting connections
+
+1. In **Brainz → Connectors**, choose Codex for Greenhouse and sign in.
+   [Greenhouse setup](https://support.greenhouse.io/hc/en-us/articles/52096319906971-Set-up-Greenhouse-MCP-with-supported-AI-tools)
+   describes the required organization access. For [BrightHire](https://brighthire.com/request-a-demo/mcp/),
+   paste the provider-hosted HTTPS MCP URL supplied by your administrator and
+   choose **Connect Codex**. Use a URL with an `/mcp` path segment and no credentials or query string.
+2. In Crew settings for the selected Brain and provider, enable **Research
+   before meetings** and choose **Auto-read** for each approved source.
+3. Open a calendar brief from an interview invite containing one unambiguous
+   Greenhouse guide or BrightHire interview link. Brainz checks for a compatible
+   read-only kit, plan or questions tool scoped to that link. BrightHire can
+   also match a Greenhouse application ID if its tool explicitly accepts that
+   field. A tag alone supplies no identifier. If Greenhouse only supports
+   [application lookups](https://github.com/grnhse/greenhouse-skills/blob/main/greenhouse/skills/interview-week/SKILL.md),
+   only the matched application stage is used.
+
+Each source gets at most one read. The connected lookup has a 20-second
+budget. Access, tool availability and schema vary by organization. Without a
+compatible read, the guide uses the local materials. The integration does not
+search candidates by name, request transcripts or open links from the invite.
+
+### Capture helper
 
 The helper outputs JSON. Pass the currently paired Brain’s absolute directory.
 Use the listed ID for each subsequent read or stop. Never guess a different

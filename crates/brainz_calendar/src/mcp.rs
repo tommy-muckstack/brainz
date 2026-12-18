@@ -867,7 +867,11 @@ impl Connector {
 
 pub(crate) fn logo_for(name: &str) -> Option<&'static str> {
     let lower = name.to_lowercase();
-    if lower.contains("amplitude") {
+    if lower.contains("greenhouse") {
+        Some("icons/brainz/brief.svg")
+    } else if lower.contains("brighthire") {
+        Some("icons/brainz/meeting.svg")
+    } else if lower.contains("amplitude") {
         Some("icons/brainz/logos/amplitude.png")
     } else if lower.contains("mobbin") {
         Some("icons/brainz/logos/mobbin.png")
@@ -935,6 +939,14 @@ pub enum HostedTransport {
 }
 
 pub const HOSTED_CONNECTORS: &[HostedConnector] = &[
+    HostedConnector {
+        name: "greenhouse",
+        label: "Greenhouse",
+        transport: HostedTransport::Http {
+            url: "https://mcp.greenhouse.io/mcp",
+        },
+        blurb: "Interview kits and questions · Connect Codex for meeting prep",
+    },
     HostedConnector {
         name: "granola",
         label: "Granola",
@@ -1540,6 +1552,22 @@ struct LookerSettings {
     error: Option<String>,
 }
 
+pub(crate) fn brighthire_endpoint(value: &str) -> Option<url::Url> {
+    let url = url::Url::parse(value.trim()).ok()?;
+    let host = url.host_str()?;
+    (url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && ["brighthire.com", "brighthire.ai"]
+            .iter()
+            .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+        && url.path().split('/').any(|segment| segment == "mcp"))
+    .then_some(url)
+}
+
 pub struct McpView {
     #[cfg(target_os = "macos")]
     looker: LookerSettings,
@@ -1550,6 +1578,7 @@ pub struct McpView {
     /// shows a paste field until one is.
     myman_token_saved: bool,
     myman_token_editor: Option<Entity<editor::Editor>>,
+    brighthire_editor: Option<Entity<editor::Editor>>,
     /// The open brain's note backup, read on refresh.
     backup: Option<(PathBuf, crate::backup::BrainBackup)>,
     notion_token_saved: bool,
@@ -1930,6 +1959,7 @@ impl McpView {
             looker: LookerSettings::default(),
             myman_token_saved: false,
             myman_token_editor: None,
+            brighthire_editor: None,
             backup: None,
             notion_token_saved: false,
             notion_token_editor: None,
@@ -2274,7 +2304,43 @@ impl McpView {
             )
     }
 
-    /// Adds a hosted connector to Claude and runs its sign-in.
+    fn brighthire_setup(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let field = self
+            .brighthire_editor
+            .get_or_insert_with(|| {
+                cx.new(|cx| {
+                    let mut editor = editor::Editor::single_line(window, cx);
+                    editor.set_placeholder_text("BrightHire MCP URL from your admin", window, cx);
+                    editor
+                })
+            })
+            .clone();
+        h_flex().w_full().gap_2().p_2()
+            .child(Label::new("BrightHire"))
+            .child(div().flex_1().min_w_0().px_2().py_1().rounded_md().border_1()
+                .border_color(cx.theme().colors().border).child(field.clone()))
+            .child(Button::new("connect-brighthire","Connect Codex").style(ButtonStyle::Filled)
+                .disabled(self.reconnecting.contains("brighthire"))
+                .on_click(cx.listener(move |this,_,window,cx|{
+                    let Some(url)=brighthire_endpoint(&field.read(cx).text(cx)) else {
+                        this.error=Some("Enter the HTTPS BrightHire MCP endpoint without credentials or query parameters.".into());
+                        cx.notify();
+                        return;
+                    };
+                    let mut config=toml::Table::new();
+                    config.insert("url".into(),url.to_string().into());
+                    match connect_codex("brighthire",toml::Value::Table(config)) {
+                        Ok(())=>{this.error=None;this.reconnect(McpClient::Codex,"brighthire".into(),window,cx);}
+                        Err(error)=>{this.error=Some(format!("Couldn’t connect BrightHire: {error:#}"));cx.notify();}
+                    }
+                })))
+    }
+
+    /// Adds a hosted connector and runs its sign-in.
     fn connect_hosted(
         &mut self,
         hosted: &'static HostedConnector,
@@ -2368,7 +2434,10 @@ impl McpView {
                         cx.theme().colors().text_accent,
                     ))
                     .into_any_element()
-            } else if matches!(hosted.name, "atlassian" | "mixpanel" | "mobbin") {
+            } else if matches!(
+                hosted.name,
+                "atlassian" | "mixpanel" | "mobbin" | "greenhouse"
+            ) {
                 h_flex()
                     .gap_2()
                     .children(
@@ -2883,6 +2952,12 @@ impl Render for McpView {
                 }
             }
             let configured: Vec<String> = connectors.iter().map(|c| c.name.clone()).collect();
+            if !configured
+                .iter()
+                .any(|name| connector_key(name) == "brighthire")
+            {
+                rows.push(self.brighthire_setup(window, cx).into_any_element());
+            }
             let available: Vec<&'static HostedConnector> = HOSTED_CONNECTORS
                 .iter()
                 .filter(|hosted| !hosted.is_configured(&configured))

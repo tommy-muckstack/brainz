@@ -208,7 +208,12 @@ impl AgentArtifact {
         let selected = work
             .sections
             .iter()
-            .find(|part| matches!(part.kind(), "Pre-meeting brief" | "Task" | "Discovery"))
+            .rfind(|part| part.kind() == "Scorecard")
+            .or_else(|| {
+                work.sections
+                    .iter()
+                    .find(|part| matches!(part.kind(), "Pre-meeting brief" | "Task" | "Discovery"))
+            })
             .or_else(|| work.sections.iter().find(|part| part.kind() == "Notes"))
             .or_else(|| work.sections.last())
             .map(|part| part.key.clone())
@@ -1398,6 +1403,7 @@ impl ResultNote {
             "Discovery",
             "Pre-meeting brief",
             "Live",
+            "Scorecard",
             "Notes",
             "Q&A",
             "Follow-up",
@@ -1674,7 +1680,7 @@ impl ResultNote {
                             })),
                     )
                     .child(feedback_on_paper(&self.root, &self.rating_key, window, cx));
-            } else if !matches!(part.kind(), "Notes" | "Decision")
+            } else if !matches!(part.kind(), "Notes" | "Decision" | "Scorecard")
                 && !(brief.open && brief.panel == Panel::Chat && part.kind() != "Pre-meeting brief")
             {
                 meta = meta.child(feedback_on_paper(&self.root, &part.key, window, cx));

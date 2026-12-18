@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum CallStatus {
     Recording(u64, bool),
+    Interview(u64),
     Completed(u64),
     Highlights,
 }
@@ -32,6 +33,7 @@ fn from_call(part: &Section) -> bool {
 impl CallStatus {
     fn label(self) -> &'static str {
         match self {
+            Self::Interview(_) => "Live scorecard",
             Self::Recording(_, true) => "Listening",
             Self::Recording(_, false) => "Audio only",
             Self::Completed(_) => "Meeting completed",
@@ -40,7 +42,9 @@ impl CallStatus {
     }
     fn time(self) -> String {
         match self {
-            Self::Recording(seconds, _) | Self::Completed(seconds) => elapsed(seconds),
+            Self::Interview(seconds) | Self::Recording(seconds, _) | Self::Completed(seconds) => {
+                elapsed(seconds)
+            }
             Self::Highlights => String::new(),
         }
     }
@@ -51,7 +55,7 @@ impl CallStatus {
         cx: &Context<ResultNote>,
     ) -> Stateful<Div> {
         let active = brief.open && brief.panel == Panel::Live;
-        let live = matches!(self, Self::Recording(..));
+        let live = matches!(self, Self::Recording(..) | Self::Interview(_));
         let id = if nav {
             "brief-live-tab"
         } else {
@@ -59,6 +63,7 @@ impl CallStatus {
         };
         let label = match self {
             Self::Completed(_) => "Ended",
+            Self::Interview(_) => "Scorecard",
             Self::Recording(_, false) if !nav => "Recording",
             Self::Recording(_, true) if !nav => "Listening",
             _ => "Live",
@@ -70,7 +75,9 @@ impl CallStatus {
             .tab_stop(true)
             .cursor_pointer()
             .aria_label(format!("Live · {} {}", self.label(), self.time()))
-            .tooltip(Tooltip::text(if matches!(self, Self::Recording(_, true)) {
+            .tooltip(Tooltip::text(if matches!(self, Self::Interview(_)) {
+                "Open live interview scorecard and transcript"
+            } else if matches!(self, Self::Recording(_, true)) {
                 "Open transcript and highlights"
             } else {
                 "Open meeting highlights"
@@ -166,6 +173,14 @@ impl ResultNote {
                 return Some(CallStatus::Completed(seconds));
             }
             let seconds = (Local::now() - call.started).num_seconds().max(0) as u64;
+            if cx
+                .global::<MenuState>()
+                .recorder
+                .scorecard_for(&self.root, &brief.meeting)
+                .is_some()
+            {
+                return Some(CallStatus::Interview(seconds));
+            }
             return Some(CallStatus::Recording(seconds, call.listening));
         }
         if let Some(seconds) = brief.meeting.duration_seconds {
@@ -228,6 +243,63 @@ impl ResultNote {
                                 .on_click(move |_, _, cx| native_capture::review(id, cx)),
                         )
                     }),
+            );
+        }
+        if let Some(draft) = cx
+            .try_global::<MenuState>()
+            .and_then(|state| state.recorder.scorecard_for(&self.root, &brief.meeting))
+        {
+            empty = false;
+            let mut evidence = v_flex()
+                .debug_selector(|| "live-scorecard".into())
+                .flex_none()
+                .gap_3();
+            for (title, question, lines) in draft.areas() {
+                let mut group = v_flex()
+                    .flex_none()
+                    .gap_1()
+                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title));
+                if lines.is_empty() {
+                    group = group.child(div().text_color(rgb(MUTED)).child(question));
+                } else {
+                    for line in lines.iter().rev() {
+                        group = group.child(div().child(line.clone()));
+                    }
+                }
+                evidence = evidence.child(group);
+            }
+            if !draft.attributes().is_empty() {
+                evidence = evidence
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Playbook attributes"),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(MUTED))
+                            .child(draft.attributes().join(" · ")),
+                    );
+            }
+            feed = feed.child(evidence);
+        } else if matches!(status, CallStatus::Completed(_))
+            && let Some(part) = brief.parts.iter().rfind(|part| part.kind() == "Scorecard")
+        {
+            empty = false;
+            let key = part.key.clone();
+            feed = feed.child(
+                Button::new("open-scorecard", "Review interview scorecard").on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.select_part(key.clone(), window, cx);
+                        if this
+                            .brief
+                            .as_ref()
+                            .is_some_and(|brief| brief.selected == key && brief.open)
+                        {
+                            this.toggle_panel(Panel::Live, window, cx);
+                        }
+                    },
+                )),
             );
         }
         for job in brief
@@ -299,7 +371,10 @@ impl ResultNote {
                     )),
             );
         }
-        let listening = matches!(status, CallStatus::Recording(_, true));
+        let listening = matches!(
+            status,
+            CallStatus::Recording(_, true) | CallStatus::Interview(_)
+        );
         if empty && !listening {
             feed = feed.child(div().pt_3().text_color(rgb(MUTED)).child(match status {
                 CallStatus::Recording(_, false) => {
@@ -350,7 +425,11 @@ impl ResultNote {
                                 .px_3()
                                 .text_size(px(12.))
                                 .text_color(rgb(MUTED))
-                                .child("Highlights"),
+                                .child(if matches!(status, CallStatus::Interview(_)) {
+                                    "Draft evidence · Verify speakers"
+                                } else {
+                                    "Highlights"
+                                }),
                         )
                     })
             })

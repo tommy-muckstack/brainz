@@ -3,6 +3,7 @@ pub(crate) mod actions;
 pub(crate) mod catch_up;
 pub(crate) mod grants;
 pub(crate) mod integrations;
+pub(crate) mod interview;
 #[cfg(test)]
 mod product_evals;
 pub(crate) mod specialists;
@@ -1282,8 +1283,19 @@ fn stage(root: &Path, job: &Job, step: &'static str, server: Option<&str>) -> Re
     let source = server.map(|name| {
         let name = name.to_lowercase();
         [
-            "Mixpanel", "Looker", "Mobbin", "GitHub", "Jira", "Notion", "Slack", "Granola",
-            "Drive", "Calendar", "Notes",
+            "Mixpanel",
+            "Looker",
+            "Mobbin",
+            "GitHub",
+            "Jira",
+            "Notion",
+            "Slack",
+            "Granola",
+            "Drive",
+            "Calendar",
+            "Notes",
+            "Greenhouse",
+            "BrightHire",
         ]
         .into_iter()
         .find(|label| name.contains(&label.to_lowercase()))
@@ -1651,6 +1663,9 @@ fn local_reference(root: &Path, job: &Job) -> Result<Option<String>> {
     if job.work.prep_key.is_some()
         && let Some(event) = &job.work.meeting
     {
+        if event.event.as_deref().is_some_and(interview::hiring) {
+            return Ok(None);
+        }
         return proactive::prep_notes(brain, &event.title);
     }
     let instruction = job.instructions.first().context("Missing question")?;

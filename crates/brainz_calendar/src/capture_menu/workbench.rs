@@ -1162,7 +1162,7 @@ impl MenuView {
             action("connected-prep", "Research before meetings")
                 .toggle_state(self.background.connected_prep)
                 .tooltip(ui::Tooltip::text(
-                    "Use Auto-read sources for this meeting, including its invite and up to three linked Google files.",
+                    "Check approved Auto-read sources before meetings. Hiring interviews use the invite, interviewing playbook and matched recruiting sources.",
                 ))
                 .on_click(cx.listener(|this, _, _, cx| {
                     if this.same_brain(cx) {
@@ -2460,7 +2460,13 @@ impl MenuView {
                         .or_else(|| {
                             work.sections
                                 .last()
-                                .map(|part| part.body.as_str())
+                                .map(|part| {
+                                    if part.kind() == "Scorecard" {
+                                        "Interview scorecard ready for review"
+                                    } else {
+                                        part.body.as_str()
+                                    }
+                                })
                                 .or(work.edited_result.as_deref())
                                 .or(work.result.as_deref())
                         })

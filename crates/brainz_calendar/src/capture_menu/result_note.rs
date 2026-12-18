@@ -2205,6 +2205,7 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("live-transcript").is_some());
         assert!(cx.debug_bounds("interim-caption").is_some());
+        assert!(cx.debug_bounds("live-scorecard").is_some());
         assert!(cx.debug_bounds("live-highlights").is_some());
         assert!(cx.debug_bounds("document-formatting").is_some());
         note.read_with(cx, |note, cx| {
