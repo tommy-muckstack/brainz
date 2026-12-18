@@ -62,6 +62,11 @@ pub(super) fn named_role(label: &str) -> Option<Role> {
     }
 }
 
+pub(super) fn chosen(work: &Work) -> Option<Face> {
+    let (body, color) = work.task_avatar.as_ref()?;
+    quick_capture::AvatarLook::restore(body, color).map(Face::from_look)
+}
+
 pub(super) fn lead(work: &Work) -> Option<Role> {
     work.lead
         .or_else(|| work.worker.as_deref().and_then(named_role))
@@ -95,8 +100,8 @@ impl Faces {
         self.roles.clear();
         if inbox.mode == DotMode::Codex {
             for work in &inbox.items {
-                if let Some(role) = lead(work) {
-                    self.roles.insert(work.id, role.face());
+                if let Some(face) = chosen(work).or_else(|| lead(work).map(|role| role.face())) {
+                    self.roles.insert(work.id, face);
                 }
             }
         }
@@ -378,6 +383,116 @@ impl Face {
         Self { color, ..face }
     }
 
+    pub(super) fn building(self, reduced_motion: bool) -> Div {
+        use gpui::{Animation, AnimationExt as _, rgb};
+        let scene = move |frame: Div, time: f32| {
+            let step = (time * 4.).floor().min(3.);
+            let phase = time * 4. - step;
+            let bounce = (phase * std::f32::consts::PI).sin().powi(2);
+            let mut actor = self.greeting(phase);
+            actor.pose.glance = 6. * bounce;
+            actor.pose.lift += 9. * bounce;
+            let mut desk = frame
+                .relative()
+                .w(px(218.))
+                .h(px(132.))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(8.))
+                        .top(px(109.))
+                        .h(px(2.))
+                        .w(px(202.))
+                        .bg(rgb(0xe5e9f0)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(22. + 6. * bounce))
+                        .top(px(102.))
+                        .w(px(54. - 8. * bounce))
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(rgb(0xe8edf5)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(12. + 5. * bounce))
+                        .top(px(42.))
+                        .child(actor.render(74.)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(108.))
+                        .top(px(18.))
+                        .w(px(91.))
+                        .h(px(90.))
+                        .rounded_lg()
+                        .bg(rgb(0xf7f9fc))
+                        .border_1()
+                        .border_color(rgb(0xdbe1eb))
+                        .child(
+                            h_flex().gap_1().p_2().children(
+                                [0xf28b79, 0xf4c45e, 0x70c3a7]
+                                    .map(|color| div().size(px(5.)).rounded_full().bg(rgb(color))),
+                            ),
+                        ),
+                );
+            for (index, (width, color)) in [(65., 0x879ee8), (46., 0x69bdad), (57., 0xf6bf62)]
+                .into_iter()
+                .enumerate()
+            {
+                let t = (time * 4. - index as f32).clamp(0., 1.);
+                if t <= 0. {
+                    continue;
+                }
+                let progress = t * t * (3. - 2. * t);
+                let top = 62. + (40. + index as f32 * 19. - 62.) * progress
+                    - 27. * (t * std::f32::consts::PI).sin();
+                desk = desk.child(
+                    div()
+                        .absolute()
+                        .left(px(72. + 48. * progress))
+                        .top(px(top))
+                        .w(px(9. + (width - 9.) * progress))
+                        .h(px(11.))
+                        .rounded_md()
+                        .bg(rgb(color)),
+                );
+            }
+            if step == 3. {
+                desk = desk.child(
+                    div()
+                        .absolute()
+                        .left(px(180.))
+                        .top(px(8. - 6. * bounce))
+                        .text_color(rgb(0xea9c21))
+                        .text_size(px(16. + 9. * bounce))
+                        .child("✦"),
+                );
+            }
+            desk.opacity(if time > 0.94 {
+                (1. - time) / 0.06
+            } else {
+                (time / 0.06).min(1.)
+            })
+        };
+        let stage = if reduced_motion {
+            scene(div(), 0.875).into_any_element()
+        } else {
+            div()
+                .with_animation(
+                    "building-task",
+                    Animation::new(Duration::from_millis(4400)).repeat(),
+                    scene,
+                )
+                .into_any_element()
+        };
+        h_flex().w_full().justify_center().py_4().child(stage)
+    }
+
     pub(super) fn miniature(self, phase: f32) -> Div {
         let mut portrait = self.portrait(None);
         portrait.pose.lift = 10. * phase;
@@ -548,6 +663,23 @@ mod tests {
             assert_ne!(gesture, rest);
             assert!(!poses.contains(&gesture));
             poses.push(gesture);
+        }
+    }
+
+    #[test]
+    fn chosen_artwork_survives_the_transition_to_a_result() {
+        let mut inbox = snapshot(&[(1, Working)]);
+        let mut faces = Faces::default();
+        let id = Uuid::from_u128(1);
+        let choice = quick_capture::AvatarLook::choices()[0].artwork();
+        for status in [Working, Ready] {
+            let work = inbox.items.first_mut().expect("worker");
+            work.lead = Some(Role::Brainz);
+            work.status = status;
+            work.task_avatar = Some((choice.0.into(), choice.1.into()));
+            faces.update(Path::new("brain"), &inbox);
+            let face = faces.result_face(id);
+            assert_eq!((face.body, face.color), choice);
         }
     }
 

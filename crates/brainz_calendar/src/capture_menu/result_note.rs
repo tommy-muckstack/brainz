@@ -471,7 +471,8 @@ impl ResultNote {
             codex_work::meeting::prepare_document(&mut work);
         }
         let face = if local {
-            worker_faces::lead(&work).map_or(face, |role| role.face())
+            worker_faces::chosen(&work)
+                .unwrap_or_else(|| worker_faces::lead(&work).map_or(face, |role| role.face()))
         } else {
             face
         };
@@ -2579,7 +2580,7 @@ mod tests {
         });
         cx.simulate_resize(gpui::size(px(1000.), px(680.)));
         cx.run_until_parked();
-        assert!(cx.debug_bounds("specialist-Strategy").is_some());
+        assert!(cx.debug_bounds("task-chat-avatar").is_some());
         note.update_in(cx, |note, window, cx| {
             let section = note
                 .brief

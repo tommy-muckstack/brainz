@@ -1683,9 +1683,19 @@ impl MenuView {
     fn outside_press(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The screenshot picker runs in a separate process. Its selection
         // drag also reaches the global outside-click monitor.
-        if !self.images.loading && !cx.default_global::<MenuState>().recorder.selecting {
-            self.close(window, cx);
+        if self.images.loading
+            || cx.default_global::<MenuState>().recorder.selecting
+            || self.dismiss_add_menu(window, cx)
+            || self.dot_submitting
+            || self.command.avatar.is_some()
+            || !self.images.items.is_empty()
+            || self.command.sources.attachment().is_some()
+            || !self.editor.read(cx).text(cx).is_empty()
+            || (self.composing && !self.dot_editor.read(cx).text(cx).is_empty())
+        {
+            return;
         }
+        self.close(window, cx);
     }
 
     /// Rolls the panel back into the avatar, then closes the window.
@@ -1812,7 +1822,6 @@ impl MenuView {
         group: SharedString,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let colors = cx.theme().colors();
         let join = event
             .has_guests()
             .then(|| avatar_help::meeting_link(event))
@@ -1834,15 +1843,20 @@ impl MenuView {
         let meeting = dot_work::MeetingRef::from(event);
         let event_id = event.id.clone();
         h_flex()
-            .absolute()
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .p(TILE_PADDING)
+            .w_full()
+            .flex_none()
             .justify_around()
-            .rounded_b_lg()
-            .bg(colors.element_background)
             .visible_on_hover(group)
+            .when_some(avatar_help::document_link(event), |row, (label, link)| {
+                row.child(
+                    action("brainz-event-doc", IconName::Link, label)
+                        .tooltip(ui::Tooltip::text(label))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            cx.open_url(link.as_str());
+                        }),
+                )
+            })
             .when_some(join, |row, link| {
                 row.child(
                     action("brainz-event-join", IconName::BrainzVideo, "Join").on_click(
@@ -2099,15 +2113,24 @@ impl MenuView {
         } else {
             None
         };
+        let avatar = self
+            .command
+            .avatar
+            .filter(|_| private_command && mode == DotMode::Codex && clear_instruction.is_some())
+            .map(|look| look.artwork());
         self.dot_submitting = true;
         self.dot_feedback = None;
         cx.notify();
         let root = self.dot_root.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
-                .background_spawn(
-                    async move { dot_work::submit_for_brain(&root, mode, command, brain) },
-                )
+                .background_spawn(async move {
+                    if let Some(avatar) = avatar {
+                        codex_work::submit_with_avatar(&root, command, brain, avatar)
+                    } else {
+                        dot_work::submit_for_brain(&root, mode, command, brain)
+                    }
+                })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.dot_submitting = false;
@@ -3528,7 +3551,6 @@ impl Render for MenuView {
                                                 time_label(&event)
                                             };
                                             let document = avatar_help::document_link(&event);
-                                            let event_title = event.title.clone();
                                             let matched = self.projects.matches(&event.title)
                                                 || event.notes.as_deref().is_some_and(|notes| {
                                                     self.projects.matches(notes)
@@ -3582,24 +3604,12 @@ impl Render for MenuView {
                                                         )
                                                     })
                                                 })
-                                                .when(
-                                                    event.has_guests()
-                                                        || self.brief_for(&event).is_some(),
-                                                    |tile| {
-                                                        tile.child(self.event_actions(
-                                                            index,
-                                                            &event,
-                                                            group.clone(),
-                                                            cx,
-                                                        ))
-                                                    },
-                                                )
                                                 .child(
                                                     div()
                                                         .absolute()
                                                         .top(TILE_PADDING)
                                                         .right(TILE_PADDING)
-                                                        .visible_on_hover(group)
+                                                        .visible_on_hover(group.clone())
                                                         .child(
                                                             Icon::new(IconName::ArrowUpRight)
                                                                 .size(IconSize::XSmall)
@@ -3626,38 +3636,22 @@ impl Render for MenuView {
                                                 )
                                                 .child(tile_title(
                                                     index,
-                                                    event.title,
+                                                    event.title.clone(),
                                                     colors.text,
                                                     window,
                                                     cx,
                                                 ))
-                                                .when_some(document, |this, (label, link)| {
-                                                    this.child(
-                                                        Button::new(
-                                                            ("brainz-event-doc", index),
-                                                            label,
-                                                        )
-                                                        .aria_label(format!(
-                                                            "{label} for {event_title}"
+                                                .child(div().flex_1())
+                                                .when(
+                                                    document.is_some()
+                                                        || event.has_guests()
+                                                        || self.brief_for(&event).is_some(),
+                                                    |tile| {
+                                                        tile.child(self.event_actions(
+                                                            index, &event, group, cx,
                                                         ))
-                                                        .tab_index(0_isize)
-                                                        .size(ButtonSize::Compact)
-                                                        .label_size(LabelSize::Small)
-                                                        .color(Color::Accent)
-                                                        .end_icon(
-                                                            Icon::new(IconName::ArrowUpRight)
-                                                                .size(IconSize::XSmall)
-                                                                .color(Color::Accent),
-                                                        )
-                                                        .cursor_style(
-                                                            gpui::CursorStyle::PointingHand,
-                                                        )
-                                                        .on_click(move |_, _, cx| {
-                                                            cx.stop_propagation();
-                                                            cx.open_url(link.as_str());
-                                                        }),
-                                                    )
-                                                })
+                                                    },
+                                                )
                                         },
                                     )),
                             )
@@ -3884,7 +3878,7 @@ impl Render for MenuView {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close(window, cx)),
+                cx.listener(|this, _, window, cx| this.outside_press(window, cx)),
             )
             .child(clip)
     }
@@ -4148,7 +4142,11 @@ fn feedback_row(
         (
             false,
             IconName::ThumbsDown,
-            "Not helpful · delete this result and suggest fewer like it",
+            if paper {
+                "Not helpful · keep this conversation"
+            } else {
+                "Not helpful · delete this result and suggest fewer like it"
+            },
         ),
     ] {
         let root = root.to_owned();
@@ -4170,8 +4168,8 @@ fn feedback_row(
                 .tooltip(ui::Tooltip::text(label))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
-                    let value = if up {
-                        proactive::Settings::rate(&root, &key, true)
+                    let value = if up || paper {
+                        proactive::Settings::rate(&root, &key, up)
                     } else {
                         codex_work::meeting::reject(&root, &key).map(|outcome| {
                             cx.default_global::<MenuState>().calls.reject(&key);

@@ -590,6 +590,16 @@ impl SyncState {
         if self.repo.as_deref() == Some(repo.as_path()) {
             return;
         }
+        #[cfg(target_os = "macos")]
+        {
+            let brain = repo.clone();
+            cx.background_spawn(async move {
+                if let Err(error) = crate::codex_work::proactive::remember_brain(&brain) {
+                    log::warn!("Could not register this Brain for search: {error}");
+                }
+            })
+            .detach();
+        }
         self.repo = Some(repo.clone());
         self.workspace = Some(workspace);
         self.status = SyncStatus::Unknown;

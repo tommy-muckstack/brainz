@@ -285,6 +285,37 @@ impl ResultNote {
         brief.message = None;
         cx.notify();
     }
+    pub(super) fn append_revision(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(brief) = &mut self.brief
+            && let Some(revision) = &mut brief.revision
+        {
+            let prefix = &brief.prefix;
+            let mut original = Page::parse(
+                revision
+                    .previous
+                    .strip_prefix(prefix)
+                    .unwrap_or(&revision.previous),
+            );
+            let proposed =
+                Page::parse(revision.body.strip_prefix(prefix).unwrap_or(&revision.body));
+            if !proposed
+                .text
+                .starts_with(&format!("{}\n", original.text.trim_end()))
+            {
+                original.text = format!(
+                    "{}\n\n{}",
+                    original.text.trim_end(),
+                    proposed.text.trim_start()
+                );
+                for source in &proposed.sources {
+                    original.add(source);
+                }
+                revision.body = format!("{prefix}{}", original.markdown());
+            }
+        }
+        self.finish_revision(true, window, cx);
+    }
+
     pub(in crate::capture_menu::result_note) fn finish_revision(
         &mut self,
         accept: bool,
