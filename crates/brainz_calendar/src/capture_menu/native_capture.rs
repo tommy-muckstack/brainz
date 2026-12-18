@@ -506,7 +506,6 @@ fn tile(folder: &Path) -> Option<Capture> {
             read_private(&folder.join("Title.txt"), 512)
                 .filter(|text| !text.trim().is_empty())
                 .unwrap_or_else(|| title.to_owned())
-                .into()
         } else {
             title.into()
         },
