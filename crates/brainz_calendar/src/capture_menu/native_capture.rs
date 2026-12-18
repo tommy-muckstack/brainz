@@ -371,6 +371,7 @@ fn invoke(
     kind: Kind,
     stop: bool,
     title: Option<String>,
+    guests: Vec<String>,
     ui_font: Option<String>,
     captions: Option<CaptionSender>,
 ) -> Result<(bool, Option<PathBuf>)> {
@@ -389,6 +390,9 @@ fn invoke(
         command.arg(kind.command()).arg("--managed");
         if let Some(title) = title {
             command.env("BRAINZ_MEETING_TITLE", title);
+        }
+        if !guests.is_empty() {
+            command.env("BRAINZ_MEETING_GUESTS", guests.join("\n"));
         }
         if let Some(font) = ui_font {
             command.env("BRAINZ_UI_FONT", font);
@@ -442,22 +446,6 @@ fn replaced_since_launch() -> bool {
         .and_then(|exe| exe.metadata())
         .and_then(|meta| meta.modified())
         .is_ok_and(|modified| modified > *launched)
-}
-
-/// Whether macOS lets Brainz capture the screen and system audio. A meeting
-/// without it records only the microphone.
-pub(super) fn screen_recording_allowed() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        #[link(name = "CoreGraphics", kind = "framework")]
-        unsafe extern "C" {
-            fn CGPreflightScreenCaptureAccess() -> bool;
-        }
-        // Only reads the current answer; never shows a prompt.
-        unsafe { CGPreflightScreenCaptureAccess() }
-    }
-    #[cfg(not(target_os = "macos"))]
-    true
 }
 
 pub(super) fn open_screen_recording_settings(cx: &mut App) {
@@ -520,6 +508,19 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
             .flatten()
     });
     let title = meeting.as_ref().map(|meeting| meeting.title.clone());
+    let guests = meeting
+        .as_ref()
+        .and_then(|meeting| meeting.event.as_ref())
+        .map(|event| {
+            event
+                .guest_names
+                .iter()
+                .map(|name| name.replace(['\n', '\r'], " ").trim().to_owned())
+                .filter(|name| !name.is_empty())
+                .take(12)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let current = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
     let recorder = &mut cx.default_global::<MenuState>().recorder;
     if recorder.selecting || recorder.saving {
@@ -568,7 +569,7 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
         }
         let result = cx
             .background_spawn(async move {
-                let result=invoke(brain.as_deref(), kind, stop, title, ui_font, captions);
+                let result=invoke(brain.as_deref(), kind, stop, title, guests, ui_font, captions);
                 if kind != Kind::Screenshot {
                     remove_empty_recordings(brain.as_deref());
                 }
@@ -579,7 +580,19 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
                 Ok::<_,anyhow::Error>(result)
             })
             .await;
+        // A failed start reads the permissions again, so the checklist shows
+        // what's off and the error can point to it.
+        let fresh = if result.is_err() && !stop {
+            cx.background_spawn(async { permission_helper(&["permissions"]).ok() })
+                .await
+        } else {
+            None
+        };
         cx.update(|cx| {
+            if let Some(list) = fresh {
+                store_permissions(list, cx);
+            }
+            let screen_on = screen_recording_allowed(cx);
             let recorder = &mut cx.default_global::<MenuState>().recorder;
             if kind == Kind::Screenshot {
                 recorder.selecting = false;
@@ -618,10 +631,12 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
                     recorder.saving = false;
                     recorder.error = Some("Check the recording dialog or use Stop in the menu bar.");
                 }
-                Err(_) if kind == Kind::Screenshot => {
-                    recorder.error = Some("Couldn’t freeze the screen. Check Screen Recording access for Brainz in System Settings and try again.");
+                Err(_) if !screen_on && kind != Kind::Meeting => {
+                    recorder.error = Some("Screen Recording is off for Brainz. Turn it on above.");
                 }
-                Err(_) if !screen_recording_allowed() && kind != Kind::Meeting => recorder.error = Some("Screen Recording is off for Brainz. Turn it on in System Settings, then restart Brainz."),
+                Err(_) if kind == Kind::Screenshot => {
+                    recorder.error = Some("Couldn’t freeze the screen. Try again in a moment.");
+                }
                 Err(_) if replaced_since_launch() => recorder.error = Some("Brainz was updated while open, so macOS blocked recording. Restart Brainz, then record."),
                 Err(_) => recorder.error = Some("Capture failed. Check Screen Recording, Camera and Microphone access in System Settings. Recording needs macOS 15 or later."),
             }
@@ -1864,12 +1879,19 @@ impl Permission {
 #[derive(Default)]
 pub(super) struct Permissions {
     list: Vec<(Permission, Access)>,
-    /// Screen Recording was sent to System Settings: macOS applies a change
-    /// there only after Brainz restarts, so say so.
-    restart: bool,
+    /// Turned on while the menu was watching: shown ticked for a moment,
+    /// so the change registers before the row goes away.
+    granted: Vec<(Permission, std::time::Instant)>,
+    /// Until when to re-check every couple of seconds, after a turn-on
+    /// sent someone to System Settings.
+    watch_until: Option<std::time::Instant>,
+    polling: bool,
 }
 
 impl gpui::Global for Permissions {}
+
+const WATCH: Duration = Duration::from_secs(180);
+const TICKED: Duration = Duration::from_secs(4);
 
 fn parse_permissions(output: &[u8]) -> Result<Vec<(Permission, Access)>> {
     let value: serde_json::Value = serde_json::from_slice(output)?;
@@ -1887,7 +1909,8 @@ fn parse_permissions(output: &[u8]) -> Result<Vec<(Permission, Access)>> {
         .collect())
 }
 
-/// Asks the capture helper, which macOS treats as Brainz itself.
+/// Asks the capture helper, which macOS treats as Brainz itself. A fresh
+/// process each time, so a change in System Settings shows at once.
 #[allow(clippy::disallowed_methods, reason = "runs on the background executor")]
 fn permission_helper(arguments: &[&str]) -> Result<Vec<(Permission, Access)>> {
     let executable = std::env::current_exe()?;
@@ -1898,40 +1921,88 @@ fn permission_helper(arguments: &[&str]) -> Result<Vec<(Permission, Access)>> {
     parse_permissions(&output.stdout)
 }
 
+/// Permissions that were missing before and are on now.
+fn newly_on(before: &[(Permission, Access)], after: &[(Permission, Access)]) -> Vec<Permission> {
+    after
+        .iter()
+        .filter(|(permission, access)| {
+            *access == Access::On
+                && before.iter().any(|(was, old)| {
+                    was == permission && *old != Access::On && permission.shown(*old)
+                })
+        })
+        .map(|(permission, _)| *permission)
+        .collect()
+}
+
 fn store_permissions(list: Vec<(Permission, Access)>, cx: &mut App) {
     let state = cx.default_global::<Permissions>();
-    if list
+    let now = std::time::Instant::now();
+    for permission in newly_on(&state.list, &list) {
+        state.granted.push((permission, now));
+    }
+    state
+        .granted
+        .retain(|(_, at)| now.duration_since(*at) < TICKED);
+    if !list
         .iter()
-        .any(|(permission, access)| *permission == Permission::Screen && *access == Access::On)
+        .any(|(permission, access)| permission.shown(*access))
     {
-        state.restart = false;
+        state.watch_until = None;
     }
     state.list = list;
     cx.refresh_windows();
 }
 
-/// Reads the current answers in the background, for the menu's checklist.
+/// Reads the current answers in the background, for the menu's checklist,
+/// and keeps re-reading while someone is turning one on.
 pub(super) fn refresh_permissions(cx: &mut App) {
+    let state = cx.default_global::<Permissions>();
+    if state.polling {
+        return;
+    }
+    state.polling = true;
     cx.spawn(async move |cx| {
-        let list = cx
-            .background_spawn(async { permission_helper(&["permissions"]) })
-            .await;
-        if let Ok(list) = list {
-            cx.update(|cx| store_permissions(list, cx));
+        loop {
+            let list = cx
+                .background_spawn(async { permission_helper(&["permissions"]) })
+                .await;
+            let again = cx.update(|cx| {
+                if let Ok(list) = list {
+                    store_permissions(list, cx);
+                }
+                let state = cx.default_global::<Permissions>();
+                let now = std::time::Instant::now();
+                let watching = state.watch_until.is_some_and(|until| now < until);
+                let ticking = !state.granted.is_empty();
+                if !watching && !ticking {
+                    state.polling = false;
+                }
+                watching || ticking
+            });
+            if !again {
+                break;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
         }
     })
     .detach();
 }
 
+fn watch(cx: &mut App) {
+    cx.default_global::<Permissions>().watch_until = Some(std::time::Instant::now() + WATCH);
+    refresh_permissions(cx);
+}
+
 /// Shows the system prompt when macOS still allows one; otherwise opens
-/// the exact System Settings page.
+/// the exact System Settings page. Either way the checklist watches and
+/// ticks the row off by itself.
 fn turn_on(permission: Permission, access: Access, cx: &mut App) {
     if access == Access::Off {
-        if permission == Permission::Screen {
-            cx.default_global::<Permissions>().restart = true;
-        }
         cx.open_url(permission.settings_url());
-        cx.refresh_windows();
+        watch(cx);
         return;
     }
     cx.spawn(async move |cx| {
@@ -1947,18 +2018,33 @@ fn turn_on(permission: Permission, access: Access, cx: &mut App) {
             if let Ok(list) = list {
                 store_permissions(list, cx);
             }
-            // Screen Recording often opens Settings itself, or needs it.
+            // Screen Recording opens no prompt once refused: go to Settings.
             if still_off && permission == Permission::Screen {
-                cx.default_global::<Permissions>().restart = true;
                 cx.open_url(permission.settings_url());
             }
+            watch(cx);
         });
     })
     .detach();
 }
 
+/// Whether macOS lets Brainz capture the screen and system audio, from the
+/// latest check. A meeting without it records only the microphone.
+pub(super) fn screen_recording_allowed(cx: &App) -> bool {
+    cx.try_global::<Permissions>()
+        .and_then(|state| {
+            state
+                .list
+                .iter()
+                .find(|(permission, _)| *permission == Permission::Screen)
+                .map(|(_, access)| *access == Access::On)
+        })
+        .unwrap_or(true)
+}
+
 /// The checklist above the capture buttons, only while something the
-/// tools need is off, with the one button that fixes each.
+/// tools need is off: what each is for, the one button that fixes it, and
+/// a tick as each turns on.
 pub(super) fn permission_rows(cx: &App) -> Option<AnyElement> {
     let state = cx.try_global::<Permissions>()?;
     let missing = state
@@ -1967,14 +2053,40 @@ pub(super) fn permission_rows(cx: &App) -> Option<AnyElement> {
         .copied()
         .filter(|(permission, access)| permission.shown(*access))
         .collect::<Vec<_>>();
-    if missing.is_empty() && !state.restart {
+    if missing.is_empty() && state.granted.is_empty() {
         return None;
     }
-    let restart = state.restart;
+    let needed = missing.len() + state.granted.len();
+    let ready = state.granted.len();
+    let watching = state
+        .watch_until
+        .is_some_and(|until| std::time::Instant::now() < until);
+    let ticked = state.granted.iter().map(|(permission, _)| {
+        h_flex()
+            .w_full()
+            .gap_2()
+            .py_1()
+            .child(
+                Icon::new(IconName::Check)
+                    .size(IconSize::Small)
+                    .color(Color::Success),
+            )
+            .child(
+                Label::new(format!("{} is on", permission.title()))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .into_any_element()
+    });
     let rows = missing.into_iter().map(|(permission, access)| {
         let label = match access {
             Access::Ask => "Allow",
             Access::Off | Access::On => "Open Settings",
+        };
+        let hint = if watching && access == Access::Off {
+            "Switch on Brainz in the list. This updates by itself."
+        } else {
+            permission.why()
         };
         h_flex()
             .w_full()
@@ -1990,11 +2102,7 @@ pub(super) fn permission_rows(cx: &App) -> Option<AnyElement> {
                     .flex_1()
                     .min_w_0()
                     .child(Label::new(permission.title()).size(LabelSize::Small))
-                    .child(
-                        Label::new(permission.why())
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    ),
+                    .child(Label::new(hint).size(LabelSize::XSmall).color(Color::Muted)),
             )
             .child(
                 Button::new(("brainz-permission", permission as usize), label)
@@ -2005,7 +2113,10 @@ pub(super) fn permission_rows(cx: &App) -> Option<AnyElement> {
                     .cursor_style(gpui::CursorStyle::PointingHand)
                     .on_click(move |_, _, cx| turn_on(permission, access, cx)),
             )
+            .into_any_element()
     });
+    let colors = cx.theme().colors();
+    let progress = ready as f32 / needed.max(1) as f32;
     Some(
         v_flex()
             .id("brainz-permissions")
@@ -2016,34 +2127,38 @@ pub(super) fn permission_rows(cx: &App) -> Option<AnyElement> {
             .gap_0p5()
             .rounded_lg()
             .border_1()
-            .border_color(cx.theme().colors().border_variant)
+            .border_color(colors.border_variant)
             .child(
-                Label::new("Turn these on so captures work")
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted),
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .child(
+                        Label::new("Set up captures")
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(format!("{ready} of {needed} ready"))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    ),
             )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(3.))
+                    .rounded_full()
+                    .bg(colors.border_variant)
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(progress))
+                            .rounded_full()
+                            .bg(colors.text_accent),
+                    ),
+            )
+            .children(ticked)
             .children(rows)
-            .when(restart, |this| {
-                this.child(
-                    h_flex()
-                        .w_full()
-                        .gap_2()
-                        .pt_1()
-                        .child(
-                            Label::new("Turned on Screen Recording? Restart Brainz to finish.")
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted)
-                                .flex_1(),
-                        )
-                        .child(
-                            Button::new("brainz-permission-restart", "Restart")
-                                .style(ButtonStyle::Subtle)
-                                .size(ButtonSize::Compact)
-                                .label_size(LabelSize::Small)
-                                .on_click(|_, _, cx| cx.restart()),
-                        ),
-                )
-            })
             .into_any_element(),
     )
 }
@@ -2079,5 +2194,23 @@ mod permission_tests {
                 .iter()
                 .all(|p| p.settings_url().contains("Privacy_"))
         );
+    }
+
+    #[test]
+    fn only_rows_that_were_showing_tick_off() {
+        let before = [
+            (Permission::Screen, Access::Off),
+            (Permission::Microphone, Access::Ask),
+            (Permission::Camera, Access::Ask),
+            (Permission::Speech, Access::On),
+        ];
+        let after = [
+            (Permission::Screen, Access::On),
+            (Permission::Microphone, Access::Ask),
+            (Permission::Camera, Access::On),
+            (Permission::Speech, Access::On),
+        ];
+        assert_eq!(newly_on(&before, &after), [Permission::Screen]);
+        assert!(newly_on(&after, &after).is_empty());
     }
 }

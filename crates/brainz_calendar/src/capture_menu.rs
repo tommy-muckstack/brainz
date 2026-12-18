@@ -474,11 +474,13 @@ fn notice_event<'a>(
 enum NoticeKind {
     Call(crate::call_cards::Card, usize, usize),
     Meeting(Arc<CalendarEvent>),
-    /// A call just ended that Brainz didn't record: offer to pull its notes
-    /// into the Brain from whichever notetaker has them.
+    /// A call just ended. Recorded: offer a recap of Brainz's note.
+    /// Not recorded: offer to pull its notes into the Brain from whichever
+    /// notetaker has them.
     SaveNotes {
         key: String,
         event: Arc<CalendarEvent>,
+        recorded: bool,
     },
     /// Just out of a meeting with time to spare, and the to-do to spend it on.
     Free {
@@ -516,9 +518,10 @@ fn pick_notice(
     if let Some(event) = notice_event(events, now, dismissed) {
         return Some(NoticeKind::Meeting(Arc::new(event.clone())));
     }
-    if let Some((key, event)) = unrecorded_call(events, now, dismissed, recorded) {
+    if let Some((key, event)) = ended_call(events, now, dismissed) {
         return Some(NoticeKind::SaveNotes {
             key,
+            recorded: recorded.contains(&notice_key(event)),
             event: Arc::new(event.clone()),
         });
     }
@@ -537,13 +540,12 @@ fn pick_notice(
         .map(|key| NoticeKind::WrapUp { key })
 }
 
-/// The latest call with guests that ended in the last few minutes, when
-/// Brainz didn't record it and no meeting is on now.
-fn unrecorded_call<'a>(
+/// The latest call with guests that ended in the last few minutes, when no
+/// meeting is on now.
+fn ended_call<'a>(
     events: &'a [CalendarEvent],
     now: DateTime<Local>,
     dismissed: &HashSet<String>,
-    recorded: &HashSet<String>,
 ) -> Option<(String, &'a CalendarEvent)> {
     if events
         .iter()
@@ -558,11 +560,38 @@ fn unrecorded_call<'a>(
                 && event.has_guests()
                 && event.end <= now
                 && now - event.end < chrono::Duration::minutes(SAVE_NOTES_MINUTES)
-                && !recorded.contains(&notice_key(event))
         })
         .max_by_key(|event| event.end)
         .map(|event| (format!("notes@{}", notice_key(event)), event))
         .filter(|(key, _)| !dismissed.contains(key))
+}
+
+/// The other people on the call, by name, for the recap's owners.
+fn guest_names(event: &CalendarEvent) -> String {
+    event
+        .guest_names
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .take(12)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn recap_prompt(event: &CalendarEvent) -> String {
+    let names = guest_names(event);
+    let people = if names.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " The people on the invite were {names}: use their names for owners and speakers, not \"Call\"."
+        )
+    };
+    format!(
+        "Brainz recorded my \"{}\" meeting ({}) and saved its note in my Brain under meetings/. Open that note and add, at the top under the title: ## Summary (3-5 bullets), ## Decisions, and ## Action items as checkboxes, \"- [ ] Owner — task (due date if said)\". Use only what the transcript and my notes say and mark anything unclear. Keep everything already in the note as it is.{people}",
+        event.title.trim(),
+        event.start.format("%a %b %-d, %-I:%M %p"),
+    )
 }
 
 fn save_notes_prompt(event: &CalendarEvent) -> String {
@@ -3938,6 +3967,14 @@ impl NoticeView {
         self.dismiss(window, cx);
     }
 
+    fn recap(&mut self, event: &CalendarEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let text = recap_prompt(event);
+        in_workspace(cx, |window, cx| {
+            window.dispatch_action(Box::new(crate::prep::OpenClaudePrefilled { text }), cx)
+        });
+        self.dismiss(window, cx);
+    }
+
     fn wrap_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         in_workspace(cx, |window, cx| {
             window.dispatch_action(
@@ -4249,15 +4286,21 @@ impl Render for NoticeView {
                     .or_else(|| {
                         (self.actions.join.is_some()
                             && !native_capture::recording(cx)
-                            && !native_capture::screen_recording_allowed())
+                            && !native_capture::screen_recording_allowed(cx))
                         .then(|| "Screen Recording is off · Brainz records only your mic".into())
                     })
                     .unwrap_or_else(|| countdown_label(event, now).into()),
             ),
-            NoticeKind::SaveNotes { event, .. } => (
+            NoticeKind::SaveNotes {
+                event, recorded, ..
+            } => (
                 IconName::BrainzMeeting,
                 event.title.clone(),
-                "Brainz didn't record this call".into(),
+                if *recorded {
+                    "Get a summary, decisions and action items".into()
+                } else {
+                    "Brainz didn't record this call".into()
+                },
             ),
             NoticeKind::Free { until, todo, .. } => (
                 IconName::Clock,
@@ -4322,7 +4365,7 @@ impl Render for NoticeView {
                 }
                 if self.actions.join.is_some()
                     && !native_capture::recording(cx)
-                    && !native_capture::screen_recording_allowed()
+                    && !native_capture::screen_recording_allowed(cx)
                 {
                     buttons.push(
                         Button::new("brainz-notice-screen", "Allow")
@@ -4367,6 +4410,25 @@ impl Render for NoticeView {
                     .label_size(LabelSize::Small)
                     .on_click(cx.listener(|this, _, window, cx| this.open_todo(window, cx))),
             ),
+            NoticeKind::SaveNotes {
+                event,
+                recorded: true,
+                ..
+            } => {
+                let event = event.clone();
+                buttons.push(
+                    Button::new("brainz-notice-recap", "Recap call")
+                        .style(ButtonStyle::Filled)
+                        .size(ButtonSize::Compact)
+                        .label_size(LabelSize::Small)
+                        .aria_label(
+                            "Add a summary, decisions and action items to this call's Brain note",
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.recap(&event, window, cx)),
+                        ),
+                )
+            }
             NoticeKind::SaveNotes { event, .. } => {
                 let event = event.clone();
                 buttons.push(
@@ -4508,6 +4570,7 @@ mod tests {
             attendee_names: Vec::new(),
             organizer: None,
             attendee_emails: Vec::new(),
+            guest_names: Vec::new(),
         }
     }
 
@@ -5021,21 +5084,37 @@ mod tests {
     }
 
     #[test]
-    fn unrecorded_calls_offer_to_save_notes() {
+    fn ended_calls_offer_a_recap_or_to_save_notes() {
         let mut call = event("Ada & Grace", at(9, 0), 45, false);
         call.attendees = 2;
         call.has_other_attendees = Some(true);
+        call.guest_names = vec!["Ada Lovelace".into(), " ".into(), "Grace Hopper".into()];
         let events = [call.clone()];
         let none = HashSet::new();
         let after = at(9, 50);
         let kind = pick_notice(&events, None, after, &none, &none).expect("save notes");
-        let NoticeKind::SaveNotes { key, event: missed } = kind else {
+        let NoticeKind::SaveNotes {
+            key,
+            event: missed,
+            recorded: false,
+        } = kind
+        else {
             panic!("expected save notes");
         };
         assert_eq!(missed.title, call.title);
         assert!(save_notes_prompt(&missed).contains("Ada & Grace"));
         let recorded = HashSet::from([notice_key(&call)]);
-        assert!(pick_notice(&events, None, after, &none, &recorded).is_none());
+        let Some(NoticeKind::SaveNotes {
+            event: done,
+            recorded: true,
+            ..
+        }) = pick_notice(&events, None, after, &none, &recorded)
+        else {
+            panic!("expected a recap");
+        };
+        let recap = recap_prompt(&done);
+        assert!(recap.contains("Ada Lovelace, Grace Hopper:"));
+        assert!(recap.contains("## Action items"));
         let dismissed = HashSet::from([key]);
         assert!(pick_notice(&events, None, after, &dismissed, &none).is_none());
         assert!(pick_notice(&events, None, at(10, 50), &none, &none).is_none());

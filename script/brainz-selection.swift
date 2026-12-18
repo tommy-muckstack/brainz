@@ -159,6 +159,7 @@ enum FrozenScreenshot {
         let capture = try await captureAllDisplaysComposite()
         let overlay = SelectionOverlayCoordinator(frozenCapture: capture)
         guard let rect = await overlay.select() else { return nil }
+        if overlay.scrolling { return try await ScrollingCapture.run(rect) }
         guard let image = capture.crop(to: rect)?.cgImage(forProposedRect: nil, context: nil, hints: nil),
               let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
         else { throw CaptureError.interrupted }
@@ -235,6 +236,13 @@ final class SelectionOverlayCoordinator {
     private var completion: CheckedContinuation<CGRect?, Never>?
     private var screenObserver: NSObjectProtocol?
     private var windowMode = false
+    /// S during selection: the area becomes a scrolling capture.
+    private(set) var scrolling = false
+
+    func toggleScrolling() {
+        scrolling.toggle()
+        for window in childWindows { window.contentView?.needsDisplay = true }
+    }
     private var frames: [CGRect] = []
 
     func select() async -> CGRect? {
@@ -470,6 +478,8 @@ final class SelectionOverlayWindow: NSPanel {
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { // Esc
             coordinator?.handleCancel()
+        } else if event.charactersIgnoringModifiers?.lowercased() == "s" {
+            coordinator?.toggleScrolling()
         } else {
             super.keyDown(with: event)
         }
@@ -634,6 +644,7 @@ final class SelectionOverlayView: NSView {
 
     private func drawDimensionLabel(for selection: CGRect, context: CGContext) {
         let text = "\(Int(selection.width)) × \(Int(selection.height))"
+            + (coordinator?.scrolling == true ? "  ·  Scrolling capture" : "  ·  S for scrolling")
         // Avoid NSString's AppKit font substitution path: on macOS 26 it
         // can raise an uncaught nil-attribute exception in TAttributes::ApplyFont.
         // Core Text owns both the concrete font and the drawing attributes.
@@ -671,4 +682,211 @@ final class SelectionOverlayView: NSView {
     // including when this display's panel is not the key window.
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
+}
+
+// MARK: - Scrolling capture
+
+/// A screenshot taller than the screen: the area is captured as you scroll
+/// and the new rows of each frame are stitched under the last, as CleanShot
+/// and Shottr do. You scroll; Brainz never moves anything itself.
+@MainActor
+enum ScrollingCapture {
+    static let maxHeight = 24_000
+
+    static func run(_ rect: CGRect) async throws -> Data? {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.intersects(rect) }),
+              let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+              let display = content.displays.first(where: { $0.displayID == id }) else { throw CaptureError.noDisplay }
+        let area = rect.intersection(screen.frame)
+        let own = content.applications.filter {
+            $0.processID == getpid() || $0.bundleIdentifier == "app.brainz.desktop"
+        }
+        let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
+        let config = SCStreamConfiguration()
+        // Display-local points, top-left origin.
+        config.sourceRect = CGRect(x: area.minX - screen.frame.minX, y: screen.frame.maxY - area.maxY,
+                                   width: area.width, height: area.height)
+        config.width = Int(area.width * screen.backingScaleFactor)
+        config.height = Int(area.height * screen.backingScaleFactor)
+        config.showsCursor = false
+
+        let guide = ScrollGuide(area: area)
+        defer { guide.close() }
+        var stitch = Stitcher()
+        while guide.state == .running {
+            if let frame = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) {
+                stitch.add(frame)
+                guide.height = stitch.height
+                if stitch.height >= maxHeight { break }
+            }
+            try await Task.sleep(for: .milliseconds(120))
+        }
+        guard guide.state != .cancelled, let image = stitch.image(),
+              let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { return nil }
+        return png
+    }
+}
+
+/// Joins frames of a scrolling area into one tall image.
+struct Stitcher {
+    private var strips: [CGImage] = []
+    private var last: [UInt64] = []
+    private(set) var height = 0
+
+    /// One hash per pixel row, leaving out the right edge where scroll bars
+    /// fade in and out.
+    static func rows(_ image: CGImage) -> [UInt64] {
+        let width = image.width, height = image.height
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = context.data else { return [] }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let pixels = data.bindMemory(to: UInt32.self, capacity: width * height)
+        let used = max(1, width - max(12, width / 40))
+        return (0..<height).map { row in
+            var hash: UInt64 = 1469598103934665603
+            var first: UInt32 = 0
+            var uniform = true
+            for column in stride(from: 0, to: used, by: 2) {
+                let pixel = pixels[row * width + column]
+                if column == 0 { first = pixel } else if pixel != first { uniform = false }
+                hash = (hash ^ UInt64(pixel)) &* 1099511628211
+            }
+            return uniform ? 0 : hash
+        }
+    }
+
+    /// How far the content moved up between two frames, in rows: nil when
+    /// they don't line up, 0 when nothing moved.
+    static func offset(from previous: [UInt64], to next: [UInt64]) -> Int? {
+        let count = min(previous.count, next.count)
+        guard count > 8 else { return nil }
+        if previous == next { return 0 }
+        var best: (shift: Int, score: Double)?
+        for shift in 1..<(count * 9 / 10) {
+            var matched = 0, compared = 0
+            for row in stride(from: 0, to: count - shift, by: 2) where next[row] != 0 {
+                compared += 1
+                if next[row] == previous[row + shift] { matched += 1 }
+            }
+            guard compared >= 6 else { continue }
+            let score = Double(matched) / Double(compared)
+            if score > (best?.score ?? 0.8) { best = (shift, score) }
+        }
+        return best?.shift
+    }
+
+    mutating func add(_ frame: CGImage) {
+        let rows = Self.rows(frame)
+        defer { last = rows }
+        guard !strips.isEmpty else {
+            strips.append(frame)
+            height = frame.height
+            return
+        }
+        guard let shift = Self.offset(from: last, to: rows), shift > 0,
+              let strip = frame.cropping(to: CGRect(x: 0, y: frame.height - shift, width: frame.width, height: shift))
+        else { return }
+        strips.append(strip)
+        height += shift
+    }
+
+    func image() -> CGImage? {
+        guard let width = strips.first?.width,
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        var top = height
+        for strip in strips {
+            top -= strip.height
+            context.draw(strip, in: CGRect(x: 0, y: top, width: strip.width, height: strip.height))
+        }
+        return context.makeImage()
+    }
+}
+
+/// The frame around the area and a small bar with Done and Cancel. Both
+/// are Brainz windows, so they never appear in the capture.
+@MainActor
+final class ScrollGuide {
+    enum State { case running, done, cancelled }
+    private(set) var state = State.running
+    var height = 0 { didSet { label?.stringValue = "Scroll slowly · \(height) px" } }
+    private var frame: NSPanel?
+    private var bar: NSPanel?
+    private weak var label: NSTextField?
+    private var keys: Any?
+
+    init(area: CGRect) {
+        let border = NSPanel(contentRect: area.insetBy(dx: -3, dy: -3), styleMask: [.borderless, .nonactivatingPanel],
+                             backing: .buffered, defer: false)
+        border.isOpaque = false
+        border.backgroundColor = .clear
+        border.ignoresMouseEvents = true
+        border.level = .statusBar
+        border.hasShadow = false
+        let box = NSView(frame: NSRect(origin: .zero, size: border.frame.size))
+        box.wantsLayer = true
+        box.layer?.borderWidth = 2
+        box.layer?.cornerRadius = 4
+        box.layer?.borderColor = NSColor(srgbRed: 1, green: 0.22, blue: 0.36, alpha: 1).cgColor
+        border.contentView = box
+        border.orderFrontRegardless()
+        frame = border
+
+        let size = NSSize(width: 300, height: 40)
+        let screen = NSScreen.screens.first(where: { $0.frame.intersects(area) })?.visibleFrame ?? area
+        var origin = NSPoint(x: area.midX - size.width / 2, y: area.minY - size.height - 12)
+        if origin.y < screen.minY { origin.y = area.maxY + 12 }
+        if origin.y + size.height > screen.maxY { origin.y = area.minY + 12 }
+        let panel = NSPanel(contentRect: NSRect(origin: origin, size: size), styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.level = .statusBar
+        panel.hasShadow = true
+        let effect = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
+        effect.material = .hudWindow
+        effect.state = .active
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = 12
+        let text = NSTextField(labelWithString: "Scroll slowly to capture more")
+        text.font = .systemFont(ofSize: 12, weight: .medium)
+        text.textColor = .white
+        text.frame = NSRect(x: 12, y: 11, width: 150, height: 18)
+        let cancel = NSButton(title: "Cancel", target: nil, action: nil)
+        cancel.bezelStyle = .rounded
+        cancel.frame = NSRect(x: 160, y: 6, width: 66, height: 28)
+        let done = NSButton(title: "Done", target: nil, action: nil)
+        done.bezelStyle = .rounded
+        done.keyEquivalent = "\r"
+        done.frame = NSRect(x: 228, y: 6, width: 64, height: 28)
+        for view in [text, cancel, done] as [NSView] { effect.addSubview(view) }
+        panel.contentView = effect
+        panel.orderFrontRegardless()
+        bar = panel
+        label = text
+        done.target = self
+        done.action = #selector(finish)
+        cancel.target = self
+        cancel.action = #selector(abandon)
+        // Return and Esc work while Brainz is in front.
+        keys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 36 { self?.finish(); return nil }
+            if event.keyCode == 53 { self?.abandon(); return nil }
+            return event
+        }
+    }
+
+    @objc func finish() { if state == .running { state = .done } }
+    @objc func abandon() { if state == .running { state = .cancelled } }
+
+    func close() {
+        if let keys { NSEvent.removeMonitor(keys) }
+        keys = nil
+        frame?.orderOut(nil)
+        bar?.orderOut(nil)
+    }
 }

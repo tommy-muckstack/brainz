@@ -181,6 +181,8 @@ struct HelperEvent {
     organizer: Option<String>,
     #[serde(default)]
     attendee_emails: Vec<String>,
+    #[serde(default)]
+    guest_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -202,6 +204,8 @@ pub struct CalendarEvent {
     pub attendee_names: Vec<String>,
     pub organizer: Option<String>,
     pub attendee_emails: Vec<String>,
+    /// Attendees other than you, rooms and resources.
+    pub guest_names: Vec<String>,
 }
 
 impl CalendarEvent {
@@ -326,6 +330,7 @@ fn load_events_with_request(request_access: bool) -> Result<(LoadState, Vec<Cale
                 attendee_names: event.attendee_names,
                 organizer: event.organizer,
                 attendee_emails: event.attendee_emails,
+                guest_names: event.guest_names,
             })
         })
         .collect();

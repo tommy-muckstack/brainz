@@ -71,6 +71,8 @@ final class VideoOptions: ObservableObject {
     @Published var cameraShape: CameraShape { didSet { defaults.set(cameraShape.rawValue, forKey: "BrainzVideo.cameraShape") } }
     @Published var clicks: Bool { didSet { defaults.set(clicks, forKey: "BrainzVideo.clicks") } }
     @Published var zoom: Bool { didSet { defaults.set(zoom, forKey: "BrainzVideo.zoom") } }
+    /// Draw a larger, gliding pointer instead of recording the system one.
+    @Published var smoothCursor: Bool { didSet { defaults.set(smoothCursor, forKey: "BrainzVideo.smoothCursor") } }
     @Published var backdrop: VideoBackdrop { didSet { defaults.set(backdrop.rawValue, forKey: "BrainzVideo.backdrop") } }
     @Published var custom: Color {
         didSet {
@@ -91,6 +93,7 @@ final class VideoOptions: ObservableObject {
         cameraShape = CameraShape(rawValue: defaults.string(forKey: "BrainzVideo.cameraShape") ?? "") ?? .rounded
         clicks = defaults.object(forKey: "BrainzVideo.clicks") as? Bool ?? true
         zoom = defaults.object(forKey: "BrainzVideo.zoom") as? Bool ?? false
+        smoothCursor = defaults.object(forKey: "BrainzVideo.smoothCursor") as? Bool ?? true
         backdrop = VideoBackdrop(rawValue: defaults.string(forKey: "BrainzVideo.backdrop") ?? "") ?? .none
         let stored = defaults.array(forKey: "BrainzVideo.customColor") as? [Double] ?? [0.98, 0.95, 0.89]
         custom = stored.count == 3 ? Color(red: stored[0], green: stored[1], blue: stored[2]) : Color(red: 0.98, green: 0.95, blue: 0.89)
@@ -103,6 +106,10 @@ final class VideoOptions: ObservableObject {
 
     var style: VideoStyle {
         VideoStyle(backdrop: backdrop, custom: NSColor(custom), zoom: zoom)
+    }
+
+    func style(pointer: VideoPointer?) -> VideoStyle {
+        VideoStyle(backdrop: backdrop, custom: NSColor(custom), zoom: zoom, pointer: pointer)
     }
 }
 
@@ -708,6 +715,7 @@ private struct SetupToolbar: View {
                 divider
                 toggle("cursorarrow.click.2", "Clicks", $options.clicks)
                 toggle("plus.magnifyingglass", "Zoom", $options.zoom)
+                toggle("cursorarrow.motionlines", "Smooth cursor", $options.smoothCursor)
                 backgroundMenu
                 Spacer(minLength: 0)
                 Button(action: setup.cancel) {
@@ -1427,11 +1435,11 @@ extension Recorder {
             case .saved:
                 let output = folder.appendingPathComponent(entry.kind.file)
                 let capture = folder.appendingPathComponent("Capture.mov")
-                try await VideoFinish.finish(capture: capture, narration: take.narration, pauses: take.pauses, style: options.style,
+                try await VideoFinish.finish(capture: capture, narration: take.narration, pauses: take.pauses, style: options.style(pointer: take.pointer),
                                              clicks: take.clicks, to: output)
                 for leftover in [capture, narration.url] { try? files.removeItem(at: leftover) }
                 let edit = VideoEdit(backdrop: options.backdrop.rawValue, custom: options.customComponents, zoom: options.zoom,
-                                     trim: nil, clicks: take.clicks)
+                                     trim: nil, clicks: take.clicks, pointer: take.pointer)
                 try? edit.save(beside: output)
                 VideoFinish.poster(for: output, to: folder.appendingPathComponent("Poster.png"))
                 let item = NSPasteboardItem()
@@ -1449,6 +1457,7 @@ extension Recorder {
         var narration: VideoNarration?
         var pauses: [VideoSpan] = []
         var clicks: [VideoClick] = []
+        var pointer: VideoPointer?
     }
 
     @MainActor func recordTake(_ target: VideoTarget, entry: Entry, root: URL, options: VideoOptions, live: VideoLive,
@@ -1501,7 +1510,8 @@ extension Recorder {
         config.captureResolution = .best
         config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
         config.queueDepth = 8
-        config.showsCursor = true
+        // A smooth cursor is drawn afterwards from the recorded moves.
+        config.showsCursor = !options.smoothCursor
         config.preservesAspectRatio = true
         config.capturesAudio = true
         // The microphone is ours (see Narration): SCK echo-cancels it.
@@ -1583,6 +1593,22 @@ extension Recorder {
                                           x: (point.x - area.minX) / area.width, y: 1 - (point.y - area.minY) / area.height))
         }
         defer { if let watcher { NSEvent.removeMonitor(watcher) } }
+        var moves: [VideoClick] = []
+        func move() {
+            guard options.smoothCursor, pausedSince == nil else { return }
+            let point = NSEvent.mouseLocation
+            let time = videoStart.map { hostSeconds() - $0 } ?? Date().timeIntervalSince(began)
+            if let last = moves.last, time - last.time < 1.0 / 120 { return }
+            moves.append(VideoClick(time: max(0, time), x: (point.x - area.minX) / area.width,
+                                    y: 1 - (point.y - area.minY) / area.height))
+        }
+        let mover = options.smoothCursor
+            ? NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .leftMouseDown]) { _ in
+                MainActor.assumeIsolated { move() }
+            }
+            : nil
+        defer { if let mover { NSEvent.removeMonitor(mover) } }
+        move()
 
         let active = root.appendingPathComponent("active.json")
         let signal = folder.appendingPathComponent("stop")
@@ -1638,6 +1664,15 @@ extension Recorder {
         let cuts = take.pauses
         take.clicks = take.clicks.compactMap { click in
             VideoSpan.shifted(click.time, removing: cuts).map { VideoClick(time: $0, x: click.x, y: click.y) }
+        }
+        if options.smoothCursor {
+            let shifted = moves.compactMap { move in
+                VideoSpan.shifted(move.time, removing: cuts).map { VideoClick(time: $0, x: move.x, y: move.y) }
+            }
+            // The arrow at about 1.6× its usual size, so it reads in a video.
+            let points = NSCursor.arrow.image.size.height * 1.6
+            take.pointer = VideoPointer(moves: shifted.isEmpty ? [VideoClick(time: 0, x: -1, y: -1)] : shifted,
+                                        height: Double(points / max(1, area.height)))
         }
         return (end, take)
     }
@@ -1744,7 +1779,7 @@ enum VideoLiveCheck {
         precondition(end == .saved)
         let output = folder.appendingPathComponent("Screen.mp4")
         try await VideoFinish.finish(capture: folder.appendingPathComponent("Capture.mov"), narration: take.narration,
-                                     pauses: take.pauses, style: options.style, clicks: take.clicks, to: output)
+                                     pauses: take.pauses, style: options.style(pointer: take.pointer), clicks: take.clicks, to: output)
         let asset = AVURLAsset(url: output)
         let tracks = try await asset.loadTracks(withMediaType: .video)
         let length = try await asset.load(.duration).seconds
