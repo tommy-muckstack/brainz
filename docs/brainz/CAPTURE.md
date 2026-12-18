@@ -26,16 +26,40 @@ over Save As in other apps.
 Brainz uses My Man’s frozen selection overlay.
 Each display is captured once before you drag. Space toggles between
 region selection and the visible rectangle of a window, including anything
-overlapping it. Check the highlighted pixels before clicking. Escape or
+overlapping it. Hold **Option** to magnify a region edge by 6×. The size
+label shows output pixels, including Retina scaling. Check the highlighted pixels before clicking. Escape or
 right-click cancels. Only the selection is saved. The full display images
 are held in memory during selection. Meeting shots and interactive evidence
 use the same picker without copying to the clipboard or running OCR.
+For desktop screenshots, Brainz copies a full-resolution PNG and shows the
+preview while Vision reads text in the background. Saving changes in the
+editor clears the previous text and reads the edited image again.
+
+## Find and reuse captures
+
+Open **Captures → View all** in the avatar drawer to see every retained
+capture for the current Brain. Unpaired captures have their own local library.
+Filter by shots, videos or meetings. Press **⌘F** to search by date, title,
+words in an image or phrases in a transcript. Click a matching timestamp
+to jump to that point in the recording. Text can take time to appear after
+capture. **⌘R** refreshes results.
+
+- Check fine detail at **1:1**, pin a screenshot or copy its text.
+- Scrub to a moment in a video and choose **Copy frame** to pause and copy
+  a PNG at the saved video’s resolution.
+- Drag a thumbnail to another app, press **⇧⌘C** to copy the image or media
+  file, or press **⌘S** to save a copy in a folder you choose. **⌘E** opens
+  the editor for screenshots and videos. The folder button reveals the original.
+
+Search reads local files and does not upload captures or create another index.
 
 ## Screen videos
 
 The toolbar picks **Area**, **Window** or **Screen**, the camera and the
 microphone (with a live level meter), click highlights, click zoom and a
-background. The camera bubble comes in three sizes as a circle or a rounded
+background. Use the speaker button to turn Mac audio on or off independently
+of narration. It starts on and remembers your choice. Turn both sources off
+for silent video. The camera bubble comes in three sizes as a circle or a rounded
 square. Drag it anywhere; it uses the camera's best 1080p format up to 60 fps,
 and Video Effects opens Apple's portrait, Center Stage and lighting controls.
 A window recording follows that window as it moves and films only it, the
@@ -48,7 +72,7 @@ video. Paused stretches are cut out; muted stretches stay silent.
 
 Narration is recorded straight from the microphone and levelled to about
 -1 dBFS. The finished video is H.264 at the display's full pixel size with
-256 kbps AAC sound. It is copied to the clipboard, and on macOS 26 on-device
+256 kbps AAC sound when audio is enabled. It is copied to the clipboard, and on macOS 26 on-device
 captions are written beside it as `Text.md` and `Captions.srt`.
 
 Click the preview, or **Edit** in Captures, to open the video editor. Trim
@@ -464,7 +488,7 @@ Build with `script/brainz-local`. Test the helper without touching a live
 microphone or screen with the following commands on a Mac.
 
 ```sh
-swiftc -parse-as-library -D CAPTURE_TEST script/brainz-capture.swift script/brainz-selection.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-video-finish.swift script/brainz-video-editor.swift script/brainz-editor.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift script/brainz-capture-test.swift -o target/capture-checks
+swiftc -parse-as-library -D CAPTURE_TEST script/brainz-capture.swift script/brainz-library.swift script/brainz-selection.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-video-finish.swift script/brainz-video-editor.swift script/brainz-editor.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift script/brainz-capture-test.swift -o target/capture-checks
 target/capture-checks
 ```
 

@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import AVFoundation
 import Foundation
 
@@ -42,6 +43,11 @@ struct CaptureChecks {
         precondition(SelectionOverlayCoordinator.region(
             from: CGPoint(x: 30, y: 20), to: CGPoint(x: -10, y: -20)
         ) == across)
+        let bounds = CGRect(x: 0, y: 0, width: 900, height: 600)
+        for point in [CGPoint.zero, CGPoint(x: 899, y: 598), CGPoint(x: 12, y: 591), CGPoint(x: 450, y: 300)] {
+            let lens = SelectionOverlayView.lensRect(at: point, in: bounds)
+            precondition(bounds.contains(lens) && !lens.contains(point))
+        }
         let picker = SelectionOverlayCoordinator(frozenCapture: capture)
         let view = SelectionOverlayView(screenFrame: top, coordinator: picker, frozenCapture: capture)
         precondition(view.acceptsFirstMouse(for: nil))
@@ -288,6 +294,10 @@ struct CaptureChecks {
         }
         input.markAsFinished()
         await writer.finishWriting()
+        let silent = root.appendingPathComponent("Silent.mp4")
+        try await VideoFinish.shareReady(movie, narration: nil, to: silent)
+        let silentTracks = try await AVURLAsset(url: silent).loadTracks(withMediaType: .audio)
+        precondition(silentTracks.isEmpty)
         let spoken = root.appendingPathComponent("Narration.aiff"), narration = root.appendingPathComponent("Microphone.caf")
         for (tool, arguments) in [("/usr/bin/say", ["-o", spoken.path, "Checkout"]),
                                   ("/usr/bin/afconvert", ["-f", "caff", "-d", "LEF32@48000", "-c", "1", spoken.path, narration.path])] {
@@ -309,6 +319,9 @@ struct CaptureChecks {
             precondition(videoTracks.count == 1 && audioTracks.count == 1, "\(style.backdrop): tracks")
             let natural = try await videoTracks[0].load(.naturalSize)
             precondition(natural == (style.backdrop == .none ? size : CGSize(width: 690, height: 410)), "Canvas size \(natural)")
+            let frame = try await LibraryCapture.frame(asset, at: CMTime(seconds: 0.533, preferredTimescale: 600))
+            let bitmap = NSBitmapImageRep(data: frame)
+            precondition(bitmap?.pixelsWide == Int(natural.width) && bitmap?.pixelsHigh == Int(natural.height))
             let generator = AVAssetImageGenerator(asset: asset)
             let (image, _) = try await generator.image(at: CMTime(seconds: 0.1, preferredTimescale: 600))
             guard let pixels = NSBitmapImageRep(cgImage: image).colorAt(x: 2, y: 2) else { throw CaptureError.recordingFailed }
@@ -384,6 +397,9 @@ struct CaptureChecks {
         guard let defaults = UserDefaults(suiteName: suite) else { throw CaptureError.recordingFailed }
         defer { defaults.removePersistentDomain(forName: suite) }
         let options = VideoOptions(defaults: defaults)
+        precondition(options.systemAudio && !options.microphone)
+        options.systemAudio = false
+        options.microphone = true
         precondition(options.needsCameraChoice && !options.camera && options.cameraShape == .rounded)
         options.camera = false
         precondition(!VideoOptions(defaults: defaults).needsCameraChoice)
@@ -391,6 +407,7 @@ struct CaptureChecks {
         options.cameraShape = .circle
         options.backdrop = .custom
         let restored = VideoOptions(defaults: defaults)
+        precondition(!restored.systemAudio && restored.microphone)
         precondition(restored.camera && restored.cameraShape == .circle && restored.backdrop == .custom)
         let bubble = CGRect(x: 12, y: 15, width: 232, height: 232)
         precondition(CameraBubble.fitted(bubble, in: CGRect(x: 0, y: 0, width: 800, height: 600)) == bubble)
@@ -450,11 +467,72 @@ struct CaptureChecks {
         precondition(TranscriptText.coversLive(turns, TranscriptText.counts(phrases)))
     }
 
+    @MainActor static func libraryChecks(_ root: URL, preview: URL? = nil) async throws {
+        let folder = root.appendingPathComponent("Gallery")
+        try privateFolder(folder)
+        let canvas = try Evidence.bitmap(1280, 720)
+        canvas.setFillColor(NSColor.systemBlue.cgColor)
+        canvas.fill(CGRect(x: 0, y: 0, width: 1280, height: 720))
+        canvas.setFillColor(NSColor.white.cgColor)
+        canvas.fill(CGRect(x: 90, y: 60, width: 1100, height: 600))
+        guard let image = canvas.makeImage() else { throw CaptureError.recordingFailed }
+        let png = try Evidence.png(image)
+        for index in 0...11 {
+            let kind: Kind = index == 4 ? .meeting : index == 2 ? .video : .screenshot
+            let entry = Entry(id: UUID(), kind: kind, captured: formatter.string(from: Date(timeIntervalSince1970: 1767225600 + Double(index * 720))))
+            let directory = folder.appendingPathComponent(entry.id.uuidString)
+            try privateFolder(directory)
+            try JSONEncoder().encode(entry).write(to: directory.appendingPathComponent("capture.json"))
+            try png.write(to: directory.appendingPathComponent(kind.file))
+            let note = directory.appendingPathComponent("Text.md")
+            if index == 0 { try Data("Café checkout flow".utf8).write(to: note) }
+            if index == 1 { try files.createSymbolicLink(at: note, withDestinationURL: directory.appendingPathComponent("capture.json")) }
+            if index == 2 { try Data("**01:23** Checkout discussion".utf8).write(to: note) }
+            if index == 4 { try Data("Product review".utf8).write(to: directory.appendingPathComponent("Title.txt")) }
+        }
+        let all = try await LibraryCapture.search(folder, kind: nil, query: "")
+        let oldest = try await LibraryCapture.search(folder, kind: .screenshot, query: "FLOW cafe")
+        let both = try await LibraryCapture.search(folder, kind: nil, query: "checkout")
+        let meeting = try await LibraryCapture.search(folder, kind: .meeting, query: "product")
+        let privateText = try await LibraryCapture.search(folder, kind: nil, query: "captured")
+        precondition(all.count == 12 && oldest.count == 1 && oldest.first?.id == all.last?.id)
+        precondition(both.count == 2 && meeting.count == 1 && privateText.isEmpty)
+        precondition(both.first?.match?.seconds == 83 && both.first?.match?.excerpt == "Checkout discussion")
+        precondition(both.last?.match?.seconds == nil)
+        let speaker = LibraryCapture.Match(line: "**Call · 103:10**  Next steps", kind: .meeting)
+        precondition(speaker.seconds == 6190 && speaker.excerpt == "Next steps")
+        guard let shot = oldest.first, let small = await shot.thumbnail(pixels: 180) else { throw CaptureError.missingCapture }
+        precondition(small.width == 180 && !OCRStore.isCapture(shot.file))
+        try OCRStore.replace(shot.file, with: Data("edited".utf8))
+        try OCRStore.commit("stale", for: shot.file, image: png)
+        precondition(shot.text() == nil)
+        try OCRStore.commit("safe", for: shot.file, image: Data("edited".utf8))
+        precondition(shot.text() == "safe")
+        if let preview {
+            let host = NSHostingView(rootView: CaptureLibrary(root: folder))
+            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 920, height: 540),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+            window.contentView = host
+            window.setFrameOrigin(CGPoint(x: -20000, y: -20000))
+            window.orderFront(nil)
+            try await Task.sleep(nanoseconds: 700_000_000)
+            host.layoutSubtreeIfNeeded()
+            guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw CaptureError.interrupted }
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            try bitmap.representation(using: .png, properties: [:])?.write(to: preview.appendingPathComponent("library.png"))
+            window.orderOut(nil)
+        }
+        print("PASS capture library: older shots, transcripts, meeting titles, symlinks, bounded thumbnails, stale OCR")
+    }
+
     @MainActor static func main() async throws {
         transcriptTextChecks()
         try setupChecks()
         if let folder = ProcessInfo.processInfo.environment["BRAINZ_CHROME_IMAGES"] {
             VideoChromeImages.write(to: URL(fileURLWithPath: folder))
+            let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? files.removeItem(at: root) }
+            try await libraryChecks(root, preview: URL(fileURLWithPath: folder))
             return
         }
         if let mode = ProcessInfo.processInfo.environment["BRAINZ_LIVE_VIDEO"], #available(macOS 15.0, *) {
@@ -468,6 +546,7 @@ struct CaptureChecks {
         try privateFolder(root)
         defer { try? files.removeItem(at: root) }
 
+        try await libraryChecks(root)
         try await evidenceChecks(root)
         try await transcriptChecks(root)
         if #available(macOS 15.0, *) { try await videoChecks(root) }

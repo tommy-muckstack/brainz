@@ -3801,7 +3801,20 @@ impl Render for MenuView {
                 ))
             })
             .when(saving_video || !self.captures.is_empty(), |this| {
-                this.child(captures_header).when(captures_open, |this| {
+                this.child(h_flex().justify_between().child(captures_header).when(
+                    !self.captures.is_empty(),
+                    |row| {
+                        row.child(
+                            Button::new("brainz-captures-library", "View all")
+                                .label_size(LabelSize::Small)
+                                .style(ButtonStyle::Transparent)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    native_capture::open_library(this.brain.clone(), cx);
+                                })),
+                        )
+                    },
+                ))
+                .when(captures_open, |this| {
                     this.child(self.render_captures(now, cx))
                 })
             });
