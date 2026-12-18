@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.126 (2026-12-18)
+
 ### Improved
 
 - Open the avatar menu with Option-Space and type directly into Ask Brainz.
