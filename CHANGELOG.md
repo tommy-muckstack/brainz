@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.137 (2026-12-18)
+
 ### Improved
 
 - Meeting briefs share speaker names across the call, group live captions by speaker, show live interview quote cards, and can hold inline screenshots and checklists.
