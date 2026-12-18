@@ -79,8 +79,8 @@ without reopening it. Click outside to close it. Brainz remembers your last choi
 
 Choose **Record** on a calendar notice or **Meeting** in the avatar. You can
 also press Control Option M. Confirm recording on first use.
-Hover over the recording widget to expand it. You can edit the meeting
-title. Stop stays visible.
+Hover over the recording widget to expand it. Choose **Add title** or edit
+the calendar title beside the pencil. Stop stays visible.
 
 For a calendar meeting in a paired Brain, choose **Open brief** beside the
 title on any tab. It brings the existing brief or its progress window forward
@@ -173,9 +173,11 @@ a ticket or book a meeting through this flow.
 
 During a paired recording, the floating timer briefly shows the current
 suggestion or answer even when the avatar is hidden or its menu is open.
-Hover over the timer to read more. The app sends these previews over a
-private pipe for that recording. They stay out of the transcript and shared
-meeting notes. Dismissing or snoozing a card also clears its preview.
+Hover over the timer and select **Tips** to read earlier suggestions and
+answers with timestamps. After Stop, use **Suggestions** on the recording
+tile to reopen the history. It stays in Suggestions.txt on this Mac, outside
+the transcript and shared notes. Dismissing a card clears its preview.
+Temporary progress updates such as checking sources stay out of history.
 
 **Review task** opens the Crew composer for suggestions that need review.
 **Thumbs down** saves a local preference, closes the card and deletes the
