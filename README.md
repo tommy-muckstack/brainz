@@ -79,6 +79,17 @@ the file name that opens it on click; the agent still gets the path.
 Named links in chat replies also render as rounded, clickable pills, preserving
 their displayed titles and original file or web destinations.
 
+**Multiple repositories.** Open your first folder, then click **+** beside
+**Notes** and select one or more local Git repositories. Each repository has
+its own collapsible tree, even if one lives inside another. Brainz remembers
+this layout on your Mac. To detach a folder, right-click its heading and
+choose **Remove from Project**. Its files stay on disk.
+
+The top **Sync** button applies to the first repository. Additional repositories
+with remotes use manual sync. **Local only** means no Git remote is configured.
+Open a note in the repository where you want to create your next note.
+Adding a repository to the sidebar leaves agent permissions unchanged.
+
 **Getting around.** The sidebar starts with one short list: Calendar,
 To-Do, Canvas, Themes, Connectors, each with a name, the current one marked by an amber
 bar that slides in. The file tree sits below it under a Notes heading and hides

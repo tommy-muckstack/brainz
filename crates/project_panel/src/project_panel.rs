@@ -1150,9 +1150,22 @@ impl ProjectPanel {
                 .is_some_and(|context_menu| context_menu.menu.focus_handle(cx).is_focused(window))
     }
 
-    /// Brainz: hides an entry (and everything in it) from the Notes tree.
-    fn brainz_add_repository(&mut self, cx: &mut Context<Self>) {
+    fn can_add_repository(&self, cx: &App) -> bool {
+        let project = self.project.read(cx);
+        project.is_local() && !project.is_shared()
+    }
+
+    fn brainz_add_repository(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_add_repository(cx) {
+            return;
+        }
         let Some(primary) = self.brainz_roots.first().cloned() else {
+            // A fresh window has no primary folder to attach to yet.
+            self.workspace
+                .update(cx, |workspace, cx| {
+                    workspace.add_folder_to_project(&workspace::AddFolderToProject, window, cx);
+                })
+                .log_err();
             return;
         };
         let picker = cx.prompt_for_paths(PathPromptOptions {
@@ -1251,6 +1264,7 @@ impl ProjectPanel {
         .detach_and_log_err(cx);
     }
 
+    /// Brainz: hides an entry (and everything in it) from the Notes tree.
     fn brainz_hide_entry(
         &mut self,
         root: &Path,
@@ -4267,7 +4281,8 @@ impl ProjectPanel {
     ) {
         for entry in self.effective_entries().iter() {
             let worktree_id = entry.worktree_id;
-            if let Some(primary) = self.brainz_roots.first().cloned()
+            if !self.fs.is_fake()
+                && let Some(primary) = self.brainz_roots.first().cloned()
                 && let Some(tree) = self.project.read(cx).worktree_for_id(worktree_id, cx)
                 && let path = tree.read(cx).abs_path()
                 && path != primary
@@ -4773,18 +4788,17 @@ impl ProjectPanel {
             .iter()
             .map(|tree| tree.abs_path().clone())
             .collect();
-        if project.is_local()
-            && !project.is_shared()
-            && !self.fs.is_fake()
-            && self.brainz_roots != roots
-        {
+        if project.is_local() && !project.is_shared() && self.brainz_roots != roots {
             let restore = self.brainz_roots.is_empty();
             self.brainz_roots = roots.clone();
             self.brainz_labels.clear();
-            if restore && let Some(primary) = roots.first() {
+            if restore
+                && !self.fs.is_fake()
+                && let Some(primary) = roots.first()
+            {
                 self.brainz_mount(primary.clone(), None, cx);
             }
-            if roots.len() > 1 {
+            if roots.len() > 1 && !self.fs.is_fake() {
                 let expected = roots.clone();
                 let ids: Vec<_> = visible_worktrees.iter().map(|tree| tree.id()).collect();
                 cx.spawn(async move |this, cx| {
@@ -7697,20 +7711,18 @@ impl Render for ProjectPanel {
         let brainz_tree_heading = brainz_calendar::nav::render_tree_heading(Some(
             h_flex()
                 .gap_1()
-                .when(
-                    !self.brainz_roots.is_empty() && !self.project.read(cx).is_shared(),
-                    |row| {
-                        row.child(
-                            IconButton::new("brainz-add-repository", IconName::Plus)
-                                .icon_size(IconSize::Small)
-                                .icon_color(Color::Muted)
-                                .tooltip(Tooltip::text("Add repository"))
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.brainz_add_repository(cx)),
-                                ),
-                        )
-                    },
-                )
+                .when(self.can_add_repository(cx), |row| {
+                    row.child(
+                        IconButton::new("brainz-add-repository", IconName::Plus)
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Muted)
+                            .aria_label("Add repository")
+                            .tooltip(Tooltip::text("Add repository"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.brainz_add_repository(window, cx)
+                            })),
+                    )
+                })
                 .child(
                     IconButton::new(
                         "brainz-toggle-hidden",

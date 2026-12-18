@@ -48,6 +48,10 @@ async fn brainz_stacked_nested_repositories(cx: &mut gpui::TestAppContext) {
     let cx = &mut VisualTestContext::from_window(window.into(), cx);
     let panel = workspace.update_in(cx, ProjectPanel::new);
     cx.run_until_parked();
+    panel.read_with(cx, |panel, cx| {
+        assert!(panel.can_add_repository(cx));
+        assert_eq!(panel.brainz_roots.len(), 1);
+    });
     let child = project
         .update(cx, |project, cx| {
             project.create_worktree("/team/personal", true, cx)
