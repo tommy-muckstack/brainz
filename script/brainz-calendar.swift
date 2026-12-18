@@ -73,6 +73,11 @@ let list: [[String: Any]] = events.map { event in
     if let notes = event.notes, !notes.isEmpty { item["notes"] = String(notes.prefix(2000)) }
     let names = participants.compactMap { $0.name }.filter { !$0.isEmpty }
     if !names.isEmpty { item["attendee_names"] = Array(names.prefix(30)) }
+    // The other people, for naming speakers and owners in meeting notes.
+    let guests = participants
+        .filter { !$0.isCurrentUser && $0.participantType != .room && $0.participantType != .resource }
+        .compactMap { $0.name }.filter { !$0.isEmpty }
+    if !guests.isEmpty { item["guest_names"] = Array(guests.prefix(30)) }
     if let organizer = event.organizer?.name, !organizer.isEmpty { item["organizer"] = organizer }
     // Brainz matches attendees to the brain by email domain, so the mailto
     // addresses travel too (same cap as the names).

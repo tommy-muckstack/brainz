@@ -354,7 +354,7 @@ struct MeetingPanel: View {
 
     private func line(_ item: MeetingLine) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("\(item.speaker)  ·  \(item.time)").font(BrainzFont.font(11)).foregroundStyle(.secondary)
+            Text("\(TranscriptRow.label(item.speaker))  ·  \(item.time)").font(BrainzFont.font(11)).foregroundStyle(.secondary)
             Text(item.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -417,7 +417,7 @@ struct MeetingPanel: View {
                 switch model.page {
                 case .notes:
                     if let latest {
-                        Text(latest.speaker + "  ·  " + String(latest.text.suffix(160)))
+                        Text(TranscriptRow.label(latest.speaker) + "  ·  " + String(latest.text.suffix(160)))
                             .lineLimit(2).truncationMode(.head).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     } else if model.status.isEmpty {
@@ -551,6 +551,22 @@ final class BrainDestination {
         /// Screenshot files copied beside the note, so a later transcript
         /// pass renders the same links.
         var shots: [String]? = nil
+        /// The other people on the invite, so the transcript pass keeps
+        /// their names.
+        var guests: [String]? = nil
+    }
+
+    /// The other people on the call, from the calendar invite Brainz passed.
+    static var guests: [String] {
+        (ProcessInfo.processInfo.environment["BRAINZ_MEETING_GUESTS"] ?? "")
+            .split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }.prefix(12).map { String($0) }
+    }
+
+    /// Who "Call" is in the transcript: the one guest's name on a one-to-one
+    /// call, otherwise "Call".
+    static func callLabel(_ guests: [String]) -> String {
+        guests.count == 1 ? guests[0] : "Call"
     }
 
     /// A screenshot as the Brain keeps it: a JPEG at most 1600 points wide,
@@ -600,12 +616,12 @@ final class BrainDestination {
     }
 
     func saveRendered(entry: Entry, title: String, notes: String, lines: [MeetingLine],
-                      shots: [URL] = []) throws -> Rendered? {
+                      shots: [URL] = [], guests: [String] = BrainDestination.guests) throws -> Rendered? {
         let images = shots.prefix(40).enumerated().compactMap { index, url in
             Self.brainImage(url).map { ("Screenshot-\(index + 1).jpg", $0) }
         }
         guard let rendered = render(entry: entry, title: title, notes: notes, lines: lines,
-                                    shots: images.map(\.0)) else { return nil }
+                                    shots: images.map(\.0), guests: guests) else { return nil }
         try verify()
         let meetings = try subfolder("meetings", parent: directory)
         defer { close(meetings) }
@@ -630,7 +646,8 @@ final class BrainDestination {
     func upgrade(entry: Entry, title: String, notes: String, lines: [MeetingLine],
                  previous: Rendered?) throws -> Rendered? {
         guard let previous else { return try saveRendered(entry: entry, title: title, notes: notes, lines: lines) }
-        guard let next = render(entry: entry, title: title, notes: notes, lines: lines, shots: previous.shots ?? []),
+        guard let next = render(entry: entry, title: title, notes: notes, lines: lines, shots: previous.shots ?? [],
+                                guests: previous.guests ?? []),
               next.name == previous.name else { return previous }
         try verify()
         let meetings = try subfolder("meetings", parent: directory)
@@ -650,7 +667,7 @@ final class BrainDestination {
     }
 
     private func render(entry: Entry, title: String, notes: String, lines: [MeetingLine],
-                        shots: [String] = []) -> Rendered? {
+                        shots: [String] = [], guests: [String] = []) -> Rendered? {
         let notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         if notes.isEmpty && lines.isEmpty && shots.isEmpty { return nil }
         let safeTitle = title.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(120)
@@ -664,6 +681,7 @@ final class BrainDestination {
         let name = "\(stamp)-\(slug.isEmpty ? "meeting" : String(slug))-\(entry.id.uuidString.prefix(8)).md"
         let metadata = "---\nbrainz_capture: \(entry.id.uuidString)\nrecorded: \(entry.captured)\n---\n\n"
         var note = metadata + "# \(heading)\n\n"
+        if !guests.isEmpty { note += "With " + guests.joined(separator: ", ") + "\n\n" }
         if !lines.isEmpty { note += "[Open transcript](transcripts/\(name))\n\n" }
         if !notes.isEmpty { note += "## My notes\n\n\(notes)\n\n" }
         if !shots.isEmpty {
@@ -676,13 +694,16 @@ final class BrainDestination {
             note += "## Highlights from captions\n\n" + highlights.map { "> " + $0 }.joined(separator: "\n\n") + "\n"
         }
         let kept: [String]? = shots.isEmpty ? nil : shots
-        guard !lines.isEmpty else { return Rendered(name: name, note: note, transcript: nil, shots: kept) }
+        let people: [String]? = guests.isEmpty ? nil : guests
+        guard !lines.isEmpty else { return Rendered(name: name, note: note, transcript: nil, shots: kept, guests: people) }
+        let call = Self.callLabel(guests)
         var transcript = metadata + "# \(heading) · Transcript\n\n[Meeting notes](../\(name))\n\n"
         for line in lines {
             let quote = line.text.split(whereSeparator: \.isNewline).joined(separator: " ")
-            transcript += "> **\(line.time) · \(line.speaker)**  \(quote)\n\n"
+            let speaker = line.speaker == "Call" ? call : line.speaker
+            transcript += "> **\(line.time) · \(speaker)**  \(quote)\n\n"
         }
-        return Rendered(name: name, note: note, transcript: transcript, shots: kept)
+        return Rendered(name: name, note: note, transcript: transcript, shots: kept, guests: people)
     }
 }
 
@@ -863,7 +884,9 @@ struct TranscriptRow: Equatable {
     var text: String
     var pending = ""
 
-    static func label(_ speaker: String) -> String { speaker == "Me" ? "You" : speaker == "Call" ? "Call" : speaker }
+    static func label(_ speaker: String) -> String {
+        speaker == "Me" ? "You" : speaker == "Call" ? BrainDestination.callLabel(BrainDestination.guests) : speaker
+    }
 
     static func rows(_ snapshot: MeetingSnapshot) -> [TranscriptRow] {
         var rows = [TranscriptRow]()

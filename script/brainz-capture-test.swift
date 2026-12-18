@@ -55,7 +55,31 @@ struct CaptureChecks {
     @MainActor static func evidenceChecks(_ root: URL) async throws {
         _ = NSApplication.shared
         try frozenChecks()
-        print("PASS frozen selection, opaque preview, cross-display crop, reverse drag and cancellation")
+        // Scrolling capture: frames of a tall page, scrolled by known amounts, stitch back into the page.
+        let pageWidth = 120, pageHeight = 900, view = 300
+        guard let page = CGContext(data: nil, width: pageWidth, height: pageHeight, bitsPerComponent: 8, bytesPerRow: 0,
+                                   space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { throw CaptureError.interrupted }
+        var seed: UInt64 = 7
+        for row in 0..<pageHeight {
+            for block in 0..<12 {
+                seed = seed &* 6364136223846793005 &+ 1442695040888963407
+                let shade = CGFloat(seed >> 56) / 255
+                page.setFillColor(CGColor(red: shade, green: CGFloat(row % 7) / 7, blue: CGFloat(block) / 12, alpha: 1))
+                page.fill(CGRect(x: block * 10, y: row, width: 10, height: 1))
+            }
+        }
+        guard let tall = page.makeImage() else { throw CaptureError.interrupted }
+        // CGImage rows run top-down; scrolling by `top` shows rows top..<top+view.
+        func frameAt(_ top: Int) -> CGImage { tall.cropping(to: CGRect(x: 0, y: top, width: pageWidth, height: view))! }
+        var stitcher = Stitcher()
+        for top in [0, 0, 90, 260, 260, 500, 600] { stitcher.add(frameAt(top)) }
+        precondition(stitcher.height == 900, "stitched height \(stitcher.height)")
+        guard let joined = stitcher.image() else { throw CaptureError.interrupted }
+        precondition(Stitcher.rows(joined) == Stitcher.rows(tall), "stitched page matches")
+        precondition(Stitcher.offset(from: Stitcher.rows(frameAt(0)), to: Stitcher.rows(frameAt(120))) == 120)
+        precondition(Stitcher.offset(from: Stitcher.rows(frameAt(0)), to: Stitcher.rows(frameAt(0))) == 0)
+        print("PASS frozen selection, opaque preview, cross-display crop, reverse drag and cancellation, scrolling stitch")
         try BrainzDemo.checkDemo()
         try DemoGitHub.checkDemoGitHub()
         DemoDelivery.checkSettings()
@@ -217,6 +241,18 @@ struct CaptureChecks {
                                          VideoClick(time: 6, x: 0.9, y: 0.9)])
         precondition(windows.count == 2 && abs(windows[0].x - 0.3) < 0.001)
         precondition(VideoZoom.zoom(at: 0, windows).0 == 1 && VideoZoom.zoom(at: 2, windows).0 > 1.6)
+        precondition(VideoZoom.zoom(at: 4.5, windows).0 == 1, "far-apart clicks zoom out between")
+        // Close windows stay zoomed and pan across instead of popping out.
+        let near = [VideoZoom.Window(start: 1, end: 3, x: 0.2, y: 0.2), VideoZoom.Window(start: 4, end: 6, x: 0.8, y: 0.2)]
+        let middle = VideoZoom.zoom(at: 3.5, near)
+        precondition(abs(middle.0 - 1.7) < 0.001 && abs(middle.1 - 0.5) < 0.001)
+        precondition(VideoZoom.zoom(at: 2.99, near).0 > 1.69 && VideoZoom.zoom(at: 4.01, near).1 == 0.8)
+        // The drawn pointer glides to where it went, without overshooting, and hides outside the area.
+        let path = VideoPointer(moves: [VideoClick(time: 0, x: 0.1, y: 0.1), VideoClick(time: 1, x: 0.9, y: 0.5),
+                                        VideoClick(time: 2, x: 1.5, y: 0.5)], height: 0.04).smoothed()
+        precondition(abs(path[30].0 - 0.1) < 0.001 && path[66].0 > 0.4 && path[66].0 < 0.9)
+        precondition(path[59...119].allSatisfy { $0.0 <= 0.9 + 1e-9 } && abs(path[119].0 - 0.9) < 0.01 && path[119].2)
+        precondition(!path[150].2, "hidden once the pointer leaves the area")
 
         let movie = root.appendingPathComponent("Capture.mov")
         let writer = try AVAssetWriter(url: movie, fileType: .mov)
@@ -292,13 +328,35 @@ struct CaptureChecks {
         let master = root.appendingPathComponent(VideoEdit.master)
         let trimmed = root.appendingPathComponent("Trimmed.mp4")
         try files.copyItem(at: paused, to: trimmed)
-        try await VideoFinish.render(master, style: VideoStyle(backdrop: .mint, custom: .white, zoom: false), clicks: [],
+        try await VideoFinish.render(master, style: VideoStyle(backdrop: .mint, custom: .white, zoom: false, pointer: VideoPointer(moves: [VideoClick(time: 0, x: 0.5, y: 0.5)], height: 0.05)), clicks: [],
                                      trim: VideoSpan(start: 0.25, end: 1.25), to: trimmed)
         let trimmedLength = try await AVURLAsset(url: trimmed).load(.duration).seconds
         precondition(abs(trimmedLength - 1) < 0.1 && regular(master), "trimmed length \(trimmedLength)")
         let edit = VideoEdit(backdrop: "mint", zoom: true, trim: VideoSpan(start: 0.25, end: 1.25), clicks: [VideoClick(time: 0.5, x: 0.1, y: 0.9)])
         try edit.save(beside: trimmed)
         precondition(VideoEdit.load(beside: trimmed) == edit)
+
+        // Editing by text: filler words cut cleanly, and the cut renders shorter.
+        let said = [VideoWord(start: 0.1, end: 0.4, text: "So"), VideoWord(start: 0.45, end: 0.7, text: "um,"),
+                    VideoWord(start: 0.72, end: 1.1, text: "checkout"), VideoWord(start: 1.2, end: 1.3, text: "uh")]
+        precondition(said.indices.filter { said[$0].isFiller } == [1, 3])
+        let fillerCuts = VideoWord.cuts(said, removing: [1, 3])
+        precondition(fillerCuts == [VideoSpan(start: 0.4, end: 0.72), VideoSpan(start: 1.14, end: 1.36)], "\(fillerCuts)")
+        precondition(VideoWord.cuts(said, removing: [1, 2]).count == 1, "neighbours join into one cut")
+        precondition(VideoWord.chosen(said, by: fillerCuts) == [1, 3])
+        precondition(VideoSpan.merged([VideoSpan(start: 2, end: 3), VideoSpan(start: 0, end: 1), VideoSpan(start: 0.5, end: 2)])
+                     == [VideoSpan(start: 0, end: 3)])
+        let shortened = root.appendingPathComponent("Shortened.mp4")
+        try files.copyItem(at: paused, to: shortened)
+        try await VideoFinish.render(master, style: VideoStyle(backdrop: .none, custom: .white, zoom: false), clicks: [],
+                                     trim: nil, cuts: [VideoSpan(start: 0.2, end: 0.7)], to: shortened)
+        let shortenedLength = try await AVURLAsset(url: shortened).load(.duration).seconds
+        let masterLength = try await AVURLAsset(url: master).load(.duration).seconds
+        precondition(abs(shortenedLength - (masterLength - 0.5)) < 0.1, "cut length \(shortenedLength) of \(masterLength)")
+        let (_, movedStyle, movedClicks) = try await VideoFinish.cut(AVURLAsset(url: master),
+            style: VideoStyle(backdrop: .none, custom: .white, zoom: true, pointer: VideoPointer(moves: [VideoClick(time: 1, x: 0, y: 0)], height: 0.05)),
+            clicks: [VideoClick(time: 1, x: 0, y: 0), VideoClick(time: 0.5, x: 0, y: 0)], removing: [VideoSpan(start: 0.2, end: 0.7)])
+        precondition(movedClicks.map(\.time) == [0.5] && movedStyle.pointer?.moves.first?.time == 0.5)
 
         // Captions: numbered SRT cues with millisecond stamps.
         let cues = [VideoTranscript.Cue(start: 1.2, end: 3.456, text: "Checkout"), VideoTranscript.Cue(start: 3661, end: 3661, text: "Done")]
@@ -495,6 +553,15 @@ struct CaptureChecks {
         precondition(copiedImage.map { max($0.pixelsWide, $0.pixelsHigh) <= 1600 } == true, "screenshots are downsized")
         let reshot = try destination.upgrade(entry: pictured, title: "Shared screen", notes: "", lines: full, previous: withShots)
         precondition(reshot?.note.contains("Screenshot-1.jpg") == true)
+        // A one-to-one call names the other speaker, and the transcript pass keeps the name.
+        let named = Entry(id: UUID(), kind: .meeting, captured: formatter.string(from: now))
+        guard let withGuest = try destination.saveRendered(entry: named, title: "Catch up", notes: "",
+                                                           lines: live, guests: ["Ada Lovelace"])
+        else { throw CaptureError.invalidWorkspace }
+        precondition(withGuest.note.contains("With Ada Lovelace") && withGuest.transcript?.contains("· Ada Lovelace**") == true)
+        let renamed = try destination.upgrade(entry: named, title: "Catch up", notes: "", lines: full, previous: withGuest)
+        precondition(renamed?.transcript?.contains("· Ada Lovelace**  full call words") == true)
+        precondition(BrainDestination.callLabel(["Ada", "Grace"]) == "Call" && BrainDestination.callLabel([]) == "Call")
         precondition(MeetingShots.changed([0, 0, 0, 0], [255, 255, 0, 0]) && !MeetingShots.changed([10, 10], [12, 11]))
         let other = root.appendingPathComponent("other")
         try privateFolder(other)
