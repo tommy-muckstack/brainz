@@ -323,27 +323,32 @@ pub(super) struct Prefix {
 pub(super) fn list_prefix(line: &str) -> Option<Prefix> {
     let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
     let rest = &line[indent..];
-    for bullet in ["- ", "* ", "+ ", "• "] {
-        if let Some(after) = rest.strip_prefix(bullet) {
-            for (box_text, checked) in [("[ ] ", false), ("[x] ", true), ("[X] ", true)] {
-                if after.starts_with(box_text) {
-                    return Some(Prefix {
-                        kind: List::Task,
-                        indent,
-                        len: indent + bullet.len() + box_text.len(),
-                        checked,
-                        number: 0,
-                    });
-                }
-            }
+    let bullet = ["- ", "* ", "+ ", "• "]
+        .into_iter()
+        .find(|mark| rest.starts_with(mark))
+        .unwrap_or("");
+    let body = &rest[bullet.len()..];
+    for marker in ["[]", "[ ]", "[x]", "[X]"] {
+        if let Some(after) = body.strip_prefix(marker)
+            && (after.is_empty() || after.starts_with(' '))
+        {
             return Some(Prefix {
-                kind: List::Bullet,
+                kind: List::Task,
                 indent,
-                len: indent + bullet.len(),
-                checked: false,
+                len: indent + bullet.len() + marker.len() + usize::from(after.starts_with(' ')),
+                checked: marker.eq_ignore_ascii_case("[x]"),
                 number: 0,
             });
         }
+    }
+    if !bullet.is_empty() {
+        return Some(Prefix {
+            kind: List::Bullet,
+            indent,
+            len: indent + bullet.len(),
+            checked: false,
+            number: 0,
+        });
     }
     let digits = rest.chars().take_while(char::is_ascii_digit).count();
     if (1..=9).contains(&digits)
@@ -364,7 +369,12 @@ pub(super) fn list_prefix(line: &str) -> Option<Prefix> {
 fn next_marker(line: &str, prefix: Prefix) -> String {
     match prefix.kind {
         List::Bullet => line[..prefix.len].to_owned(),
-        List::Task => format!("{}[ ] ", &line[..prefix.len - 4]),
+        List::Task => {
+            let leader = line[..prefix.len]
+                .split_once('[')
+                .map_or("", |(leader, _)| leader);
+            format!("{leader}[ ] ")
+        }
         List::Numbered => format!("{}{}. ", &line[..prefix.indent], prefix.number + 1),
     }
 }
@@ -377,6 +387,23 @@ pub(super) fn continue_list(
     new: &str,
     cursor: Option<usize>,
 ) -> Vec<(Range<usize>, String)> {
+    if let Some(at) = cursor
+        && let Some(before) = new.get(..at)
+        && before.ends_with(']')
+        && new
+            .get(at..)
+            .is_some_and(|after| after.is_empty() || after.starts_with('\n'))
+        && old.len() < new.len()
+    {
+        let line = before.rsplit('\n').next().unwrap_or_default();
+        if let Some(prefix) = list_prefix(line)
+            && prefix.kind == List::Task
+            && prefix.len == line.len()
+        {
+            let marker = if prefix.checked { "- [x] " } else { "- [ ] " };
+            return vec![(at - line.len() + prefix.indent..at, marker.to_owned())];
+        }
+    }
     let Some(newline) = crate::sticky::inserted_newline(old, new, cursor) else {
         return Vec::new();
     };
@@ -488,9 +515,10 @@ fn list_edits(lines: Vec<(usize, &str)>, all: bool, kind: List) -> Vec<(Range<us
 pub(super) fn toggle_checkbox(text: &str, line_start: usize) -> Option<(Range<usize>, String)> {
     let line = text[line_start..].split('\n').next()?;
     let prefix = list_prefix(line).filter(|prefix| prefix.kind == List::Task)?;
-    let mark = line_start + prefix.len - 3;
+    let marker = &line[..prefix.len];
+    let mark = line_start + marker.find('[')? + 1;
     Some((
-        mark..mark + 1,
+        mark..line_start + marker.find(']')?,
         if prefix.checked { " " } else { "x" }.to_owned(),
     ))
 }
@@ -916,6 +944,28 @@ mod tests {
         assert_eq!(
             apply("- [ ] milk\n- eggs", &edits),
             "- [ ] <u>milk</u>\n- <u>eggs</u>"
+        );
+    }
+
+    #[test]
+    fn checkbox_shortcuts_toggle_and_leave_links_and_headings_alone() {
+        for marker in ["[]", "[ ]", "- []", "- [ ]"] {
+            let edits = continue_list(&marker[..marker.len() - 1], marker, Some(marker.len()));
+            assert_eq!(apply(marker, &edits), "- [ ] ");
+        }
+        for (input, expected) in [
+            ("[] next", "[x] next"),
+            ("  [x] done", "  [ ] done"),
+            ("- []", "- [x]"),
+        ] {
+            let edit = toggle_checkbox(input, 0).expect("checkbox");
+            assert_eq!(apply(input, &[edit]), expected);
+        }
+        assert_eq!(list_prefix("[question 2]"), None);
+        assert_eq!(list_prefix("[x](url)"), None);
+        assert_eq!(
+            apply("[] next\n", &continue_list("[] next", "[] next\n", Some(8))),
+            "[] next\n[ ] "
         );
     }
 

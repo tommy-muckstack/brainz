@@ -338,6 +338,7 @@ impl ResultNote {
                             .map_or(quote.speaker.as_str(), |frame| frame.speakers.remote(&time));
                         let header = h_flex()
                             .id(("quote-speaker", area * 10 + index))
+                            .debug_selector(|| "quote-speaker".into())
                             .gap_1()
                             .text_size(px(12.))
                             .text_color(rgb(MUTED))

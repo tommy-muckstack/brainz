@@ -115,6 +115,8 @@ live captions or changes the sharing checkbox.
 - **Notes** shows recent speech above a Markdown editor. Personal notes
   autosave on this Mac as you type. Choose bullets or numbers for selected
   lines, or type a marker like `* `, `- ` or `1. `. Return continues a list.
+  Start a line with `[]` or `[ ]` for a checkbox. Click the box to check it
+  off. Type `->` for → in notes, briefs and stickies.
   Press Return on an empty item to finish. Wrapped lines align with the text
   and the saved file keeps your Markdown. You can take a screenshot here too.
 - **Transcript** shows time-stamped microphone and system captions when
@@ -123,6 +125,14 @@ live captions or changes the sharing checkbox.
   captions locally. Review the source before relying on them.
 - **Shots** shows manual and automatic screenshots.
   Local meeting Markdown links to them.
+
+### Editing a meeting brief
+
+In the document, drop screenshots, paste with ⌘V or use the image button.
+The preview appears below the current line. Click it to reveal the full-size
+PNG in Finder or hover and choose × to remove it from the document. These
+copies stay on this Mac. To send an image with a question, use the chat
+composer. Removing a preview keeps the file available for undo.
 
 ### Where the note goes
 
@@ -148,7 +158,15 @@ A job that was interrupted resumes when the next meeting starts. After three
 failed attempts the audio is kept and the marker becomes
 `Transcribe.failed.json`.
 
-**Who said what.** Your microphone is always "You". The call side can hold
+**Who said what.** Click a remote name or **Call** in the recorder, the
+brief’s **Speakers** section, the live transcript or an interview quote.
+Choose an invitee or type a name. **This turn** applies until the next
+microphone turn. **All remote speech** replaces assignments for the entire
+remote track in this meeting. Use it when there’s only one other speaker.
+**Reset** clears the chosen assignment. Live assignments follow the
+recording through the saved transcript and scorecard.
+
+Your microphone is always "You". The call side can hold
 several people, so the job separates its voices on this Mac with
 `brainz-speakers` and names them:
 
@@ -345,8 +363,10 @@ the evidence as it comes in.
   Check speaker and wording against the recording.
 
 When recording saves, reopen the meeting artifact or choose **Review interview
-scorecard** in the ended call panel. The editable draft groups up to three
-timestamped excerpts per area and flags gaps. Without usable captions it
+scorecard** in the ended call panel. Each topic keeps up to two quote
+cards, a short summary and a follow-up. As captions arrive, more specific
+examples can replace earlier ones. The editable draft keeps the quotes,
+speaker names, timestamps and summaries and flags gaps. Without usable captions it
 provides an empty template. The draft uses the saved captions available at
 Stop. Later transcription never overwrites edits.
 

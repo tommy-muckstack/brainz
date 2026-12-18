@@ -1,6 +1,8 @@
 use super::*;
 #[path = "brief_format.rs"]
 mod brief_format;
+#[path = "brief_images.rs"]
+mod brief_images;
 use crate::dot_work::{Status, Work};
 use editor::{MultiBufferOffset, ToOffset as _};
 use std::{ops::Range, sync::Arc};
@@ -33,6 +35,7 @@ impl chat_images::Chat for ResultNote {
 
 pub(super) struct ResultNote {
     images: chat_images::Tray,
+    screenshots: brief_images::Screenshots,
     approval: Option<Uuid>,
     suggestion: Option<dot_work::Suggestion>,
     brief: Option<AgentArtifact>,
@@ -356,6 +359,7 @@ pub(super) fn note_editor(
         let buffer = cx.new(|cx| editor::MultiBuffer::singleton(buffer, cx));
         let mut editor = Editor::new(editor::EditorMode::full(), buffer, None, window, cx);
         editor.set_read_only(read_only);
+        editor.set_note_arrows(true);
         editor.set_show_gutter(false, cx);
         editor.set_show_line_numbers(false, cx);
         editor.set_show_horizontal_scrollbar(false, cx);
@@ -541,6 +545,7 @@ impl ResultNote {
         };
         Self {
             images: Default::default(),
+            screenshots: brief_images::Screenshots::new(work.id),
             approval,
             root,
             id,
@@ -1551,6 +1556,14 @@ impl ResultNote {
                         buffer.anchor_after(MultiBufferOffset(offset))
                     }));
                 }
+                if paper {
+                    blocks.extend(self.screenshots.blocks(
+                        &text,
+                        width,
+                        (!source).then_some(weak),
+                        |offset| buffer.anchor_after(MultiBufferOffset(offset)),
+                    ));
+                }
                 editor.insert_blocks(blocks, None, cx)
             });
             if source {
@@ -2201,14 +2214,25 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("live-highlights").is_some());
         assert!(cx.debug_bounds("live-transcript").is_none());
-        cx.update(|_, cx| {
-            native_capture::simulate_captions(Path::new(""), meeting, cx);
+        let requests = cx.update(|_, cx| {
+            let requests = native_capture::simulate_captions(Path::new(""), meeting, cx);
             cx.refresh_windows();
+            requests
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("live-transcript").is_some());
         assert!(cx.debug_bounds("interim-caption").is_some());
         assert!(cx.debug_bounds("live-scorecard").is_some());
+        assert!(cx.debug_bounds("scorecard-quote").is_some());
+        assert!(cx.debug_bounds("evidence-summary").is_some());
+        for selector in ["brief-speaker", "assign-speaker", "quote-speaker"] {
+            let label = cx.debug_bounds(selector).expect("clickable speaker");
+            cx.simulate_click(label.center(), Default::default());
+            cx.run_until_parked();
+            let request = requests.try_recv().expect("speaker picker request");
+            let frame: serde_json::Value = serde_json::from_str(&request).expect("valid request");
+            assert_eq!(frame["assignSpeaker"], "00:04");
+        }
         assert!(cx.debug_bounds("live-highlights").is_some());
         assert!(cx.debug_bounds("document-formatting").is_some());
         note.read_with(cx, |note, cx| {
@@ -2855,6 +2879,27 @@ mod tests {
                 "wait"
             );
             assert_eq!(note.approval, Some(token));
+        });
+    }
+
+    #[gpui::test]
+    fn typed_arrows_replace_only_the_last_hyphen_in_prose(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let field = note_editor("", false, window, cx);
+            field.update(cx, |editor, cx| {
+                for text in ["👋 -> first ", "-", ">", " next --", ">"] {
+                    editor.handle_input(text, window, cx);
+                }
+                assert_eq!(editor.text(cx), "👋 -> first → next -->");
+            });
         });
     }
 

@@ -124,6 +124,13 @@ struct SpeakerLabels: Codable, Equatable {
     var all: String?
     var turns = [Turn]()
 
+    var displayed: SpeakerLabels {
+        var labels = self
+        let guests = BrainDestination.guests
+        if all == nil && guests.count == 1 { labels.all = guests.first.flatMap(Self.clean) }
+        return labels
+    }
+
     func name(at time: String) -> String? {
         guard let seconds = TranscriptText.seconds(time) else { return nil }
         return turns.last(where: { $0.start <= seconds && seconds < ($0.end ?? Int.max) })?.name ?? all
@@ -480,8 +487,9 @@ final class MeetingWidget: NSObject, ObservableObject {
         await captureTask?.value
         let url = folder.appendingPathComponent("Text.md")
         var document = regular(url) ? try String(contentsOf: url, encoding: .utf8) : ""
-        if speakers != SpeakerLabels() && !snapshot.lines.isEmpty {
-            document = CallTranscript.document(snapshot.lines.map(speakers.apply))
+        let labels = speakers.displayed
+        if labels != SpeakerLabels() && !snapshot.lines.isEmpty {
+            document = CallTranscript.document(snapshot.lines.map(labels.apply))
             try Data(document.utf8).write(to: url, options: .atomic)
         }
         var sections = [String]()
@@ -576,10 +584,23 @@ private struct NoteMarker {
     let marker: String
     let spacing: String
     let number: Int?
+    var checkbox: Bool? {
+        if marker.hasSuffix("[ ]") || marker.hasSuffix("[]") { return false }
+        return marker.lowercased().hasSuffix("[x]") ? true : nil
+    }
 
     init?(_ line: String) {
         let leading = line.prefix { $0 == " " || $0 == "\t" }
         let rest = line.dropFirst(leading.count)
+        for leader in ["", "- ", "* ", "+ "] {
+            for box in ["[]", "[ ]", "[x]", "[X]"] where rest.hasPrefix(leader + box + " ") {
+                indent = String(leading)
+                marker = leader + box
+                spacing = " "
+                number = nil
+                return
+            }
+        }
         let token = rest.prefix { !$0.isWhitespace }
         let gap = rest.dropFirst(token.count).prefix { $0 == " " || $0 == "\t" }
         guard !gap.isEmpty else { return nil }
@@ -597,6 +618,7 @@ private struct NoteMarker {
 
     var prefix: String { indent + marker + spacing }
     var next: String {
+        if checkbox != nil { return indent + "- [ ] " }
         guard let number else { return prefix }
         return indent + String(number + 1) + marker.suffix(1) + spacing
     }
@@ -638,14 +660,27 @@ final class MeetingNoteText: NSTextView {
             guard let item = NoteMarker(source.substring(with: line)) else { continue }
             let marker = NSRange(location: line.location + item.indent.utf16.count, length: item.marker.utf16.count)
             guard let style = paragraph.mutableCopy() as? NSMutableParagraphStyle else { continue }
-            let symbol = item.number == nil && hasBullet ? "•" : item.marker
+            let symbol = item.checkbox.map { $0 ? "☑" : "☐" } ?? (item.number == nil && hasBullet ? "•" : item.marker)
             let prefix = item.indent + symbol + item.spacing
             let gap: CGFloat = item.number == nil ? 6 : 3
             style.headIndent = (prefix as NSString).size(withAttributes: [.font: bodyFont]).width + gap
             storage.addAttribute(.paragraphStyle, value: style, range: line)
             storage.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: marker)
             storage.addAttribute(.kern, value: gap, range: NSRange(location: NSMaxRange(marker) - 1, length: 1))
-            if item.number == nil, hasBullet,
+            if let checked = item.checkbox {
+                let font = NSFont(name: "Apple Symbols", size: 18) ?? bodyFont
+                var scalar: UniChar = checked ? 0x2611 : 0x2610
+                var glyph: CGGlyph = 0
+                if CTFontGetGlyphsForCharacters(font, &scalar, &glyph, 1),
+                   let info = NSGlyphInfo(cgGlyph: glyph, for: font, baseString: item.marker) {
+                    storage.addAttributes([.font: font, .glyphInfo: info, .foregroundColor: NSColor.controlAccentColor], range: marker)
+                }
+                if checked {
+                    let textStart = NSMaxRange(marker) + 1
+                    storage.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue,
+                                         range: NSRange(location: textStart, length: NSMaxRange(line) - textStart))
+                }
+            } else if item.number == nil, hasBullet,
                let info = NSGlyphInfo(cgGlyph: bullet, for: bodyFont, baseString: item.marker) {
                 storage.addAttribute(.glyphInfo, value: info, range: marker)
             }
@@ -670,6 +705,52 @@ final class MeetingNoteText: NSTextView {
         let resigned = super.resignFirstResponder()
         if resigned { model?.editingNote = false }
         return resigned
+    }
+
+    override func insertText(_ input: Any, replacementRange: NSRange) {
+        let range = replacementRange.location == NSNotFound ? selectedRange() : replacementRange
+        let text = (input as? NSAttributedString)?.string ?? (input as? String)
+        let source = string as NSString
+        if text == "]", !hasMarkedText(), range.length == 0, range.location <= source.length {
+            let line = source.paragraphRange(for: range)
+            let before = source.substring(with: NSRange(location: line.location, length: range.location - line.location))
+            let token = before.drop { $0 == " " || $0 == "\t" }
+            if ["[", "[ ", "[x", "[X", "- [", "- [ ", "- [x", "- [X"].contains(String(token)),
+               range.location == source.length || source.character(at: range.location) == 10 {
+                super.insertText(token.lowercased().hasSuffix("x") ? "- [x] " : "- [ ] ",
+                                 replacementRange: NSRange(location: range.location - token.utf16.count, length: token.utf16.count))
+                return
+            }
+        }
+        if text == ">", !hasMarkedText(), range.length == 0, range.location > 0,
+           range.location <= source.length, source.character(at: range.location - 1) == 45,
+           (range.location == 1 || source.character(at: range.location - 2) != 45) {
+            super.insertText("→", replacementRange: NSRange(location: range.location - 1, length: 1))
+            return
+        }
+        super.insertText(input, replacementRange: replacementRange)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        if isEditable, !hasMarkedText(), let layoutManager, let textContainer {
+            let location = characterIndexForInsertion(at: point)
+            let source = string as NSString
+            if location <= source.length {
+                let line = source.paragraphRange(for: NSRange(location: location, length: 0))
+                if let item = NoteMarker(source.substring(with: line)), let checked = item.checkbox {
+                    let range = NSRange(location: line.location + item.indent.utf16.count, length: item.marker.utf16.count)
+                    let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+                    let bounds = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
+                        .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+                    if bounds.insetBy(dx: -2, dy: -2).contains(point) {
+                        insertText(checked ? "- [ ]" : "- [x]", replacementRange: range)
+                        return
+                    }
+                }
+            }
+        }
+        super.mouseDown(with: event)
     }
 
     private func currentItem() -> (NoteMarker, NSRange, Bool)? {

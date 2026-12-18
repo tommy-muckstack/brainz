@@ -59,6 +59,7 @@ pub(super) struct CaptionFrame {
     pub session: Uuid,
     #[serde(default)]
     pub speakers: SpeakerLabels,
+    pub first_remote: Option<String>,
     pub start: usize,
     pub lines: Vec<Caption>,
     pub partials: Vec<Caption>,
@@ -79,6 +80,15 @@ struct NamedTurn {
 }
 
 impl SpeakerLabels {
+    pub(super) fn assigned(&self) -> impl Iterator<Item = (&str, String)> {
+        self.turns.iter().map(|turn| {
+            (
+                turn.name.as_str(),
+                format!("{:02}:{:02}", turn.start / 60, turn.start % 60),
+            )
+        })
+    }
+
     pub(super) fn remote(&self, time: &str) -> &str {
         let seconds = time.split_once(':').and_then(|(minutes, seconds)| {
             minutes
@@ -277,7 +287,11 @@ fn caption_stream(cx: &mut App) -> (Entity<Option<CaptionFrame>>, CaptionSender)
 }
 
 #[cfg(test)]
-pub(super) fn simulate_captions(root: &Path, meeting: dot_work::MeetingRef, cx: &mut App) {
+pub(super) fn simulate_captions(
+    root: &Path,
+    meeting: dot_work::MeetingRef,
+    cx: &mut App,
+) -> smol::channel::Receiver<String> {
     let session = Uuid::new_v4();
     let (frames, sender) = caption_stream(cx);
     let recorder = &mut cx.default_global::<MenuState>().recorder;
@@ -291,16 +305,23 @@ pub(super) fn simulate_captions(root: &Path, meeting: dot_work::MeetingRef, cx: 
         brief: None,
     });
     recorder.captions = Some(frames);
-    recorder.scorecard = Some((session, Default::default()));
+    let (outgoing, requests) = smol::channel::bounded(8);
+    recorder.notices = Some(WidgetNotices {
+        sender: outgoing,
+        displayed: None,
+        brief_failed: false,
+    });
+    recorder.scorecard = Some((session, codex_work::interview::Scorecard::sample()));
     let input = format!(
         "{}\n{{\"status\":\"cancelled\"}}\n",
         serde_json::json!({
-            "session":session,"start":0,
+            "session":session,"start":0,"speakers":{"all":"Ada"},
             "lines":[{"speaker":"Me","time":"00:02","text":"When?"}],
             "partials":[{"speaker":"Call","time":"00:04","text":"On Friday"}]
         })
     );
     read_meeting_output(input.as_bytes(), sender).expect("synthetic meeting pipe");
+    requests
 }
 
 #[derive(Clone, PartialEq)]

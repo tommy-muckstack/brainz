@@ -442,6 +442,20 @@ struct CaptureChecks {
         precondition(text.string == "  9) Example\n  10) ")
         text.deleteBackward(nil)
         precondition(text.string == "  9) Example\n")
+        text.insertText("👋 -> next -", replacementRange: text.selectedRange())
+        text.insertText(">", replacementRange: NSRange(location: NSNotFound, length: 0))
+        text.insertText(" done", replacementRange: text.selectedRange())
+        precondition(text.string.hasSuffix("👋 -> next → done"))
+        text.insertText(" --", replacementRange: text.selectedRange())
+        text.insertText(">", replacementRange: text.selectedRange())
+        precondition(text.string.hasSuffix("done -->"))
+        text.insertText("\n[question 2]\n[", replacementRange: text.selectedRange())
+        text.insertText("]", replacementRange: text.selectedRange())
+        text.insertText("Follow up", replacementRange: text.selectedRange())
+        text.insertNewline(nil)
+        precondition(text.string.hasSuffix("[question 2]\n- [ ] Follow up\n- [ ] "))
+        text.insertNewline(nil)
+        precondition(text.string.hasSuffix("- [ ] Follow up\n"))
     }
 
     static func transcriptTextChecks() {

@@ -39,13 +39,11 @@ private func streamCaptions(_ snapshot: MeetingSnapshot, session: UUID, speakers
         ["speaker": line.speaker, "time": line.time, "text": String(line.text.suffix(1024))]
     }
     let recent = snapshot.lines.suffix(24)
-    var labels = speakers
-    if labels.all == nil && BrainDestination.guests.count == 1 {
-        labels.all = BrainDestination.guests.first.flatMap(SpeakerLabels.clean)
-    }
-    try emit(["session": session.uuidString, "start": recent.startIndex,
-              "speakers": try JSONSerialization.jsonObject(with: JSONEncoder().encode(labels)),
-              "lines": recent.map(fields), "partials": snapshot.partials.map(fields)])
+    var frame: [String: Any] = ["session": session.uuidString, "start": recent.startIndex,
+                                "speakers": try JSONSerialization.jsonObject(with: JSONEncoder().encode(speakers.displayed)),
+                                "lines": recent.map(fields), "partials": snapshot.partials.map(fields)]
+    frame["first_remote"] = snapshot.lines.first { $0.speaker == "Call" }?.time
+    try emit(frame)
 }
 
 struct Entry: Codable {

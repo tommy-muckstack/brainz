@@ -857,6 +857,7 @@ mod native {
                 .context("The note is not in an open brain")?;
             let (sender, receiver) = smol::channel::unbounded::<Message>();
             let webview = wry::WebViewBuilder::new()
+                .with_initialization_script(include_str!("note_arrows.js"))
                 .with_background_color((20, 20, 19, 255))
                 .with_visible(false)
                 .with_back_forward_navigation_gestures(false)

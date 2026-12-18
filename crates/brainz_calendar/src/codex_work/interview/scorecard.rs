@@ -148,6 +148,13 @@ impl Scorecard {
         !self.measured
     }
 
+    #[cfg(test)]
+    pub(crate) fn sample() -> Self {
+        let mut draft = Self::default();
+        draft.caption("**Call · 00:04**  I led the migration.", Some(5));
+        draft
+    }
+
     pub(super) fn caption(&mut self, line: &str, now: Option<i64>) -> Option<Probe> {
         let (label, answer) = line.strip_prefix("**")?.split_once("**  ")?;
         let (speaker, time) = label.split_once(" · ")?;
