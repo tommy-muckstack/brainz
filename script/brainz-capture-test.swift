@@ -454,6 +454,24 @@ struct CaptureChecks {
         precondition(empty == nil, "a meeting with no notes or captions stays out of the Brain")
         let page2 = try String(contentsOf: repo.appendingPathComponent("meetings/\(audioOnly)"), encoding: .utf8)
         precondition(!page2.contains("](transcripts/"))
+        // Screenshots go beside the note as small JPEGs, and a later transcript pass keeps the links.
+        let shotFile = root.appendingPathComponent("Shot-1.png")
+        let big = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 3200, pixelsHigh: 1800, bitsPerSample: 8,
+                                   samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                   colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+        try big?.representation(using: .png, properties: [:])?.write(to: shotFile)
+        let pictured = Entry(id: UUID(), kind: .meeting, captured: formatter.string(from: now))
+        guard let withShots = try destination.saveRendered(entry: pictured, title: "Shared screen", notes: "",
+                                                           lines: live, shots: [shotFile])
+        else { throw CaptureError.invalidWorkspace }
+        let stem = String(withShots.name.dropLast(3))
+        let copied = repo.appendingPathComponent("meetings/screenshots/\(stem)/Screenshot-1.jpg")
+        precondition(withShots.note.contains("](screenshots/\(stem)/Screenshot-1.jpg)") && withShots.shots == ["Screenshot-1.jpg"])
+        let copiedImage = NSBitmapImageRep(data: try Data(contentsOf: copied))
+        precondition(copiedImage.map { max($0.pixelsWide, $0.pixelsHigh) <= 1600 } == true, "screenshots are downsized")
+        let reshot = try destination.upgrade(entry: pictured, title: "Shared screen", notes: "", lines: full, previous: withShots)
+        precondition(reshot?.note.contains("Screenshot-1.jpg") == true)
+        precondition(MeetingShots.changed([0, 0, 0, 0], [255, 255, 0, 0]) && !MeetingShots.changed([10, 10], [12, 11]))
         let other = root.appendingPathComponent("other")
         try privateFolder(other)
         try files.createSymbolicLink(at: other.appendingPathComponent("meetings"), withDestinationURL: repo)

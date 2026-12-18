@@ -1,6 +1,8 @@
 import AppKit
 import AVFoundation
 import CoreText
+import ImageIO
+import ScreenCaptureKit
 import Speech
 import SwiftUI
 
@@ -457,12 +459,16 @@ final class BrainDestination {
     }
 
     private func publish(_ text: String, in parent: Int32, name: String) throws {
+        try publish(data: Data(text.utf8), in: parent, name: name)
+    }
+
+    private func publish(data: Data, in parent: Int32, name: String) throws {
         let temp = ".brainz-\(UUID().uuidString).tmp"
         let fd = openat(parent, temp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw CaptureError.invalidWorkspace }
         defer { unlinkat(parent, temp, 0) }
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        try file.write(contentsOf: Data(text.utf8))
+        try file.write(contentsOf: data)
         try file.synchronize()
         try file.close()
         guard linkat(parent, temp, parent, name, 0) == 0 else { throw CaptureError.invalidWorkspace }
@@ -474,6 +480,22 @@ final class BrainDestination {
         let name: String
         let note: String
         let transcript: String?
+        /// Screenshot files copied beside the note, so a later transcript
+        /// pass renders the same links.
+        var shots: [String]? = nil
+    }
+
+    /// A screenshot as the Brain keeps it: a JPEG at most 1600 points wide,
+    /// since the Brain syncs and full-size PNGs add up quickly.
+    static func brainImage(_ url: URL) -> Data? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1600,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.72])
     }
 
     /// Replaces an existing file atomically: the old version stays until the new one is complete.
@@ -509,11 +531,23 @@ final class BrainDestination {
         try saveRendered(entry: entry, title: title, notes: notes, lines: lines)?.name
     }
 
-    func saveRendered(entry: Entry, title: String, notes: String, lines: [MeetingLine]) throws -> Rendered? {
-        guard let rendered = render(entry: entry, title: title, notes: notes, lines: lines) else { return nil }
+    func saveRendered(entry: Entry, title: String, notes: String, lines: [MeetingLine],
+                      shots: [URL] = []) throws -> Rendered? {
+        let images = shots.prefix(40).enumerated().compactMap { index, url in
+            Self.brainImage(url).map { ("Screenshot-\(index + 1).jpg", $0) }
+        }
+        guard let rendered = render(entry: entry, title: title, notes: notes, lines: lines,
+                                    shots: images.map(\.0)) else { return nil }
         try verify()
         let meetings = try subfolder("meetings", parent: directory)
         defer { close(meetings) }
+        if !images.isEmpty {
+            let screenshots = try subfolder("screenshots", parent: meetings)
+            defer { close(screenshots) }
+            let own = try subfolder(String(rendered.name.dropLast(3)), parent: screenshots)
+            defer { close(own) }
+            for (name, data) in images { try publish(data: data, in: own, name: name) }
+        }
         if let transcript = rendered.transcript {
             let transcripts = try subfolder("transcripts", parent: meetings)
             defer { close(transcripts) }
@@ -528,7 +562,7 @@ final class BrainDestination {
     func upgrade(entry: Entry, title: String, notes: String, lines: [MeetingLine],
                  previous: Rendered?) throws -> Rendered? {
         guard let previous else { return try saveRendered(entry: entry, title: title, notes: notes, lines: lines) }
-        guard let next = render(entry: entry, title: title, notes: notes, lines: lines),
+        guard let next = render(entry: entry, title: title, notes: notes, lines: lines, shots: previous.shots ?? []),
               next.name == previous.name else { return previous }
         try verify()
         let meetings = try subfolder("meetings", parent: directory)
@@ -547,9 +581,10 @@ final class BrainDestination {
         return next
     }
 
-    private func render(entry: Entry, title: String, notes: String, lines: [MeetingLine]) -> Rendered? {
+    private func render(entry: Entry, title: String, notes: String, lines: [MeetingLine],
+                        shots: [String] = []) -> Rendered? {
         let notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
-        if notes.isEmpty && lines.isEmpty { return nil }
+        if notes.isEmpty && lines.isEmpty && shots.isEmpty { return nil }
         let safeTitle = title.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(120)
         let heading = safeTitle.isEmpty ? "Meeting" : String(safeTitle)
         let slug = heading.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber })
@@ -563,17 +598,23 @@ final class BrainDestination {
         var note = metadata + "# \(heading)\n\n"
         if !lines.isEmpty { note += "[Open transcript](transcripts/\(name))\n\n" }
         if !notes.isEmpty { note += "## My notes\n\n\(notes)\n\n" }
+        if !shots.isEmpty {
+            let folder = "screenshots/" + name.dropLast(3)
+            note += "## Screenshots\n\n" + shots.map { "![\($0.dropLast(4))](\(folder)/\($0))" }
+                .joined(separator: "\n") + "\n\n"
+        }
         let highlights = MeetingSignals.highlights(lines.map(\.text))
         if !highlights.isEmpty {
             note += "## Highlights from captions\n\n" + highlights.map { "> " + $0 }.joined(separator: "\n\n") + "\n"
         }
-        guard !lines.isEmpty else { return Rendered(name: name, note: note, transcript: nil) }
+        let kept: [String]? = shots.isEmpty ? nil : shots
+        guard !lines.isEmpty else { return Rendered(name: name, note: note, transcript: nil, shots: kept) }
         var transcript = metadata + "# \(heading) · Transcript\n\n[Meeting notes](../\(name))\n\n"
         for line in lines {
             let quote = line.text.split(whereSeparator: \.isNewline).joined(separator: " ")
             transcript += "> **\(line.time) · \(line.speaker)**  \(quote)\n\n"
         }
-        return Rendered(name: name, note: note, transcript: transcript)
+        return Rendered(name: name, note: note, transcript: transcript, shots: kept)
     }
 }
 
@@ -856,5 +897,58 @@ struct LiveTranscriptText: NSViewRepresentable {
             ? NSPoint(x: 0, y: max(0, text.bounds.height - scroll.contentSize.height)) : position
         scroll.contentView.scroll(to: target)
         scroll.reflectScrolledClipView(scroll.contentView)
+    }
+}
+
+/// Screenshots taken during a call whenever the screen changes enough, such
+/// as a new slide or a shared prototype, like a notetaker that watches the
+/// shared screen. Brainz's own windows are left out by the filter.
+@available(macOS 15.0, *)
+enum MeetingShots {
+    static let limit = 30
+    static let interval: Duration = .seconds(15)
+
+    @MainActor static func watch(filter: SCContentFilter, config: SCStreamConfiguration,
+                                 folder: URL, widget: MeetingWidget) async {
+        var last: [UInt8]?
+        var taken = 0
+        while !Task.isCancelled && taken < limit {
+            try? await Task.sleep(for: interval)
+            if Task.isCancelled || widget.saving { return }
+            guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter,
+                                                                         configuration: config),
+                  let print = fingerprint(image) else { continue }
+            if let last, !changed(last, print) { continue }
+            last = print
+            guard let data = NSBitmapImageRep(cgImage: image)
+                .representation(using: .jpeg, properties: [.compressionFactor: 0.72]) else { continue }
+            taken += 1
+            let url = folder.appendingPathComponent("Auto-\(taken).jpg")
+            guard (try? data.write(to: url, options: .atomic)) != nil else { continue }
+            widget.shots.append(url)
+        }
+    }
+
+    /// A 32 × 18 grey thumbnail, enough to tell a new slide from a cursor.
+    static func fingerprint(_ image: CGImage) -> [UInt8]? {
+        let width = 32, height = 18
+        var pixels = [UInt8](repeating: 0, count: width * height)
+        let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(data: buffer.baseAddress, width: width, height: height,
+                                          bitsPerComponent: 8, bytesPerRow: width,
+                                          space: CGColorSpaceCreateDeviceGray(),
+                                          bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            context.interpolationQuality = .medium
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return drawn ? pixels : nil
+    }
+
+    /// Whether enough of the thumbnail moved: an average shift over 6%.
+    static func changed(_ old: [UInt8], _ new: [UInt8]) -> Bool {
+        guard old.count == new.count, !old.isEmpty else { return true }
+        let total = zip(old, new).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
+        return Double(total) / Double(old.count * 255) > 0.06
     }
 }
