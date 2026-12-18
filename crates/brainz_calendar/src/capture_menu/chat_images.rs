@@ -50,13 +50,13 @@ pub(super) struct Tray {
     error: Option<&'static str>,
 }
 
-enum Input {
+pub(super) enum Input {
     File(PathBuf),
     Bytes(Vec<u8>),
 }
 
 impl Input {
-    fn prepare(self) -> Result<Photo> {
+    pub(super) fn decode(self) -> Result<image::DynamicImage> {
         let bytes = match self {
             Self::File(path) => {
                 let file = std::fs::OpenOptions::new()
@@ -95,6 +95,11 @@ impl Input {
         let orientation = decoder.orientation()?;
         let mut image = image::DynamicImage::from_decoder(decoder)?;
         image.apply_orientation(orientation);
+        Ok(image)
+    }
+
+    fn prepare(self) -> Result<Photo> {
+        let image = self.decode()?;
         let image = if image.width().max(image.height()) > 1920 {
             image.thumbnail(1920, 1920)
         } else {

@@ -458,6 +458,19 @@ impl ResultNote {
                     .child(Icon::new(IconName::Link).size(IconSize::Small))
                     .on_click(cx.listener(|this, _, window, cx| this.insert_link(window, cx))),
             )
+            .when(self.brief.is_some(), |bar| {
+                bar.child(
+                    control(
+                        "format-image",
+                        "Add screenshot · Paste or drop an image",
+                        false,
+                    )
+                    .child(Icon::new(IconName::Image).size(IconSize::Small))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| brief_images::choose(this, window, cx)),
+                    ),
+                )
+            })
             .child(
                 control("format-table", "Insert table  ⌘⇧T", false)
                     .child(Icon::new(IconName::Table).size(IconSize::Small))

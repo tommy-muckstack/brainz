@@ -6,6 +6,7 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub(super) struct Attachments {
     event: Option<CalendarEvent>,
+    speakers: Vec<String>,
     invite: integrations::Invite,
     notes: Vec<proactive::MeetingLink>,
     titles: HashMap<String, String>,
@@ -13,6 +14,25 @@ pub(super) struct Attachments {
     transcripts_open: bool,
     expanded: bool,
     lookup: Option<gpui::Task<()>>,
+}
+
+fn recorded_speakers(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let Some((_, transcript)) = text.rsplit_once("# Meeting transcript\n\n") else {
+        return names;
+    };
+    for paragraph in transcript.split("\n\n") {
+        if let Some((label, _)) = paragraph
+            .strip_prefix("**")
+            .and_then(|line| line.split_once("**  "))
+            && let Some((name, _)) = label.split_once(" · ")
+            && !matches!(name, "Me" | "You" | "Call" | "")
+            && !names.iter().any(|existing| existing == name)
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names
 }
 
 impl AgentArtifact {
@@ -40,12 +60,22 @@ impl AgentArtifact {
         self.attachments.lookup = Some(cx.spawn(async move |this, cx| {
             let notes_root = root.clone();
             let title = meeting.title.clone();
-            let notes = cx
+            let capture = meeting.capture;
+            let (notes, speakers) = cx
                 .background_spawn(async move {
                     let brain = brain.filter(|brain| {
                         proactive::route(brain).ok().flatten().as_ref() == Some(&notes_root)
                     })?;
-                    proactive::meeting_links(&brain, &title).log_err()
+                    let speakers = capture
+                        .and_then(|id| native_capture::recording_text(&brain, id))
+                        .map(|text| recorded_speakers(&text))
+                        .unwrap_or_default();
+                    Some((
+                        proactive::meeting_links(&brain, &title)
+                            .log_err()
+                            .unwrap_or_default(),
+                        speakers,
+                    ))
                 })
                 .await
                 .unwrap_or_default();
@@ -55,6 +85,7 @@ impl AgentArtifact {
                         && brief.meeting.key == meeting.key
                     {
                         brief.attachments.notes = notes;
+                        brief.attachments.speakers = speakers;
                         cx.notify();
                     }
                 })
@@ -340,6 +371,73 @@ impl ResultNote {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let files = &brief.attachments;
+        let frame = cx
+            .try_global::<MenuState>()
+            .and_then(|state| state.recorder.captions_for(&self.root, &brief.meeting, cx));
+        let mut speakers = Vec::new();
+        if let Some(frame) = frame {
+            // Keep assigned turns accessible after they leave the rolling caption window.
+            for (name, time) in frame
+                .lines
+                .iter()
+                .chain(&frame.partials)
+                .filter(|line| line.speaker == "Call")
+                .map(|line| (frame.speakers.remote(&line.time), line.time.clone()))
+                .chain(
+                    frame
+                        .first_remote
+                        .iter()
+                        .map(|time| (frame.speakers.remote(time), time.clone())),
+                )
+                .chain(frame.speakers.assigned())
+            {
+                if !speakers.iter().any(|(label, _)| label == name) {
+                    speakers.push((name.to_owned(), Some((frame.session, time))));
+                }
+            }
+        } else {
+            speakers.extend(files.speakers.iter().cloned().map(|name| (name, None)));
+        }
+        if !speakers.is_empty() {
+            nav = nav.child(
+                div()
+                    .mt_4()
+                    .mb_2()
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child("Speakers"),
+            );
+            for (index, (name, action)) in speakers.into_iter().enumerate() {
+                nav = nav.child(
+                    h_flex()
+                        .id(("brief-speaker", index))
+                        .debug_selector(|| "brief-speaker".into())
+                        .min_w_0()
+                        .w_full()
+                        .flex_none()
+                        .gap_1()
+                        .p_1()
+                        .rounded_md()
+                        .text_size(px(13.))
+                        .text_color(rgb(INK))
+                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                        .when_some(action, |row, (session, time)| {
+                            row.cursor_pointer()
+                                .hover(|s| s.bg(rgb(TINT)))
+                                .aria_label(format!("Assign speaker {name}"))
+                                .tooltip(Tooltip::text(format!("Assign speaker · {name} · {time}")))
+                                .child(
+                                    Icon::new(IconName::ChevronDown)
+                                        .size(IconSize::XSmall)
+                                        .color(ink(MUTED)),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    native_capture::assign_speaker(session, &time, cx)
+                                })
+                        }),
+                );
+            }
+        }
         let links = Links::collect(brief, &self.last_text);
         let invite = links.invite;
         if links.entries.is_empty() && files.event.is_none() {
@@ -356,6 +454,9 @@ impl ResultNote {
         let row = |index: usize, label: String, icon: IconName, detail: Option<String>| {
             h_flex()
                 .id(("brief-link", index))
+                .w_full()
+                .min_w_0()
+                .flex_none()
                 .gap_2()
                 .rounded_md()
                 .py_1()
@@ -369,13 +470,19 @@ impl ResultNote {
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().line_clamp(2).child(label))
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .child(label.split_whitespace().collect::<Vec<_>>().join(" ")),
+                        )
                         .when_some(detail, |column, detail| {
                             column.child(
                                 div()
                                     .text_size(px(11.))
                                     .text_color(rgb(MUTED))
-                                    .line_clamp(2)
+                                    .w_full()
+                                    .truncate()
                                     .child(detail),
                             )
                         }),
@@ -445,12 +552,9 @@ impl ResultNote {
         let attachment = |index: usize, entry: Attachment| {
             let (title, detail) = entry.caption();
             let url = entry.url;
-            let host = url::Url::parse(&url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned))
-                .unwrap_or_default();
-            let tooltip = format!("{title}\n{host}");
-            row(index, title, entry.icon, detail)
+            let tooltip = format!("{title}\n{url}");
+            row(index, title.clone(), entry.icon, detail)
+                .aria_label(title)
                 .tooltip(Tooltip::text(tooltip))
                 .on_click(move |_, _, cx| cx.open_url(&url))
         };
@@ -535,6 +639,12 @@ fn attachments_preserve_labels_and_reject_non_web_targets() {
     assert_eq!(links.entries.len(), 1);
     assert_eq!(links.entries[0].label, "Agenda");
     assert!(links.missing_titles().is_empty());
+    let mut links = Links::default();
+    let kit = "https://app4.greenhouse.io/guides/123/interview?application_id=456";
+    links.add(kit, None, None);
+    let entry = links.entries.last().expect("interview kit");
+    assert_eq!(entry.url, kit);
+    assert_eq!(entry.caption().0, "app4.greenhouse.io");
 }
 
 #[test]
@@ -659,4 +769,10 @@ fn transcripts_and_extra_links_expand_independently(cx: &mut gpui::TestAppContex
     note.read_with(cx, |note, _| {
         assert!(note.brief.as_ref().expect("brief").attachments.show_all)
     });
+}
+
+#[test]
+fn saved_brief_lists_only_recorded_remote_names_once() {
+    let saved = "**Notes · 00:01**  ignored\n\n# Meeting transcript\n\n**Ada · 00:02**  Hi\n\n**Me · 00:05**  Hello\n\n**Ada · 00:08**  Thanks\n\n**Sam · 00:09**  Hey";
+    assert_eq!(recorded_speakers(saved), ["Ada", "Sam"]);
 }

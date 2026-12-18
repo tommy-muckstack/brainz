@@ -106,8 +106,11 @@ pub fn init(cx: &mut App) {
             let Some(editor) = item.downcast::<Editor>() else {
                 return;
             };
-            let automatic =
-                note_path(&editor, cx).is_some_and(|path| created.borrow_mut().remove(&path));
+            let path = note_path(&editor, cx);
+            if path.is_some() {
+                editor.update(cx, |editor, _| editor.set_note_arrows(true));
+            }
+            let automatic = path.is_some_and(|path| created.borrow_mut().remove(&path));
             attach(workspace, &editor, automatic, window, cx);
         })
         .detach();

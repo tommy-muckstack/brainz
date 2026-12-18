@@ -3,6 +3,10 @@ use super::*;
 const ORDERED_LIST_MAX_MARKER_LEN: usize = 16;
 
 impl Editor {
+    pub fn set_note_arrows(&mut self, enabled: bool) {
+        self.note_arrows = enabled;
+    }
+
     pub fn set_input_enabled(&mut self, input_enabled: bool) {
         self.input_enabled = input_enabled;
     }
@@ -319,6 +323,21 @@ impl Editor {
                         ));
                         continue;
                     }
+                }
+            }
+
+            if self.note_arrows
+                && text.as_ref() == ">"
+                && selection.is_empty()
+                && selection.start.column > 0
+            {
+                let mut preceding = snapshot.reversed_chars_at(selection.start);
+                if preceding.next() == Some('-') && preceding.next() != Some('-') {
+                    let start = Point::new(selection.start.row, selection.start.column - 1);
+                    let anchor = snapshot.anchor_after(selection.start);
+                    edits.push((start..selection.start, Arc::from("→")));
+                    new_selections.push((selection.map(|_| anchor), 0));
+                    continue;
                 }
             }
 

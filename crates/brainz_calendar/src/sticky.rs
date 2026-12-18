@@ -1780,6 +1780,7 @@ mod windows {
                 editor.set_show_breakpoints(false, cx);
                 editor.set_show_wrap_guides(false, cx);
                 editor.set_soft_wrap();
+                editor.set_note_arrows(true);
                 editor.set_placeholder_text("Write a note…", window, cx);
                 editor
             });

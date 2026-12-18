@@ -1,6 +1,8 @@
 use super::*;
 #[path = "brief_format.rs"]
 mod brief_format;
+#[path = "brief_images.rs"]
+mod brief_images;
 use crate::dot_work::{Status, Work};
 use editor::{MultiBufferOffset, ToOffset as _};
 use std::{ops::Range, sync::Arc};
@@ -33,6 +35,7 @@ impl chat_images::Chat for ResultNote {
 
 pub(super) struct ResultNote {
     images: chat_images::Tray,
+    screenshots: brief_images::Screenshots,
     approval: Option<Uuid>,
     suggestion: Option<dot_work::Suggestion>,
     brief: Option<AgentArtifact>,
@@ -356,6 +359,7 @@ pub(super) fn note_editor(
         let buffer = cx.new(|cx| editor::MultiBuffer::singleton(buffer, cx));
         let mut editor = Editor::new(editor::EditorMode::full(), buffer, None, window, cx);
         editor.set_read_only(read_only);
+        editor.set_note_arrows(true);
         editor.set_show_gutter(false, cx);
         editor.set_show_line_numbers(false, cx);
         editor.set_show_horizontal_scrollbar(false, cx);
@@ -541,6 +545,7 @@ impl ResultNote {
         };
         Self {
             images: Default::default(),
+            screenshots: brief_images::Screenshots::new(work.id),
             approval,
             root,
             id,
@@ -1551,6 +1556,14 @@ impl ResultNote {
                         buffer.anchor_after(MultiBufferOffset(offset))
                     }));
                 }
+                if paper {
+                    blocks.extend(self.screenshots.blocks(
+                        &text,
+                        width,
+                        (!source).then_some(weak),
+                        |offset| buffer.anchor_after(MultiBufferOffset(offset)),
+                    ));
+                }
                 editor.insert_blocks(blocks, None, cx)
             });
             if source {
@@ -1601,6 +1614,30 @@ impl ResultNote {
         });
         window.focus(&self.editor.focus_handle(cx), cx);
         self.refresh_tables(false, window, cx);
+    }
+
+    // GPUI dispatches bound editor actions before the raw key handler.
+    fn capture_mark(
+        &mut self,
+        mark: brief_format::Mark,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editor.focus_handle(cx).is_focused(window)
+            && !self.viewing_original
+            && self.insert.is_none()
+            && self.approval.is_none()
+            && !self.editor.read(cx).read_only(cx)
+            && self
+                .brief
+                .as_ref()
+                .is_none_or(|brief| brief.revision.is_none())
+        {
+            cx.stop_propagation();
+            self.toggle_mark(mark, window, cx);
+        } else {
+            cx.propagate();
+        }
     }
 
     /// ⌘B, ⌘I or ⌘U on the selection.
@@ -1830,20 +1867,14 @@ impl Render for ResultNote {
                 colors.border
             })
             .capture_any_mouse_down(activate_on_press)
+            .capture_action(cx.listener(
+                |this, _: &editor::actions::ShowSignatureHelp, window, cx| {
+                    this.capture_mark(brief_format::Mark::Italic, window, cx);
+                },
+            ))
             .capture_action(
                 cx.listener(|this, _: &editor::actions::UndoSelection, window, cx| {
-                    if this.editor.focus_handle(cx).is_focused(window)
-                        && !this.viewing_original
-                        && this.insert.is_none()
-                        && this.approval.is_none()
-                        && !this.editor.read(cx).read_only(cx)
-                        && this.brief.as_ref().is_none_or(|b| b.revision.is_none())
-                    {
-                        cx.stop_propagation();
-                        this.toggle_mark(brief_format::Mark::Underline, window, cx);
-                    } else {
-                        cx.propagate();
-                    }
+                    this.capture_mark(brief_format::Mark::Underline, window, cx);
                 }),
             )
             .capture_action(cx.listener(|this, _: &editor::actions::Tab, window, cx| {
@@ -2201,14 +2232,25 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("live-highlights").is_some());
         assert!(cx.debug_bounds("live-transcript").is_none());
-        cx.update(|_, cx| {
-            native_capture::simulate_captions(Path::new(""), meeting, cx);
+        let requests = cx.update(|_, cx| {
+            let requests = native_capture::simulate_captions(Path::new(""), meeting, cx);
             cx.refresh_windows();
+            requests
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("live-transcript").is_some());
         assert!(cx.debug_bounds("interim-caption").is_some());
         assert!(cx.debug_bounds("live-scorecard").is_some());
+        assert!(cx.debug_bounds("scorecard-quote").is_some());
+        assert!(cx.debug_bounds("evidence-summary").is_some());
+        for selector in ["brief-speaker", "assign-speaker", "quote-speaker"] {
+            let label = cx.debug_bounds(selector).expect("clickable speaker");
+            cx.simulate_click(label.center(), Default::default());
+            cx.run_until_parked();
+            let request = requests.try_recv().expect("speaker picker request");
+            let frame: serde_json::Value = serde_json::from_str(&request).expect("valid request");
+            assert_eq!(frame["assignSpeaker"], "00:04");
+        }
         assert!(cx.debug_bounds("live-highlights").is_some());
         assert!(cx.debug_bounds("document-formatting").is_some());
         note.read_with(cx, |note, cx| {
@@ -2855,6 +2897,101 @@ mod tests {
                 "wait"
             );
             assert_eq!(note.approval, Some(token));
+        });
+    }
+
+    #[gpui::test]
+    fn typed_arrows_replace_only_the_last_hyphen_in_prose(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let field = note_editor("", false, window, cx);
+            field.update(cx, |editor, cx| {
+                for text in ["👋 -> first ", "-", ">", " next --", ">"] {
+                    editor.handle_input(text, window, cx);
+                }
+                assert_eq!(editor.text(cx), "👋 -> first → next -->");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn command_i_formats_selected_brief_text_before_signature_help(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "cmd-i",
+                editor::actions::ShowSignatureHelp,
+                Some("Editor"),
+            )]);
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let work = serde_json::from_value(serde_json::json!({
+            "id":Uuid::new_v4(),"title":"Weekly","status":"ready","result":"Ship it Friday",
+            "meeting":{"key":"one","calendar":"Work","start":Local::now(),"title":"Weekly"},
+            "sections":[{"key":"live:prep:a","title":"Weekly","body":"Ship it Friday","done":false}],
+            "milestone":"Finished","updated_at":chrono::Utc::now()
+        })).expect("meeting");
+        let (note, cx) = cx.add_window_view(|window, cx| {
+            ResultNote::new(
+                PathBuf::new(),
+                work,
+                "Weekly".into(),
+                worker_faces::FACES[0],
+                true,
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(px(1050.), px(720.)));
+        note.update_in(cx, |note, window, cx| {
+            note.focus(window, cx);
+            note.editor.update(cx, |editor, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([MultiBufferOffset(8)..MultiBufferOffset(14)])
+                });
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-i");
+        cx.run_until_parked();
+        note.update_in(cx, |note, _, cx| {
+            assert_eq!(note.editor.read(cx).text(cx), "Ship it _Friday_");
+            let snapshot = note
+                .editor
+                .update(cx, |editor, cx| editor.display_snapshot(cx));
+            use editor::display_map::DisplayRow;
+            let mut italic = String::new();
+            for chunk in snapshot.chunks(
+                DisplayRow(0)..DisplayRow(1),
+                language::LanguageAwareStyling {
+                    tree_sitter: true,
+                    diagnostics: true,
+                },
+                Default::default(),
+            ) {
+                if chunk
+                    .highlight_style
+                    .is_some_and(|style| style.font_style == Some(gpui::FontStyle::Italic))
+                {
+                    italic.push_str(chunk.text);
+                }
+            }
+            assert_eq!(italic, "Friday");
+        });
+        cx.simulate_keystrokes("cmd-i");
+        cx.run_until_parked();
+        note.read_with(cx, |note, cx| {
+            assert_eq!(note.editor.read(cx).text(cx), "Ship it Friday")
         });
     }
 

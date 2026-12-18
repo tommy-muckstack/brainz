@@ -34,13 +34,16 @@ enum Kind: String, Codable {
 
 // Only the desktop recorder opts into this pipe. Interim speech stays out of
 // capture metadata, MCP replies, and the saved transcript.
-private func streamCaptions(_ snapshot: MeetingSnapshot, session: UUID) throws {
+private func streamCaptions(_ snapshot: MeetingSnapshot, session: UUID, speakers: SpeakerLabels) throws {
     func fields(_ line: MeetingLine) -> [String: String] {
         ["speaker": line.speaker, "time": line.time, "text": String(line.text.suffix(1024))]
     }
     let recent = snapshot.lines.suffix(24)
-    try emit(["session": session.uuidString, "start": recent.startIndex,
-              "lines": recent.map(fields), "partials": snapshot.partials.map(fields)])
+    var frame: [String: Any] = ["session": session.uuidString, "start": recent.startIndex,
+                                "speakers": try JSONSerialization.jsonObject(with: JSONEncoder().encode(speakers.displayed)),
+                                "lines": recent.map(fields), "partials": snapshot.partials.map(fields)]
+    frame["first_remote"] = snapshot.lines.first { $0.speaker == "Call" }?.time
+    try emit(frame)
 }
 
 struct Entry: Codable {
@@ -493,6 +496,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
             }
             status.liveCaptions = meeting && captionStatus.isEmpty
             try JSONEncoder().encode(status).write(to: live, options: .atomic)
+            var sentSpeakers = SpeakerLabels()
             while !stop && !files.fileExists(atPath: signal.path) && !(managed && getppid() == 1) {
                 if queue.sync(execute: { failure != nil || videoDone }) { break }
                 if let widget {
@@ -505,10 +509,12 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
                                         warning: log.warning)
                     }
                     let listening = captionStatus.isEmpty && snapshot.warning == nil
-                    if widget.snapshot != snapshot {
+                    if widget.snapshot != snapshot || sentSpeakers != widget.speakers {
+                        if !widget.speakers.turns.isEmpty { widget.speakers.closeTurns(snapshot.lines) }
+                        sentSpeakers = widget.speakers
                         widget.snapshot = snapshot
                         if streamToBrief && (listening || status.liveCaptions == true) {
-                            try? streamCaptions(listening ? snapshot : MeetingSnapshot(), session: entry.id)
+                            try? streamCaptions(listening ? snapshot : MeetingSnapshot(), session: entry.id, speakers: sentSpeakers)
                         }
                     }
                     if status.liveCaptions != listening {
@@ -553,6 +559,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
                                                  offset: began.timeIntervalSince(log.started))
                 }
             widget?.snapshot = MeetingSnapshot(lines: queue.sync { log.lines })
+            if let widget { widget.speakers.closeTurns(widget.snapshot.lines) }
             async let mixed: Void = mix([microphone, system], into: output, keepTracks: !sources.isEmpty)
             try await widget?.finish()
             try await mixed
@@ -560,7 +567,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
             if let widget, widget.publishMeeting, let destination {
                 do {
                     saved = try destination.saveRendered(entry: entry, title: widget.title,
-                                                         notes: widget.note, lines: widget.snapshot.lines,
+                                                         notes: widget.note, lines: widget.snapshot.lines.map(widget.speakers.apply),
                                                          shots: widget.sharedShots)
                     if let name = saved?.name {
                         try Data(name.utf8).write(to: folder.appendingPathComponent("BrainNote.txt"), options: .atomic)
@@ -580,6 +587,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
                                             guests: BrainDestination.guests)
                 do {
                     job.liveWords = TranscriptText.counts(widget.snapshot.lines)
+                    job.speakers = widget.speakers
                     job.corrections = TranscriptText.corrections
                     try job.store(in: folder)
                     TranscriptJob.launch(entry.id, workspace: workspace)
@@ -963,6 +971,7 @@ struct PendingTranscript: Codable {
     let saveToBrain: Bool
     var saved: BrainDestination.Rendered?
     var liveWords: [String: Int]?
+    var speakers: SpeakerLabels?
     /// Your spellings from brainz.toml, kept for jobs that resume later.
     var corrections: [String: String]?
     var attempts = 0
@@ -1064,7 +1073,7 @@ enum TranscriptJob {
             if job.attempts > 1 { try await Task.sleep(for: .seconds(2 * (job.attempts - 1))) }
             if let candidate = try? await CallTranscript.lines(job.sources, in: folder, guests: job.guests ?? job.saved?.guests ?? [],
                                                                title: job.title, voices: VoiceLibrary.load(),
-                                                               corrections: job.corrections ?? [:]),
+                                                               corrections: job.corrections ?? [:], speakers: job.speakers ?? SpeakerLabels()),
                TranscriptText.coversLive(candidate, job.liveWords ?? [:]) {
                 lines = candidate
             }

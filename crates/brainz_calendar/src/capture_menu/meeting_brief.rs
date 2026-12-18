@@ -721,6 +721,7 @@ impl ResultNote {
                 || meeting.duration_seconds != brief.meeting.duration_seconds)
         {
             brief.meeting = meeting;
+            brief.load_attachments(&self.root, cx);
             cx.notify();
         }
         let Some(related) = meeting::related(&self.root, &brief.meeting) else {
@@ -2144,7 +2145,23 @@ impl ResultNote {
             proposal.sources.clone()
         } else {
             doc = doc
-                .child(div().flex_1().min_h_0().child(self.editor.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .debug_selector(|| "brief-document-editor".into())
+                        .capture_action(cx.listener(brief_images::paste))
+                        .on_drop(cx.listener(brief_images::drop_files))
+                        .child(self.editor.clone()),
+                )
+                .when_some(self.screenshots.message, |doc, message| {
+                    doc.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child(message),
+                    )
+                })
                 .child(
                     div()
                         .flex_none()
