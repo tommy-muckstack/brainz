@@ -2532,8 +2532,8 @@ impl McpView {
                     card=card.child(h_flex().gap_2()
                         .child(v_flex().flex_1().min_w_0()
                             .child(Label::new("Update PEOPLE.md during Google Meet calls"))
-                            .child(Label::new("Add verified Tekmetric attendees from Meet and Slack. Requires Calendar Auto-read. Only names, roles, Slack handles, IDs and dates are saved.").size(LabelSize::Small).color(Color::Muted)))
-                        .child(Button::new("people-directory",if enabled {"Turn off"} else {"Enable"}).style(ButtonStyle::Filled)
+                            .child(Label::new("Adds verified people from your own email domain who join your Google Meet calls, using Slack for their role. Needs Calendar Auto-read. Only names, roles, Slack handles, IDs and dates are saved.").size(LabelSize::Small).color(Color::Muted)))
+                        .child(Button::new("people-directory",if enabled {"Turn off"} else {"Turn on"}).style(ButtonStyle::Filled)
                             .on_click(cx.listener(move |this,_,_,cx|{
                                 this.error=people::set_enabled(&brain,!enabled).err().map(|error|error.to_string());
                                 cx.notify();
@@ -3069,7 +3069,7 @@ impl McpView {
         self.error = None;
         self.sign_in.insert(key.clone(), SignIn::Waiting);
         cx.notify();
-        let task = spawn_mcp_login(self.workspace.clone(), client, server.clone(), window, cx);
+        let task = spawn_mcp_login(self.workspace.clone(), client, server, window, cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {

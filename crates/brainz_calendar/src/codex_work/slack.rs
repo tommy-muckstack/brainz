@@ -786,11 +786,11 @@ pub(crate) async fn colleague(email: &str) -> Result<Option<Colleague>> {
 
 #[test]
 fn refuses_mismatched_guest_and_bot_profiles() {
-    let email = "sample@tekmetric.com";
+    let email = "sample@acme.example";
     let id = "U12345678";
     let mut user = json!({"user":{"id":id,"profile":{"real_name":"Someone","email":email},"deleted":false,"is_bot":false,"is_restricted":false}});
     assert!(active_member(email, id, &user).is_some());
-    assert!(active_member("other@tekmetric.com", id, &user).is_none());
+    assert!(active_member("other@acme.example", id, &user).is_none());
     for key in ["deleted", "is_bot", "is_restricted", "is_ultra_restricted"] {
         user["user"][key] = json!(true);
         assert!(active_member(email, id, &user).is_none());

@@ -87,6 +87,12 @@ let list: [[String: Any]] = events.map { event in
         return address.isEmpty ? nil : String(address).lowercased()
     }
     if !emails.isEmpty { item["attendee_emails"] = Array(emails.prefix(30)) }
+    // Your own address on the invite, so "colleague" means your email domain.
+    if let me = participants.first(where: { $0.isCurrentUser }), let url = me.url as URL?,
+       url.scheme?.lowercased() == "mailto" {
+        let address = String(url.absoluteString.dropFirst("mailto:".count)).lowercased()
+        if !address.isEmpty { item["self_email"] = address }
+    }
     if let color = hex(event.calendar.cgColor) { item["color"] = color }
     if let url = event.url?.absoluteString { item["url"] = url }
     return item

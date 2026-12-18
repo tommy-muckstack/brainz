@@ -22,18 +22,57 @@ fn meet_code(event: &CalendarEvent) -> Option<String> {
     .then(|| code.to_owned())
 }
 
-fn internal(email: &str) -> bool {
-    email.split_once('@').is_some_and(|(name, domain)| {
-        !name.is_empty()
-            && domain.eq_ignore_ascii_case("tekmetric.com")
-            && name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
-    })
+/// Personal mail providers: sharing one isn't being colleagues.
+const PUBLIC: &[&str] = &[
+    "gmail.com",
+    "googlemail.com",
+    "icloud.com",
+    "me.com",
+    "mac.com",
+    "outlook.com",
+    "hotmail.com",
+    "live.com",
+    "msn.com",
+    "yahoo.com",
+    "aol.com",
+    "proton.me",
+    "protonmail.com",
+    "fastmail.com",
+    "hey.com",
+    "gmx.com",
+    "zoho.com",
+    "yandex.com",
+];
+
+fn parts(email: &str) -> Option<(&str, &str)> {
+    let (name, domain) = email.split_once('@')?;
+    (!name.is_empty()
+        && !domain.is_empty()
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b'+'))
+        && domain
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+        && domain.contains('.'))
+    .then_some((name, domain))
 }
 
+/// The rule: a colleague is anyone else at your own work email domain.
+fn internal(email: &str, own: &str) -> bool {
+    let (Some((_, domain)), Some((_, mine))) = (parts(email), parts(own)) else {
+        return false;
+    };
+    domain.eq_ignore_ascii_case(mine)
+        && !PUBLIC
+            .iter()
+            .any(|public| mine.eq_ignore_ascii_case(public))
+        && !email.eq_ignore_ascii_case(own)
+}
+
+/// On unless you turned it off; it also needs Calendar Auto-read.
 fn allowed(root: &Path) -> bool {
-    root.join("people-enabled").is_file()
+    !root.join("people-disabled").exists()
         && grants::Grants::load(root).is_ok_and(|g| {
             g.access(CALENDAR) == Some(grants::Access::Research) && g.current_native(CALENDAR)
         })
@@ -43,20 +82,19 @@ pub(crate) fn enabled(brain: &Path) -> bool {
     proactive::route(brain)
         .ok()
         .flatten()
-        .is_some_and(|root| root.join("people-enabled").is_file())
+        .is_some_and(|root| !root.join("people-disabled").exists())
 }
 
 pub(crate) fn set_enabled(brain: &Path, enable: bool) -> Result<()> {
     let root = proactive::route(brain)?.context("Open your paired Brain.")?;
+    let off = root.join("people-disabled");
     if enable {
-        directory(brain)?;
-        fs::create_dir_all(&root)?;
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(root.join("people-enabled"))?;
+        if off.exists() {
+            fs::remove_file(off)?;
+        }
     } else {
-        fs::remove_file(root.join("people-enabled"))?;
+        fs::create_dir_all(&root)?;
+        fs::write(off, "")?;
     }
     Ok(())
 }
@@ -147,19 +185,25 @@ pub(crate) async fn poll(
     let Some(root) = proactive::route(brain)? else {
         return Ok(());
     };
+    let Some(own) = event.self_email.as_deref() else {
+        return Ok(());
+    };
     if !allowed(&root)
         || interview::hiring(event)
         || !event
             .attendee_emails
             .iter()
-            .any(|address| internal(address))
+            .any(|address| internal(address, own))
     {
         return Ok(());
     }
     let Some(code) = meet_code(event) else {
         return Ok(());
     };
-    directory(brain)?;
+    // On by default, so a Brain without a PEOPLE.md directory is simply skipped.
+    if directory(brain).is_err() {
+        return Ok(());
+    }
     let client = Invocation {
         root: &root,
         job: None,
@@ -221,7 +265,7 @@ pub(crate) async fn poll(
             .find_map(|item| {
                 let address = item["value"].as_str()?;
                 (item["metadata"]["verified"] == true
-                    && internal(address)
+                    && internal(address, own)
                     && event
                         .attendee_emails
                         .iter()
@@ -245,16 +289,20 @@ pub(crate) async fn poll(
 
 #[test]
 fn only_verified_internal_people_are_appended_once() {
-    assert!(internal("j.smith@Tekmetric.com"));
+    let own = "ada@acme.example";
+    assert!(internal("j.smith@Acme.Example", own));
     for bad in [
-        "@tekmetric.com",
-        "john@tekmetric.com.evil",
-        "name@nottekmetric.com",
-        "a@b@tekmetric.com",
-        "foo\n@tekmetric.com",
+        "@acme.example",
+        "john@acme.example.evil",
+        "name@notacme.example",
+        "a@b@acme.example",
+        "foo\n@acme.example",
+        "ada@acme.example",
     ] {
-        assert!(!internal(bad))
+        assert!(!internal(bad, own), "{bad}");
     }
+    assert!(!internal("grace@gmail.com", "ada@gmail.com"));
+    assert!(!internal("grace@acme.example", "not-an-address"));
     let text =
         format!("# People\n{HEADER}\n| --- | --- | --- | --- | --- | --- | --- |\n\n## Rules\n");
     let mut person = slack::Colleague {

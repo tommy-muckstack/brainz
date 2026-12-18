@@ -539,6 +539,7 @@ mod tests {
             organizer: None,
             attendee_emails: vec![],
             guest_names: vec![],
+            self_email: None,
         }
     }
 
