@@ -32,17 +32,17 @@ pub(crate) fn intent(request: &str) -> Intent {
     if has(
         "offline privately synthetic hypothetical fictional rewrite proofread rephrase translate tutorial",
     ) || phrase(
-        "no tools|no connectors|no external|no research|no searches|no data access|no lookups|no connected sources|no integrations",
+        "no tools|no connectors|no external|no research|no other sources|no searches|no data access|no lookups|no connected sources|no integrations",
     ) || phrase(
         "dont search|dont use|dont access|dont look up|do not search|do not access|do not use|do not look up|never use|avoid using",
     ) || phrase(
         "without looking|without tools|without external|without connectors|without searching|without using|without accessing|without querying",
     ) || phrase(
-        "just brainstorm|brainstorm only|mock data|from this|using this|use only|only use|based only|these notes|the supplied|the provided|attached only|just the attached|keep it private|keep this private|stay local",
+        "just brainstorm|brainstorm only|mock data|from this|using this|use only|only use|based only|using only|solely from|only from|just use|nothing external|these notes|the supplied|the provided|attached only|just the attached|keep it private|keep this private|stay local",
     ) {
         return Intent::Private;
     }
-    if request.trim_start().starts_with(PREFIX) {
+    if lower.trim_start().starts_with("opportunity discovery ") {
         return Intent::Discovery;
     }
     if has(
@@ -75,13 +75,32 @@ pub(crate) fn intent(request: &str) -> Intent {
     let product = has(
         "users people folks customers accounts teams shops subscribers trials merchants admins product feature saas ux ui frontend",
     ) || phrase("front end|back end|no backend|user experience|in app|product led");
+    // Allow an unfamiliar action or audience between the goal and its
+    // object, e.g. “get more technicians to attach inspection photos”.
+    let more_actions = words.windows(2).enumerate().any(|(i, pair)| {
+        matches!(
+            pair,
+            ["get" | "getting" | "help" | "encourage", "more" | "fewer"]
+        ) && words
+            .iter()
+            .skip(i + 2)
+            .take(6)
+            .any(|word| *word == "to" || (product && word.ends_with("ing")))
+    });
     let behavior = has(
         "using use try trying activate adopt adopting upgrade pay return complete finish convert send enable discover stick book invite inviting start share abandon switch switching renew engage install connect",
     ) || phrase("come back|coming back|sign up|set up");
     let friction = phrase(
-        "is flat|has stalled|keeps falling|stopped growing|arent using|not using|rarely use|never try|keep abandoning|get stuck|barely use|dont come back|wont try|is lagging|stuck at|keep dropping|bail out|drop out",
+        "is flat|has stalled|keeps falling|stopped growing|arent using|not using|rarely use|never try|keep abandoning|get stuck|getting stuck|barely use|dont come back|wont try|is lagging|stuck at|keep dropping|bail out|drop out|losing users|losing customers|losing people|arent adopting|rarely used",
     );
-    if (opportunity && (metric || product || change))
+    if more_actions
+        || (opportunity
+            && (metric
+                || product
+                || change
+                || phrase(
+                    "find an opportunity|spot opportunities|find opportunities|identify opportunities",
+                )))
         || (change && (metric || (product && behavior)))
         || (friction && (metric || product))
         || (metric
@@ -180,6 +199,11 @@ pub(crate) fn skip_review(request: &str) -> bool {
         "no second",
         "skip the review",
         "skip the critique",
+        "skip coding review",
+        "no additional agent",
+        "no extra run",
+        "no extra agent",
+        "just research",
         "no critique",
         "no coding review",
         "without a review",

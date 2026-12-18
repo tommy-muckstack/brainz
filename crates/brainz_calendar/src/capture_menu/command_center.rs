@@ -1648,6 +1648,11 @@ mod tests {
             "Where are new users getting stuck during onboarding? What should we try?",
             "Opportunity discovery · Help my team find value sooner",
             "Increase adoption. No backend changes.",
+            "Get more technicians to attach inspection photos",
+            "What would get more shops texting?",
+            "Help more designers to publish their first library",
+            "Find an opportunity in appointment scheduling",
+            "We're losing people during signup. What's our best move?",
         ] {
             let plan = Composer::default().route(request, true);
             assert_eq!(
@@ -1680,6 +1685,8 @@ mod tests {
             "Translate this onboarding experiment",
             "What was activation last week?",
             "Find opportunities with no external data",
+            "Get more people to use it using only these numbers",
+            "Help me get more data on yesterday's meeting",
         ] {
             assert!(
                 !Composer::default().route(request, true).actions,
