@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.134 (2026-12-18)
+
 ### Improved
 
 - Brainz chat formats its replies, keeps explanations short, and lets you preview UI concepts before adding them to a document.
