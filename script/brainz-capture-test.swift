@@ -387,6 +387,32 @@ struct CaptureChecks {
         }
     }
 
+    @MainActor static func meetingNoteChecks() {
+        let text = MeetingNoteText(frame: NSRect(x: 0, y: 0, width: 180, height: 200))
+        text.isRichText = false
+        let pasted = "* A long question that wraps onto another line\n- Next 👋"
+        text.insertText(pasted, replacementRange: text.selectedRange())
+        precondition(text.string == pasted)
+        let style = text.textStorage?.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+        precondition((style?.headIndent ?? 0) > 0)
+        precondition(text.textStorage?.attribute(.glyphInfo, at: 0, effectiveRange: nil) != nil)
+        text.insertNewline(nil)
+        precondition(text.string == pasted + "\n- ")
+        text.insertNewline(nil)
+        precondition(text.string == pasted + "\n")
+        text.setSelectedRange(NSRange(location: 0, length: pasted.utf16.count))
+        text.toggleList(numbered: true)
+        precondition(text.string == "1. A long question that wraps onto another line\n2. Next 👋\n")
+        text.toggleList(numbered: true)
+        precondition(text.string == "A long question that wraps onto another line\nNext 👋\n")
+        text.string = "  9) Example"
+        text.setSelectedRange(NSRange(location: text.string.utf16.count, length: 0))
+        text.insertNewline(nil)
+        precondition(text.string == "  9) Example\n  10) ")
+        text.deleteBackward(nil)
+        precondition(text.string == "  9) Example\n")
+    }
+
     @MainActor static func main() async throws {
         try setupChecks()
         if let folder = ProcessInfo.processInfo.environment["BRAINZ_CHROME_IMAGES"] {
@@ -467,6 +493,7 @@ struct CaptureChecks {
                      && grouped[1].pending == "I'll tell the team" && TranscriptRow.label("Me") == "You")
         let meeting = root.appendingPathComponent("meeting")
         try privateFolder(meeting)
+        meetingNoteChecks()
         let widget = MeetingWidget(folder: meeting, started: now, status: "", stop: {})
         let pipe = Pipe()
         let session = UUID()

@@ -203,9 +203,10 @@ final class MeetingWidget: NSObject, ObservableObject {
     @Published var shotError = false
     @Published var compact = true
     /// Typing in the title or notes keeps the panel open without hovering.
-    var editing = false {
-        didSet { if editing { setExpanded(true) } else { hover(hovering) } }
-    }
+    weak var noteEditor: MeetingNoteText?
+    var editingTitle = false { didSet { hover(hovering) } }
+    var editingNote = false { didSet { hover(hovering) } }
+    private var editing: Bool { editingTitle || editingNote }
     private var hovering = false
     private var collapseTask: Task<Void, Never>?
     @Published var saving = false
@@ -246,6 +247,8 @@ final class MeetingWidget: NSObject, ObservableObject {
             panel.setFrameTopLeftPoint(NSPoint(x: area.maxX - 24 - Self.compactSize.width, y: area.maxY - 26))
         }
         let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
         for (name, selector, key) in [("Cut", #selector(NSText.cut(_:)), "x"),
                                       ("Copy", #selector(NSText.copy(_:)), "c"),
                                       ("Paste", #selector(NSText.paste(_:)), "v"),
@@ -265,9 +268,9 @@ final class MeetingWidget: NSObject, ObservableObject {
     func hover(_ inside: Bool) {
         hovering = inside
         collapseTask?.cancel()
-        if inside {
+        if inside || editing {
             setExpanded(true)
-        } else if !editing {
+        } else {
             // Like MyMan: a short grace period so brushing past doesn't snap it shut.
             collapseTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(400))
@@ -374,6 +377,209 @@ enum BrainzFont {
     }
 }
 
+private struct NoteMarker {
+    let indent: String
+    let marker: String
+    let spacing: String
+    let number: Int?
+
+    init?(_ line: String) {
+        let leading = line.prefix { $0 == " " || $0 == "\t" }
+        let rest = line.dropFirst(leading.count)
+        let token = rest.prefix { !$0.isWhitespace }
+        let gap = rest.dropFirst(token.count).prefix { $0 == " " || $0 == "\t" }
+        guard !gap.isEmpty else { return nil }
+        if ["*", "-", "+", "•"].contains(String(token)) {
+            number = nil
+        } else {
+            guard token.last == "." || token.last == ")", token.count <= 10,
+                  token.dropLast().allSatisfy({ $0.isNumber }), let value = Int(token.dropLast()) else { return nil }
+            number = value
+        }
+        indent = String(leading)
+        marker = String(token)
+        spacing = String(gap)
+    }
+
+    var prefix: String { indent + marker + spacing }
+    var next: String {
+        guard let number else { return prefix }
+        return indent + String(number + 1) + marker.suffix(1) + spacing
+    }
+}
+
+@MainActor
+final class MeetingNoteText: NSTextView {
+    weak var model: MeetingWidget?
+
+    private let bodyFont = BrainzFont.family.flatMap {
+        NSFontManager.shared.font(withFamily: $0, traits: [], weight: 5, size: 14)
+    } ?? NSFont.systemFont(ofSize: 14)
+
+    private let paragraph: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 3
+        style.paragraphSpacing = 8
+        return style
+    }()
+
+    // Substitute only the marker glyph. The backing text, undo stack, clipboard
+    // and saved Markdown all retain the user's original list syntax.
+    func formatNotes() {
+        guard let storage = textStorage, !hasMarkedText() else { return }
+        let source = storage.string as NSString
+        let range = NSRange(location: 0, length: source.length)
+        let base: [NSAttributedString.Key: Any] = [
+            .font: bodyFont, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph
+        ]
+        storage.beginEditing()
+        storage.setAttributes(base, range: range)
+        var character: UniChar = 0x2022
+        var bullet: CGGlyph = 0
+        let hasBullet = CTFontGetGlyphsForCharacters(bodyFont, &character, &bullet, 1)
+        var start = 0
+        while start < source.length {
+            let line = source.paragraphRange(for: NSRange(location: start, length: 0))
+            start = NSMaxRange(line)
+            guard let item = NoteMarker(source.substring(with: line)) else { continue }
+            let marker = NSRange(location: line.location + item.indent.utf16.count, length: item.marker.utf16.count)
+            guard let style = paragraph.mutableCopy() as? NSMutableParagraphStyle else { continue }
+            let symbol = item.number == nil && hasBullet ? "•" : item.marker
+            let prefix = item.indent + symbol + item.spacing
+            let gap: CGFloat = item.number == nil ? 6 : 3
+            style.headIndent = (prefix as NSString).size(withAttributes: [.font: bodyFont]).width + gap
+            storage.addAttribute(.paragraphStyle, value: style, range: line)
+            storage.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: marker)
+            storage.addAttribute(.kern, value: gap, range: NSRange(location: NSMaxRange(marker) - 1, length: 1))
+            if item.number == nil, hasBullet,
+               let info = NSGlyphInfo(cgGlyph: bullet, for: bodyFont, baseString: item.marker) {
+                storage.addAttribute(.glyphInfo, value: info, range: marker)
+            }
+        }
+        storage.endEditing()
+        typingAttributes = base
+    }
+
+    override func didChangeText() {
+        super.didChangeText()
+        formatNotes()
+        model?.edit(string)
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let active = super.becomeFirstResponder()
+        if active { model?.editingNote = true }
+        return active
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned { model?.editingNote = false }
+        return resigned
+    }
+
+    private func currentItem() -> (NoteMarker, NSRange, Bool)? {
+        let cursor = selectedRange()
+        guard cursor.length == 0, !hasMarkedText() else { return nil }
+        let source = string as NSString
+        let range = source.paragraphRange(for: cursor)
+        let line = source.substring(with: range)
+        guard let item = NoteMarker(line) else { return nil }
+        let prefix = NSRange(location: range.location, length: item.prefix.utf16.count)
+        guard cursor.location >= NSMaxRange(prefix) else { return nil }
+        return (item, prefix, line.dropFirst(item.prefix.count).allSatisfy { $0.isWhitespace })
+    }
+
+    override func insertNewline(_ sender: Any?) {
+        guard let (item, prefix, empty) = currentItem() else { return super.insertNewline(sender) }
+        if empty {
+            insertText("", replacementRange: prefix)
+        } else {
+            insertText("\n" + item.next, replacementRange: selectedRange())
+        }
+    }
+
+    override func deleteBackward(_ sender: Any?) {
+        guard let (_, prefix, _) = currentItem(), selectedRange().location == NSMaxRange(prefix)
+        else { return super.deleteBackward(sender) }
+        insertText("", replacementRange: prefix)
+    }
+
+    func toggleList(numbered: Bool) {
+        guard isEditable, !hasMarkedText() else { return }
+        window?.makeFirstResponder(self)
+        let source = string as NSString
+        let selection = selectedRange()
+        var range = source.paragraphRange(for: selection)
+        while range.length > 0 && [10, 13].contains(source.character(at: NSMaxRange(range) - 1)) {
+            range.length -= 1
+        }
+        let lines = source.substring(with: range).components(separatedBy: "\n")
+        let remove = lines.allSatisfy { line in
+            guard let item = NoteMarker(line) else { return false }
+            return (item.number != nil) == numbered
+        }
+        let updated = lines.enumerated().map { index, line in
+            let item = NoteMarker(line)
+            let indent = item?.indent ?? String(line.prefix { $0 == " " || $0 == "\t" })
+            let marker = remove ? "" : (numbered ? "\(index + 1). " : "- ")
+            return indent + marker + line.dropFirst(item?.prefix.count ?? indent.count)
+        }.joined(separator: "\n")
+        insertText(updated, replacementRange: range)
+        if selection.length > 0 {
+            setSelectedRange(NSRange(location: range.location, length: updated.utf16.count))
+        } else {
+            let offset = selection.location + updated.utf16.count - range.length
+            let minimum = range.location + (NoteMarker(updated)?.prefix.utf16.count ?? 0)
+            setSelectedRange(NSRange(location: max(offset, minimum), length: 0))
+        }
+    }
+}
+
+struct MeetingNotesEditor: NSViewRepresentable {
+    let model: MeetingWidget
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        let text = MeetingNoteText(frame: .zero)
+        text.isRichText = false
+        text.allowsUndo = true
+        text.drawsBackground = false
+        text.isVerticallyResizable = true
+        text.isHorizontallyResizable = false
+        text.autoresizingMask = [.width]
+        text.textContainerInset = NSSize(width: 13, height: 12)
+        text.textContainer?.lineFragmentPadding = 0
+        text.textContainer?.widthTracksTextView = true
+        text.setAccessibilityLabel("Personal meeting notes")
+        text.model = model
+        model.noteEditor = text
+        text.string = model.note
+        text.formatNotes()
+        scroll.documentView = text
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let text = scroll.documentView as? MeetingNoteText else { return }
+        if text.isEditable == model.saving { text.isEditable = !model.saving }
+        if text.string != model.note && !text.hasMarkedText() {
+            text.string = model.note
+            text.formatNotes()
+        }
+    }
+
+    static func dismantleNSView(_ scroll: NSScrollView, coordinator: ()) {
+        if let text = scroll.documentView as? MeetingNoteText {
+            text.model?.editingNote = false
+            text.model = nil
+        }
+    }
+}
+
 struct MeetingPanel: View {
     @ObservedObject var model: MeetingWidget
     @FocusState private var focused: Bool
@@ -455,25 +661,7 @@ struct MeetingPanel: View {
                 }
                 switch model.page {
                 case .notes:
-                    if let latest {
-                        Text(TranscriptRow.label(latest.speaker) + "  ·  " + String(latest.text.suffix(160)))
-                            .lineLimit(2).truncationMode(.head).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else if model.status.isEmpty {
-                        Text("Listening for speech…").foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    TextEditor(text: Binding(get: { model.note }, set: model.edit)).focused($focused)
-                        .font(BrainzFont.font(13)).scrollContentBackground(.hidden)
-                        .padding(8).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
-                        .overlay(alignment: .topLeading) {
-                            if model.note.isEmpty { Text("Add a note…").foregroundStyle(.tertiary).padding(13).allowsHitTesting(false) }
-                        }.accessibilityLabel("Personal meeting notes").disabled(model.saving)
-                    HStack {
-                        if model.saveError { Button("Retry saving") { model.flush() } }
-                        else { Text("Autosaves on this Mac").font(BrainzFont.font(11)).foregroundStyle(.secondary) }
-                        Spacer()
-                        shotButton
-                    }
+                    notesPanel
                 case .transcript:
                     HStack(spacing: 6) {
                         Text("Live transcript").font(BrainzFont.font(12, .semibold))
@@ -533,10 +721,55 @@ struct MeetingPanel: View {
         }
         .font(BrainzFont.font(13))
         .onHover { model.hover($0) }
-        .onChange(of: focused) { _, editing in model.editing = editing }
+        .onChange(of: focused) { _, editing in model.editingTitle = editing }
         .padding(.horizontal, 14).padding(.vertical, compactNotice ? 9 : 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor)).ignoresSafeArea()
+    }
+
+    private var notesPanel: some View {
+        VStack(spacing: 9) {
+            if let latest {
+                HStack(spacing: 6) {
+                    Image(systemName: "waveform").imageScale(.small)
+                    Text(TranscriptRow.label(latest.speaker)).fontWeight(.medium)
+                    Text(String(latest.text.suffix(160))).truncationMode(.head)
+                }
+                .font(BrainzFont.font(12)).lineLimit(1).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            MeetingNotesEditor(model: model)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.primary.opacity(0.08)))
+                .overlay(alignment: .topLeading) {
+                    if model.note.isEmpty {
+                        Text("Add a note…").font(BrainzFont.font(14)).foregroundStyle(.tertiary)
+                            .padding(13).allowsHitTesting(false)
+                    }
+                }
+            HStack(spacing: 8) {
+                listButton(numbered: false)
+                listButton(numbered: true)
+                Divider().frame(height: 14)
+                if model.saveError { Button("Retry saving") { model.flush() } }
+                else { Text("Autosaves locally").font(BrainzFont.font(11)).foregroundStyle(.secondary) }
+                Spacer(minLength: 0)
+                shotButton
+            }
+        }
+    }
+
+    private func listButton(numbered: Bool) -> some View {
+        let title = numbered ? "Numbered list" : "Bulleted list"
+        return Button {
+            model.noteEditor?.toggleList(numbered: numbered)
+        } label: {
+            Image(systemName: numbered ? "list.number" : "list.bullet")
+                .frame(width: 24, height: 24).contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless).foregroundStyle(.secondary)
+        .help(title).accessibilityLabel(title).disabled(model.saving)
     }
 
     var shotButton: some View {
