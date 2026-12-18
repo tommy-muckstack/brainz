@@ -623,6 +623,20 @@ final class BrainDestination {
     }
 
     /// Replaces an existing file atomically: the old version stays until the new one is complete.
+    /// Puts names in place of "Speaker N" in a meeting's Brain transcript.
+    func renameSpeakers(note name: String, _ renamed: [(String, String)]) throws {
+        guard !name.contains("/"), name.hasSuffix(".md") else { return }
+        try verify()
+        let meetings = try subfolder("meetings", parent: directory)
+        defer { close(meetings) }
+        let transcripts = try subfolder("transcripts", parent: meetings)
+        defer { close(transcripts) }
+        guard let text = read(name, in: transcripts) else { return }
+        var next = text
+        for (from, to) in renamed { next = next.replacingOccurrences(of: " · \(from)**", with: " · \(to)**") }
+        if next != text { try replace(next, in: transcripts, name: name) }
+    }
+
     private func replace(_ text: String, in parent: Int32, name: String) throws {
         let temp = ".brainz-\(UUID().uuidString).tmp"
         let fd = openat(parent, temp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -751,46 +765,260 @@ final class BrainDestination {
 /// depend on Speech Recognition access and an older recognizer that can
 /// quietly hear nothing; this pass reads the saved audio itself.
 /// Voices on the call track, from the brainz-speakers helper beside this
-/// one (FluidAudio, on this Mac). With one voice nothing changes; with more,
-/// each phrase is labelled "Speaker 2", "Speaker 3"… in order of first
-/// appearance, and the recap names them from the invite.
+/// one (FluidAudio, on this Mac), named from the voice library and the
+/// invite. Your own voice is the microphone track, always "You".
 enum Speakers {
-    struct Segment: Decodable, Equatable { let speaker: String; let start: Double; let end: Double }
+    struct Segment: Codable, Equatable { let speaker: String; let start: Double; let end: Double }
+    struct Analysis: Codable, Equatable {
+        var segments: [Segment]
+        var voices: [String: [Float]]
+    }
 
-    static func segments(_ audio: URL) -> [Segment] {
+    /// Same voice measured ~0.06 apart in clean clips and up to ~0.38 in
+    /// mixed ones; different voices 0.45+.
+    static let match: Float = 0.4
+    /// The best match must beat the next name by this much.
+    static let margin: Float = 0.1
+    /// Only close matches refine a stored voice, so it doesn't drift.
+    static let reinforce: Float = 0.25
+    /// Voices heard for less than this are too short to name or learn.
+    static let minimumSeconds = 2.0
+
+    static func analyze(_ audio: URL) -> Analysis? {
         let helper = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
             .deletingLastPathComponent().appendingPathComponent("brainz-speakers")
-        guard FileManager.default.isExecutableFile(atPath: helper.path) else { return [] }
+        guard FileManager.default.isExecutableFile(atPath: helper.path) else { return nil }
         let process = Process()
         process.executableURL = helper
         process.arguments = [audio.path]
         let output = Pipe()
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return [] }
+        do { try process.run() } catch { return nil }
         let watchdog = DispatchWorkItem { if process.isRunning { process.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + 600, execute: watchdog)
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         watchdog.cancel()
-        guard process.terminationStatus == 0 else { return [] }
-        return (try? JSONDecoder().decode([Segment].self, from: data)) ?? []
+        guard process.terminationStatus == 0 else { return nil }
+        return try? JSONDecoder().decode(Analysis.self, from: data)
     }
 
-    /// A label per phrase, or nil when there's only one voice.
-    static func label(_ phrases: [(Double, Double, String)], _ segments: [Segment]) -> [String]? {
-        let voices = phrases.map { start, end, _ -> String? in
+    static func distance(_ a: [Float], _ b: [Float]) -> Float {
+        guard a.count == b.count, !a.isEmpty else { return 2 }
+        var dot: Float = 0, left: Float = 0, right: Float = 0
+        for index in a.indices {
+            dot += a[index] * b[index]; left += a[index] * a[index]; right += b[index] * b[index]
+        }
+        guard left > 0, right > 0 else { return 2 }
+        return 1 - dot / (left.squareRoot() * right.squareRoot())
+    }
+
+    /// A voice nobody could name yet, for the "Who was Speaker 2?" card.
+    struct Question: Codable, Equatable {
+        let label: String
+        let embedding: [Float]
+        let quote: String
+        var candidates: [String]
+    }
+
+    struct Resolution: Equatable {
+        /// A label per phrase, or nil to keep the track's own label.
+        var labels: [String]?
+        /// Voices to remember: name, fingerprint, and whether you named them.
+        var learned: [VoiceLibrary.Learned] = []
+        var questions: [Question] = []
+    }
+
+    /// Names each voice on the call track. Known voices come from the
+    /// library; then, if exactly one voice and one invitee are left, that's
+    /// who it is, and Brainz learns them. Everyone else is Speaker 2, 3… and
+    /// gets a question with the invitees still unaccounted for.
+    static func resolve(_ phrases: [(Double, Double, String)], _ analysis: Analysis?, guests: [String],
+                        library: [VoiceLibrary.Profile]) -> Resolution {
+        guard let analysis else { return Resolution(labels: nil) }
+        let owners = phrases.map { start, end, _ -> String? in
             var best: (String, Double)?
-            for segment in segments {
+            for segment in analysis.segments {
                 let overlap = min(end, segment.end) - max(start, segment.start)
                 if overlap > 0, overlap > (best?.1 ?? 0) { best = (segment.speaker, overlap) }
             }
             return best?.0
         }
+        var heard = [String: Double]()
+        for segment in analysis.segments { heard[segment.speaker, default: 0] += segment.end - segment.start }
         var order = [String]()
-        for case let voice? in voices where !order.contains(voice) { order.append(voice) }
-        guard order.count > 1 else { return nil }
-        return voices.map { voice in voice.flatMap { order.firstIndex(of: $0) }.map { "Speaker \($0 + 2)" } ?? "Call" }
+        for case let voice? in owners where !order.contains(voice) { order.append(voice) }
+        let voices = order.filter { (heard[$0] ?? 0) >= minimumSeconds && analysis.voices[$0] != nil }
+
+        // Closest pairs first, one name per voice and one voice per name.
+        var named = [String: String]()
+        var close = [String: Float]()
+        var pairs = [(voice: String, name: String, distance: Float)]()
+        for voice in voices {
+            guard let print = analysis.voices[voice] else { continue }
+            var byName = [String: Float]()
+            for profile in library {
+                let key = profile.name.lowercased()
+                byName[key] = min(byName[key] ?? 2, distance(print, profile.embedding))
+            }
+            let ranked = byName.sorted { $0.value < $1.value }
+            guard let best = ranked.first, best.value < match,
+                  ranked.count < 2 || ranked[1].value - best.value >= margin,
+                  let profile = library.first(where: { $0.name.lowercased() == best.key }) else { continue }
+            pairs.append((voice, profile.name, best.value))
+        }
+        for pair in pairs.sorted(by: { $0.distance < $1.distance })
+            where named[pair.voice] == nil && !named.values.contains(pair.name) {
+            named[pair.voice] = pair.name
+            close[pair.voice] = pair.distance
+        }
+        var learned = [VoiceLibrary.Learned]()
+        for (voice, name) in named where (close[voice] ?? 1) < reinforce {
+            if let print = analysis.voices[voice] { learned.append(.init(name: name, embedding: print, confirmed: false)) }
+        }
+        let taken = Set(named.values.map { $0.lowercased() })
+        var open = guests.filter { !taken.contains($0.lowercased()) }
+        let unknown = voices.filter { named[$0] == nil }
+        if unknown.count == 1, open.count == 1, let print = analysis.voices[unknown[0]],
+           // A stored voice that sounds clearly different says the invite is wrong.
+           !library.contains(where: { $0.name.lowercased() == open[0].lowercased() && distance(print, $0.embedding) > 0.6 }) {
+            named[unknown[0]] = open[0]
+            learned.append(.init(name: open[0], embedding: print, confirmed: false))
+            open = []
+        }
+        if named.isEmpty && voices.count <= 1 { return Resolution(labels: nil) }
+        var numbers = [String: String]()
+        for voice in order where named[voice] == nil { numbers[voice] = "Speaker \(numbers.count + 2)" }
+        let labels = owners.map { voice in voice.flatMap { named[$0] ?? numbers[$0] } ?? "Call" }
+        var questions = [Question]()
+        if !open.isEmpty {
+            for voice in voices where named[voice] == nil {
+                guard let label = numbers[voice], let print = analysis.voices[voice] else { continue }
+                let said = zip(owners, phrases).filter { $0.0 == voice }.map { $0.1.2 }
+                let quote = said.first { $0.split(separator: " ").count >= 5 } ?? said.first ?? ""
+                questions.append(Question(label: label, embedding: print, quote: String(quote.prefix(160)),
+                                          candidates: Array(open.prefix(4))))
+            }
+        }
+        return Resolution(labels: labels, learned: learned, questions: questions)
+    }
+
+    /// Kept old name: labels only, for callers that don't learn.
+    static func label(_ phrases: [(Double, Double, String)], _ segments: [Segment]) -> [String]? {
+        var voices = [String: [Float]]()
+        for segment in segments { voices[segment.speaker] = [1] }
+        return resolve(phrases, Analysis(segments: segments, voices: voices), guests: [], library: []).labels
+    }
+}
+
+/// The voices Brainz has learned, on this Mac only:
+/// ~/Library/Application Support/Brainz/Voices.json, readable only by you.
+/// Each is a name and a fingerprint, never audio.
+struct VoiceLibrary {
+    struct Profile: Codable, Equatable {
+        var name: String
+        var embedding: [Float]
+        var samples: Int
+        /// You named this voice; inferred ones never replace it.
+        var confirmed: Bool
+        var updated: Date
+    }
+
+    struct Learned: Equatable {
+        let name: String
+        let embedding: [Float]
+        let confirmed: Bool
+    }
+
+    let url: URL
+    var profiles: [Profile]
+
+    static var standard: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Brainz/Voices.json")
+    }
+
+    static func load(_ url: URL = standard) -> VoiceLibrary {
+        let profiles = regular(url) ? (try? JSONDecoder().decode([Profile].self, from: Data(contentsOf: url))) : nil
+        return VoiceLibrary(url: url, profiles: profiles ?? [])
+    }
+
+    mutating func learn(_ learned: Learned, now: Date = Date()) {
+        let name = learned.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.count <= 80, !name.hasPrefix("Speaker "), name != "Call", name != "You",
+              learned.embedding.count >= 64, learned.embedding.allSatisfy(\.isFinite) else { return }
+        if let index = profiles.firstIndex(where: { $0.name.lowercased() == name.lowercased() }) {
+            var profile = profiles[index]
+            // An inferred guess never moves a voice you named far from itself.
+            if profile.confirmed && !learned.confirmed && Speakers.distance(profile.embedding, learned.embedding) > Speakers.match {
+                return
+            }
+            let weight = Float(min(profile.samples, 10))
+            var mixed = zip(profile.embedding, learned.embedding).map { $0 * weight + $1 }
+            if mixed.count != learned.embedding.count { mixed = learned.embedding }
+            let length = mixed.reduce(0) { $0 + $1 * $1 }.squareRoot()
+            profile.embedding = length > 0 ? mixed.map { $0 / length } : learned.embedding
+            profile.samples += 1
+            profile.confirmed = profile.confirmed || learned.confirmed
+            profile.updated = now
+            profiles[index] = profile
+        } else {
+            profiles.append(Profile(name: name, embedding: learned.embedding, samples: 1,
+                                    confirmed: learned.confirmed, updated: now))
+        }
+    }
+
+    func save() throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(profiles).write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+}
+
+/// The voices in one meeting still waiting for a name, beside its audio:
+/// Voices.json in the capture folder. The Brainz menu asks about them.
+struct VoiceQuestions: Codable {
+    static let file = "Voices.json"
+    var title: String
+    var questions: [Speakers.Question]
+
+    func store(in folder: URL) throws {
+        let url = folder.appendingPathComponent(Self.file)
+        if questions.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        try JSONEncoder().encode(self).write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    static func load(_ folder: URL) -> VoiceQuestions? {
+        let url = folder.appendingPathComponent(file)
+        guard regular(url), let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(VoiceQuestions.self, from: data)
+    }
+
+    /// Records your answer and works out what else it settles: the name
+    /// leaves the other questions' choices, and a last voice with one name
+    /// left is that person. Returns every label → name it decided.
+    mutating func answer(_ label: String, name: String, library: inout VoiceLibrary) -> [(String, String)] {
+        guard let index = questions.firstIndex(where: { $0.label == label }) else { return [] }
+        let question = questions.remove(at: index)
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return [] }
+        library.learn(.init(name: name, embedding: question.embedding, confirmed: true))
+        var renamed = [(label, name)]
+        for position in questions.indices {
+            questions[position].candidates.removeAll { $0.lowercased() == name.lowercased() }
+        }
+        if questions.count == 1, questions[0].candidates.count == 1 {
+            let last = questions.removeFirst()
+            library.learn(.init(name: last.candidates[0], embedding: last.embedding, confirmed: false))
+            renamed.append((last.label, last.candidates[0]))
+        }
+        questions.removeAll { $0.candidates.isEmpty }
+        return renamed
     }
 }
 
@@ -809,9 +1037,14 @@ enum CallTranscript {
     }
 
     /// Throws when a track could not be transcribed, so the caller can retry.
-    static func lines(_ sources: [Source], in folder: URL) async throws -> [MeetingLine] {
+    /// With a library, names the call's voices, learns the ones it's sure
+    /// of, and leaves Voices.json in the folder for the rest. Nothing is
+    /// learned unless every track transcribed.
+    static func lines(_ sources: [Source], in folder: URL, guests: [String] = [], title: String = "",
+                      voices: VoiceLibrary? = nil) async throws -> [MeetingLine] {
         guard #available(macOS 26.0, *) else { return [] }
         var lines = [(Double, MeetingLine)]()
+        var resolution: Speakers.Resolution?
         for source in sources {
             let url = folder.appendingPathComponent(source.file)
             guard !source.file.contains("/"), regular(url) else { continue }
@@ -819,16 +1052,27 @@ enum CallTranscript {
                 let phrases = try await transcribe(url)
                 // The call side can hold several people on one track: name
                 // each voice when the separation helper tells them apart.
-                let voices = source.speaker == "Call" ? Speakers.label(phrases, Speakers.segments(url)) : nil
+                var labels: [String]?
+                if source.speaker == "Call" {
+                    let resolved = Speakers.resolve(phrases, Speakers.analyze(url), guests: guests,
+                                                    library: voices?.profiles ?? [])
+                    labels = resolved.labels
+                    resolution = resolved
+                }
                 for (index, (offset, _, text)) in phrases.enumerated() {
                     let at = source.offset + offset
-                    let speaker = voices?[index] ?? source.speaker
+                    let speaker = labels?[index] ?? source.speaker
                     lines.append((at, MeetingLine(speaker: speaker, time: clock(at), text: text)))
                 }
             } catch {
                 FileHandle.standardError.write(Data("Transcription failed for \(source.speaker).\n".utf8))
                 throw error
             }
+        }
+        if var library = voices, let resolution {
+            for learned in resolution.learned { library.learn(learned) }
+            if !resolution.learned.isEmpty { try? library.save() }
+            try? VoiceQuestions(title: title, questions: resolution.questions).store(in: folder)
         }
         return lines.sorted { $0.0 < $1.0 }.map(\.1)
     }
