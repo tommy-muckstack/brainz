@@ -98,10 +98,13 @@ func entries(_ root: URL) throws -> [Entry] {
     // A screenshot is ready to paste straight away, before text recognition.
     NSPasteboard.general.clearContents()
     NSPasteboard.general.setData(image, forType: .png)
-    let request = VNRecognizeTextRequest()
-    request.recognitionLevel = .accurate
-    do { try VNImageRequestHandler(url: url).perform([request]) } catch { return true }
-    let text = request.results?.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n") ?? ""
+    // Keep AppKit responsive while Vision processes the saved image.
+    let text = await Task.detached(priority: .utility) {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        do { try VNImageRequestHandler(url: url).perform([request]) } catch { return "" }
+        return request.results?.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n") ?? ""
+    }.value
     if !text.isEmpty {
         try text.write(to: url.deletingLastPathComponent().appendingPathComponent("Text.md"),
                        atomically: true, encoding: .utf8)
@@ -116,8 +119,8 @@ protocol LiveCaptions: AnyObject {
 }
 
 /// Writes a spoken question for the app's live hints.
-func offerQuestion(_ text: String, speaker: String, log: MeetingLog, folder: URL) {
-    guard let question = log.signals.next(text, speaker: speaker, now: Date()) else { return }
+func offerQuestion(_ text: String, speaker: String, log: MeetingLog, folder: URL, final: Bool) {
+    guard let question = log.signals.next(text, speaker: speaker, now: Date(), final: final) else { return }
     do {
         try Data(question.utf8).write(to: folder.appendingPathComponent("Question.txt"), options: .atomic)
     } catch {
@@ -182,13 +185,14 @@ final class Captions: LiveCaptions {
             task = recognizer.recognitionTask(with: request) { [weak self] result, error in
                 let text = result?.bestTranscription.formattedString
                 let failed = error != nil
-                let ended = result?.isFinal == true || failed
+                let final = result?.isFinal == true
+                let ended = final || failed
                 self?.queue.async { [weak self] in
                     guard let self, self.generation == token else { return }
                     if let text {
                         self.log.warning = nil
                         self.latest = text
-                        offerQuestion(text, speaker: self.speaker, log: self.log, folder: self.folder)
+                        offerQuestion(text, speaker: self.speaker, log: self.log, folder: self.folder, final: final)
                     }
                     if failed { self.log.warning = "Captions interrupted · Retrying on this Mac" }
                     if ended { self.finish() }
@@ -478,6 +482,15 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
             let began = Date()
             var status = Entry(id: entry.id, kind: entry.kind, captured: formatter.string(from: began))
             let streamToBrief = managed && ProcessInfo.processInfo.environment["BRAINZ_BRIEF_CAPTIONS"] == "1"
+            let notices = Task { @MainActor in
+                if streamToBrief, let widget {
+                    await widget.receiveNotices(from: .standardInput, session: entry.id)
+                }
+            }
+            defer {
+                notices.cancel()
+                widget?.notice = nil
+            }
             status.liveCaptions = meeting && captionStatus.isEmpty
             try JSONEncoder().encode(status).write(to: live, options: .atomic)
             while !stop && !files.fileExists(atPath: signal.path) && !(managed && getppid() == 1) {

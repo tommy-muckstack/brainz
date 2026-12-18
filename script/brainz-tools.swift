@@ -181,6 +181,45 @@ final class Shelf: NSObject, ObservableObject, NSWindowDelegate {
             ticker = clock
         }
         update()
+        tuckAway()
+    }
+
+    private func tuckAway() {
+        guard let window, window.isVisible else { return }
+        // Animate a snapshot so the controls never reflow and the real
+        // window is immediately available if the countdown is clicked.
+        defer { window.orderOut(nil) }
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              let view = window.contentView,
+              let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds),
+              let screen = window.screen else { return }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let image = NSImage(size: view.bounds.size)
+        image.addRepresentation(bitmap)
+        let preview = NSImageView(frame: view.bounds)
+        preview.image = image
+        preview.imageScaling = .scaleAxesIndependently
+        preview.wantsLayer = true
+        preview.layer?.cornerRadius = 16
+        preview.layer?.masksToBounds = true
+        let ghost = NSWindow(contentRect: window.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        ghost.isReleasedWhenClosed = false
+        ghost.backgroundColor = .clear
+        ghost.isOpaque = false
+        ghost.ignoresMouseEvents = true
+        ghost.level = .floating
+        ghost.contentView = preview
+        ghost.orderFrontRegardless()
+        let fallback = NSRect(x: screen.visibleFrame.maxX - 80, y: screen.visibleFrame.maxY, width: 64, height: 24)
+        let target = status?.button?.window?.frame ?? .zero
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.24
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            ghost.animator().setFrame(target.isEmpty || !screen.frame.intersects(target) ? fallback : target, display: true)
+            ghost.animator().alphaValue = 0
+        } completionHandler: {
+            ghost.orderOut(nil)
+        }
     }
 
     func update() {
@@ -201,17 +240,13 @@ final class Shelf: NSObject, ObservableObject, NSWindowDelegate {
             }
         }
         if sound { NSSound.beep() }
-        if finished {
-            if window?.isVisible != true {
-                tab = .timer
-                window?.orderFrontRegardless()
-            } else if tab != .timer {
-                NSApp.requestUserAttention(.informationalRequest)
-            }
+        if finished && window?.isVisible == true && tab != .timer {
+            NSApp.requestUserAttention(.informationalRequest)
         }
         let next = timers.filter { $0.deadline != nil }.map(\.remaining).min()
-        status?.button?.title = timers.contains(where: { $0.remaining == 0 }) ? "✓ Timer" :
-            next.map { "◷ " + Countdown.label($0) } ?? "Ⅱ Timer"
+        let done = timers.contains(where: { $0.remaining == 0 })
+        status?.button?.title = next.map { (done ? "✓ " : "◷ ") + Countdown.label($0) }
+            ?? (done ? "✓ Timer" : "Ⅱ Timer")
     }
 }
 

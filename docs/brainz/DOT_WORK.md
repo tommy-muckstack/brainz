@@ -49,6 +49,23 @@ If the lead needs a decision, answer it first. **Work** lists current
 work and recently finished results. Scroll sideways through the cards.
 Open a run to steer it, answer a question or review the result.
 
+### Market intelligence
+
+Open **Agents and prompts** with an empty composer and select **Onboarding
+flows** or **PLS triggers**. Edit the example before sending. You can also
+ask directly for onboarding inspiration, a UI pattern or product-led sales
+signals. Look for **Market intelligence · Read only** below the composer.
+
+Flow research compares setup steps, the moment a user first gets value,
+and where each approach could fail. Sales research proposes account signals,
+time windows, false positives and when to skip outreach. Both ask for
+source links, a test and a guardrail. Proposed thresholds are hypotheses.
+
+These requests use permitted Mobbin or public search tools when available.
+The market tool list excludes private company sources and write tools.
+The onboarding and sales examples also have dated public references. If
+there was no live search, Brainz says so on the result. No messages are sent.
+
 ### What stays private
 
 - Direct specialist tasks use the text you supply. They skip automatic
@@ -249,6 +266,26 @@ Settings live in `avatar-projects/<key>.json`. The key is the lowercase
 hex SHA-256 digest of the canonical Brain directory path bytes. Pin IDs
 remain stable across changes to order, target and color. Moving the Brain
 to another directory selects a separate set of settings.
+
+### Catch me up
+
+Select a project in the gear menu and choose **Catch me up**, or type
+“Catch me up on Growth” in Ask Brainz. With a project selected, “Catch me
+up” works too. Resume workspace still opens the saved file.
+
+The local worker checks the pinned Markdown file and project tags among
+the latest 500 eligible notes. It uses up to eight matching notes, twelve
+recent project results or requests, and three linked Slack threads. Review
+the source list in Needs you when prompted. The worker reads the approved
+threads through the final page and leaves out any it cannot finish. It
+never scans a channel. The provider gets bounded excerpts, including the
+end of long threads. Disabled and unavailable sources appear in the result.
+
+Ready shows up to three changes with a source and a suggested action.
+The first run establishes a baseline. Each successful catch-up stores source
+fingerprints with its local result. Deleting that result falls back to the
+last retained catch-up for this project. With no retained catch-up, the
+next run starts fresh. Catch-ups run only when requested.
 
 ## Run background work {#codex}
 

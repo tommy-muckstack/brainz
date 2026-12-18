@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.1.129 (2026-12-18)
+
+### Improved
+
+- During a recorded call, Brainz's current suggestion or answer shows in the compact recording window; hover to read more. More natural spoken questions are picked up.
+- Catch me up: pick a project and ask for a catch-up to see up to three sourced changes and next steps since the last one.
+- Market intelligence in Ask Brainz: ask for onboarding flow inspiration or product-led sales triggers, with read-only public sources and two editable starters.
+- The Brainz menu has shortcut labels under the capture buttons, searchable Meeting notes and Brain notes, five avatar choices, and timers that tuck into the menu bar.
+
+### Fixed
+
+- The screenshot overlay and cursor are released even when another window gets the mouse-up.
+
 ## 0.1.128 (2026-12-18)
 
 ### Improved

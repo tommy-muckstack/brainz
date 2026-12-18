@@ -313,7 +313,9 @@ pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
         if !job.product_research() {
             catalog.extend(super::actions::catalog());
         }
-        super::integrations::discover(root, job, &mut catalog).await?;
+        if job.market_topic().is_none() {
+            super::integrations::discover(root, job, &mut catalog).await?;
+        }
     }
     if !job.tools.polling || job.tools.approved.is_some() {
         catalog.extend(discover_remote(root, job).await?);
@@ -324,7 +326,7 @@ pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
     );
     if job.product_research() {
         catalog.retain(|entry| {
-            super::grants::recognized_read(
+            job.research_read(
                 &json!({"server":entry["server"],"tool":entry["tool"],"arguments":{}}),
                 std::slice::from_ref(entry),
             )
@@ -449,7 +451,9 @@ impl Server {
 }
 
 async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
-    if job.slack_draft() || job.tools.servers.is_empty() {
+    let market = job.market_topic().is_some();
+    let enabled = |name: &str| !market || super::market::source(name);
+    if job.slack_draft() || !job.tools.servers.iter().any(|name| enabled(name)) {
         return Ok(Vec::new());
     }
     ensure!(
@@ -477,7 +481,7 @@ async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
         "Connector changed"
     );
     for name in servers.keys() {
-        if !job.tools.servers.contains(name) {
+        if !job.tools.servers.contains(name) || !enabled(name) {
             ensure!(
                 name.chars()
                     .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')),
@@ -501,7 +505,7 @@ async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
         .as_str()
         .context("Missing MCP session")?;
     let mut catalog = Vec::new();
-    for name in &job.tools.servers {
+    for name in job.tools.servers.iter().filter(|name| enabled(name)) {
         let response = server
             .request(
                 root,
@@ -541,7 +545,7 @@ async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
             if prep {
                 grants.automatic(&probe, one)
             } else {
-                super::grants::recognized_read(&probe, one)
+                job.research_read(&probe, one)
             }
         });
     }
@@ -717,7 +721,13 @@ pub(super) fn review(job: &mut Job, call: Value) -> Result<()> {
         arguments.len() <= if job.actions() { 16000 } else { 4000 },
         "Argument preview too large"
     );
-    if call["server"] == super::meeting_source::SERVER {
+    if call["server"] == super::meeting_source::SERVER && call["tool"] == "project_catch_up" {
+        job.work.decision = Some("Use these project sources?".into());
+        job.work.reason = Some(format!(
+            "Share excerpts with {} for this catch-up only. Read only the listed Slack threads.",
+            job.provider.name()
+        ));
+    } else if call["server"] == super::meeting_source::SERVER {
         job.work.decision = Some(
             if call["source"].is_null() {
                 "Search Brain notes?"

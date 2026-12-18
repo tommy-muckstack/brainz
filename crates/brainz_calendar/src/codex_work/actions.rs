@@ -156,10 +156,7 @@ fn parse_wait(job: &Job, call: &Value, now: DateTime<Utc>) -> Result<Wait> {
 
 pub(super) fn validate_request(job: &Job, catalog: &[Value], call: &Value) -> Result<()> {
     if job.product_research() {
-        ensure!(
-            super::grants::recognized_read(call, catalog),
-            "Research is read only"
-        );
+        ensure!(job.research_read(call, catalog), "Research is read only");
     }
     if job.actions()
         && call["server"] != SCHEDULER

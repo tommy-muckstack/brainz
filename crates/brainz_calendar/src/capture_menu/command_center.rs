@@ -8,6 +8,7 @@ use ui::Tooltip;
 #[derive(Default)]
 pub(super) struct Composer {
     pub(super) sources: Sources,
+    avatar_choices: Vec<quick_capture::AvatarLook>,
     lead: Option<Role>,
     reviewer: Option<Role>,
     pub(super) quick_chat: bool,
@@ -25,8 +26,42 @@ enum AddPage {
     Selected,
 }
 
+const PICKER_WIDTH: Pixels = px(316.);
+const ADD_WIDTH: Pixels = px(220.);
+const PICKER_GAP: Pixels = px(6.);
+
+#[derive(Clone, Copy)]
+pub(super) struct PickerSpace {
+    pub(super) left: bool,
+    extra: Pixels,
+}
+
+impl PickerSpace {
+    fn new(bounds: Bounds<Pixels>, screen_width: Pixels) -> Self {
+        // Leave room for the composer's inset and the menu shadow.
+        let right = ADD_WIDTH + PICKER_GAP + PICKER_WIDTH + px(44.) - MENU_WIDTH;
+        let left =
+            bounds.right() + right > screen_width && bounds.left() >= PICKER_WIDTH + PICKER_GAP;
+        Self {
+            left,
+            extra: if left {
+                PICKER_WIDTH + PICKER_GAP
+            } else {
+                right
+            },
+        }
+    }
+}
+
+struct SourceFilter {
+    editor: Entity<Editor>,
+    _subscription: gpui::Subscription,
+}
+
 #[derive(Default)]
 pub(super) struct Sources {
+    filter: Option<SourceFilter>,
+    pending: Option<(AddPage, gpui::Task<()>)>,
     page: Option<AddPage>,
     auto: bool,
     selected: Vec<String>,
@@ -44,9 +79,26 @@ impl Sources {
         (!self.selected.is_empty()).then(|| self.selected.join("\n\n"))
     }
 
+    fn query(&self, cx: &App) -> String {
+        self.filter
+            .as_ref()
+            .map(|filter| filter.editor.read(cx).text(cx).trim().to_lowercase())
+            .unwrap_or_default()
+    }
+
+    fn selection_index(&self, text: &str) -> Option<usize> {
+        // A search hit and a recent note can show different excerpts of one file.
+        let header = text.lines().next();
+        self.selected.iter().position(|source| {
+            source == text
+                || (header.is_some_and(|name| name.ends_with(".md"))
+                    && source.lines().next() == header)
+        })
+    }
+
     fn toggle(&mut self, text: &str) {
         self.auto = false;
-        if let Some(index) = self.selected.iter().position(|source| source == text) {
+        if let Some(index) = self.selection_index(text) {
             self.selected.remove(index);
         } else if self.selected.len() < 3 {
             self.selected.push(text.to_owned());
@@ -181,6 +233,9 @@ fn requests_research(text: &str) -> bool {
     }
     if text.contains("slack.com/archives/") || codex_work::tools::slack::compose_request(&text) {
         return false;
+    }
+    if codex_work::market::topic(&text).is_some() {
+        return true;
     }
     text.split(['.', '!', '?', '\n', ';']).any(|sentence| {
         let words = sentence
@@ -374,6 +429,44 @@ impl MenuView {
             .is_some_and(|inbox| inbox.mode == DotMode::Codex)
     }
 
+    pub(super) fn catch_up(
+        &mut self,
+        text: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use codex_work::catch_up::{REQUEST, project};
+        let Some(pin) = project(&self.projects, text.as_deref().unwrap_or(REQUEST)) else {
+            self.error =
+                Some("Choose a project in Settings or ask “Catch me up on Growth”.".into());
+            cx.notify();
+            return;
+        };
+        let id = pin.id.clone();
+        self.dot_expanded = true;
+        self.submit_dot_command(
+            DotMode::Codex,
+            DotCommand::Start {
+                plan: Some(Plan {
+                    lead: Role::Strategy,
+                    actions: false,
+                    reviewer: None,
+                }),
+                worker_slot: None,
+                meeting: None,
+                prep_key: None,
+                series_key: None,
+                note: None,
+                project_id: Some(id),
+                instruction: REQUEST.into(),
+            },
+            None,
+            text,
+            window,
+            cx,
+        );
+    }
+
     pub(super) fn send_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dismiss_add_menu(window, cx) {
             return;
@@ -411,6 +504,13 @@ impl MenuView {
             cx.notify();
             return;
         }
+        if self.command.sources.selected.is_empty()
+            && !self.command.actions
+            && codex_work::catch_up::requested(&text)
+        {
+            self.catch_up(Some(text), window, cx);
+            return;
+        }
         self.dot_expanded = true;
         self.submit_dot_command(
             DotMode::Codex,
@@ -431,11 +531,132 @@ impl MenuView {
         );
     }
 
+    pub(super) fn update_picker_space(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let open = self.brain.is_some()
+            && matches!(
+                self.command.sources.page,
+                Some(AddPage::Menu | AddPage::Meetings | AddPage::Brain)
+            );
+        if open == self.picker_space.is_some() {
+            return;
+        }
+        let space = if open {
+            let width = window
+                .display(cx)
+                .map_or(MENU_WIDTH, |display| display.bounds().size.width);
+            let space = PickerSpace::new(window.bounds(), width);
+            self.picker_space = Some(space);
+            space
+        } else if let Some(space) = self.picker_space.take() {
+            space
+        } else {
+            return;
+        };
+        let handle = window.window_handle();
+        let shift = if !space.left {
+            px(0.)
+        } else if open {
+            -space.extra
+        } else {
+            space.extra
+        };
+        let width = if open {
+            MENU_WIDTH + space.extra
+        } else {
+            MENU_WIDTH
+        };
+        // Resize only the transparent backing window. Keep the visible panel
+        // at its original screen position, including on secondary displays.
+        cx.defer(move |cx| {
+            native::place(
+                handle,
+                handle,
+                point(shift, px(0.)),
+                gpui::size(width, MENU_HEIGHT),
+                cx,
+            )
+        });
+    }
+
+    fn open_sources(&mut self, target: AddPage, window: &mut Window, cx: &mut Context<Self>) {
+        self.command.sources.pending = None;
+        if self.command.sources.page == Some(target) {
+            return;
+        }
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text(
+                if target == AddPage::Meetings {
+                    "Search meeting notes…"
+                } else {
+                    "Search Brain notes…"
+                },
+                window,
+                cx,
+            );
+            editor
+        });
+        let subscription = cx.subscribe(&editor, |this, _, event: &editor::EditorEvent, cx| {
+            if matches!(event, editor::EditorEvent::BufferEdited) {
+                if this.command.sources.page == Some(AddPage::Brain) {
+                    this.find_sources(cx);
+                }
+                cx.notify();
+            }
+        });
+        window.focus(&editor.focus_handle(cx), cx);
+        self.command.sources.filter = Some(SourceFilter {
+            editor,
+            _subscription: subscription,
+        });
+        self.command.sources.page = Some(target);
+        self.command.sources.search = None;
+        if target == AddPage::Brain {
+            self.find_sources(cx);
+        }
+        cx.notify();
+    }
+
+    fn hover_sources(
+        &mut self,
+        target: AddPage,
+        over: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sources = &mut self.command.sources;
+        if !over {
+            if sources
+                .pending
+                .as_ref()
+                .is_some_and(|(page, _)| *page == target)
+            {
+                sources.pending = None;
+            }
+            return;
+        }
+        sources.pending = None;
+        if sources.page == Some(target) {
+            return;
+        }
+        // Let the pointer pass over the first row on the way to the second.
+        sources.pending = Some((
+            target,
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(160))
+                    .await;
+                this.update_in(cx, |this, window, cx| this.open_sources(target, window, cx))
+                    .log_err();
+            }),
+        ));
+    }
+
     fn find_sources(&mut self, cx: &mut Context<Self>) {
         let Some(brain) = self.brain.clone().filter(|_| self.same_brain(cx)) else {
             return;
         };
-        let query = self.editor.read(cx).text(cx);
+        let query = self.command.sources.query(cx);
         let target = self
             .projects
             .selected_pin()
@@ -443,13 +664,17 @@ impl MenuView {
         self.command.sources.message = None;
         self.command.sources.matches.clear();
         self.command.sources.search = Some(cx.spawn(async move |this, cx| {
+            if !query.is_empty() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+            }
             let result = cx
                 .background_spawn(async move {
-                    let mut hits = if query.trim().is_empty() {
-                        proactive::recent(&brain)?
-                    } else {
-                        proactive::matching_excerpts(&brain, &query)?
-                    };
+                    if !query.is_empty() {
+                        return proactive::search_picker(&brain, &query);
+                    }
+                    let mut hits = proactive::recent(&brain)?;
                     if let Some(path) =
                         target.filter(|path| path.extension().is_some_and(|ext| ext == "md"))
                     {
@@ -487,12 +712,108 @@ impl MenuView {
     }
 
     pub(super) fn dismiss_add_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.command.sources.page.take().is_none() {
+        if self.command.sources.page.take().is_none() && self.command.avatar_choices.is_empty() {
             return false;
         }
+        self.command.avatar_choices.clear();
+        self.command.sources.filter = None;
+        self.command.sources.pending = None;
+        self.command.sources.search = None;
         window.focus(&self.editor.focus_handle(cx), cx);
         cx.notify();
         true
+    }
+
+    fn dismiss_layer(&self, cx: &Context<Self>) -> impl IntoElement {
+        gpui::deferred(
+            gpui::anchored().position(point(px(0.), px(0.))).child(
+                div()
+                    .w(MENU_WIDTH + self.picker_space.map_or(px(0.), |space| space.extra))
+                    .h(MENU_HEIGHT)
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.dismiss_add_menu(window, cx);
+                        }),
+                    ),
+            ),
+        )
+        .with_priority(1)
+    }
+
+    fn composer_avatar(&self, lead: Role, cx: &Context<Self>) -> impl IntoElement {
+        let choices = &self.command.avatar_choices;
+        let colors = cx.theme().colors();
+        let face = quick_capture::current_look()
+            .map(worker_faces::Face::from_look)
+            .unwrap_or_else(|| lead.face());
+        let trigger = div()
+            .id("ask-avatar")
+            .debug_selector(|| "ask-avatar".into())
+            .aria_label(format!("{} · Change avatar", lead.name()))
+            .relative()
+            .flex_none()
+            .cursor_pointer()
+            .tab_index(0)
+            .tab_stop(true)
+            .rounded_md()
+            .hover(|style| style.bg(colors.element_hover))
+            .child(
+                face.portrait(None)
+                    .render(24.)
+                    .debug_selector(move || format!("specialist-{}", lead.name())),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.command.avatar_choices = quick_capture::AvatarLook::choices();
+                cx.notify();
+            }));
+        if choices.is_empty() {
+            return trigger;
+        }
+        let menu = h_flex()
+            .id("avatar-choices")
+            .occlude()
+            .p_1p5()
+            .gap_1()
+            .bg(colors.elevated_surface_background)
+            .border_1()
+            .border_color(colors.border)
+            .rounded_xl()
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(choices.iter().copied().enumerate().map(|(index, look)| {
+                h_flex()
+                    .id(("avatar-choice", index))
+                    .debug_selector(move || format!("avatar-choice-{index}"))
+                    .size(px(46.))
+                    .justify_center()
+                    .rounded_lg()
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .aria_label(look.label())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(colors.element_hover))
+                    .child(
+                        worker_faces::Face::from_look(look)
+                            .portrait(None)
+                            .render(38.),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        look.apply(cx);
+                        this.dismiss_add_menu(window, cx);
+                    }))
+            }));
+        trigger.child(self.dismiss_layer(cx)).child(
+            gpui::deferred(
+                gpui::anchored()
+                    .offset(point(px(0.), px(28.)))
+                    .snap_to_window_with_margin(px(10.))
+                    .child(menu),
+            )
+            .with_priority(2),
+        )
     }
 
     fn add_menu(&self, quick: bool, cx: &Context<Self>) -> impl IntoElement {
@@ -516,11 +837,17 @@ impl MenuView {
         let Some(page) = sources.page else {
             return trigger;
         };
+        let left = self.picker_space.is_some_and(|space| space.left);
         let mut menu = v_flex()
             .id("ask-add-menu")
             .debug_selector(|| "ask-add-menu".into())
             .occlude()
-            .w(px(if page == AddPage::Menu { 220. } else { 316. }))
+            .flex_none()
+            .w(if page == AddPage::Selected {
+                PICKER_WIDTH
+            } else {
+                ADD_WIDTH
+            })
             .p_1p5()
             .gap_0p5()
             .rounded_xl()
@@ -529,7 +856,7 @@ impl MenuView {
             .bg(colors.elevated_surface_background)
             .shadow_lg()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        if page == AddPage::Menu {
+        if page != AddPage::Selected {
             let item = |id: &'static str, icon, title: &'static str| {
                 h_flex()
                     .id(id)
@@ -571,17 +898,21 @@ impl MenuView {
                 ] {
                     menu = menu.child(
                         item(id, icon, title)
+                            .when(page == target, |row| row.bg(colors.element_selected))
                             .child(
-                                Icon::new(IconName::ChevronRight)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted),
+                                Icon::new(if left {
+                                    IconName::ChevronLeft
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted),
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.command.sources.page = Some(target);
-                                if target == AddPage::Brain {
-                                    this.find_sources(cx);
-                                }
-                                cx.notify();
+                            .on_hover(cx.listener(move |this, over: &bool, window, cx| {
+                                this.hover_sources(target, *over, window, cx);
+                            }))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_sources(target, window, cx);
                             })),
                     );
                 }
@@ -606,26 +937,44 @@ impl MenuView {
         } else {
             menu = menu.child(self.source_picker(page, quick, cx));
         }
+        let picking = matches!(page, AddPage::Meetings | AddPage::Brain);
+        let menus = h_flex()
+            .items_start()
+            .gap(PICKER_GAP)
+            .when(left, |row| row.flex_row_reverse())
+            .child(menu)
+            .when(picking, |row| {
+                row.child(
+                    div()
+                        .id("source-picker")
+                        .debug_selector(|| "source-picker".into())
+                        .occlude()
+                        .flex_none()
+                        .w(PICKER_WIDTH)
+                        .p_1p5()
+                        .rounded_xl()
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.elevated_surface_background)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(self.source_picker(page, quick, cx)),
+                )
+            });
+        let offset = if left && picking {
+            -(PICKER_WIDTH + PICKER_GAP)
+        } else {
+            px(0.)
+        };
         // Draw above Work without resizing the pinned composer. The dismiss
         // layer keeps an outside click from activating a task beneath the menu.
-        trigger = trigger.child(
-            gpui::deferred(gpui::anchored().position(point(px(0.), px(0.))).child(
-                div().w(MENU_WIDTH).h(MENU_HEIGHT).occlude().on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.dismiss_add_menu(window, cx);
-                    }),
-                ),
-            ))
-            .with_priority(1),
-        );
+        trigger = trigger.child(self.dismiss_layer(cx));
         trigger.child(
             gpui::deferred(
                 gpui::anchored()
-                    .offset(point(px(0.), px(32.)))
+                    .offset(point(offset, px(32.)))
                     .snap_to_window_with_margin(px(10.))
-                    .child(menu),
+                    .child(menus),
             )
             .with_priority(2),
         )
@@ -633,6 +982,7 @@ impl MenuView {
 
     fn source_picker(&self, page: AddPage, quick: bool, cx: &Context<Self>) -> AnyElement {
         let sources = &self.command.sources;
+        let query = sources.query(cx);
         let (title, choices) = match page {
             AddPage::Meetings => (
                 "Meeting notes",
@@ -641,7 +991,11 @@ impl MenuView {
                     .flat_map(|inbox| inbox.items.iter())
                     .filter(|work| self.projects.includes(work.project_id.as_deref()))
                     .filter_map(brief_source)
-                    .take(12)
+                    .filter(|source| {
+                        let text = source.to_lowercase();
+                        query.split_whitespace().all(|word| text.contains(word))
+                    })
+                    .take(if query.is_empty() { 12 } else { 32 })
                     .collect::<Vec<_>>(),
             ),
             AddPage::Brain => ("Brain notes", sources.matches.clone()),
@@ -651,14 +1005,6 @@ impl MenuView {
         let mut panel = v_flex().gap_1().child(
             h_flex()
                 .gap_1()
-                .child(
-                    IconButton::new("back-to-add", IconName::ChevronLeft)
-                        .aria_label("Back")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.command.sources.page = Some(AddPage::Menu);
-                            cx.notify();
-                        })),
-                )
                 .child(Label::new(title))
                 .child(div().flex_1())
                 .child(Button::new("sources-done", "Done").on_click(cx.listener(
@@ -667,10 +1013,45 @@ impl MenuView {
                     },
                 ))),
         );
+        if let Some(filter) = &sources.filter {
+            let colors = cx.theme().colors();
+            panel = panel.child(
+                h_flex()
+                    .debug_selector(|| "note-search".into())
+                    .rounded_md()
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.element_background)
+                    .gap_1()
+                    .p_1p5()
+                    .child(
+                        Icon::new(IconName::MagnifyingGlass)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(div().flex_1().min_w_0().child(filter.editor.clone()))
+                    .when(!query.is_empty(), |row| {
+                        row.child(
+                            IconButton::new("clear-search", IconName::Close)
+                                .aria_label("Clear search")
+                                .icon_size(IconSize::XSmall)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let Some(filter) = &this.command.sources.filter {
+                                        filter.editor.update(cx, |editor, cx| {
+                                            editor.set_text("", window, cx)
+                                        });
+                                        window.focus(&filter.editor.focus_handle(cx), cx);
+                                    }
+                                })),
+                        )
+                    }),
+            );
+        }
         if choices.is_empty() {
             let message = match page {
                 AddPage::Brain if sources.search.is_some() => "Searching…",
                 AddPage::Brain => sources.message.unwrap_or("No matching notes."),
+                AddPage::Meetings if !query.is_empty() => "No matching meeting notes.",
                 AddPage::Meetings => "No recent meeting notes in this project.",
                 _ => "No notes attached.",
             };
@@ -684,7 +1065,12 @@ impl MenuView {
             .overflow_y_scroll()
             .gap_1();
         for (index, text) in choices.into_iter().enumerate() {
-            let selected = sources.selected.contains(&text);
+            let selection = sources.selection_index(&text);
+            let selected = selection.is_some();
+            let text = selection
+                .and_then(|index| sources.selected.get(index))
+                .cloned()
+                .unwrap_or(text);
             let disabled = !selected && sources.selected.len() >= 3;
             let (header, body) = text.split_once('\n').unwrap_or((&text, ""));
             let (title, detail) = source_label(header);
@@ -703,7 +1089,7 @@ impl MenuView {
                         row.cursor_pointer()
                             .hover(|row| row.bg(colors.element_hover))
                     })
-                    .tooltip(Tooltip::text(header.to_owned()))
+                    .aria_label(header.to_owned())
                     .child(
                         Icon::new(if selected {
                             IconName::Check
@@ -721,7 +1107,15 @@ impl MenuView {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().truncate().child(title.to_owned()))
+                            .child(Label::new(title.to_owned()).color(Color::Default).map(
+                                |label| {
+                                    if title.ends_with(".md") {
+                                        label.truncate_middle()
+                                    } else {
+                                        label.truncate()
+                                    }
+                                },
+                            ))
                             .when_some(detail, |row, date| row.child(small(date.to_owned())))
                             .when(selected, |row| {
                                 row.child(
@@ -861,10 +1255,7 @@ impl MenuView {
                 h_flex()
                     .gap_1()
                     .child(self.add_menu(quick, cx))
-                    .child(
-                        lead.badge("ask-avatar", 24.)
-                            .debug_selector(|| "ask-avatar".into()),
-                    )
+                    .child(self.composer_avatar(lead, cx))
                     .when(
                         local
                             && !attached
@@ -979,7 +1370,11 @@ impl MenuView {
         } else if plan.actions && !quick {
             panel = panel.child(
                 Label::new(if plan.lead == Role::Strategy {
-                    "Connected research · Read only"
+                    if codex_work::market::topic(&text).is_some() {
+                        "Market intelligence · Read only"
+                    } else {
+                        "Connected research · Read only"
+                    }
                 } else {
                     "Connected tools · Review before sharing"
                 })
@@ -1084,6 +1479,42 @@ impl MenuView {
                         })),
                 ),
         );
+        if self.editor.read(cx).text(cx).trim().is_empty()
+            && self.images.items.is_empty()
+            && self.command.sources.selected.is_empty()
+            && self.brain.is_some()
+            && self.local_command()
+        {
+            let mut examples = h_flex().gap_1();
+            for (id, label, prompt) in [
+                (
+                    "market-onboarding",
+                    "Onboarding flows",
+                    "Find me great onboarding flow inspiration",
+                ),
+                (
+                    "market-pls",
+                    "PLS triggers",
+                    "Find me great product-led sales triggers",
+                ),
+            ] {
+                examples = examples.child(Button::new(id, label).aria_label(prompt).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        if !this.editor.read(cx).text(cx).trim().is_empty() {
+                            return;
+                        }
+                        // Route the final text on send, including any privacy
+                        // constraints added after choosing this example.
+                        this.command = Composer::default();
+                        this.editor
+                            .update(cx, |editor, cx| editor.set_text(prompt, window, cx));
+                        window.focus(&this.editor.focus_handle(cx), cx);
+                        cx.notify();
+                    }),
+                ));
+            }
+            panel = panel.child(small("Market intelligence")).child(examples);
+        }
         let mut roles = v_flex().gap_1();
         for role in Role::ALL {
             let selected = plan.lead == role && !quick && !plan.actions;
@@ -1293,6 +1724,28 @@ mod tests {
     }
 
     #[test]
+    fn market_examples_route_to_read_only_research() {
+        for request in [
+            "find me great onboarding flow inspriration",
+            "great PLS triggers",
+            "Find me great product-led sales triggers",
+            "Show checkout UX inspiration",
+        ] {
+            let plan = Composer::default().route(request, true);
+            assert_eq!(plan.label(), "Research");
+            assert!(!Composer::default().route(request, false).actions);
+        }
+        for request in [
+            "no tools, find me onboarding inspiration",
+            "rewrite this onboarding flow",
+            "Explain PLS triggers",
+            "PLS triggers from these notes only",
+        ] {
+            assert!(!Composer::default().route(request, true).actions);
+        }
+    }
+
+    #[test]
     fn explicit_source_requests_route_to_read_only_research() {
         for prompt in [
             "Find the biggest opportunity to grow add-on adoption",
@@ -1328,6 +1781,13 @@ mod tests {
             ..Default::default()
         };
         assert!(!manual.plan("Use Mixpanel").actions);
+    }
+
+    #[test]
+    fn picker_uses_the_right_side_until_the_display_edge() {
+        let panel = |x| Bounds::new(point(px(x), px(0.)), gpui::size(MENU_WIDTH, MENU_HEIGHT));
+        assert!(!PickerSpace::new(panel(500.), px(1440.)).left);
+        assert!(PickerSpace::new(panel(1036.), px(1440.)).left);
     }
 
     #[gpui::test]
@@ -1366,6 +1826,41 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
+        let avatar = cx.debug_bounds("ask-avatar").expect("avatar");
+        cx.simulate_click(avatar.center(), Default::default());
+        cx.run_until_parked();
+        for selector in [
+            "avatar-choice-0",
+            "avatar-choice-1",
+            "avatar-choice-2",
+            "avatar-choice-3",
+            "avatar-choice-4",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some());
+        }
+        assert!(cx.debug_bounds("avatar-choice-5").is_none());
+        menu.read_with(cx, |menu, _| {
+            let choices = &menu.command.avatar_choices;
+            assert_eq!(
+                choices
+                    .iter()
+                    .map(|choice| choice.artwork().0)
+                    .collect::<HashSet<_>>()
+                    .len(),
+                5
+            );
+            assert_eq!(
+                choices
+                    .iter()
+                    .map(|choice| choice.artwork().1)
+                    .collect::<HashSet<_>>()
+                    .len(),
+                5
+            );
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("avatar-choice-0").is_none());
         let trigger = cx.debug_bounds("ask-add").expect("plus");
         let composer = cx.debug_bounds("avatar-composer").expect("composer");
         cx.simulate_click(trigger.center(), Default::default());
@@ -1375,11 +1870,39 @@ mod tests {
         assert!(cx.debug_bounds("ask-upload").is_some());
         assert!(cx.debug_bounds("note-choice-0").is_none());
         assert_eq!(cx.debug_bounds("avatar-composer"), Some(composer));
-        for selector in ["add-meeting", "note-choice-0"] {
-            let bounds = cx.debug_bounds(selector).expect("meeting choice");
-            cx.simulate_click(bounds.center(), Default::default());
-            cx.run_until_parked();
-        }
+        let space = menu.read_with(cx, |menu, _| menu.picker_space.expect("side space"));
+        cx.simulate_resize(gpui::size(MENU_WIDTH + space.extra, MENU_HEIGHT));
+        let meeting = cx.debug_bounds("add-meeting").expect("meeting choice");
+        cx.simulate_mouse_move(meeting.center(), None, Default::default());
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(180));
+        cx.run_until_parked();
+        let parent = cx
+            .debug_bounds("ask-add-menu")
+            .expect("parent stays visible");
+        let picker = cx.debug_bounds("source-picker").expect("hover picker");
+        assert!(
+            picker.left() >= parent.right() || picker.right() <= parent.left(),
+            "{parent:?} {picker:?}"
+        );
+        assert!(
+            cx.debug_bounds("note-search").expect("search").bottom()
+                <= cx.debug_bounds("note-choice-0").expect("choice").top()
+        );
+        cx.simulate_keystrokes("z z z");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("note-choice-0").is_none());
+        cx.dispatch_action(editor::actions::SelectAll);
+        cx.simulate_keystrokes("a p p r");
+        cx.run_until_parked();
+        menu.read_with(cx, |menu, cx| {
+            assert_eq!(menu.command.sources.query(cx), "appr");
+            assert!(menu.editor.read(cx).text(cx).is_empty());
+            assert!(menu.command.sources.attachment().is_none());
+        });
+        let choice = cx.debug_bounds("note-choice-0").expect("matching note");
+        cx.simulate_click(choice.center(), Default::default());
+        cx.run_until_parked();
         menu.read_with(cx, |menu, _| {
             let source = menu.command.sources.attachment().expect("attached excerpt");
             assert!(source.contains("Approved date"));
@@ -1391,9 +1914,34 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("ask-add-menu").is_none());
         menu.read_with(cx, |menu, _| assert!(!menu.closing));
+        cx.simulate_resize(gpui::size(MENU_WIDTH, MENU_HEIGHT));
         cx.simulate_click(trigger.center(), Default::default());
         cx.run_until_parked();
         assert!(cx.debug_bounds("ask-add-menu").is_some());
+        let left = PickerSpace::new(
+            Bounds::new(
+                point(px(1036.), px(0.)),
+                gpui::size(MENU_WIDTH, MENU_HEIGHT),
+            ),
+            px(1440.),
+        );
+        menu.update(cx, |menu, cx| {
+            menu.picker_space = Some(left);
+            cx.notify();
+        });
+        cx.simulate_resize(gpui::size(MENU_WIDTH + left.extra, MENU_HEIGHT));
+        cx.run_until_parked();
+        let brain = cx.debug_bounds("add-brain").expect("Brain notes");
+        cx.simulate_mouse_move(brain.center(), None, Default::default());
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(180));
+        cx.run_until_parked();
+        let parent = cx.debug_bounds("ask-add-menu").expect("parent");
+        let picker = cx.debug_bounds("source-picker").expect("Brain picker");
+        assert!(picker.left() >= px(0.) && picker.right() <= parent.left());
+        assert_eq!(cx.debug_bounds("add-brain"), Some(brain));
+        assert!(cx.debug_bounds("note-search").is_some());
+        let composer = cx.debug_bounds("avatar-composer").expect("composer");
         cx.simulate_click(composer.center(), Default::default());
         cx.run_until_parked();
         assert!(cx.debug_bounds("ask-add-menu").is_none());
@@ -1421,6 +1969,9 @@ mod tests {
         for name in ["Second", "Third", "First"] {
             sources.toggle(name)
         }
+        assert!(sources.attachment().is_none());
+        sources.toggle("Notes/Roadmap.md\nRecent excerpt");
+        sources.toggle("Notes/Roadmap.md\nSearch excerpt");
         assert!(sources.attachment().is_none());
     }
     #[test]

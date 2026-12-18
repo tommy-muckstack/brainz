@@ -134,17 +134,17 @@ impl Stack {
     }
 
     pub fn expire(&mut self, brain: Option<&str>, now: Instant) {
-        if self.last.is_some_and(|last| {
-            now.duration_since(last) > Duration::from_secs(15)
-                || Some(self.packet.brain.as_str()) != brain
-        }) {
-            let snoozed = self.snooze.is_some_and(|until| until > now);
-            if snoozed && Some(self.packet.brain.as_str()) == brain {
-                self.packet.cards.clear();
-                self.last = None;
-            } else {
-                *self = Self::default();
-            }
+        if Some(self.packet.brain.as_str()) != brain {
+            *self = Self::default();
+        } else if self
+            .last
+            .is_some_and(|last| now.duration_since(last) > Duration::from_secs(15))
+        {
+            // A rejected job can finish long after its working card has expired.
+            self.packet.cards.clear();
+            self.selected = None;
+            self.dismissed.clear();
+            self.last = None;
         }
     }
 
@@ -226,6 +226,7 @@ mod tests {
             Instant::now(),
         );
         stack.reject(&key);
+        stack.expire(Some("brain"), Instant::now() + Duration::from_secs(30));
         stack.push_local(
             session,
             "brain".into(),

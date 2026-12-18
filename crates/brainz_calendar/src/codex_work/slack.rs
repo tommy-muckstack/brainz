@@ -72,6 +72,7 @@ enum Action<'a> {
     Complete(&'a str),
     WithImage(&'a str, &'a str, &'a str),
     Thread(&'a str, &'a str),
+    ThreadPage(&'a str, &'a str, Option<&'a str>),
     Find(&'a str),
     Save(&'a Destination, &'a str),
     Send(&'a Destination, &'a str),
@@ -93,6 +94,13 @@ impl Action<'_> {
                 DRAFT,
                 json!({"channel_id":id,"message":message,"file_ids":[file]}),
             ),
+            Self::ThreadPage(channel, parent, cursor) => {
+                let mut args = json!({"channel_id":channel,"message_ts":parent,"limit":100,"include_structured_content":true});
+                if let Some(cursor) = cursor {
+                    args["cursor"] = json!(cursor);
+                }
+                ("slack.slack_read_thread", args)
+            }
             Self::Thread(channel, parent) => (
                 "slack.slack_read_thread",
                 json!({"channel_id":channel,"message_ts":parent,"limit":50,"response_format":"concise"}),
@@ -953,5 +961,81 @@ fn thread_links_only_read_the_requested_parent() -> Result<()> {
         Action::Thread("C12345678", "1734330000.111111").request().0,
         "slack.slack_read_thread"
     );
+    Ok(())
+}
+
+// Catch-ups must not treat a question on page one as open when the reply
+// resolving it is on a later page. Fail closed on partial or unknown responses.
+fn thread_page(data: &Value) -> Result<(&Vec<Value>, Option<String>)> {
+    let thread = data.get("slack_data").unwrap_or(data);
+    let messages = thread["messages"]
+        .as_array()
+        .context("No thread messages")?;
+    ensure!(
+        data["ok"] != false && !messages.is_empty(),
+        "Missing thread"
+    );
+    let cursor = [thread, data]
+        .into_iter()
+        .flat_map(|page| {
+            [
+                &page["response_metadata"]["next_cursor"],
+                &page["pagination"]["next_cursor"],
+                &page["next_cursor"],
+            ]
+        })
+        .filter_map(Value::as_str)
+        .find(|value| !value.is_empty())
+        .map(str::to_owned);
+    let more = [thread, data]
+        .into_iter()
+        .any(|page| page["has_more"] == true || page["pagination"]["has_more"] == true);
+    ensure!(
+        cursor.is_some() || (!more && messages.len() < 100),
+        "Incomplete Slack thread"
+    );
+    Ok((messages, cursor))
+}
+
+pub(crate) async fn complete_thread(request: &Value) -> Result<String> {
+    let channel = request["arguments"]["channel_id"]
+        .as_str()
+        .context("No Slack channel")?;
+    let parent = request["arguments"]["message_ts"]
+        .as_str()
+        .context("No Slack message")?;
+    let mut cursor = None;
+    let mut output = String::new();
+    for _ in 0..8 {
+        let response = call(Action::ThreadPage(channel, parent, cursor.as_deref())).await?;
+        let data = payload(&response)?;
+        let (messages, next) = thread_page(&data)?;
+        for message in messages {
+            let text = message["text"].as_str().context("Missing message text")?;
+            let author = message["user"]
+                .as_str()
+                .or_else(|| message["sender_id"].as_str())
+                .unwrap_or("Unknown");
+            output.push_str(&format!("{author} · {text}\n"));
+        }
+        if next.is_none() {
+            return Ok(output);
+        }
+        ensure!(next != cursor, "Repeated Slack cursor");
+        cursor = next;
+    }
+    anyhow::bail!("Incomplete Slack thread")
+}
+
+#[test]
+fn catch_up_requires_the_end_of_the_thread() -> Result<()> {
+    let data = json!({"slack_data":{"messages":[{"text":"Can we launch?"}],"pagination":{"next_cursor":"next"}}});
+    let (_, next) = thread_page(&data)?;
+    let (_, args) = Action::ThreadPage("C12345678", "1734330000.111111", next.as_deref()).request();
+    assert_eq!(args["cursor"], "next");
+    assert!(thread_page(&json!({"messages":[{}],"has_more":true})).is_err());
+    assert!(thread_page(&json!({"result":"truncated transcript"})).is_err());
+    let last = json!({"messages":[{"text":"Resolved."}],"has_more":false});
+    assert!(thread_page(&last)?.1.is_none());
     Ok(())
 }
