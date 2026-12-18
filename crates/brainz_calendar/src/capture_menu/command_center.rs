@@ -180,6 +180,9 @@ fn requests_research(text: &str) -> bool {
     if text.contains("slack.com/archives/") || codex_work::tools::slack::compose_request(&text) {
         return false;
     }
+    if codex_work::market::topic(&text).is_some() {
+        return true;
+    }
     text.split(['.', '!', '?', '\n', ';']).any(|sentence| {
         let words = sentence
             .split(|ch: char| !ch.is_ascii_alphanumeric())
@@ -915,7 +918,11 @@ impl MenuView {
         if plan.actions && !quick {
             panel = panel.child(
                 Label::new(if plan.lead == Role::Strategy {
-                    "Connected research · Read only"
+                    if codex_work::market::topic(&text).is_some() {
+                        "Market intelligence · Read only"
+                    } else {
+                        "Connected research · Read only"
+                    }
                 } else {
                     "Connected tools · Review before sharing"
                 })
@@ -1003,6 +1010,42 @@ impl MenuView {
                         })),
                 ),
         );
+        if self.editor.read(cx).text(cx).trim().is_empty()
+            && self.images.items.is_empty()
+            && self.command.sources.selected.is_empty()
+            && self.brain.is_some()
+            && self.local_command()
+        {
+            let mut examples = h_flex().gap_1();
+            for (id, label, prompt) in [
+                (
+                    "market-onboarding",
+                    "Onboarding flows",
+                    "Find me great onboarding flow inspiration",
+                ),
+                (
+                    "market-pls",
+                    "PLS triggers",
+                    "Find me great product-led sales triggers",
+                ),
+            ] {
+                examples = examples.child(Button::new(id, label).aria_label(prompt).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        if !this.editor.read(cx).text(cx).trim().is_empty() {
+                            return;
+                        }
+                        // Route the final text on send, including any privacy
+                        // constraints added after choosing this example.
+                        this.command = Composer::default();
+                        this.editor
+                            .update(cx, |editor, cx| editor.set_text(prompt, window, cx));
+                        window.focus(&this.editor.focus_handle(cx), cx);
+                        cx.notify();
+                    }),
+                ));
+            }
+            panel = panel.child(small("Market intelligence")).child(examples);
+        }
         let mut roles = v_flex().gap_1();
         for role in Role::ALL {
             let selected = plan.lead == role && !quick && !plan.actions;
@@ -1140,6 +1183,28 @@ mod tests {
             "Create a Google doc offline",
         ] {
             assert!(!composer.route(prompt, true).actions);
+        }
+    }
+
+    #[test]
+    fn market_examples_route_to_read_only_research() {
+        for request in [
+            "find me great onboarding flow inspriration",
+            "great PLS triggers",
+            "Find me great product-led sales triggers",
+            "Show checkout UX inspiration",
+        ] {
+            let plan = Composer::default().route(request, true);
+            assert_eq!(plan.label(), "Research");
+            assert!(!Composer::default().route(request, false).actions);
+        }
+        for request in [
+            "no tools, find me onboarding inspiration",
+            "rewrite this onboarding flow",
+            "Explain PLS triggers",
+            "PLS triggers from these notes only",
+        ] {
+            assert!(!Composer::default().route(request, true).actions);
         }
     }
 

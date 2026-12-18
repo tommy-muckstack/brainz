@@ -7,6 +7,7 @@ mod product_evals;
 pub(crate) mod specialists;
 use specialists::Plan;
 pub(crate) mod journal;
+pub(crate) mod market;
 pub(crate) mod meeting;
 mod meeting_source;
 pub(crate) mod ownership;
@@ -1831,6 +1832,12 @@ async fn execute(root: &Path, job: &mut Job) -> Result<Answer> {
     if answer.call.is_some() {
         return Ok(answer);
     }
+    if let Some(topic) = job.market_topic()
+        && answer.decision.is_empty()
+        && job.tools.history.is_empty()
+    {
+        answer.result.push_str(topic.coverage());
+    }
     let Some(peer) = job.plan.and_then(|plan| plan.reviewer) else {
         return Ok(answer);
     };
@@ -2038,7 +2045,13 @@ async fn execute_pass(
             serde_json::to_string(&job.tools.history)?
         )
     };
-    let scope = if job.actions() {
+    let scope = if let Some(topic) = job.market_topic() {
+        format!(
+            "{scope} {} Local time {}.",
+            topic.guidance(),
+            chrono::Local::now().to_rfc3339()
+        )
+    } else if job.actions() {
         format!(
             "{scope} {} Local time {}. Completed operations (do not repeat): {:?}.",
             if job.product_research() {
