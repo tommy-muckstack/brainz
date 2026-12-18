@@ -1,6 +1,11 @@
 use super::*;
 #[path = "brief_attachments.rs"]
 mod attachments;
+#[path = "brief_chat.rs"]
+mod chat;
+#[path = "brief_concepts.rs"]
+mod concepts;
+use codex_work::wireframe::Frame;
 #[path = "brief_live.rs"]
 mod live;
 #[path = "brief_revision.rs"]
@@ -69,7 +74,7 @@ fn earlier_turns(
                 div()
                     .w_full()
                     .min_w_0()
-                    .child(selectable(&id, reply, false, window, cx))
+                    .child(chat::answer(&id, reply, window, cx))
                     .into_any_element(),
             );
         }
@@ -203,9 +208,9 @@ struct Prototype {
 
 pub(super) struct AgentArtifact {
     prototype: Prototype,
-    wireframes: Vec<codex_work::wireframe::Frame>,
-    expanded_wireframe: bool,
-    copied_wireframe: bool,
+    wireframes: Vec<Frame>,
+    slides: std::collections::HashMap<String, usize>,
+    expanded_wireframe: Option<Frame>,
     lead: Role,
     pub(super) running: Option<Work>,
     review: Option<(String, String, bool)>,
@@ -336,8 +341,8 @@ impl AgentArtifact {
         chat_scroll.scroll_to_bottom();
         Some(Self {
             wireframes: work.wireframes.clone(),
-            expanded_wireframe: false,
-            copied_wireframe: false,
+            slides: Default::default(),
+            expanded_wireframe: None,
             prototype: if task && ownership::safe_flow(&work.prototype) {
                 Prototype {
                     screens: work.prototype.clone(),
@@ -561,12 +566,32 @@ impl ResultNote {
             return;
         }
         let Some(brief) = &mut self.brief else { return };
+        let image_only = matches!(change, Change::InsertImage(_) | Change::RemoveImage(_));
         if let Err(error) = brief.apply(&self.root, self.id, &key, change) {
             brief.message = Some(error.to_string());
             cx.notify();
             return;
         }
         brief.message = None;
+        if image_only {
+            brief.prototype.step = None;
+            let count = brief
+                .parts
+                .iter()
+                .find(|part| part.key == key)
+                .map_or(0, |part| part.images.len());
+            brief.slides.insert(key.clone(), count.saturating_sub(1));
+            // Keep the active editor, its undo stack and cursor on image-only edits.
+            if brief.selected == key {
+                if compact(window) {
+                    brief.open = false;
+                    brief.auto_chat = false;
+                    brief.outline = false;
+                }
+                cx.notify();
+                return;
+            }
+        }
         self.select_part(key, window, cx);
     }
 
@@ -683,8 +708,8 @@ impl ResultNote {
         self.rating_key = meeting::run_key(&work);
         if brief.wireframes != work.wireframes {
             brief.wireframes = work.wireframes;
-            brief.copied_wireframe = false;
-            brief.expanded_wireframe = false;
+            brief.slides.remove("initial");
+            brief.expanded_wireframe = None;
             cx.notify();
         }
         if brief.project != work.project_id {
@@ -734,6 +759,10 @@ impl ResultNote {
             .eq(work.sections.iter().map(|p| &p.key))
         {
             for (old, new) in brief.parts.iter_mut().zip(work.sections) {
+                if old.images != new.images {
+                    old.images = new.images;
+                    cx.notify();
+                }
                 if old.watch != new.watch {
                     if old.key == brief.selected
                         && old.watch.as_ref().map(|watch| &watch.findings)
@@ -1383,6 +1412,9 @@ impl ResultNote {
                 );
             header = header.flex_wrap().child(extras.w_full());
         }
+        if let Some(frame) = &brief.expanded_wireframe {
+            return self.expanded_concept(frame, window, cx);
+        }
         let mut body = h_flex().flex_1().min_h_0().items_start();
         if !brief.open || !compact(window) {
             let narrow = window.bounds().size.width < px(620.);
@@ -1640,113 +1672,6 @@ impl ResultNote {
             }
         }
         cx.notify();
-    }
-
-    fn wireframe_view(
-        &self,
-        brief: &AgentArtifact,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let expanded = brief.expanded_wireframe;
-        let frames = &brief.wireframes;
-        let (w, h) = wireframe_png::size(frames);
-        let width = brief.page_width(window);
-        let max_height = (f32::from(window.bounds().size.height) * 0.23).clamp(80., 164.);
-        let height = width * h as f32 / w as f32;
-        let preview = window.use_asset::<wireframe_png::Sheet>(frames, cx);
-        let mut bar = h_flex().w_full().gap_1().flex_none().child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(13.))
-                .text_color(rgb(MUTED))
-                .child(if frames.len() == 2 {
-                    "Compare concepts"
-                } else {
-                    "Concept wireframe"
-                }),
-        );
-        let toggle = || {
-            cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                if let Some(brief) = &mut this.brief {
-                    brief.expanded_wireframe = !expanded;
-                    cx.notify();
-                }
-            })
-        };
-        bar = bar.child(
-            div().debug_selector(|| "expand-wireframe".into()).child(
-                Button::new(
-                    "expand-concept",
-                    if expanded { "Back to brief" } else { "Expand" },
-                )
-                .size(ButtonSize::Compact)
-                .color(ink(0x14675a))
-                .on_click(toggle()),
-            ),
-        );
-        let mut view = v_flex().w_full().mb_2().when_else(
-            expanded,
-            |view| view.flex_1().min_h_0(),
-            |view| view.flex_none(),
-        );
-        if let Some(Some(image)) = preview {
-            let copy = image.clone();
-            bar = bar.child(
-                div().debug_selector(|| "copy-wireframe".into()).child(
-                    Button::new(
-                        "copy-concept",
-                        if brief.copied_wireframe {
-                            "Copied"
-                        } else {
-                            "Copy PNG"
-                        },
-                    )
-                    .size(ButtonSize::Compact)
-                    .color(ink(0x14675a))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_image(&copy));
-                        if let Some(brief) = &mut this.brief {
-                            brief.copied_wireframe = true;
-                            cx.notify();
-                        }
-                    })),
-                ),
-            );
-            let picture = div()
-                .id("wireframe-preview")
-                .debug_selector(|| "concept-image".into())
-                .w_full()
-                .flex_none()
-                .cursor_pointer()
-                .on_click(toggle())
-                .h(px(if expanded {
-                    height
-                } else {
-                    height.min(max_height)
-                }))
-                .child(img(image).object_fit(ObjectFit::Contain).size_full());
-            view = view.child(bar).child(
-                div()
-                    .id("concept-scroll")
-                    .w_full()
-                    .when(expanded, |view| view.flex_1().min_h_0().overflow_y_scroll())
-                    .child(picture),
-            );
-        } else {
-            view = view
-                .child(bar)
-                .child(div().text_color(rgb(MUTED)).text_size(px(13.)).child(
-                    if preview.is_some() {
-                        "Wireframe unavailable"
-                    } else {
-                        "Drawing concept…"
-                    },
-                ));
-        }
-        view.into_any_element()
     }
 
     fn opportunity_screen(
@@ -2012,7 +1937,6 @@ impl ResultNote {
                 meta = meta.child(feedback_on_paper(&self.root, &part.key, window, cx));
             }
             if part.kind() == "Task"
-                && !brief.expanded_wireframe
                 && !brief.prototype.screens.is_empty()
                 && brief.revision.is_none()
             {
@@ -2048,11 +1972,8 @@ impl ResultNote {
                 }
             }
             doc = doc.child(meta);
-            if part.kind() == "Task" && !brief.wireframes.is_empty() && brief.revision.is_none() {
-                doc = doc.child(self.wireframe_view(brief, window, cx));
-                if brief.expanded_wireframe {
-                    return doc.into_any_element();
-                }
+            if part.kind() == "Task" && !part.images.is_empty() && brief.revision.is_none() {
+                doc = doc.child(self.concepts(brief, &part.key, &part.images, window, cx));
             }
             if let Some(day) = part.review_on {
                 let key = part.key.clone();
@@ -2296,7 +2217,10 @@ impl ResultNote {
             .gap_5()
             .overflow_y_scroll()
             .track_scroll(&brief.chat_scroll);
-        let mut empty = true;
+        let mut empty = brief.wireframes.is_empty();
+        if !empty {
+            thread = thread.child(self.concepts(brief, "initial", &brief.wireframes, window, cx));
+        }
         for (i, part) in brief
             .parts
             .iter()
@@ -2434,8 +2358,11 @@ impl ResultNote {
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .child(selectable(&part.key, &part.body, false, window, cx)),
+                                .child(chat::answer(&part.key, &part.body, window, cx)),
                         )
+                        .when(!part.images.is_empty(), |row| {
+                            row.child(self.concepts(brief, &part.key, &part.images, window, cx))
+                        })
                         .when(
                             part.suggestion.is_some() && brief.selected != part.key,
                             |row| {

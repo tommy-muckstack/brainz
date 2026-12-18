@@ -55,10 +55,19 @@ pub(crate) fn decode<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<F
     {
         return Ok(Vec::new());
     }
-    Ok(match serde_json::from_value::<Vec<Frame>>(value) {
+    Ok(valid_frames(value))
+}
+
+// A saved task can contain selections from more than one pair of concepts.
+pub(crate) fn saved<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<Frame>, D::Error> {
+    Ok(valid_frames(Value::deserialize(input)?))
+}
+
+fn valid_frames(value: Value) -> Vec<Frame> {
+    match serde_json::from_value::<Vec<Frame>>(value) {
         Ok(frames) if frames.iter().all(Frame::valid) => frames,
         _ => Vec::new(),
-    })
+    }
 }
 
 impl Job {
@@ -79,6 +88,8 @@ impl Job {
                         matches!(
                             word,
                             "wireframe"
+                                | "image"
+                                | "images"
                                 | "wireframes"
                                 | "wireframing"
                                 | "mockup"
@@ -127,7 +138,7 @@ pub(super) fn schema() -> Value {
 }
 
 pub(super) const GUIDANCE: &str = r#"
-For a UI concept, product interaction proposal, design inspiration or wireframe request, include one abstract wireframe automatically in wireframes. For comparisons or two alternatives include two, captioned distinctly (e.g. Control and Variant). Use the proposed interaction and same copy as the prototype. For follow-ups revise the previous concept if requested. Use [] for unrelated answers, text-only requests, non-UI ideas, tool calls or clarifications. Keep result useful on its own. Wireframes are proposed sketches, never evidence or screenshots of another product.
+For a UI concept, product interaction proposal, design inspiration or wireframe request, include one abstract wireframe automatically in wireframes. For comparisons, a couple of ideas or two alternatives include two, captioned distinctly (e.g. Control and Variant). Use the proposed interaction and same copy as the prototype. For follow-ups revise the previous concept if requested. Use [] for unrelated answers, text-only requests, non-UI ideas, tool calls or clarifications. For visual brainstorms, give one short bullet per image with a bold name and a single concrete benefit. Keep the entire explanation under 45 words unless the user requests more. No intro, walkthrough, or recap. The images appear in chat for the user to insert. Never claim they were inserted. Wireframes are proposed sketches, never evidence or screenshots of another product.
 Choose a layout and give concise fictional UI copy. All fields required. Use empty strings or [] for unused parts. caption names the concept in 2–5 words. title is the on-screen heading (max 32 characters), detail is supporting text or a placeholder (max 44), primary and secondary are button labels (max 22 each). labels are short (max 16 each). Plain single-line text only, no markup, URLs, real names, identifiers, customer data or measured numbers.
 workspace: centered welcome and composer with up to three suggestion labels. sidebar: docked assistant beside selected context. floating: chat above a launcher. Both assistant layouts use title, detail for input placeholder and labels[0] for optional context chip. modal: trial, upsell or prompt with primary button and optional secondary link. For modal only, optional callout (1–3 words) annotates that link or primary button. form: sign-in or onboarding with up to three field labels, optional secondary sign-in option above fields and primary button below. dashboard: title and six metric labels, illustrative charts only. inline: title, detail and primary action in a highlighted list row. Keep supporting areas abstract."#;
 

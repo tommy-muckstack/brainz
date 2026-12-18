@@ -277,10 +277,17 @@ pub(super) fn add_context(job: &mut Job, jobs: &[Job]) {
     let mut text = job.note.take().unwrap_or_default();
     let selected = text.clone();
     if task_id(meeting).is_some() {
-        if !parent.work.wireframes.is_empty() && job.allows_wireframes() {
+        let previous = parent
+            .work
+            .sections
+            .iter()
+            .rev()
+            .find(|part| part.kind() != "Task" && !part.images.is_empty())
+            .map_or(&parent.work.wireframes, |part| &part.images);
+        if !previous.is_empty() && job.allows_wireframes() {
             text.push_str(&format!(
                 "\nPrevious wireframes (reference only)\n{}\n",
-                serde_json::json!(parent.work.wireframes)
+                serde_json::json!(previous)
             ));
         }
         if let Some(request) = parent.instructions.first() {
@@ -404,7 +411,7 @@ fn combine(jobs: &mut Vec<Job>, id: Uuid) -> Result<Uuid> {
         .find(|item| !item.dismissed && same(&item.work, &meeting))
     {
         if task_id(&meeting).is_some() && !incoming.work.wireframes.is_empty() {
-            parent.work.wireframes = incoming.work.wireframes;
+            part.images = incoming.work.wireframes;
         }
         if parent.work.series_key.is_none() {
             parent.work.series_key = incoming.work.series_key.take();
@@ -571,6 +578,8 @@ fn checkpoint(part: &mut Section, author: &str, typing: bool) {
 }
 
 pub(crate) enum Change {
+    InsertImage(super::wireframe::Frame),
+    RemoveImage(super::wireframe::Frame),
     Type(String),
     Append(String),
     Replace(String),
@@ -639,6 +648,16 @@ fn change_section(work: &mut Work, key: &str, change: Change) -> Result<Section>
         work.sections.push(part.clone());
         return Ok(part);
     }
+    if let Change::InsertImage(frame) = &change {
+        ensure!(
+            work.wireframes.contains(frame)
+                || work
+                    .sections
+                    .iter()
+                    .any(|section| section.kind() != "Task" && section.images.contains(frame)),
+            "Concept unavailable"
+        );
+    }
     let part = work
         .sections
         .iter_mut()
@@ -671,6 +690,16 @@ fn change_section(work: &mut Work, key: &str, change: Change) -> Result<Section>
         watch.clear_pending();
     }
     match change {
+        Change::InsertImage(frame) => {
+            ensure!(part.kind() == "Task", "Select a task");
+            if !part.images.contains(&frame) {
+                part.images.push(frame);
+            }
+        }
+        Change::RemoveImage(frame) => {
+            ensure!(part.kind() == "Task", "Select a task");
+            part.images.retain(|item| item != &frame);
+        }
         Change::Monitor(action) => super::ownership::change(part, action)?,
         Change::Type(text) if text != part.body => {
             checkpoint(part, "You", true);
@@ -1092,6 +1121,9 @@ pub(crate) mod tests {
         let child = reply.work.id;
         jobs.push(reply);
         assert_eq!(combine(&mut jobs, child)?, id);
+        let sections = &jobs.last().context("parent")?.work.sections;
+        assert!(sections[0].images.is_empty());
+        let frame = sections[1].images.first().context("chat preview")?.clone();
         let mut next = result(&reference.key, "question", "Next");
         start_reply(&mut jobs, &mut next)?;
         add_context(&mut next, &jobs);
@@ -1110,6 +1142,11 @@ pub(crate) mod tests {
         let root = directory.path();
         install(root, jobs)?;
         let key = format!("live:task:{id}");
+        for _ in 0..2 {
+            let task = edit(root, id, &key, Change::InsertImage(frame.clone()))?;
+            assert_eq!(task.images, vec![frame.clone()]);
+            assert_eq!(task.body, "Use a staged rollout");
+        }
         assert!(
             edit(
                 root,
@@ -1140,6 +1177,13 @@ pub(crate) mod tests {
         let document = &persisted.last().context("task")?.work;
         assert_eq!(document.result.as_deref(), Some("Original"));
         assert_eq!(document.sections.len(), 2);
+        assert_eq!(document.sections[0].images, vec![frame.clone()]);
+        assert_eq!(document.sections[1].images, vec![frame.clone()]);
+        assert!(
+            edit(root, id, &key, Change::RemoveImage(frame))?
+                .images
+                .is_empty()
+        );
         assert!(document.meeting.is_none());
         assert!(matches!(reject(root,&run_key(document))?,Rejection::Deleted(found) if found==id));
         assert_eq!(queues()?.remove(root).context("queue")?.jobs.len(), 1);

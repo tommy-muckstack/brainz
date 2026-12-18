@@ -103,6 +103,15 @@ pub struct Suggestion {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Section {
+    // In chat these are the previews for this turn. On the task they are
+    // snapshots explicitly inserted by the user, independent of chat history.
+    #[cfg(target_os = "macos")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::codex_work::wireframe::saved"
+    )]
+    pub(crate) images: Vec<crate::codex_work::wireframe::Frame>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) prior_turns: Vec<(String, Option<String>)>,
     #[serde(skip)]
