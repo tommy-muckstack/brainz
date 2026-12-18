@@ -436,24 +436,31 @@ pub fn release_notes_url(cx: &mut App) -> Option<String> {
         }
         ReleaseChannel::Dev => format!(
             "https://github.com/tommy-muckstack/brainz/releases/tag/v{}",
-            release_channel::AppVersion::global(cx)
+            brainz_release_label(&release_channel::AppVersion::global(cx))
         ),
     };
     Some(url)
 }
 
+/// Brainz tags and changelog headings retain preview numbers but omit build IDs and Git SHAs.
+pub fn brainz_release_label(version: &Version) -> String {
+    let mut release = version.clone();
+    release.build = semver::BuildMetadata::EMPTY;
+    release.to_string()
+}
+
 pub fn bundled_release_notes(version: &Version) -> Option<String> {
     let changelog = include_str!("../../../CHANGELOG.md");
-    let heading = format!("## {version}");
-    let mut lines = changelog
-        .lines()
-        .skip_while(|line| *line != heading && !line.starts_with(&format!("{heading} (")));
-    lines.next()?;
+    let heading = format!("## {}", brainz_release_label(version));
+    let dated = format!("{heading} (");
+    let mut lines = changelog.lines();
+    lines.find(|line| *line == heading || line.starts_with(&dated))?;
     let notes = lines
         .take_while(|line| !line.starts_with("## "))
         .collect::<Vec<_>>()
         .join("\n");
-    Some(notes.trim().to_string())
+    let notes = notes.trim();
+    (!notes.is_empty()).then(|| notes.to_owned())
 }
 
 pub fn view_release_notes(_: &ViewReleaseNotes, cx: &mut App) -> Option<()> {
@@ -1613,6 +1620,22 @@ mod tests {
         assert!(notes.contains("native picker"));
         assert!(!notes.contains("0.1.37"));
         assert!(super::bundled_release_notes(&semver::Version::new(9, 9, 9)).is_none());
+    }
+
+    #[gpui::test]
+    fn brainz_release_links_keep_the_preview_and_omit_build_metadata(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let version =
+                semver::Version::parse("0.1.129-preview.2+dev.40774.abc").expect("valid preview");
+            release_channel::init_test(version.clone(), release_channel::ReleaseChannel::Dev, cx);
+            assert_eq!(
+                super::release_notes_url(cx).as_deref(),
+                Some("https://github.com/tommy-muckstack/brainz/releases/tag/v0.1.129-preview.2")
+            );
+            assert!(super::bundled_release_notes(&version).is_none());
+        });
     }
 
     #[gpui::test]
