@@ -539,6 +539,136 @@ pub(super) fn prep_notes(brain: &Path, title: &str) -> Result<Option<String>> {
     Ok((!text.is_empty()).then_some(text))
 }
 
+// Only direct questions about a named person's time off should trigger a
+// lookup. A draft, a generic policy question or a pasted passage should not.
+pub(super) fn time_off_subject(question: &str) -> Option<String> {
+    if question.len() > 240 || question.contains('\n') {
+        return None;
+    }
+    let lower = question
+        .trim()
+        .trim_end_matches(['?', '.', '!'])
+        .to_lowercase();
+    let request = lower.strip_prefix("please ").unwrap_or(&lower);
+    let rest = [
+        "when is ",
+        "when will ",
+        "when does ",
+        "is ",
+        "what day is ",
+        "what day will ",
+    ]
+    .into_iter()
+    .find_map(|prefix| request.strip_prefix(prefix))?;
+    let (name, detail) = [
+        " be back ",
+        " back ",
+        " returning ",
+        " return ",
+        " on ",
+        " out ",
+        " off ",
+        "'s ",
+        "’s ",
+    ]
+    .into_iter()
+    .find_map(|separator| rest.split_once(separator))?;
+    let names = name.split_whitespace().collect::<Vec<_>>();
+    let generic = "the my our your someone she he they we you team everyone";
+    if !(1..=3).contains(&names.len())
+        || names.iter().any(|word| {
+            word.chars().filter(|c| c.is_alphabetic()).count() < 2
+                || generic.split_whitespace().any(|term| term == *word)
+                || !word
+                    .chars()
+                    .all(|c| c.is_alphabetic() || matches!(c, '-' | '\'' | '’'))
+        })
+    {
+        return None;
+    }
+    let leave = detail.strip_prefix("from ").unwrap_or(detail);
+    let leave = ["her ", "his ", "their "]
+        .into_iter()
+        .find_map(|prefix| leave.strip_prefix(prefix))
+        .unwrap_or(leave);
+    matches!(
+        leave,
+        "pto"
+            | "vacation"
+            | "leave"
+            | "holiday"
+            | "time off"
+            | "ooo"
+            | "out of office"
+            | "pto over"
+            | "pto ending"
+            | "pto end"
+    )
+    .then(|| names.join(" "))
+}
+
+// Profiles can contain unrelated private details. Send only lines about
+// time off, never a whole profile or the surrounding paragraphs.
+pub(super) fn time_off_notes(brain: &Path, name: &str) -> Result<Option<String>> {
+    ensure!(brain.is_dir(), "Brain unavailable");
+    let mut files = notes(brain, &preferences_for(brain)?);
+    let mentions = |text: &str| {
+        let words = text
+            .split(|c: char| !c.is_alphanumeric())
+            .collect::<HashSet<_>>();
+        name.split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .all(|part| words.contains(part))
+    };
+    files.sort_by_cached_key(|(modified, path)| {
+        std::cmp::Reverse((mentions(&path.to_string_lossy().to_lowercase()), *modified))
+    });
+    let mut matches = Vec::new();
+    for (modified, path) in files.into_iter().take(600) {
+        let named = mentions(&path.to_string_lossy().to_lowercase());
+        let Some(note) = read(&brain.join(&path)) else {
+            continue;
+        };
+        for line in note.lines() {
+            let lower = line.to_lowercase();
+            if !lower
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| matches!(word, "pto" | "ooo" | "vacation" | "holiday"))
+                && !["time off", "out of office", "on leave", "from leave"]
+                    .iter()
+                    .any(|term| lower.contains(term))
+            {
+                continue;
+            }
+            let explicit = mentions(&lower);
+            let profile = named && path.ends_with("profile.md");
+            if !explicit && !profile {
+                continue;
+            }
+            let excerpt = super::prep_context::without_urls(line.trim())
+                .chars()
+                .take(380)
+                .collect::<String>();
+            let dated = excerpt.chars().any(|c| c.is_ascii_digit());
+            let direct = lower.contains("coverage plan")
+                || lower.contains("return")
+                || lower.contains("back on");
+            matches.push((
+                (dated, direct, named, modified),
+                format!("{}\n{excerpt}", path.display()),
+            ));
+        }
+    }
+    matches.sort_by_key(|item| std::cmp::Reverse(item.0));
+    let text = matches
+        .into_iter()
+        .take(3)
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    Ok((!text.is_empty()).then_some(text))
+}
+
 pub(crate) fn matching_notes(brain: &Path, question: &str) -> Result<Option<String>> {
     let mut text = matching_excerpts(brain, question)?.join("\n\n");
     text.truncate(text.floor_char_boundary(5000));

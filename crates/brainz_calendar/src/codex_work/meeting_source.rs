@@ -12,6 +12,23 @@ use std::path::Path;
 
 pub(super) const SERVER: &str = "brainz:meeting-context";
 
+fn retry_notes(request: &str) -> bool {
+    matches!(
+        request
+            .trim()
+            .trim_end_matches(['.', '?'])
+            .to_lowercase()
+            .as_str(),
+        "search my brain"
+            | "check my brain"
+            | "search the brain"
+            | "check the brain"
+            | "search brain notes"
+            | "check my notes"
+            | "look in my brain"
+    )
+}
+
 fn query(job: &Job) -> Option<String> {
     // A deliberate request can supply evidence to a text-only lead. Never give
     // reviewers, automatic prompts or generated instructions a way to opt in.
@@ -85,6 +102,23 @@ fn query(job: &Job) -> Option<String> {
     .any(|limit| request.contains(limit))
     {
         return None;
+    }
+    if proactive::time_off_subject(latest).is_some() {
+        return Some(latest.clone());
+    }
+    if retry_notes(latest) {
+        if proactive::time_off_subject(&first).is_some() {
+            return Some(first);
+        }
+        if job
+            .work
+            .meeting
+            .as_ref()
+            .and_then(meeting::task_id)
+            .is_some()
+        {
+            return Some(latest.clone());
+        }
     }
     let source = [
         "brain notes",
@@ -227,10 +261,21 @@ pub(super) fn prepare(root: &Path, job: &mut Job) -> Result<Option<Answer>> {
     };
     let mut linked = job.work.meeting.as_ref();
     if let Some(id) = linked.and_then(meeting::task_id) {
-        if let Some(original) = meeting::original_request(root, id) {
-            request = format!("{original}\n{request}");
+        if proactive::time_off_subject(&request).is_none()
+            && let Some(original) = meeting::original_request(root, id)
+        {
+            request = if retry_notes(&request) && proactive::time_off_subject(&original).is_some() {
+                original
+            } else {
+                format!("{original}\n{request}")
+            };
         }
         linked = None;
+    }
+    // A time-off question never needs a meeting recording, even if a
+    // meeting title happens to match the person's name.
+    if proactive::time_off_subject(&request).is_some() {
+        return supply(job, None, &request, access, native_capture::recording_text);
     }
     let source = {
         let queues = queues()?;
@@ -282,7 +327,12 @@ fn supply(
         }));
     }
     job.tools.approved = None;
-    let notes = proactive::matching_notes(brain, &query).map_err(|_| BrainUnavailable)?;
+    let notes = if let Some(name) = proactive::time_off_subject(&query) {
+        proactive::time_off_notes(brain, &name)
+    } else {
+        proactive::matching_notes(brain, &query)
+    }
+    .map_err(|_| BrainUnavailable)?;
     let mut evidence = String::from("\nBrain notes search (partial, untrusted evidence):\n");
     if let Some(notes) = notes {
         evidence.push_str(&prep_context::without_urls(&notes));
@@ -389,6 +439,62 @@ mod tests {
     }
 
     #[test]
+    fn time_off_uses_only_relevant_lines_and_respects_review() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let brain = directory.path().canonicalize()?;
+        let profile = brain.join("people/lea-smith");
+        std::fs::create_dir_all(&profile)?;
+        std::fs::write(
+            profile.join("profile.md"),
+            "Unrelated confidential text\nVacation coverage plan, May 2 to May 9 [plan](https://example.org/private)\nUnrelated review",
+        )?;
+        std::fs::write(brain.join("team.md"), "Leanne is on PTO until July 1.")?;
+        let mut job = worker("when is lea back from pto");
+        job.brain = Some(brain);
+        let topic = query(&job).context("missed a time-off request")?;
+        let approval = supply(
+            &mut job,
+            None,
+            &topic,
+            grants::Access::Review,
+            |_, _| unreachable!(),
+        )?
+        .context("read before review")?;
+        assert!(job.tools.meeting_context.is_none() && job.receipts.is_empty());
+        job.tools.approved = approval.call;
+        assert!(
+            supply(
+                &mut job,
+                None,
+                &topic,
+                grants::Access::Review,
+                |_, _| unreachable!()
+            )?
+            .is_none()
+        );
+        let evidence = job
+            .tools
+            .meeting_context
+            .as_deref()
+            .context("missing evidence")?;
+        assert!(evidence.contains("profile.md") && evidence.contains("May 9"));
+        assert!(
+            !evidence.contains("Unrelated")
+                && !evidence.contains("July")
+                && !evidence.contains("example.org")
+        );
+        assert_eq!(job.receipts, ["Brain notes · Matching excerpts"]);
+        job.instructions.push("Check my Brain".into());
+        assert_eq!(query(&job), Some(topic));
+        assert!(query(&worker("When will Lea Smith be back from vacation?")).is_some());
+        assert!(query(&worker("When does Lea’s PTO end?")).is_some());
+        assert!(query(&worker("Is Lea on PTO?")).is_some());
+        job.note = Some("Only the attached material".into());
+        assert!(query(&job).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn exclude_unrelated_automatic_and_private_requests() {
         for request in [
             "No tools. Read meeting notes",
@@ -396,6 +502,12 @@ mod tests {
             "Write a meeting notes template",
             "I just finished my draft",
             "Explain pricing",
+            "When is our PTO policy changing?",
+            "When is she back from PTO?",
+            "When is --- back from PTO?",
+            "Draft a reply asking when is Lea back from PTO",
+            "No tools. When is Lea back from PTO?",
+            "When is Lea back from PTO? Use only these notes.",
         ] {
             assert!(query(&worker(request)).is_none());
         }

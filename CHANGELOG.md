@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Improved
+
+- Open the avatar menu with Option-Space and type directly into Ask Brainz.
+- Choose camera access during recording setup, position a rounded camera preview and pick a colored backdrop.
+- Ask when someone returns from PTO and get relevant evidence from permitted Brain notes.
+
 ### Fixed
 
 - Meeting briefs use your newest notes about the people you're meeting. A dated note that names them in its first lines now beats an older file that only has their name in it.

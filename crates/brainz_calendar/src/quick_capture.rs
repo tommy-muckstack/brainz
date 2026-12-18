@@ -252,12 +252,68 @@ mod native {
 
     use crate::capture_menu::native_capture::{self, Kind};
     static PRESSED: OnceLock<smol::channel::Sender<u32>> = OnceLock::new();
-    const SHORTCUTS: [(u32, Option<Kind>); 4] = [
-        (N_KEY, None),
-        (0x01, Some(Kind::Screenshot)),
-        (0x09, Some(Kind::Video)),
-        (0x2E, Some(Kind::Meeting)),
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Shortcut {
+        Inbox,
+        Capture(Kind),
+        Flyout,
+    }
+
+    const SHORTCUTS: [(u32, u32, Shortcut); 5] = [
+        (N_KEY, CONTROL_KEY | OPTION_KEY, Shortcut::Inbox),
+        (
+            0x01,
+            COMMAND_KEY | SHIFT_KEY,
+            Shortcut::Capture(Kind::Screenshot),
+        ),
+        (
+            0x09,
+            CONTROL_KEY | OPTION_KEY,
+            Shortcut::Capture(Kind::Video),
+        ),
+        (
+            0x2E,
+            CONTROL_KEY | OPTION_KEY,
+            Shortcut::Capture(Kind::Meeting),
+        ),
+        (0x31, OPTION_KEY, Shortcut::Flyout),
     ];
+
+    #[test]
+    fn option_space_only_toggles_the_flyout() {
+        assert!(SHORTCUTS.contains(&(0x31, OPTION_KEY, Shortcut::Flyout)));
+        for (index, (key, modifiers, _)) in SHORTCUTS.iter().enumerate() {
+            assert!(
+                !SHORTCUTS[..index]
+                    .iter()
+                    .any(|(other, flags, _)| other == key && flags == modifiers)
+            );
+        }
+    }
+
+    fn toggle_flyout(cx: &mut App) {
+        let placement = avatar_window(cx).and_then(|avatar| {
+            avatar
+                .update(cx, |_, window, cx| {
+                    (
+                        window.bounds(),
+                        window.display(cx).map(|display| display.id()),
+                    )
+                })
+                .log_err()
+        });
+        // The shortcut is also available when the floating avatar is hidden.
+        let (anchor, display) = placement.unwrap_or_else(|| {
+            let width = cx
+                .primary_display()
+                .map_or(px(0.), |screen| screen.bounds().size.width);
+            (
+                Bounds::new(point(width, px(30.)), size(px(0.), px(0.))),
+                None,
+            )
+        });
+        crate::capture_menu::toggle(anchor, display, cx);
+    }
 
     extern "C" fn on_hot_key(_: *mut c_void, event: EventRef, _: *mut c_void) -> OsStatus {
         let mut key = EventHotKeyId {
@@ -334,17 +390,13 @@ mod native {
             log::warn!("brainz: global shortcuts unavailable");
             return;
         }
-        for (index, (key_code, kind)) in SHORTCUTS.into_iter().enumerate() {
+        for (index, (key_code, modifiers, shortcut)) in SHORTCUTS.into_iter().enumerate() {
             let mut hot_key = std::ptr::null_mut();
             // SAFETY: Carbon owns each registered shortcut for the lifetime of the app.
             let status = unsafe {
                 RegisterEventHotKey(
                     key_code,
-                    if kind == Some(Kind::Screenshot) {
-                        COMMAND_KEY | SHIFT_KEY
-                    } else {
-                        CONTROL_KEY | OPTION_KEY
-                    },
+                    modifiers,
                     EventHotKeyId {
                         signature: SIGNATURE,
                         id: index as u32,
@@ -355,17 +407,18 @@ mod native {
                 )
             };
             if status != 0 {
-                if let Some(kind) = kind {
+                if let Shortcut::Capture(kind) = shortcut {
                     native_capture::shortcut_unavailable(kind, cx);
                 }
-                log::warn!("brainz: shortcut {index} could not be registered");
+                log::warn!("brainz: shortcut {shortcut:?} could not be registered");
             }
         }
         cx.spawn(async move |cx| {
             while let Ok(index) = receiver.recv().await {
                 cx.update(|cx| match SHORTCUTS.get(index as usize) {
-                    Some((_, Some(kind))) => native_capture::trigger(*kind, cx),
-                    Some((_, None)) => open(cx),
+                    Some((_, _, Shortcut::Capture(kind))) => native_capture::trigger(*kind, cx),
+                    Some((_, _, Shortcut::Inbox)) => open(cx),
+                    Some((_, _, Shortcut::Flyout)) => toggle_flyout(cx),
                     None => {}
                 });
             }
