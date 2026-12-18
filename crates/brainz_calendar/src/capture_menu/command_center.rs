@@ -1,6 +1,7 @@
 //! The main avatar chooses a local role independently of execution capacity.
 use super::workbench::small;
 use super::*;
+use codex_work::opportunity::{self, Intent};
 use codex_work::specialists::{Plan, Role};
 use ui::Tooltip;
 
@@ -11,6 +12,7 @@ pub(super) struct Composer {
     reviewer: Option<Role>,
     pub(super) quick_chat: bool,
     actions: bool,
+    skip_opportunity_review: bool,
     expanded: bool,
     editing: Option<(Role, Entity<Editor>)>,
 }
@@ -302,6 +304,35 @@ impl Composer {
     }
 
     fn route(&self, text: &str, paired: bool) -> Plan {
+        let automatic = !self.actions && self.lead.is_none();
+        let research = self.actions && self.lead == Some(Role::Strategy);
+        if paired
+            && !self.quick_chat
+            && (automatic || research)
+            && self.reviewer.is_none()
+            && !self.sources.auto
+            && self.sources.selected.is_empty()
+        {
+            match opportunity::intent(text) {
+                Intent::Discovery if !requests_action(text) => {
+                    return Plan {
+                        actions: true,
+                        lead: Role::Strategy,
+                        reviewer: (!self.skip_opportunity_review
+                            && !opportunity::skip_review(text))
+                        .then_some(Role::Coding),
+                    };
+                }
+                Intent::Private if automatic => {
+                    return Plan {
+                        actions: false,
+                        lead: Role::infer(text),
+                        reviewer: None,
+                    };
+                }
+                _ => {}
+            }
+        }
         if paired
             && !self.quick_chat
             && !self.actions
@@ -353,6 +384,11 @@ impl MenuView {
             || self.closing
             || self.command.editing.is_some()
         {
+            return;
+        }
+        if text == opportunity::PREFIX.trim() {
+            self.error = Some("Add a goal or describe where people are getting stuck.".into());
+            cx.notify();
             return;
         }
         if !self.images.items.is_empty()
@@ -912,7 +948,35 @@ impl MenuView {
                             ),
                     ),
             );
-        if plan.actions && !quick {
+        if plan.actions
+            && !quick
+            && plan.lead == Role::Strategy
+            && opportunity::intent(&text) == Intent::Discovery
+        {
+            panel = panel.child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Label::new("Opportunity · Read only")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .when(!opportunity::skip_review(&text), |row| {
+                        row.child(
+                            Button::new("opportunity-review", "Coding review")
+                                .toggle_state(plan.reviewer.is_some())
+                                .tooltip(Tooltip::text(
+                                    "Use a second run to check feasibility and evidence. No tools.",
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.command.skip_opportunity_review =
+                                        !this.command.skip_opportunity_review;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
+        } else if plan.actions && !quick {
             panel = panel.child(
                 Label::new(if plan.lead == Role::Strategy {
                     "Connected research · Read only"
@@ -946,6 +1010,23 @@ impl MenuView {
             return panel.into_any_element();
         }
         let colors = cx.theme().colors();
+        if self.brain.is_some()
+            && self.local_command()
+            && self.images.items.is_empty()
+            && self.command.sources.selected.is_empty()
+        {
+            panel = panel.child(Button::new("discover-opportunity", "Find a product opportunity")
+                .tooltip(Tooltip::text("Research a product change and try a prototype. Edit your request before sending."))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let text = this.editor.read(cx).text(cx);
+                    if !text.starts_with(opportunity::PREFIX) {
+                        this.editor.update(cx, |editor,cx| editor.set_text(format!("{}{text}",opportunity::PREFIX),window,cx));
+                    }
+                    this.command = Composer::default();
+                    window.focus(&this.editor.focus_handle(cx),cx);
+                    cx.notify();
+                })));
+        }
         let quick = self.command.quick_chat;
         let plan = self.command.plan(&self.editor.read(cx).text(cx));
         panel = panel.child(
@@ -1123,6 +1204,74 @@ impl MenuView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opportunities_accept_different_goals_symptoms_and_constraints() {
+        for request in [
+            "Find me a high-impact opportunity to increase two-way texting adoption that doesn't require backend work.",
+            "Front-end only. What could we change to reduce churn?",
+            "How might we get more shops to try two-way texting?",
+            "Our activation has stalled. Where should we focus?",
+            "Customers aren’t using saved replies. What would you change?",
+            "Any quick wins for retention without touching the API?",
+            "How can we lift free-to-paid conversion with just copy changes?",
+            "Where are new users getting stuck during onboarding? What should we try?",
+            "Opportunity discovery · Help my team find value sooner",
+            "Increase adoption. No backend changes.",
+        ] {
+            let plan = Composer::default().route(request, true);
+            assert_eq!(
+                plan,
+                Plan {
+                    lead: Role::Strategy,
+                    actions: true,
+                    reviewer: Some(Role::Coding)
+                },
+                "{request}"
+            );
+            assert!(!Composer::default().route(request, false).actions);
+            let manual = Composer {
+                lead: Some(Role::Brainz),
+                ..Default::default()
+            };
+            assert!(!manual.plan(request).actions);
+        }
+    }
+
+    #[test]
+    fn opportunity_routing_respects_opt_outs_and_unrelated_requests() {
+        for request in [
+            "Rewrite this proposal to improve activation",
+            "How might we improve conversion? Don’t use tools.",
+            "Improve activation based only on these notes.",
+            "Opportunity discovery · Reduce churn offline",
+            "Brainstorm privately about improving retention",
+            "How do I use this feature?",
+            "Translate this onboarding experiment",
+            "What was activation last week?",
+            "Find opportunities with no external data",
+        ] {
+            assert!(
+                !Composer::default().route(request, true).actions,
+                "{request}"
+            );
+        }
+        assert!(
+            Composer::default()
+                .plan("Boost retention, skip the review")
+                .reviewer
+                .is_none()
+        );
+        let skip = Composer {
+            skip_opportunity_review: true,
+            ..Default::default()
+        };
+        let plan = skip.plan("What should we try to improve retention?");
+        assert!(plan.actions && plan.reviewer.is_none());
+        let mut attached = Composer::default();
+        attached.sources.toggle("Private notes".into());
+        assert!(!attached.plan("How can we improve conversion?").actions);
+    }
+
     #[test]
     fn action_requests_require_a_paired_brain_and_respect_private_work() {
         let composer = Composer::default();

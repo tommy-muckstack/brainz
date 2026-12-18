@@ -145,7 +145,15 @@ struct SignalPanel {
     message: Option<String>,
 }
 
+#[derive(Default)]
+struct Prototype {
+    screens: Vec<ownership::Screen>,
+    step: Option<usize>,
+    back: Vec<usize>,
+}
+
 pub(super) struct AgentArtifact {
+    prototype: Prototype,
     lead: Role,
     pub(super) running: Option<Work>,
     review: Option<(String, String, bool)>,
@@ -270,6 +278,14 @@ impl AgentArtifact {
         let chat_scroll = ScrollHandle::new();
         chat_scroll.scroll_to_bottom();
         Some(Self {
+            prototype: if task && ownership::safe_flow(&work.prototype) {
+                Prototype {
+                    screens: work.prototype.clone(),
+                    ..Default::default()
+                }
+            } else {
+                Prototype::default()
+            },
             lead: worker_faces::lead(work).unwrap_or(Role::Brainz),
             running: (work.status != Status::Ready && review.is_none()).then(|| work.clone()),
             review,
@@ -1519,6 +1535,108 @@ impl ResultNote {
         cx.notify();
     }
 
+    fn opportunity_screen(
+        &self,
+        prototype: &Prototype,
+        step: usize,
+        screen: &ownership::Screen,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let mut actions = h_flex().flex_wrap().gap_2();
+        for (index, choice) in screen.choices.iter().enumerate() {
+            let target = choice.target;
+            actions = actions.child(
+                div()
+                    .debug_selector(move || format!("opportunity-choice-{index}"))
+                    .rounded_lg()
+                    .px_1()
+                    .bg(rgb(if index == 0 { 0x215b51 } else { 0xe2eee9 }))
+                    .child(
+                        Button::new(("try-step", index), choice.label.clone())
+                            .color(ink(if index == 0 { 0xffffff } else { 0x215b51 }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(brief) = &mut this.brief {
+                                    let flow = &mut brief.prototype;
+                                    if flow.back.len() >= 32 {
+                                        flow.back.remove(0);
+                                    }
+                                    flow.back.push(step);
+                                    flow.step = Some(target);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+        }
+        v_flex()
+            .id("opportunity-screen")
+            .debug_selector(move || format!("prototype-screen-{step}"))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(rgb(MUTED))
+                            .text_size(px(13.))
+                            .child(format!("Step {} of {}", step + 1, prototype.screens.len())),
+                    )
+                    .child(
+                        Button::new("try-back", "Back")
+                            .disabled(prototype.back.is_empty())
+                            .color(ink(MUTED))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(brief) = &mut this.brief
+                                    && let Some(previous) = brief.prototype.back.pop()
+                                {
+                                    brief.prototype.step = Some(previous);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("try-restart", "Restart")
+                            .color(ink(0x215b51))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(brief) = &mut this.brief {
+                                    brief.prototype.step = Some(0);
+                                    brief.prototype.back.clear();
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .bg(rgb(0xf1f7f5))
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(rgb(0xd3e5de))
+                    .p_5()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_size(px(21.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(screen.title.clone()),
+                    )
+                    .child(div().text_size(px(16.)).child(screen.body.clone()))
+                    .child(actions),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child("Interactive preview · Changes stay in this window"),
+            )
+            .into_any_element()
+    }
+
     fn document(
         &self,
         brief: &AgentArtifact,
@@ -1678,6 +1796,41 @@ impl ResultNote {
                 && !(brief.open && brief.panel == Panel::Chat && part.kind() != "Pre-meeting brief")
             {
                 meta = meta.child(feedback_on_paper(&self.root, &part.key, window, cx));
+            }
+            if part.kind() == "Task"
+                && !brief.prototype.screens.is_empty()
+                && brief.revision.is_none()
+            {
+                let showing = brief.prototype.step.is_some();
+                meta = meta.child(
+                    div().debug_selector(|| "toggle-opportunity".into()).child(
+                        Button::new(
+                            "try-prototype",
+                            if showing {
+                                "Back to brief"
+                            } else {
+                                "Try prototype"
+                            },
+                        )
+                        .size(ButtonSize::Compact)
+                        .color(ink(0x14675a))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(brief) = &mut this.brief {
+                                brief.prototype.step = (!showing).then_some(0);
+                                brief.prototype.back.clear();
+                                cx.notify();
+                            }
+                        })),
+                    ),
+                );
+                if let Some(step) = brief.prototype.step
+                    && let Some(screen) = brief.prototype.screens.get(step)
+                {
+                    return doc
+                        .child(meta)
+                        .child(self.opportunity_screen(&brief.prototype, step, screen, cx))
+                        .into_any_element();
+                }
             }
             doc = doc.child(meta);
             if let Some(day) = part.review_on {

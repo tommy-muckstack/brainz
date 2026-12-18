@@ -2480,6 +2480,54 @@ mod tests {
     }
 
     #[gpui::test]
+    fn opportunity_steps_are_local_and_leave_the_brief_intact(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let work = serde_json::from_value(serde_json::json!({
+            "id":Uuid::new_v4(),"title":"Increase texting adoption","status":"ready","worker":"Research","result":"Test an inline prompt",
+            "milestone":"Finished","updated_at":chrono::Utc::now(),
+            "prototype":[{"title":"Send an update","body":"Example repair order","choices":[{"label":"Preview text","target":1}]},
+                         {"title":"Preview","body":"Nothing sent","choices":[]}]
+        })).expect("fixture");
+        let (note, cx) = cx.add_window_view(|window, cx| {
+            ResultNote::new(
+                PathBuf::new(),
+                work,
+                "Growth".into(),
+                worker_faces::FACES[0],
+                true,
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(px(1000.), px(680.)));
+        cx.run_until_parked();
+        for (button, screen) in [
+            ("toggle-opportunity", Some("prototype-screen-0")),
+            ("opportunity-choice-0", Some("prototype-screen-1")),
+            ("toggle-opportunity", None),
+        ] {
+            let bounds = cx.debug_bounds(button).expect("prototype action");
+            cx.simulate_click(bounds.center(), Default::default());
+            cx.run_until_parked();
+            if let Some(screen) = screen {
+                assert!(cx.debug_bounds(screen).is_some());
+            } else {
+                assert!(cx.debug_bounds("document-formatting").is_some());
+            }
+        }
+        note.update_in(cx, |note, _, cx| {
+            assert_eq!(note.editor.read(cx).text(cx), "Test an inline prompt");
+            assert!(!note.dirty);
+        });
+    }
+
+    #[gpui::test]
     fn task_chat_is_responsive_and_keeps_unsent_text_separate(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             let settings = settings::SettingsStore::test(cx);

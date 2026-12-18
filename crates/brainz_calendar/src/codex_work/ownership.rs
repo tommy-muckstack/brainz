@@ -177,7 +177,7 @@ impl Source {
     }
 }
 
-fn safe_flow(screens: &[Screen]) -> bool {
+pub(crate) fn safe_flow(screens: &[Screen]) -> bool {
     if !(2..=6).contains(&screens.len()) {
         return false;
     }
