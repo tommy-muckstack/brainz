@@ -361,23 +361,28 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         if !meeting { return try await recordVideo(entry, root: root, managed: managed, workspace: workspace) }
         // Asked once. Later recordings reuse the answers so the button just records.
         let defaults = UserDefaults.standard
-        if !defaults.bool(forKey: "BrainzMeeting.agreed") {
+        let destination = brain.flatMap(BrainDestination.init)
+        let firstRecording = !defaults.bool(forKey: "BrainzMeeting.agreed")
+        if firstRecording || (destination != nil && !defaults.bool(forKey: "BrainzMeeting.sharingNotice")) {
             let confirm = NSAlert()
             confirm.messageText = "Record meetings with Brainz?"
-            confirm.informativeText = "Brainz saves your microphone, all Mac audio and a screenshot whenever your screen changes, on this Mac. Make sure everyone agrees. Stop from the meeting window, the menu bar or the avatar.\n\nNotes and transcripts stay on this Mac unless you choose to share them for an individual meeting."
+            confirm.informativeText = "Brainz saves your microphone, all Mac audio and a screenshot whenever your screen changes, on this Mac. Make sure everyone agrees. Stop from the meeting window, the menu bar or the avatar.\n\nFor paired meetings, notes and transcripts are shared with the Brain on stop by default. Anyone with repository access can read them. Uncheck Share in the recorder to keep a meeting local. Screenshots stay local unless enabled under Shots."
+            if let destination {
+                confirm.informativeText += "\n\nThis meeting will share with \(destination.root.lastPathComponent)."
+            }
             confirm.addButton(withTitle: "Start recording")
             confirm.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
             confirm.showsSuppressionButton = true
             confirm.suppressionButton?.title = "Transcribe on this Mac"
-            confirm.suppressionButton?.state = .on
+            confirm.suppressionButton?.state = (defaults.object(forKey: "BrainzMeeting.transcribe") as? Bool ?? true) ? .on : .off
             guard confirm.runModal() == .alertFirstButtonReturn else { return false }
+            if destination != nil { defaults.set(true, forKey: "BrainzMeeting.sharingNotice") }
             defaults.set(true, forKey: "BrainzMeeting.agreed")
             defaults.set(confirm.suppressionButton?.state == .on, forKey: "BrainzMeeting.transcribe")
         }
         let wantsTranscript = defaults.object(forKey: "BrainzMeeting.transcribe") as? Bool ?? true
-        // A previous global preference cannot authorize this recording or destination.
-        let destination = brain.flatMap(BrainDestination.init)
         let log = MeetingLog()
+        log.corrections = TranscriptText.corrections
         var captionStatus = "Transcription off · Audio only"
         var transcribe = false
         if meeting {
@@ -462,11 +467,11 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
             ? "Your mic only · Turn on Screen Recording for call audio"
             : captionStatus
         let widget = meeting ? MeetingWidget(folder: folder, started: Date(), status: widgetStatus,
+                                             brainName: destination?.root.lastPathComponent,
                                              stop: { [weak self] in self?.stopRecording() }) : nil
         if let title = ProcessInfo.processInfo.environment["BRAINZ_MEETING_TITLE"] {
             widget?.title = String(title.prefix(120))
         }
-        widget?.brainName = destination?.root.lastPathComponent
         widget?.show()
         let autoShots: Task<Void, Never>? = (meeting && shotSource != nil && widget != nil) ? Task { @MainActor in
             guard let (filter, config) = shotSource, let widget else { return }
@@ -532,8 +537,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         status.button?.title = "Brainz · Saving…"
 
         autoShots?.cancel()
-        await autoShots?.value
-        widget?.saving = true
+        widget?.beginSaving()
         try await stream?.stopCapture()
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
@@ -541,6 +545,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         }
         if meeting {
             queue.sync { microphone.close(); system.close() }
+            await autoShots?.value
             // The full-call pass takes about as long as the call on slow Macs, so it
             // never holds up Stop. Notes and live captions are saved now; a
             // detached job swaps in the full transcript later (as My Man does).
@@ -557,11 +562,11 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
             try await widget?.finish()
             try await mixed
             var saved: BrainDestination.Rendered?
-            if let widget, widget.shareMeeting, let destination {
+            if let widget, widget.publishMeeting, let destination {
                 do {
                     saved = try destination.saveRendered(entry: entry, title: widget.title,
                                                          notes: widget.note, lines: widget.snapshot.lines,
-                                                         shots: widget.shots)
+                                                         shots: widget.sharedShots)
                     if let name = saved?.name {
                         try Data(name.utf8).write(to: folder.appendingPathComponent("BrainNote.txt"), options: .atomic)
                     }
@@ -575,10 +580,12 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
                 }
             }
             if let widget, !sources.isEmpty {
-                let job = PendingTranscript(entry: entry, sources: sources, title: widget.title, notes: widget.note,
-                                            preamble: widget.preamble, saveToBrain: destination != nil, saved: saved,
+                var job = PendingTranscript(entry: entry, sources: sources, title: widget.title, notes: widget.note,
+                                            preamble: widget.preamble, saveToBrain: widget.publishMeeting, saved: saved,
                                             guests: BrainDestination.guests)
                 do {
+                    job.liveWords = TranscriptText.counts(widget.snapshot.lines)
+                    job.corrections = TranscriptText.corrections
                     try job.store(in: folder)
                     TranscriptJob.launch(entry.id, workspace: workspace)
                 } catch {
@@ -948,6 +955,9 @@ struct PendingTranscript: Codable {
     let preamble: String
     let saveToBrain: Bool
     var saved: BrainDestination.Rendered?
+    var liveWords: [String: Int]?
+    /// Your spellings from brainz.toml, kept for jobs that resume later.
+    var corrections: [String: String]?
     var attempts = 0
     /// Who was on the invite, to name voices. Optional for jobs queued
     /// before this was saved.
@@ -1045,12 +1055,17 @@ enum TranscriptJob {
             job.attempts += 1
             try job.store(in: folder)
             if job.attempts > 1 { try await Task.sleep(for: .seconds(2 * (job.attempts - 1))) }
-            lines = try? await CallTranscript.lines(job.sources, in: folder, guests: job.guests ?? job.saved?.guests ?? [],
-                                                    title: job.title, voices: VoiceLibrary.load())
+            if let candidate = try? await CallTranscript.lines(job.sources, in: folder, guests: job.guests ?? job.saved?.guests ?? [],
+                                                               title: job.title, voices: VoiceLibrary.load(),
+                                                               corrections: job.corrections ?? [:]),
+               TranscriptText.coversLive(candidate, job.liveWords ?? [:]) {
+                lines = candidate
+            }
         }
         guard let lines else { return }
         if !lines.isEmpty {
-            try Data((job.preamble + CallTranscript.document(lines)).utf8)
+            let turns = TranscriptText.paragraphs(lines, oneGuest: job.saved?.guests?.count == 1)
+            try Data((job.preamble + CallTranscript.document(turns)).utf8)
                 .write(to: folder.appendingPathComponent("Text.md"), options: .atomic)
             if job.saveToBrain, let workspace, let destination = BrainDestination(workspace),
                let saved = try destination.upgrade(entry: job.entry, title: job.title, notes: job.notes,

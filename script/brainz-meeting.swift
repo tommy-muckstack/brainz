@@ -122,6 +122,7 @@ struct MeetingSnapshot: Equatable {
 // The recorder's serial audio queue owns the log and both speech channels.
 final class MeetingLog {
     let started = Date()
+    var corrections = [String: String]()
     var lines = [MeetingLine]()
     var warning: String?
     var signals = MeetingSignals()
@@ -193,8 +194,11 @@ final class MeetingWidget: NSObject, ObservableObject {
     @Published var page = MeetingPage.transcript
     @Published var title = "Meeting"
     @Published var note = ""
-    var brainName: String?
-    @Published var shareMeeting = false
+    let brainName: String?
+    @Published var shareMeeting: Bool
+    @Published var shareShots = false
+    var publishMeeting: Bool { brainName != nil && shareMeeting }
+    var sharedShots: [URL] { publishMeeting && shareShots ? shots : [] }
     @Published var elapsed = "00:00"
     @Published var snapshot = MeetingSnapshot()
     @Published var shots = [URL]()
@@ -220,7 +224,9 @@ final class MeetingWidget: NSObject, ObservableObject {
     private var pending: Task<Void, Never>?
     var captureTask: Task<Void, Never>?
 
-    init(folder: URL, started: Date, status: String, stop: @escaping () -> Void) {
+    init(folder: URL, started: Date, status: String, brainName: String? = nil, stop: @escaping () -> Void) {
+        self.brainName = brainName
+        self.shareMeeting = brainName != nil
         self.folder = folder
         self.started = started
         self.status = status
@@ -330,10 +336,14 @@ final class MeetingWidget: NSObject, ObservableObject {
         }
     }
 
-    func finish() async throws {
+    func beginSaving() {
         saving = true
+        close()
         pending?.cancel()
         flush()
+    }
+
+    func finish() async throws {
         await captureTask?.value
         let url = folder.appendingPathComponent("Text.md")
         var document = regular(url) ? try String(contentsOf: url, encoding: .utf8) : ""
@@ -623,6 +633,12 @@ struct MeetingPanel: View {
                     Label(notice.label, systemImage: "sparkles")
                         .font(BrainzFont.font(12, .semibold)).lineLimit(1)
                         .foregroundStyle(Color.accentColor)
+                } else if model.compact, let name = model.brainName {
+                    Label(model.publishMeeting ? "Share to \(name)" : "Local only",
+                          systemImage: model.publishMeeting ? "arrow.up.doc" : "lock")
+                        .font(BrainzFont.font(11)).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(.secondary)
+                        .help(model.publishMeeting ? "Notes and transcript will go to \(name) on stop" : "Saved only on this Mac")
                 } else if !model.compact {
                     TextField("Meeting", text: $model.title).textFieldStyle(.plain).focused($focused)
                         .accessibilityLabel("Meeting title").disabled(model.saving)
@@ -691,6 +707,11 @@ struct MeetingPanel: View {
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                 case .shots:
+                    if model.publishMeeting {
+                        Toggle("Include screenshots, including automatic captures", isOn: $model.shareShots)
+                            .toggleStyle(.checkbox).font(BrainzFont.font(12)).disabled(model.saving)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     if model.shots.isEmpty {
                         Text("Choose a screen area to save with this meeting.")
                             .font(BrainzFont.font(12)).foregroundStyle(.secondary)
@@ -985,7 +1006,7 @@ final class BrainDestination {
         guard !lines.isEmpty else { return Rendered(name: name, note: note, transcript: nil, shots: kept, guests: people) }
         let call = Self.callLabel(guests)
         var transcript = metadata + "# \(heading) · Transcript\n\n[Meeting notes](../\(name))\n\n"
-        for line in lines {
+        for line in TranscriptText.paragraphs(lines, oneGuest: guests.count == 1) {
             let quote = line.text.split(whereSeparator: \.isNewline).joined(separator: " ")
             let speaker = line.speaker == "Call" ? call : line.speaker
             transcript += "> **\(line.time) · \(speaker)**  \(quote)\n\n"
@@ -1255,6 +1276,83 @@ struct VoiceQuestions: Codable {
     }
 }
 
+enum TranscriptText {
+    /// Your own spellings for words speech recognition gets wrong, from
+    /// `[transcript_words]` in the Brain's brainz.toml, passed in by Brainz
+    /// as JSON: {"heard": "Preferred"}. Kept to 100 short entries.
+    static var corrections: [String: String] {
+        guard let json = ProcessInfo.processInfo.environment["BRAINZ_TRANSCRIPT_WORDS"],
+              json.utf8.count <= 16_000,
+              let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: String] else { return [:] }
+        var kept = [String: String]()
+        for (heard, preferred) in object.sorted(by: { $0.key < $1.key }).prefix(100) {
+            let heard = heard.trimmingCharacters(in: .whitespaces), preferred = preferred.trimmingCharacters(in: .whitespaces)
+            if !heard.isEmpty, !preferred.isEmpty, heard.count <= 60, preferred.count <= 60 { kept[heard] = preferred }
+        }
+        return kept
+    }
+
+    /// Replaces each heard phrase, as whole words in any case, where its
+    /// words may also run together or be hyphenated ("acme labs",
+    /// "acme-labs", "acmelabs").
+    static func normalized(_ text: String, _ corrections: [String: String]) -> String {
+        var text = text
+        for (heard, preferred) in corrections.sorted(by: { $0.key.count > $1.key.count }) {
+            let words = heard.split(whereSeparator: { $0 == " " || $0 == "-" })
+                .map { NSRegularExpression.escapedPattern(for: String($0)) }
+            guard !words.isEmpty else { continue }
+            let pattern = "\\b" + words.joined(separator: "[ -]?") + "\\b"
+            text = text.replacingOccurrences(of: pattern, with: NSRegularExpression.escapedTemplate(for: preferred),
+                                             options: [.caseInsensitive, .regularExpression])
+        }
+        return text
+    }
+
+    static func seconds(_ time: String) -> Int? {
+        let parts = time.split(separator: ":")
+        guard parts.count == 2, let minute = Int(parts[0]), let second = Int(parts[1]),
+              (0...100_000).contains(minute), (0..<60).contains(second) else { return nil }
+        return minute * 60 + second
+    }
+
+    // Keep short pauses together without crossing a speaker change or
+    // manufacturing a single turn from unidentified people on a group call.
+    static func paragraphs(_ lines: [MeetingLine], oneGuest: Bool) -> [MeetingLine] {
+        var turns: [MeetingLine] = []
+        var previous: Int?
+        for line in lines {
+            let time = seconds(line.time)
+            defer { previous = time }
+            guard let last = turns.last, last.speaker == line.speaker,
+                  oneGuest || line.speaker != "Call",
+                  let time, let previous, let start = seconds(last.time),
+                  (0...8).contains(time - previous), time - start <= 24,
+                  last.text.count + line.text.count < 360 else {
+                turns.append(line)
+                continue
+            }
+            turns[turns.count - 1] = MeetingLine(speaker: last.speaker, time: last.time,
+                                                text: last.text + " " + line.text)
+        }
+        return turns
+    }
+
+    static func counts(_ lines: [MeetingLine]) -> [String: Int] {
+        var totals: [String: Int] = [:]
+        for line in lines {
+            totals[line.speaker == "Me" ? "Me" : "Call", default: 0] += line.text.split(whereSeparator: \.isWhitespace).count
+        }
+        return totals
+    }
+
+    static func coversLive(_ final: [MeetingLine], _ live: [String: Int]) -> Bool {
+        let totals = counts(final)
+        return live.allSatisfy { key, count in
+            count <= 0 || (totals[key, default: 0] > 0 && totals[key, default: 0] >= count / 2)
+        }
+    }
+}
+
 enum CallTranscript {
     static var available: Bool {
         if #available(macOS 26.0, *) { return true }
@@ -1274,13 +1372,14 @@ enum CallTranscript {
     /// of, and leaves Voices.json in the folder for the rest. Nothing is
     /// learned unless every track transcribed.
     static func lines(_ sources: [Source], in folder: URL, guests: [String] = [], title: String = "",
-                      voices: VoiceLibrary? = nil) async throws -> [MeetingLine] {
+                      voices: VoiceLibrary? = nil,
+                      corrections: [String: String] = [:]) async throws -> [MeetingLine] {
         guard #available(macOS 26.0, *) else { return [] }
         var lines = [(Double, MeetingLine)]()
         var resolution: Speakers.Resolution?
         for source in sources {
             let url = folder.appendingPathComponent(source.file)
-            guard !source.file.contains("/"), regular(url) else { continue }
+            guard !source.file.contains("/"), regular(url) else { throw CaptureError.badAudio }
             do {
                 let phrases = try await transcribe(url)
                 // The call side can hold several people on one track: name
@@ -1295,7 +1394,8 @@ enum CallTranscript {
                 for (index, (offset, _, text)) in phrases.enumerated() {
                     let at = source.offset + offset
                     let speaker = labels?[index] ?? source.speaker
-                    lines.append((at, MeetingLine(speaker: speaker, time: clock(at), text: text)))
+                    lines.append((at, MeetingLine(speaker: speaker, time: clock(at),
+                                                  text: TranscriptText.normalized(text, corrections))))
                 }
             } catch {
                 FileHandle.standardError.write(Data("Transcription failed for \(source.speaker).\n".utf8))
@@ -1419,7 +1519,7 @@ final class StreamingCaptions: LiveCaptions {
 
     private func receive(_ text: String, start: Double, final: Bool) {
         guard !text.isEmpty else { return }
-        latest = text
+        latest = TranscriptText.normalized(text, log.corrections)
         latestStart = start
         guard final, let line = partial else { return }
         latest = ""

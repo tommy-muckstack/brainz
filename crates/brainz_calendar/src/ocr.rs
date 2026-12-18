@@ -205,7 +205,7 @@ pub fn parse_email(text: &str) -> EmailFacts {
 }
 
 /// The messages the chips pre-fill. `owner` is the brain owner's name for
-/// the Draft reply voice ("Tommy's reply"), or "my" when unknown.
+/// the Draft reply voice ("Ada's reply"), or "my" when unknown.
 pub struct Prompts<'a> {
     pub config: &'a BrainConfig,
 }
