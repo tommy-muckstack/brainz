@@ -562,6 +562,13 @@ struct CaptureChecks {
         let renamed = try destination.upgrade(entry: named, title: "Catch up", notes: "", lines: full, previous: withGuest)
         precondition(renamed?.transcript?.contains("· Ada Lovelace**  full call words") == true)
         precondition(BrainDestination.callLabel(["Ada", "Grace"]) == "Call" && BrainDestination.callLabel([]) == "Call")
+        // Separate voices on the call track become Speaker 2, 3… in order; one voice changes nothing.
+        let phrases: [(Double, Double, String)] = [(0, 4, "hi"), (5, 9, "numbers"), (9.5, 12, "ship it"), (30, 31, "gap")]
+        let voices = [Speakers.Segment(speaker: "7", start: 0, end: 4.5), Speakers.Segment(speaker: "3", start: 4.5, end: 9.2),
+                      Speakers.Segment(speaker: "7", start: 9.2, end: 12)]
+        precondition(Speakers.label(phrases, voices) == ["Speaker 2", "Speaker 3", "Speaker 2", "Call"])
+        precondition(Speakers.label(phrases, [Speakers.Segment(speaker: "1", start: 0, end: 40)]) == nil)
+        precondition(Speakers.label(phrases, []) == nil)
         precondition(MeetingShots.changed([0, 0, 0, 0], [255, 255, 0, 0]) && !MeetingShots.changed([10, 10], [12, 11]))
         let other = root.appendingPathComponent("other")
         try privateFolder(other)

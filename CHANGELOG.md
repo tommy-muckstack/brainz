@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Improved
+
+- Group calls: Brainz tells the voices on the call apart on this Mac, so transcripts say Speaker 2, Speaker 3 and so on instead of one "Call". Recap call then names each person from the invite where it can tell who's who.
+- After a call, Recap call and Save call notes pull from the notetakers you've connected (Granola, Wispr Flow or My Man) and say which ones.
+- Pin a screenshot: the new pin button on the screenshot preview floats it above every window. Drag to move, scroll or pinch to resize, double-click to edit, Esc to close.
+- Releases finish faster: the second copy of the installer is copied on the server instead of uploaded again.
+
 ## 0.1.129 (2026-12-18)
 
 ### Improved

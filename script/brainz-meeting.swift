@@ -710,6 +710,50 @@ final class BrainDestination {
 /// The whole call transcribed once it ends, on this Mac. Live captions
 /// depend on Speech Recognition access and an older recognizer that can
 /// quietly hear nothing; this pass reads the saved audio itself.
+/// Voices on the call track, from the brainz-speakers helper beside this
+/// one (FluidAudio, on this Mac). With one voice nothing changes; with more,
+/// each phrase is labelled "Speaker 2", "Speaker 3"… in order of first
+/// appearance, and the recap names them from the invite.
+enum Speakers {
+    struct Segment: Decodable, Equatable { let speaker: String; let start: Double; let end: Double }
+
+    static func segments(_ audio: URL) -> [Segment] {
+        let helper = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+            .deletingLastPathComponent().appendingPathComponent("brainz-speakers")
+        guard FileManager.default.isExecutableFile(atPath: helper.path) else { return [] }
+        let process = Process()
+        process.executableURL = helper
+        process.arguments = [audio.path]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return [] }
+        let watchdog = DispatchWorkItem { if process.isRunning { process.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 600, execute: watchdog)
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        watchdog.cancel()
+        guard process.terminationStatus == 0 else { return [] }
+        return (try? JSONDecoder().decode([Segment].self, from: data)) ?? []
+    }
+
+    /// A label per phrase, or nil when there's only one voice.
+    static func label(_ phrases: [(Double, Double, String)], _ segments: [Segment]) -> [String]? {
+        let voices = phrases.map { start, end, _ -> String? in
+            var best: (String, Double)?
+            for segment in segments {
+                let overlap = min(end, segment.end) - max(start, segment.start)
+                if overlap > 0, overlap > (best?.1 ?? 0) { best = (segment.speaker, overlap) }
+            }
+            return best?.0
+        }
+        var order = [String]()
+        for case let voice? in voices where !order.contains(voice) { order.append(voice) }
+        guard order.count > 1 else { return nil }
+        return voices.map { voice in voice.flatMap { order.firstIndex(of: $0) }.map { "Speaker \($0 + 2)" } ?? "Call" }
+    }
+}
+
 enum CallTranscript {
     static var available: Bool {
         if #available(macOS 26.0, *) { return true }
@@ -732,9 +776,14 @@ enum CallTranscript {
             let url = folder.appendingPathComponent(source.file)
             guard !source.file.contains("/"), regular(url) else { continue }
             do {
-                for (offset, text) in try await transcribe(url) {
+                let phrases = try await transcribe(url)
+                // The call side can hold several people on one track: name
+                // each voice when the separation helper tells them apart.
+                let voices = source.speaker == "Call" ? Speakers.label(phrases, Speakers.segments(url)) : nil
+                for (index, (offset, _, text)) in phrases.enumerated() {
                     let at = source.offset + offset
-                    lines.append((at, MeetingLine(speaker: source.speaker, time: clock(at), text: text)))
+                    let speaker = voices?[index] ?? source.speaker
+                    lines.append((at, MeetingLine(speaker: speaker, time: clock(at), text: text)))
                 }
             } catch {
                 FileHandle.standardError.write(Data("Transcription failed for \(source.speaker).\n".utf8))
@@ -750,7 +799,7 @@ enum CallTranscript {
     }
 
     @available(macOS 26.0, *)
-    static func transcribe(_ url: URL) async throws -> [(Double, String)] {
+    static func transcribe(_ url: URL) async throws -> [(Double, Double, String)] {
         var locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current)
         if locale == nil { locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US")) }
         guard let locale else { return [] }
@@ -762,10 +811,10 @@ enum CallTranscript {
         let analyzer = SpeechAnalyzer(modules: [transcriber])
         let file = try AVAudioFile(forReading: url)
         let collected = Task {
-            var results = [(Double, String)]()
+            var results = [(Double, Double, String)]()
             for try await result in transcriber.results {
                 let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !text.isEmpty { results.append((result.range.start.seconds, text)) }
+                if !text.isEmpty { results.append((result.range.start.seconds, result.range.end.seconds, text)) }
             }
             return results
         }

@@ -142,6 +142,8 @@ codesign --force --timestamp --options runtime --entitlements "$repository/scrip
 codesign --force --timestamp --options runtime --sign "$DEV_ID_IDENTITY" \
     "$APP_DIR/Contents/MacOS/brainz-tools"
 codesign --force --timestamp --options runtime --sign "$DEV_ID_IDENTITY" \
+    "$APP_DIR/Contents/MacOS/brainz-speakers"
+codesign --force --timestamp --options runtime --sign "$DEV_ID_IDENTITY" \
     "$APP_DIR/Contents/MacOS/brainz-calendar"
 codesign --force --timestamp --options runtime --sign "$DEV_ID_IDENTITY" \
     "$APP_DIR/Contents/MacOS/brainz-ocr"
@@ -284,9 +286,17 @@ publish_github() {
 }
 
 publish_latest() {
-    npx --yes vercel@51.6.1 blob put "$DMG_PATH" --pathname "$SLUG.dmg" \
-        --access public --allow-overwrite true --content-type application/x-apple-diskimage --cache-control-max-age 300
-    verify_download "$BLOB_HOST/$SLUG.dmg"
+    # The versioned DMG is already in the store: copy it there instead of
+    # uploading the same 160 MB again, and upload only if the copy fails.
+    # verify_download checks the hash either way.
+    if ! npx --yes vercel@51.6.1 blob copy "$VERSIONED_URL" "$SLUG.dmg" \
+        --access public --content-type application/x-apple-diskimage --cache-control-max-age 300 \
+        || ! verify_download "$BLOB_HOST/$SLUG.dmg"; then
+        echo "Blob copy didn't take; uploading brainz.dmg instead." >&2
+        npx --yes vercel@51.6.1 blob put "$DMG_PATH" --pathname "$SLUG.dmg" \
+            --access public --allow-overwrite true --content-type application/x-apple-diskimage --cache-control-max-age 300
+        verify_download "$BLOB_HOST/$SLUG.dmg"
+    fi
 }
 
 github_pid=""

@@ -147,6 +147,12 @@ swiftc -O -parse-as-library -module-cache-path "$repository/target/tools-swift-c
     -o "$repository/target/brainz-tools" script/brainz-tools.swift
 cp "$repository/target/brainz-tools" "$application/Contents/MacOS/brainz-tools"
 
+# Speaker separation for meeting transcripts (FluidAudio, on device). A
+# SwiftPM package so the capture helper stays a plain swiftc build.
+DEVELOPER_DIR="$capture_developer_dir" swift build -c release \
+    --package-path "$repository/script/brainz-speakers" --build-path "$repository/target/speakers-build"
+cp "$repository/target/speakers-build/release/brainz-speakers" "$application/Contents/MacOS/brainz-speakers"
+
 # Native helper windows (the meeting recorder) use the same bundled UI font.
 mkdir -p "$application/Contents/Resources/licenses/myman"
 cp third_party/myman/LICENSE third_party/myman/NOTICE "$application/Contents/Resources/licenses/myman/"

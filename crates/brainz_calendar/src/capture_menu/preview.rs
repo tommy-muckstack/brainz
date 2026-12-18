@@ -24,6 +24,12 @@ pub(crate) fn edit_video(path: &Path, cx: &mut App) {
     open_editor("edit-video", path, cx);
 }
 
+/// Pins a screenshot on top of every window, to work from while it's
+/// visible. Drag to move, scroll to resize, double-click to edit, Esc closes.
+pub(crate) fn pin_screenshot(path: &Path, cx: &mut App) {
+    open_editor("pin", path, cx);
+}
+
 fn open_editor(command: &'static str, path: &Path, cx: &mut App) {
     let path = path.to_path_buf();
     cx.background_spawn(async move {
@@ -289,6 +295,18 @@ impl Render for ScreenshotPreview {
                         }),
                     )
                     .child(div().flex_1())
+                    .when(self.movie.is_none(), |row| {
+                        let pinned = self.file.clone();
+                        row.child(
+                            IconButton::new("brainz-preview-pin", IconName::Pin)
+                                .icon_size(IconSize::XSmall)
+                                .aria_label("Pin screenshot on top of your windows")
+                                .on_click(move |_, window, cx| {
+                                    pin_screenshot(&pinned, cx);
+                                    window.remove_window();
+                                }),
+                        )
+                    })
                     .child(
                         IconButton::new("brainz-preview-copy", IconName::Copy)
                             .icon_size(IconSize::XSmall)
