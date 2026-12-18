@@ -84,6 +84,11 @@ pub(crate) fn topic(request: &str) -> Option<Topic> {
     {
         Some(Topic::Onboarding)
     } else if market
+        || (any(&["mobbin"])
+            && any(&[
+                "use", "using", "search", "check", "research", "browse", "look", "find", "compare",
+                "access",
+            ]))
         || inspiration
             && any(&[
                 "flow",

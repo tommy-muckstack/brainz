@@ -669,6 +669,155 @@ pub(super) fn time_off_notes(brain: &Path, name: &str) -> Result<Option<String>>
     Ok((!text.is_empty()).then_some(text))
 }
 
+pub(crate) fn remember_brain(brain: &Path) -> Result<()> {
+    let Some(root) = route(brain)? else {
+        return Ok(());
+    };
+    // Keep this registry in app data. A checked-out repository cannot nominate other roots.
+    let file = root.join("search-root.json");
+    let path = brain.canonicalize()?;
+    if file.is_file() && fs::read(&file)? == serde_json::to_vec(&path)? {
+        return Ok(());
+    }
+    fs::create_dir_all(&root)?;
+    let tmp = tempfile::NamedTempFile::new_in(&root)?;
+    serde_json::to_writer(tmp.as_file(), &path)?;
+    tmp.persist(file)?;
+    Ok(())
+}
+
+pub(crate) fn search_allowed(question: &str) -> bool {
+    let text = question.to_lowercase().replace('’', "'");
+    ![
+        "no brain",
+        "don't search",
+        "do not search",
+        "without searching",
+        "don't use my brain",
+        "don't use the brain",
+        "do not use my brain",
+        "do not use the brain",
+        "without my brain",
+        "ignore the brain",
+        "ignore my brain",
+        "no notes",
+        "attached only",
+        "this note only",
+        "only the attached",
+        "only this note",
+        "use only",
+        "only use",
+        "no other sources",
+        "based only",
+        "only what",
+        "no tools",
+        "without tools",
+        "public sources only",
+        "web only",
+        "skip the brain",
+    ]
+    .iter()
+    .any(|limit| text.contains(limit))
+}
+
+pub(super) fn enabled(root: &Path, provider: brainz_ai::AvatarProvider) -> bool {
+    super::grants::Grants::load_for(root, provider).is_ok_and(|g| {
+        g.current_native("brainz:notes")
+            && g.access("brainz:notes") == Some(super::grants::Access::Research)
+    })
+}
+
+pub(crate) fn search_brains(
+    brain: &Path,
+    question: &str,
+    provider: brainz_ai::AvatarProvider,
+) -> Result<Option<String>> {
+    let Some(root) = route(brain)? else {
+        return Ok(None);
+    };
+    if !enabled(&root, provider) || !search_allowed(question) {
+        return Ok(None);
+    }
+    let mut others = Vec::new();
+    if let Some(parent) = root.parent()
+        && let Ok(entries) = fs::read_dir(parent)
+    {
+        for entry in entries.flatten() {
+            let other = entry.path();
+            if other == root
+                || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+                || !enabled(&other, provider)
+            {
+                continue;
+            }
+            let Some(source) = read(&other.join("search-root.json"))
+                .and_then(|value| serde_json::from_str::<PathBuf>(&value).ok())
+            else {
+                continue;
+            };
+            if source.is_absolute() && route(&source).ok().flatten().as_ref() == Some(&other) {
+                others.push(source);
+            }
+        }
+    }
+    combine_matches(brain, &others, question)
+}
+
+fn combine_matches(brain: &Path, others: &[PathBuf], question: &str) -> Result<Option<String>> {
+    let mut results = Vec::new();
+    for (index, source) in std::iter::once(brain)
+        .chain(others.iter().map(PathBuf::as_path))
+        .enumerate()
+    {
+        let hits = match ranked(source, question, 5) {
+            Ok(hits) => hits,
+            Err(_) if index > 0 => continue,
+            Err(error) => return Err(error),
+        };
+        let label = source.file_name().unwrap_or_default().to_string_lossy();
+        for ((preferred, score), excerpt) in hits {
+            results.push((
+                (preferred, score + usize::from(index == 0)),
+                format!("{label}/{excerpt}"),
+            ));
+        }
+    }
+    results.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+    let mut text = results
+        .into_iter()
+        .take(5)
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    text.truncate(text.floor_char_boundary(6500));
+    Ok((!text.is_empty()).then_some(text))
+}
+
+#[test]
+fn fresh_cross_brain_search_observes_each_roots_exclusions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    let current = base.join("current");
+    let product = base.join("product");
+    fs::create_dir(&current)?;
+    fs::create_dir_all(product.join("private"))?;
+    fs::write(product.join("brainz.toml"), "exclude_prefixes=['private']")?;
+    fs::write(product.join("private/Wrenchy.md"), "hidden")?;
+    let roots = vec![product.clone()];
+    assert!(combine_matches(&current, &roots, "Wrenchy")?.is_none());
+    fs::write(product.join("Wrenchy.md"), "New product guide")?;
+    fs::write(current.join("Wrenchy.md"), "Existing context")?;
+    let found = combine_matches(&current, &roots, "check again Wrenchy")?.context("No hits")?;
+    assert!(
+        found.starts_with("current/")
+            && found.contains("product/Wrenchy.md")
+            && !found.contains("hidden")
+    );
+    assert!(!search_allowed("Don’t search the Brain"));
+    assert!(!search_allowed("Use only the attached text"));
+    Ok(())
+}
+
 pub(crate) fn matching_notes(brain: &Path, question: &str) -> Result<Option<String>> {
     let mut text = matching_excerpts(brain, question)?.join("\n\n");
     text.truncate(text.floor_char_boundary(5000));
@@ -754,6 +903,15 @@ pub(crate) fn recent(brain: &Path) -> Result<Vec<String>> {
 }
 
 pub(super) fn excerpts(brain: &Path, question: &str, limit: usize) -> Result<Vec<String>> {
+    Ok(ranked(brain, question, limit)?
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect())
+}
+
+type Match = ((bool, usize), String);
+
+fn ranked(brain: &Path, question: &str, limit: usize) -> Result<Vec<Match>> {
     let config = preferences_for(brain)?;
     // Not `terms`, which drops meeting words like "monthly" and "review":
     // in a question they are often what's being asked about.
@@ -763,7 +921,7 @@ pub(super) fn excerpts(brain: &Path, question: &str, limit: usize) -> Result<Vec
         .filter(|word| word.len() >= 3 && !matches!(*word, "the" | "and" | "with" | "for"))
         .map(str::to_owned)
         .collect::<HashSet<_>>();
-    let filler = "what who which how are was were will have that this about from into our can could you please tell give show find summary summarize prepare draft brain work";
+    let filler = "what who which how are was were will have that this about from into our can could you please tell give show find summary summarize prepare draft brain work check again search yourself added just some info information been notes newly there does know familiarity familiar awareness brains brainz";
     keys.retain(|word| {
         !filler.split_whitespace().any(|filler| filler == word)
             && !config
@@ -847,11 +1005,8 @@ pub(super) fn excerpts(brain: &Path, question: &str, limit: usize) -> Result<Vec
         ));
     }
     matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    Ok(matches
-        .into_iter()
-        .take(limit)
-        .map(|(_, text)| text)
-        .collect())
+    matches.truncate(limit);
+    Ok(matches)
 }
 
 /// A rough word stem: "pricing", "priced" and "prices" become "pric";

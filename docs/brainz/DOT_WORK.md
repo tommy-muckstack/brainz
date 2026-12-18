@@ -16,9 +16,12 @@ checking a passage or when a suggestion is available.
 
 ## Choose context
 
-With a paired Brain, **Task only** starts with no attached notes. Open that
-control to choose an excerpt from a recent meeting in the current project
-or select **Find notes** to search across the paired Brain using your request.
+With **Brain notes** set to **Auto-read** in Crew settings, each direct task
+and follow-up searches the current Brain and other Brains opened on this Mac
+with the same provider and Auto-read permission. The active Brain gets a small
+ranking boost. A worker can request a second local search using more specific
+terms. Excluded folders are skipped. Say “use only the attachment” to limit
+the answer. Use **+** to pin an excerpt from a recent meeting or note.
 The pinned Markdown note is also offered if available. Select a source to
 preview its text. Select it again to remove it. You can include up to three
 excerpts of up to 2,000 bytes each. These are snapshots. Reopen the picker
@@ -159,8 +162,8 @@ in the note. The last two completed exchanges provide context. Use
 **Stop** to interrupt or **Retry** to try again. Select text or **Copy**
 the full response. Scroll wide tables sideways.
 
-In Quick chat, **Auto search** opts this conversation into matching notes
-from the paired Brain on each turn. It replaces any manually selected excerpts.
+In Quick chat, **Auto search** starts on and looks up matching notes on each turn.
+Turn it off in **+** or select explicit excerpts instead.
 **Sources** shows the exact excerpts included for that turn when there are
 matches. With no paired Brain or no matches, only the question and recent
 turns are used. Changing Brains blocks further requests from the old note.

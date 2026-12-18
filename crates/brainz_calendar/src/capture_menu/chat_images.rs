@@ -4,6 +4,7 @@ use gpui::{ClipboardEntry, ExternalPaths};
 use image::{ImageDecoder as _, ImageReader, codecs::jpeg::JpegEncoder};
 use std::io::{Cursor, Read as _};
 use std::os::unix::fs::OpenOptionsExt as _;
+use uuid::Uuid;
 
 pub(super) const IMAGE_QUESTION: &str = "What do you notice in the attached images?";
 const MAX_IMAGES: usize = 4;
@@ -18,6 +19,8 @@ pub(super) struct Photo {
 #[derive(Default)]
 pub(super) struct Tray {
     pub items: Vec<Photo>,
+    pub files: Vec<(String, String)>,
+    pending: Option<Uuid>,
     pub loading: bool,
     error: Option<&'static str>,
 }
@@ -108,33 +111,79 @@ impl Chat for MenuView {
     }
 }
 
+fn read_attachment(path: &Path) -> Result<(String, String)> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("Missing file name")?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    anyhow::ensure!(file.metadata()?.is_file());
+    let mut body = String::new();
+    file.take(65537).read_to_string(&mut body)?;
+    anyhow::ensure!(!body.trim().is_empty() && !body.contains('\0') && body.len() <= 65536);
+    Ok((name.to_owned(), body))
+}
+
 fn load<V: Chat>(view: &mut V, inputs: Vec<Input>, window: &mut Window, cx: &mut Context<V>) {
     let tray = view.tray();
     if tray.loading || inputs.is_empty() {
         return;
     }
-    if inputs.len() + tray.items.len() > MAX_IMAGES {
-        tray.error = Some("Attach up to four images at a time.");
+    if inputs.len() + tray.items.len() + tray.files.len() > MAX_IMAGES {
+        tray.error = Some("Attach up to four files at a time.");
         cx.notify();
         return;
     }
     tray.error = None;
     tray.loading = true;
+    let token = Uuid::new_v4();
+    tray.pending = Some(token);
     cx.notify();
     cx.spawn_in(window, async move |view, cx| {
         let result = cx
             .background_spawn(async move {
-                inputs
-                    .into_iter()
-                    .map(Input::prepare)
-                    .collect::<Result<Vec<_>>>()
+                let mut images = Vec::new();
+                let mut files = Vec::new();
+                for input in inputs {
+                    if V::ARTIFACT
+                        && let Input::File(path) = &input
+                        && path
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| {
+                                matches!(
+                                    ext.to_ascii_lowercase().as_str(),
+                                    "md" | "markdown" | "txt" | "csv" | "json"
+                                )
+                            })
+                    {
+                        files.push(read_attachment(path)?);
+                    } else {
+                        images.push(input.prepare()?);
+                    }
+                }
+                Ok::<_, anyhow::Error>((images, files))
             })
             .await;
         view.update_in(cx, |view, window, cx| {
             let tray = view.tray();
+            if tray.pending != Some(token) {
+                return;
+            }
+            tray.pending = None;
             tray.loading = false;
             match result {
-                Ok(items) => tray.items.extend(items),
+                Ok((items, files)) => {
+                    tray.items.extend(items);
+                    tray.files.extend(files);
+                }
+                Err(_) if V::ARTIFACT => {
+                    tray.error =
+                        Some("Use Markdown, TXT, JSON or CSV up to 64 KB, or an image up to 20 MB.")
+                }
                 Err(_) => {
                     tray.error = Some("Use PNG, JPEG, WebP, GIF or TIFF up to 20 MB and 32 MP.")
                 }
@@ -149,9 +198,13 @@ fn load<V: Chat>(view: &mut V, inputs: Vec<Input>, window: &mut Window, cx: &mut
 
 pub(super) fn picker<V: Chat>(tray: &Tray, cx: &Context<V>) -> impl IntoElement {
     IconButton::new("attach-chat-images", IconName::Plus)
-        .aria_label("Attach images")
+        .aria_label(if V::ARTIFACT {
+            "Attach files"
+        } else {
+            "Attach images"
+        })
         .tooltip(ui::Tooltip::text(if V::ARTIFACT {
-            "Attach images · Paste ⌘V or drop files. Other files insert their paths only."
+            "Attach notes, text files or images · Paste ⌘V or drop files"
         } else {
             "Add images to Quick chat · Paste ⌘V or drop files"
         }))
@@ -169,19 +222,31 @@ pub(super) fn choose_images<V: Chat>(view: &mut V, window: &mut Window, cx: &mut
     if !tray.can_add() {
         return;
     }
-    tray.loading = true;
+    // Finder can dismiss without delivering a selection. Only block while decoding files.
+    let token = Uuid::new_v4();
+    tray.pending = Some(token);
     tray.error = None;
     cx.notify();
     let selection = cx.prompt_for_paths(gpui::PathPromptOptions {
         files: true,
         directories: false,
         multiple: true,
-        prompt: Some("Add images".into()),
+        prompt: Some(
+            if V::ARTIFACT {
+                "Attach files"
+            } else {
+                "Add images"
+            }
+            .into(),
+        ),
     });
     cx.spawn_in(window, async move |view, cx| {
         let selected = selection.await;
         view.update_in(cx, |view, window, cx| {
-            view.tray().loading = false;
+            if view.tray().pending != Some(token) {
+                return;
+            }
+            view.tray().pending = None;
             match selected {
                 Ok(Ok(Some(files))) => load(
                     view,
@@ -190,7 +255,7 @@ pub(super) fn choose_images<V: Chat>(view: &mut V, window: &mut Window, cx: &mut
                     cx,
                 ),
                 Ok(Ok(None)) => {}
-                _ => view.tray().error = Some("Couldn’t open the image picker."),
+                _ => view.tray().error = Some("Couldn’t open the file picker."),
             }
             window.focus(&view.field().focus_handle(cx), cx);
             cx.notify();
@@ -278,34 +343,9 @@ pub(super) fn drop_files<V: Chat>(
     cx: &mut Context<V>,
 ) {
     cx.stop_propagation();
-    let (images, references): (Vec<_>, Vec<_>) = paths.paths().iter().partition(|path| {
-        !V::ARTIFACT
-            || path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| {
-                    matches!(
-                        ext.to_lowercase().as_str(),
-                        "jpg" | "jpeg" | "png" | "webp" | "gif" | "tiff" | "tif"
-                    )
-                })
-    });
-    if !references.is_empty() {
-        view.field().update(cx, |editor, cx| {
-            let mut text = editor.text(cx);
-            for path in references {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&path.to_string_lossy());
-            }
-            editor.set_text(text, window, cx);
-        });
-        window.focus(&view.field().focus_handle(cx), cx);
-    }
     load(
         view,
-        images.into_iter().cloned().map(Input::File).collect(),
+        paths.paths().iter().cloned().map(Input::File).collect(),
         window,
         cx,
     );
@@ -313,7 +353,7 @@ pub(super) fn drop_files<V: Chat>(
 
 impl Tray {
     pub fn can_add(&self) -> bool {
-        !self.loading && self.items.len() < MAX_IMAGES
+        !self.loading && self.items.len() + self.files.len() < MAX_IMAGES
     }
 
     pub fn blocked(&self) -> bool {
@@ -321,7 +361,9 @@ impl Tray {
     }
 
     pub fn question(&self, text: &str) -> String {
-        if text.trim().is_empty() && !self.items.is_empty() {
+        if text.trim().is_empty() && !self.files.is_empty() {
+            "Summarize the attached files.".into()
+        } else if text.trim().is_empty() && !self.items.is_empty() {
             IMAGE_QUESTION.into()
         } else {
             text.trim().to_owned()
@@ -329,10 +371,41 @@ impl Tray {
     }
 
     pub fn row<V: Chat>(&self, cx: &Context<V>) -> Option<AnyElement> {
-        if self.items.is_empty() && !self.loading && self.error.is_none() {
+        if self.items.is_empty() && self.files.is_empty() && !self.loading && self.error.is_none() {
             return None;
         }
         let mut row = h_flex().gap_2().flex_wrap();
+        for (index, (name, _)) in self.files.iter().enumerate() {
+            row = row.child(
+                h_flex()
+                    .max_w_full()
+                    .gap_1()
+                    .rounded_md()
+                    .px_2()
+                    .bg(gpui::rgb(0xe7edf6))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(gpui::rgb(0x263d55))
+                            .child(name.clone()),
+                    )
+                    .child(
+                        IconButton::new(("remove-file", index), IconName::Close)
+                            .aria_label("Remove file")
+                            .icon_color(Color::Custom(gpui::rgb(0x263d55).into()))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                let tray = view.tray();
+                                if index < tray.files.len() {
+                                    tray.files.remove(index);
+                                }
+                                tray.error = None;
+                                window.focus(&view.field().focus_handle(cx), cx);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
         for (index, photo) in self.items.iter().enumerate() {
             row = row.child(
                 div()
@@ -374,9 +447,20 @@ impl Tray {
         }
         if self.loading {
             row = row.child(
-                Label::new("Adding images…")
+                Label::new("Adding files…")
                     .color(Color::Muted)
                     .size(LabelSize::Small),
+            );
+        }
+        if self.loading {
+            row = row.child(
+                IconButton::new("cancel-reading", IconName::Close)
+                    .aria_label("Cancel loading")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.tray().pending = None;
+                        view.tray().loading = false;
+                        cx.notify();
+                    })),
             );
         }
         if let Some(error) = self.error {
@@ -398,6 +482,20 @@ impl Tray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_files_are_read_as_evidence_and_symlinks_are_refused() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Wrenchy.md");
+        std::fs::write(&path, "# Product guide")?;
+        assert_eq!(read_attachment(&path)?.1, "# Product guide");
+        let link = dir.path().join("alias.md");
+        std::os::unix::fs::symlink(&path, &link)?;
+        assert!(read_attachment(&link).is_err());
+        std::fs::write(&path, vec![b'x'; 65537])?;
+        assert!(read_attachment(&path).is_err());
+        Ok(())
+    }
 
     fn sample() -> Vec<u8> {
         let mut encoded = Cursor::new(Vec::new());
