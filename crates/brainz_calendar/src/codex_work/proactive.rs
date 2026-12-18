@@ -2000,6 +2000,7 @@ mod tests {
             attendee_names: vec![],
             attendee_emails: vec![],
             guest_names: vec![],
+            self_email: None,
             organizer: None,
         };
         assert!(!due(&event, now - chrono::Duration::seconds(1)));

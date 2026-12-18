@@ -4742,6 +4742,7 @@ mod tests {
             organizer: None,
             attendee_emails: Vec::new(),
             guest_names: Vec::new(),
+            self_email: None,
         }
     }
 

@@ -454,6 +454,7 @@ fn interview_prompts_use_invite_evidence_and_respect_preferences() -> Result<()>
         organizer: None,
         attendee_emails: vec![],
         guest_names: vec![],
+        self_email: None,
     };
     for title in [
         "Interview Alex Sample - Senior Product Manager, Growth",

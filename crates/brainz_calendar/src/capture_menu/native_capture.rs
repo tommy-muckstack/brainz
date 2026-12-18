@@ -1773,6 +1773,7 @@ pub(super) fn listen(cx: &mut App) {
         let mut pending = Vec::new();
         let mut last_answer: Option<Instant> = None;
         let mut coach: Option<(Uuid, Option<codex_work::interview::Coach>)> = None;
+        let mut attendance: Option<(Uuid,gpui::Task<()>)> = None;
         loop {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let Some((brain,meeting)) = cx.update(|cx| {
@@ -1788,10 +1789,12 @@ pub(super) fn listen(cx: &mut App) {
             }) else {
                 previous = None;
                 coach = None;
+                attendance = None;
                 pending.clear();
                 last_answer = None;
                 continue;
             };
+            let invite = meeting.as_ref().and_then(|m|m.event.clone());
             let may_answer = last_answer.is_none_or(|last| last.elapsed() >= ANSWER_EVERY);
             let (live, next, session, cards, still_pending, answered, next_coach) = cx
                 .background_spawn({
@@ -1839,6 +1842,22 @@ pub(super) fn listen(cx: &mut App) {
                     }
                 })
                 .await;
+            if attendance.as_ref().map(|(id,_)|*id)!=session {
+                attendance = None;
+                if let (Some(call),Some(brain),Some(event))=(live.as_ref().filter(|call|call.stopped.is_none()),brain.clone(),invite) {
+                    let started=call.started;
+                    attendance=Some((call.session,cx.background_spawn(async move {
+                        let mut seen=std::collections::HashSet::new();
+                        loop {
+                            if let Err(error)=codex_work::integrations::people::poll(&brain,&event,started,&mut seen).await {
+                                log::warn!("Could not update the People directory: {error}");
+                            }
+                            #[allow(clippy::disallowed_methods, reason="independent attendance check off the UI thread")]
+                            smol::Timer::after(Duration::from_secs(60)).await;
+                        }
+                    })));
+                }
+            }
             coach = next_coach;
             pending = still_pending;
             if answered {
