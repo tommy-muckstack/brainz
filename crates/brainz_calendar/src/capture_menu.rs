@@ -1477,7 +1477,12 @@ impl MenuView {
         let ask = cx.new(brainz_ai::QuickAsk::new);
         let observer = cx.observe(&ask, |_, _, cx| cx.notify());
         let ask_input = cx.subscribe(&editor, |_, _, event: &editor::EditorEvent, cx| {
-            if matches!(event, editor::EditorEvent::BufferEdited) {
+            if matches!(
+                event,
+                editor::EditorEvent::BufferEdited
+                    | editor::EditorEvent::Focused
+                    | editor::EditorEvent::Blurred
+            ) {
                 cx.notify();
             }
         });
@@ -3828,7 +3833,7 @@ impl Render for MenuView {
                     .px_3()
                     .pt_3()
                     .pb_1()
-                    .child(self.pinned_composer(cx)),
+                    .child(self.pinned_composer(window, cx)),
             )
             .child(
                 div()

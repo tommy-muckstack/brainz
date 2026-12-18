@@ -80,9 +80,9 @@ impl MenuView {
         self.open_brain_file(relative, cx)
     }
 
-    pub(super) fn pinned_composer(&self, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn pinned_composer(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         if !self.composing {
-            return self.command_center(cx);
+            return self.command_center(window, cx);
         }
         let inbox = self.dot_inbox.as_ref();
         let full = inbox.is_some_and(|inbox| {

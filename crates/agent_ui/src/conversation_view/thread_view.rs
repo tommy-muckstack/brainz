@@ -11629,12 +11629,14 @@ impl ThreadView {
                     ),
                 )
             })
-            .child(
+            .child(crate::message_editor::copyable_image(
+                ("copy-output-image", image.id as usize),
+                image.clone(),
                 img(image)
                     .max_w_96()
                     .max_h_96()
                     .object_fit(ObjectFit::ScaleDown),
-            )
+            ))
             .into_any_element()
     }
 

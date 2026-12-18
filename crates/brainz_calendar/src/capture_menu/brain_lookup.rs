@@ -718,12 +718,12 @@ impl Render for AnswerNote {
                             .child(Label::new(self.question.clone()).truncate()),
                     )
                     .when(!reviewing, |row| {
-                        row.children(self.sent.iter().map(|image| {
-                            div().size(px(32.)).rounded_md().overflow_hidden().child(
-                                img(image.preview.clone())
-                                    .size_full()
-                                    .object_fit(ObjectFit::Contain),
-                            )
+                        row.children(self.sent.iter().enumerate().map(|(index, image)| {
+                            div()
+                                .size(px(32.))
+                                .rounded_md()
+                                .overflow_hidden()
+                                .child(image.copyable_preview(("copy-sent-photo", index)))
                         }))
                     })
                     .when(

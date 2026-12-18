@@ -2952,13 +2952,15 @@ impl MessageEditor {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_image_in_tab(crease_id, window, cx);
                             }))
-                            .child(
+                            .child(copyable_image(
+                                ("copy-chat-image", ix),
+                                image.clone(),
                                 gpui::img(image)
                                     .w(px(140.))
                                     .h(px(80.))
                                     .rounded_md()
                                     .object_fit(gpui::ObjectFit::Contain),
-                            ),
+                            )),
                         None => this
                             .border_1()
                             .border_color(border)
@@ -3261,6 +3263,26 @@ fn build_chunks_from_creases(
         }
     }
     (chunks, tracked_buffers)
+}
+
+/// Copy the encoded attachment itself. The displayed image may have been
+/// scaled to the thumbnail box or constrained by the thread width.
+pub(crate) fn copyable_image(
+    id: impl Into<gpui::ElementId>,
+    image: Arc<Image>,
+    preview: impl IntoElement + 'static,
+) -> AnyElement {
+    ui::right_click_menu(id)
+        .trigger(move |_, _, _| preview)
+        .menu(move |window, cx| {
+            let image = image.clone();
+            ContextMenu::build(window, cx, move |menu, _, _| {
+                menu.entry("Copy Image", None, move |_, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                })
+            })
+        })
+        .into_any_element()
 }
 
 fn image_preview_task_for_mention(
@@ -7045,6 +7067,25 @@ mod tests {
             assert!(
                 message.bottom() >= text.bottom(),
                 "the bubble must include its text"
+            );
+            cx.simulate_mouse_down(
+                preview.center(),
+                gpui::MouseButton::Right,
+                gpui::Modifiers::default(),
+            );
+            cx.simulate_mouse_up(
+                preview.center(),
+                gpui::MouseButton::Right,
+                gpui::Modifiers::default(),
+            );
+            let copy = cx
+                .debug_bounds("MENU_ITEM-Copy Image")
+                .expect("image context menu");
+            cx.simulate_click(copy.center(), gpui::Modifiers::default());
+            let clipboard = cx.read_from_clipboard().expect("copied attachment");
+            assert!(
+                matches!(clipboard.entries(), [gpui::ClipboardEntry::Image(copied)]
+                if copied.bytes == image_bytes && copied.format == gpui::ImageFormat::Png)
             );
             let strip = cx.debug_bounds("BRAINZ_IMAGE_STRIP").expect("image strip");
             assert!(strip.size.height < gpui::px(110.), "images must not wrap");

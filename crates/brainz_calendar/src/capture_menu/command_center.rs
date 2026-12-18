@@ -474,7 +474,7 @@ impl MenuView {
         }
         let text = self.editor.read(cx).text(cx).trim().to_owned();
         if self.images.blocked()
-            || (text.is_empty() && self.images.items.is_empty())
+            || text.is_empty()
             || self.closing
             || self.command.editing.is_some()
         {
@@ -1224,7 +1224,7 @@ impl MenuView {
             .into_any_element()
     }
 
-    pub(super) fn command_center(&self, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn command_center(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let local = self.local_command();
         if local && let Some((role, ed)) = &self.command.editing {
             return self.role_editor(*role, ed, cx);
@@ -1235,12 +1235,25 @@ impl MenuView {
         let attached = !self.images.items.is_empty();
         let quick = attached || !local || self.command.quick_chat;
         let lead = if quick { Role::Brainz } else { plan.lead };
+        let send_disabled = self.dot_submitting
+            || self.images.blocked()
+            || text.trim().is_empty()
+            || ((attached || !native_capture::demo_command(&text))
+                && if quick {
+                    !self.ask.read(cx).configured()
+                } else {
+                    !self.dot_online
+                });
         let mut panel = v_flex()
             .gap_2()
             .p_2()
             .rounded(px(18.))
             .border_1()
-            .border_color(colors.border_variant)
+            .border_color(if self.editor.focus_handle(cx).is_focused(window) {
+                gpui::rgb(0xf6d779).into()
+            } else {
+                colors.border_variant
+            })
             .bg(colors.element_background)
             .id("quick-chat-composer")
             .capture_action(cx.listener(chat_images::paste))
@@ -1318,25 +1331,26 @@ impl MenuView {
                             .debug_selector(|| "ask-send".into())
                             .flex_none()
                             .rounded_full()
-                            .bg(gpui::rgb(0xf6d779))
+                            .bg(if send_disabled {
+                                colors.element_hover
+                            } else {
+                                gpui::rgb(0xf6d779).into()
+                            })
                             .child(
                                 IconButton::new("ask-submit", IconName::ArrowUp)
-                                    .hover_background(gpui::rgb(0xffe699).into())
-                                    .active_background(gpui::rgb(0xecc663).into())
-                                    .icon_color(Color::Custom(gpui::rgb(0x292620).into()))
+                                    .when(!send_disabled, |button| {
+                                        button
+                                            .hover_background(gpui::rgb(0xffe699).into())
+                                            .active_background(gpui::rgb(0xecc663).into())
+                                    })
+                                    .icon_color(if send_disabled {
+                                        Color::Muted
+                                    } else {
+                                        Color::Custom(gpui::rgb(0x292620).into())
+                                    })
                                     .aria_label("Send request")
                                     .tooltip(Tooltip::text("Send  ↵"))
-                                    .disabled(
-                                        self.dot_submitting
-                                            || self.images.blocked()
-                                            || (text.trim().is_empty() && !attached)
-                                            || ((attached || !native_capture::demo_command(&text))
-                                                && if quick {
-                                                    !self.ask.read(cx).configured()
-                                                } else {
-                                                    !self.dot_online
-                                                }),
-                                    )
+                                    .disabled(send_disabled)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.send_command(window, cx)
                                     })),
