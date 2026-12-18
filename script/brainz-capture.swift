@@ -581,7 +581,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
             }
             if let widget, !sources.isEmpty {
                 var job = PendingTranscript(entry: entry, sources: sources, title: widget.title, notes: widget.note,
-                                            preamble: widget.preamble, saveToBrain: widget.publishMeeting, saved: saved)
+                                            preamble: widget.preamble, saveToBrain: widget.publishMeeting, saved: saved,
+                                            guests: BrainDestination.guests)
                 do {
                     job.liveWords = TranscriptText.counts(widget.snapshot.lines)
                     try job.store(in: folder)
@@ -759,6 +760,11 @@ struct BrainzCapture {
         case "transcribe":
             guard args.count == 2, let id = UUID(uuidString: args[1]) else { throw CaptureError.invalidCommand }
             try await TranscriptJob.run(root.appendingPathComponent(id.uuidString), workspace: workspace)
+        case "name-voice":
+            // name-voice <meeting id> <Speaker N> <name>; an empty name means "not sure".
+            guard args.count == 4, let id = UUID(uuidString: args[1]) else { throw CaptureError.invalidCommand }
+            try VoiceNaming.answer(root.appendingPathComponent(id.uuidString), label: args[2], name: args[3],
+                                   workspace: workspace)
         case "transcribe-video":
             guard args.count == 2, let id = UUID(uuidString: args[1]) else { throw CaptureError.invalidCommand }
             let movie = root.appendingPathComponent(id.uuidString).appendingPathComponent(Kind.video.file)
@@ -950,9 +956,40 @@ struct PendingTranscript: Codable {
     var saved: BrainDestination.Rendered?
     var liveWords: [String: Int]?
     var attempts = 0
+    /// Who was on the invite, to name voices. Optional for jobs queued
+    /// before this was saved.
+    var guests: [String]?
 
     func store(in folder: URL) throws {
         try JSONEncoder().encode(self).write(to: folder.appendingPathComponent(Self.file), options: .atomic)
+    }
+}
+
+/// Your answer to "Who was Speaker 2?": remembers the voice and puts the
+/// name in this meeting's transcripts, here and in the Brain.
+enum VoiceNaming {
+    static func clean(_ name: String) -> String {
+        String(name.filter { !"*\n\r[]<>`|#".contains($0) }.trimmingCharacters(in: .whitespaces).prefix(80))
+    }
+
+    static func answer(_ folder: URL, label: String, name: String, workspace: URL?,
+                       library url: URL = VoiceLibrary.standard) throws {
+        guard label.hasPrefix("Speaker "), var pending = VoiceQuestions.load(folder) else { return }
+        var library = VoiceLibrary.load(url)
+        let renamed = pending.answer(label, name: clean(name), library: &library)
+        if !renamed.isEmpty { try library.save() }
+        try pending.store(in: folder)
+        guard !renamed.isEmpty else { return }
+        let text = folder.appendingPathComponent("Text.md")
+        if regular(text), var document = try? String(contentsOf: text, encoding: .utf8) {
+            for (from, to) in renamed { document = document.replacingOccurrences(of: "**\(from) · ", with: "**\(to) · ") }
+            try Data(document.utf8).write(to: text, options: .atomic)
+        }
+        let note = folder.appendingPathComponent("BrainNote.txt")
+        if let workspace, regular(note), let name = try? String(contentsOf: note, encoding: .utf8),
+           let destination = BrainDestination(workspace) {
+            try destination.renameSpeakers(note: name.trimmingCharacters(in: .whitespacesAndNewlines), renamed)
+        }
     }
 }
 
@@ -1015,7 +1052,7 @@ enum TranscriptJob {
             job.attempts += 1
             try job.store(in: folder)
             if job.attempts > 1 { try await Task.sleep(for: .seconds(2 * (job.attempts - 1))) }
-            if let candidate = try? await CallTranscript.lines(job.sources, in: folder, tekmetric: TranscriptText.isTekmetric(workspace)),
+            if let candidate = try? await CallTranscript.lines(job.sources, in: folder, guests: job.guests ?? job.saved?.guests ?? [], title: job.title, voices: VoiceLibrary.load(), tekmetric: TranscriptText.isTekmetric(workspace)),
                TranscriptText.coversLive(candidate, job.liveWords ?? [:]) {
                 lines = candidate
             }

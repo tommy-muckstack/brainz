@@ -406,6 +406,32 @@ struct CaptureChecks {
         precondition(TranscriptText.coversLive(turns, TranscriptText.counts(phrases)))
     }
 
+    @MainActor static func meetingNoteChecks() {
+        let text = MeetingNoteText(frame: NSRect(x: 0, y: 0, width: 180, height: 200))
+        text.isRichText = false
+        let pasted = "* A long question that wraps onto another line\n- Next 👋"
+        text.insertText(pasted, replacementRange: text.selectedRange())
+        precondition(text.string == pasted)
+        let style = text.textStorage?.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+        precondition((style?.headIndent ?? 0) > 0)
+        precondition(text.textStorage?.attribute(.glyphInfo, at: 0, effectiveRange: nil) != nil)
+        text.insertNewline(nil)
+        precondition(text.string == pasted + "\n- ")
+        text.insertNewline(nil)
+        precondition(text.string == pasted + "\n")
+        text.setSelectedRange(NSRange(location: 0, length: pasted.utf16.count))
+        text.toggleList(numbered: true)
+        precondition(text.string == "1. A long question that wraps onto another line\n2. Next 👋\n")
+        text.toggleList(numbered: true)
+        precondition(text.string == "A long question that wraps onto another line\nNext 👋\n")
+        text.string = "  9) Example"
+        text.setSelectedRange(NSRange(location: text.string.utf16.count, length: 0))
+        text.insertNewline(nil)
+        precondition(text.string == "  9) Example\n  10) ")
+        text.deleteBackward(nil)
+        precondition(text.string == "  9) Example\n")
+    }
+
     @MainActor static func main() async throws {
         transcriptTextChecks()
         try setupChecks()
@@ -487,6 +513,7 @@ struct CaptureChecks {
                      && grouped[1].pending == "I'll tell the team" && TranscriptRow.label("Me") == "You")
         let meeting = root.appendingPathComponent("meeting")
         try privateFolder(meeting)
+        meetingNoteChecks()
         let widget = MeetingWidget(folder: meeting, started: now, status: "", stop: {})
         precondition(!widget.publishMeeting)
         let paired = MeetingWidget(folder: meeting, started: now, status: "", brainName: "Example", stop: {})
@@ -613,6 +640,53 @@ struct CaptureChecks {
         precondition(Speakers.label(phrases, voices) == ["Speaker 2", "Speaker 3", "Speaker 2", "Call"])
         precondition(Speakers.label(phrases, [Speakers.Segment(speaker: "1", start: 0, end: 40)]) == nil)
         precondition(Speakers.label(phrases, []) == nil)
+        // Voice library: known voices by fingerprint, the last invitee by elimination, questions for the rest.
+        func unit(_ axis: Int) -> [Float] { (0..<64).map { $0 == axis ? 1 : 0.02 } }
+        func profile(_ name: String, _ axis: Int, confirmed: Bool = true) -> VoiceLibrary.Profile {
+            VoiceLibrary.Profile(name: name, embedding: unit(axis), samples: 3, confirmed: confirmed, updated: Date())
+        }
+        let three = Speakers.Analysis(segments: voices, voices: ["7": unit(1), "3": unit(2)])
+        let known = Speakers.resolve(phrases, three, guests: ["Ada", "Grace"], library: [profile("Ada", 1)])
+        precondition(known.labels == ["Ada", "Grace", "Ada", "Call"], "\(String(describing: known.labels))")
+        precondition(known.learned.map(\.name).sorted() == ["Ada", "Grace"] && known.questions.isEmpty)
+        let unknown = Speakers.resolve(phrases, three, guests: ["Ada", "Grace", "Lin"], library: [])
+        precondition(unknown.labels == ["Speaker 2", "Speaker 3", "Speaker 2", "Call"] && unknown.learned.isEmpty)
+        precondition(unknown.questions.map(\.label) == ["Speaker 2", "Speaker 3"]
+                     && unknown.questions[0].candidates == ["Ada", "Grace", "Lin"])
+        // One-to-one: the one voice is the one guest, learned for next time.
+        let solo = Speakers.Analysis(segments: [Speakers.Segment(speaker: "1", start: 0, end: 40)], voices: ["1": unit(4)])
+        let pair = Speakers.resolve(phrases, solo, guests: ["Ada"], library: [])
+        precondition(pair.labels == ["Ada", "Ada", "Ada", "Ada"] && pair.learned.map(\.name) == ["Ada"])
+        // A stored voice that sounds clearly different from the invitee is not overwritten by a guess.
+        let wrong = Speakers.resolve(phrases, solo, guests: ["Ada"], library: [profile("Ada", 9)])
+        precondition(wrong.labels == nil && wrong.learned.isEmpty)
+        precondition(Speakers.resolve(phrases, solo, guests: [], library: []).labels == nil)
+        // A near tie between two stored names is not a match.
+        let tie = Speakers.resolve(phrases, solo, guests: [], library: [
+            VoiceLibrary.Profile(name: "Ada", embedding: unit(4).enumerated().map { $0.offset == 5 ? 0.3 : $0.element },
+                                 samples: 1, confirmed: true, updated: Date()),
+            VoiceLibrary.Profile(name: "Lin", embedding: unit(4).enumerated().map { $0.offset == 6 ? 0.3 : $0.element },
+                                 samples: 1, confirmed: true, updated: Date())])
+        precondition(tie.labels == nil)
+        // Answering one question removes that name and settles the last voice by elimination.
+        var library = VoiceLibrary(url: root.appendingPathComponent("Voices-test.json"), profiles: [])
+        var asked = VoiceQuestions(title: "Sync", questions: [
+            Speakers.Question(label: "Speaker 2", embedding: unit(1), quote: "", candidates: ["Ada", "Grace"]),
+            Speakers.Question(label: "Speaker 3", embedding: unit(2), quote: "", candidates: ["Ada", "Grace"])])
+        let settled = asked.answer("Speaker 2", name: "Ada", library: &library)
+        precondition(settled.map(\.1) == ["Ada", "Grace"] && asked.questions.isEmpty)
+        precondition(library.profiles.map(\.name) == ["Ada", "Grace"] && library.profiles[0].confirmed && !library.profiles[1].confirmed)
+        // Guesses don't move a voice you named; your own answers do.
+        library.learn(.init(name: "Ada", embedding: unit(7), confirmed: false))
+        precondition(library.profiles[0].embedding == unit(1) && library.profiles[0].samples == 1)
+        library.learn(.init(name: "Speaker 4", embedding: unit(3), confirmed: true))
+        library.learn(.init(name: "You", embedding: unit(3), confirmed: true))
+        precondition(library.profiles.count == 2)
+        try library.save()
+        precondition(VoiceLibrary.load(library.url).profiles == library.profiles)
+        let mode = try FileManager.default.attributesOfItem(atPath: library.url.path)[.posixPermissions] as? Int
+        precondition(mode == 0o600)
+        precondition(VoiceNaming.clean("**Ada**\n[x]") == "Adax")
         precondition(MeetingShots.changed([0, 0, 0, 0], [255, 255, 0, 0]) && !MeetingShots.changed([10, 10], [12, 11]))
         let other = root.appendingPathComponent("other")
         try privateFolder(other)
