@@ -82,6 +82,33 @@ there was no live search, Brainz says so on the result. No messages are sent.
   excerpt, check access at delivery and allow revocation. Keep versions,
   notes, prompts, credentials and prior turns out of that payload by default.
 
+## Find a product opportunity
+
+In a paired Brain, describe a goal, a symptom or a constraint in Ask Brainz.
+Try “How might we get more shops to try two-way texting?”, “Activation has
+stalled. Where should we focus?” or “Find a quick win for retention without
+backend changes.” Look for **Opportunity · Read only** before sending.
+For other wording, choose **Find a product opportunity** under **Agents and
+prompts**. It keeps your text and lets you edit before sending.
+
+Brainz asks Research to check permitted sources, compare alternatives, and
+propose a measurable test. Look for customer evidence, a comparable flow,
+implementation assumptions, a primary metric and a guardrail. Treat missing
+data as a gap. The existing connector permissions and approval steps apply.
+A request to work offline, attached notes, Quick chat or a private specialist
+selection keeps automatic opportunity research off.
+
+**Coding review** is on by default for recognized opportunities. Turn it
+off before sending or say “skip the review.” It uses one additional run
+when available. The reviewer gets the request, the latest direction, up to
+9,000 characters of the proposal and the prototype. It cannot open tools or
+inspect the codebase. Its critique appears separately in the result.
+
+For UI proposals, open **Try prototype** in the result to step through
+the proposed interaction. Use **Back**, **Restart** or **Back to brief**.
+These screens simulate the flow locally. They cannot send messages, change
+production data or run code.
+
 ## Ask a quick question {#quick-ask}
 
 Use the Mac app built with `script/brainz-local`. **Continue with ChatGPT**
@@ -642,3 +669,14 @@ swiftc -parse-as-library -D OAUTH_TEST script/brainz-chatgpt.swift \
 target/test-brainz-chatgpt
 python3 -m unittest discover -s script -p 'test_brainz_*.py'
 ```
+
+### Concept wireframes
+
+Ask for a sketch in a task, for example “Show an upgrade prompt with a second way to talk to sales.” Product opportunities and market inspiration can include a wireframe automatically. Try “Compare a docked assistant with a floating panel” or “Show that idea as an inline prompt” in task chat. A new drawing replaces the previous preview for that task. Text-only replies leave the preview in place.
+
+Click the picture or **Expand** for a larger view. **Copy PNG** copies the whole sheet at double resolution. **Back to brief** returns to the editable text. **Try prototype** opens the separate interactive flow when available.
+
+Brainz draws up to two concepts using seven local layouts. Labels come from the response. The surrounding placeholders and chart shapes are illustrative. Only the layout and bounded text fields are saved with the task. Unsupported drawings leave the written answer available.
+
+![A trial modal with the sales link annotated](images/concept-modal.png)
+![The same assistant docked and floating](images/concept-assistants.png)

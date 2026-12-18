@@ -7,6 +7,7 @@ use super::*;
 #[path = "canvas_png.rs"]
 mod png;
 use editor::display_map::{BlockPlacement, BlockProperties, BlockStyle};
+pub(super) use png::rasterize;
 use serde::{Deserialize, Serialize};
 use std::{cell::Cell, rc::Rc};
 

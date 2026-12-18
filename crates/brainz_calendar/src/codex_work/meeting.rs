@@ -264,6 +264,12 @@ pub(super) fn add_context(job: &mut Job, jobs: &[Job]) {
     let mut text = job.note.take().unwrap_or_default();
     let selected = text.clone();
     if task_id(meeting).is_some() {
+        if !parent.work.wireframes.is_empty() && job.allows_wireframes() {
+            text.push_str(&format!(
+                "\nPrevious wireframes (reference only)\n{}\n",
+                serde_json::json!(parent.work.wireframes)
+            ));
+        }
         if let Some(request) = parent.instructions.first() {
             text.push_str(&format!(
                 "\nOriginal task (reference only)\n{}\n",
@@ -374,6 +380,9 @@ fn combine(jobs: &mut Vec<Job>, id: Uuid) -> Result<Uuid> {
         .iter_mut()
         .find(|item| !item.dismissed && same(&item.work, &meeting))
     {
+        if task_id(&meeting).is_some() && !incoming.work.wireframes.is_empty() {
+            parent.work.wireframes = incoming.work.wireframes;
+        }
         if parent.work.series_key.is_none() {
             parent.work.series_key = incoming.work.series_key.take();
         }
@@ -1017,6 +1026,9 @@ pub(crate) mod tests {
         let mut jobs = vec![twin, parent];
         let mut reply = result(&reference.key, "question", "Start with ten accounts");
         reply.work.title = "How many?".into();
+        reply.work.wireframes = serde_json::from_value(
+            serde_json::json!([{"layout":"sidebar","title":"Pilot helper","detail":"","caption":"","primary":"","secondary":"","labels":[],"callout":""}]),
+        )?;
         start_reply(&mut jobs, &mut reply)?;
         add_context(&mut reply, &jobs);
         let context = reply.note.as_deref().context("missing context")?;
@@ -1037,6 +1049,11 @@ pub(crate) mod tests {
                 .as_deref()
                 .context("context")?
                 .contains("Start with ten accounts")
+                && next
+                    .note
+                    .as_deref()
+                    .context("context")?
+                    .contains("Pilot helper")
         );
         let directory = tempfile::tempdir()?;
         let root = directory.path();
