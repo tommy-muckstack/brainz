@@ -706,22 +706,10 @@ mod native {
             (self.shape.path, self.color)
         }
 
-        pub(crate) fn apply(self, cx: &mut App) {
-            let Some(index) = AVATAR_SHAPES
-                .iter()
-                .position(|shape| shape.name == self.shape.name)
-            else {
-                return;
-            };
-            let palette = self.shape.palette;
-            AVATAR_SHAPE.store(index, Ordering::Relaxed);
-            palette
-                .selected
-                .store(palette.index_for(self.color), Ordering::Relaxed);
-            std::fs::write(avatar_shape_file(), self.shape.name).log_err();
-            std::fs::write(paths::data_dir().join(palette.file), self.color).log_err();
-            refresh_avatar(cx);
-            cx.defer(crate::sticky::refresh);
+        pub(crate) fn restore(body: &str, color: &str) -> Option<Self> {
+            let shape = AVATAR_SHAPES.iter().find(|shape| shape.path == body)?;
+            let (color, _) = AVATAR_COLORS.iter().find(|(name, _)| *name == color)?;
+            Some(Self { shape, color })
         }
     }
 

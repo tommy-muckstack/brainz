@@ -237,6 +237,7 @@ pub(super) fn start_reply(jobs: &mut [Job], job: &mut Job) -> Result<()> {
     parent.automatic = None;
     parent.work.temporary_until = None;
     job.work.project_id = parent.work.project_id.clone();
+    job.work.task_avatar = parent.work.task_avatar.clone();
     let lead = parent.lead();
     let reviewer = job
         .plan
@@ -261,6 +262,18 @@ pub(super) fn add_context(job: &mut Job, jobs: &[Job]) {
     else {
         return;
     };
+    if manual(job) {
+        job.search_topic = parent
+            .work
+            .sections
+            .iter()
+            .rev()
+            .filter(|part| part.kind() == "Q&A")
+            .take(2)
+            .map(|part| part.title.chars().take(180).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
     let mut text = job.note.take().unwrap_or_default();
     let selected = text.clone();
     if task_id(meeting).is_some() {
@@ -304,6 +317,15 @@ pub(super) fn add_context(job: &mut Job, jobs: &[Job]) {
     for part in parts {
         if text.len() >= 12000 {
             break;
+        }
+        for (question, clarification) in &part.prior_turns {
+            if text.len() >= 12000 {
+                break;
+            }
+            text.push_str(&format!(
+                "You · {question}\nAgent · {}\n",
+                clarification.as_deref().unwrap_or_default()
+            ));
         }
         text.push_str(&format!(
             "{} · {}\n{}\n",
@@ -349,6 +371,7 @@ fn combine(jobs: &mut Vec<Job>, id: Uuid) -> Result<Uuid> {
     let mut incoming = jobs.remove(index);
     let meeting = incoming.work.meeting.clone().context("Missing meeting")?;
     let mut part = Section {
+        prior_turns: std::mem::take(&mut incoming.prior_turns),
         replace_selection: incoming.replace_selection,
         suggestion: incoming.work.suggestion.take(),
         key: format!("live:prep:{id}"),
@@ -716,6 +739,7 @@ pub(crate) fn edit(root: &Path, id: Uuid, key: &str, change: Change) -> Result<S
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Related {
+    pub prior_turns: Vec<(String, Option<String>)>,
     pub id: Uuid,
     pub approval: bool,
     pub key: String,
@@ -741,6 +765,7 @@ pub(crate) fn related(root: &Path, meeting: &MeetingRef) -> Option<Vec<Related>>
                         .is_some_and(|other| other.key == meeting.key)
             })
             .map(|job| Related {
+                prior_turns: job.prior_turns.clone(),
                 id: job.work.id,
                 approval: job.work.approval.is_some(),
                 key: job

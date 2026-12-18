@@ -103,6 +103,8 @@ pub struct Suggestion {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Section {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) prior_turns: Vec<(String, Option<String>)>,
     #[serde(skip)]
     pub(crate) replace_selection: bool,
     #[cfg(target_os = "macos")]
@@ -146,6 +148,8 @@ impl Section {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Work {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) task_avatar: Option<(String, String)>,
     // Derived from the queue's plan. Scheduling slots and connector labels can
     // both change during a run without changing who owns the conversation.
     #[cfg(target_os = "macos")]

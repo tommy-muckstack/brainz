@@ -8,6 +8,7 @@ use ui::Tooltip;
 #[derive(Default)]
 pub(super) struct Composer {
     pub(super) sources: Sources,
+    pub(super) avatar: Option<quick_capture::AvatarLook>,
     avatar_choices: Vec<quick_capture::AvatarLook>,
     lead: Option<Role>,
     reviewer: Option<Role>,
@@ -746,13 +747,16 @@ impl MenuView {
     fn composer_avatar(&self, lead: Role, cx: &Context<Self>) -> impl IntoElement {
         let choices = &self.command.avatar_choices;
         let colors = cx.theme().colors();
-        let face = quick_capture::current_look()
+        let face = self
+            .command
+            .avatar
+            .or_else(quick_capture::current_look)
             .map(worker_faces::Face::from_look)
             .unwrap_or_else(|| lead.face());
         let trigger = div()
             .id("ask-avatar")
             .debug_selector(|| "ask-avatar".into())
-            .aria_label(format!("{} · Change avatar", lead.name()))
+            .aria_label(format!("{} · Choose an avatar for this task", lead.name()))
             .relative()
             .flex_none()
             .cursor_pointer()
@@ -801,7 +805,7 @@ impl MenuView {
                             .render(38.),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        look.apply(cx);
+                        this.command.avatar = Some(look);
                         this.dismiss_add_menu(window, cx);
                     }))
             }));
@@ -1468,10 +1472,11 @@ impl MenuView {
                     Button::new("quick-chat", "Quick chat")
                         .toggle_state(quick)
                         .tooltip(Tooltip::text(
-                            "Open a conversation with optional Brain notes",
+                            "Search connected Brains with each question",
                         ))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.command.quick_chat = true;
+                            this.command.sources.auto = this.command.sources.selected.is_empty();
                             this.command.expanded = false;
                             this.command.reviewer = None;
                             window.focus(&this.editor.focus_handle(cx), cx);
@@ -1737,6 +1742,8 @@ mod tests {
             "great PLS triggers",
             "Find me great product-led sales triggers",
             "Show checkout UX inspiration",
+            "Are you able to use Mobbin for some research?",
+            "Search Mobbin for account screens",
         ] {
             let plan = Composer::default().route(request, true);
             assert_eq!(plan.label(), "Research");
@@ -1744,6 +1751,7 @@ mod tests {
         }
         for request in [
             "no tools, find me onboarding inspiration",
+            "Do not use Mobbin for research",
             "rewrite this onboarding flow",
             "Explain PLS triggers",
             "PLS triggers from these notes only",
@@ -1865,8 +1873,19 @@ mod tests {
                 5
             );
         });
-        cx.simulate_keystrokes("escape");
+        let previous = quick_capture::current_look().map(|look| look.artwork());
+        let choice = menu.read_with(cx, |menu, _| menu.command.avatar_choices[0].artwork());
+        let target = cx.debug_bounds("avatar-choice-0").expect("task avatar");
+        cx.simulate_click(target.center(), Default::default());
         cx.run_until_parked();
+        assert_eq!(
+            menu.read_with(cx, |menu, _| menu.command.avatar.map(|look| look.artwork())),
+            Some(choice)
+        );
+        assert_eq!(
+            quick_capture::current_look().map(|look| look.artwork()),
+            previous
+        );
         assert!(cx.debug_bounds("avatar-choice-0").is_none());
         let trigger = cx.debug_bounds("ask-add").expect("plus");
         let composer = cx.debug_bounds("avatar-composer").expect("composer");
