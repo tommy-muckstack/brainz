@@ -387,7 +387,27 @@ struct CaptureChecks {
         }
     }
 
+    static func transcriptTextChecks() {
+        let sample = "Tech Metric and techmetric. Check tech metrics."
+        precondition(TranscriptText.normalized(sample, tekmetric: true) == "Tekmetric and Tekmetric. Check tech metrics.")
+        precondition(TranscriptText.normalized(sample, tekmetric: false) == sample)
+        precondition(!TranscriptText.isTekmetric(nil))
+        precondition(TranscriptText.isTekmetric(URL(fileURLWithPath: "/work/tekmetric-context")))
+        let phrases = [MeetingLine(speaker: "Me", time: "00:00", text: "One."),
+                       MeetingLine(speaker: "Me", time: "00:03", text: "Two."),
+                       MeetingLine(speaker: "Call", time: "00:05", text: "Three."),
+                       MeetingLine(speaker: "Call", time: "00:06", text: "Four."),
+                       MeetingLine(speaker: "Call", time: "00:30", text: "Five.")]
+        let turns = TranscriptText.paragraphs(phrases, oneGuest: true)
+        precondition(turns.count == 3 && turns.first?.text == "One. Two." && turns.first?.time == "00:00")
+        precondition(TranscriptText.paragraphs(phrases, oneGuest: false).count == 4)
+        precondition(!TranscriptText.coversLive(turns, ["Call": 100]))
+        precondition(!TranscriptText.coversLive([], ["Me": 1]))
+        precondition(TranscriptText.coversLive(turns, TranscriptText.counts(phrases)))
+    }
+
     @MainActor static func main() async throws {
+        transcriptTextChecks()
         try setupChecks()
         if let folder = ProcessInfo.processInfo.environment["BRAINZ_CHROME_IMAGES"] {
             VideoChromeImages.write(to: URL(fileURLWithPath: folder))
