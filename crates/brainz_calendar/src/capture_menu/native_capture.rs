@@ -62,6 +62,47 @@ pub(super) struct CaptionFrame {
 
 type CaptionSender = smol::channel::Sender<CaptionFrame>;
 
+// The capture helper streams caption frames out and receives only the current
+// card over its private stdin. Keep neither a backlog nor a file of excerpts.
+struct MeetingStream {
+    captions: CaptionSender,
+    notices: smol::channel::Receiver<String>,
+    executor: gpui::BackgroundExecutor,
+}
+
+struct WidgetNotices {
+    sender: smol::channel::Sender<String>,
+    displayed: Option<(Uuid, Uuid)>,
+}
+
+impl WidgetNotices {
+    fn update(&mut self, card: Option<crate::call_cards::Card>, session: Uuid) {
+        use crate::call_cards::Live;
+        let id = card.as_ref().map(|card| (session, card.id));
+        if self.displayed == id {
+            return;
+        }
+        self.displayed = id;
+        let notice = card.map(|card| {
+            let label = match card.live {
+                Some(Live::Working { .. }) => card.title.as_str(),
+                Some(Live::Answer { .. }) => "Answer ready",
+                Some(Live::Suggestion { .. }) => "Review task",
+                None => &card.title,
+            };
+            serde_json::json!({
+                "label": label.chars().take(80).collect::<String>(),
+                "excerpt": card.excerpt.chars().take(240).collect::<String>()
+            })
+        });
+        let frame = serde_json::json!({"session": session, "notice": notice});
+        // The receiver closes as the helper exits.
+        if self.sender.force_send(format!("{frame}\n")).is_err() {
+            self.displayed = None;
+        }
+    }
+}
+
 fn caption_stream(cx: &mut App) -> (Entity<Option<CaptionFrame>>, CaptionSender) {
     // Speech corrections replace the preceding snapshot, even if the UI is busy.
     let (sender, receiver) = smol::channel::bounded(1);
@@ -120,6 +161,20 @@ pub(super) struct LiveCall {
 }
 
 impl Recorder {
+    pub(super) fn sync_widget(&mut self, calls: &crate::call_cards::Stack, now: Instant) {
+        let Some(notices) = &mut self.notices else {
+            return;
+        };
+        if let Some(call) = &self.live
+            && !self.saving
+            && call.stopped.is_none()
+        {
+            notices.update(calls.current_for(call.session, now), call.session);
+        } else if let Some((session, _)) = notices.displayed {
+            notices.update(None, session);
+        }
+    }
+
     pub(super) fn captions_for<'a>(
         &'a self,
         root: &Path,
@@ -169,6 +224,7 @@ pub(super) struct Review {
 #[derive(Default)]
 pub(super) struct Recorder {
     live: Option<LiveCall>,
+    notices: Option<WidgetNotices>,
     captions: Option<Entity<Option<CaptionFrame>>>,
     meeting: Option<dot_work::MeetingRef>,
     active: Option<(Kind, Option<PathBuf>)>,
@@ -373,7 +429,7 @@ fn invoke(
     title: Option<String>,
     guests: Vec<String>,
     ui_font: Option<String>,
-    captions: Option<CaptionSender>,
+    stream: Option<MeetingStream>,
 ) -> Result<(bool, Option<PathBuf>)> {
     let executable = std::env::current_exe()?;
     let mut command = Command::new(executable.with_file_name("brainz-capture"));
@@ -398,14 +454,31 @@ fn invoke(
             command.env("BRAINZ_UI_FONT", font);
         }
     }
-    let output = if let Some(captions) = captions {
+    let output = if let Some(MeetingStream {
+        captions,
+        notices,
+        executor,
+    }) = stream
+    {
         use std::process::Stdio;
         let mut child = command
             .env("BRAINZ_BRIEF_CAPTIONS", "1")
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
+        if let Some(mut input) = child.stdin.take() {
+            executor
+                .spawn(async move {
+                    use std::io::Write as _;
+                    while let Ok(frame) = notices.recv().await {
+                        if input.write_all(frame.as_bytes()).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+        }
         let result = child
             .stdout
             .take()
@@ -542,10 +615,20 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
         (current, false)
     };
     recorder.error = None;
-    let captions = if kind == Kind::Meeting && !stop && brain.is_some() {
+    let stream = if kind == Kind::Meeting && !stop && brain.is_some() {
         let (frames, sender) = caption_stream(cx);
-        cx.default_global::<MenuState>().recorder.captions = Some(frames);
-        Some(sender)
+        let (outgoing, notices) = smol::channel::bounded(1);
+        let recorder = &mut cx.default_global::<MenuState>().recorder;
+        recorder.captions = Some(frames);
+        recorder.notices = Some(WidgetNotices {
+            sender: outgoing,
+            displayed: None,
+        });
+        Some(MeetingStream {
+            captions: sender,
+            notices,
+            executor: cx.background_executor().clone(),
+        })
     } else {
         None
     };
@@ -569,7 +652,7 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
         }
         let result = cx
             .background_spawn(async move {
-                let result=invoke(brain.as_deref(), kind, stop, title, guests, ui_font, captions);
+                let result = invoke(brain.as_deref(), kind, stop, title, guests, ui_font, stream);
                 if kind != Kind::Screenshot {
                     remove_empty_recordings(brain.as_deref());
                 }
@@ -601,6 +684,7 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
                 recorder.meeting = None;
                 recorder.live=None;
                 recorder.captions=None;
+                recorder.notices=None;
                 recorder.saving = false;
             }
             match result {
@@ -818,10 +902,23 @@ fn control_hint(kind: Kind, cx: &App) -> String {
     format!("{label}   {shortcut}")
 }
 
-pub(super) fn toolbar(hovered: Option<Kind>, cx: &Context<MenuView>) -> impl IntoElement {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum ToolbarItem {
+    Capture(Kind),
+    Tools,
+}
+
+pub(super) fn toolbar(hovered: Option<ToolbarItem>, cx: &Context<MenuView>) -> impl IntoElement {
+    use ToolbarItem::{Capture, Tools};
     let error = cx
         .try_global::<MenuState>()
         .and_then(|state| state.recorder.error);
+    let buttons = [
+        Capture(Kind::Screenshot),
+        Capture(Kind::Video),
+        Capture(Kind::Meeting),
+        Tools,
+    ];
     v_flex()
         .w_full()
         .child(
@@ -829,62 +926,48 @@ pub(super) fn toolbar(hovered: Option<Kind>, cx: &Context<MenuView>) -> impl Int
                 .w_full()
                 .justify_between()
                 .gap_1()
-                .px_1()
-                .py_1()
+                .p_1()
                 .rounded_lg()
                 .bg(cx.theme().colors().element_background)
-                .children([Kind::Screenshot, Kind::Video, Kind::Meeting].map(|kind| {
+                .children(buttons.into_iter().enumerate().map(|(index, item)| {
                     div()
-                        .relative()
-                        .id(("capture-hover", kind as usize))
-                        .debug_selector(move || format!("capture-hover-{}", kind as usize))
+                        .id(("capture-hover", index))
+                        .debug_selector(move || format!("capture-hover-{index}"))
                         .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                             if *over {
-                                this.hovered_capture = Some(kind);
-                            } else if this.hovered_capture == Some(kind) {
+                                this.hovered_capture = Some(item);
+                            } else if this.hovered_capture == Some(item) {
                                 this.hovered_capture = None;
                             }
                             cx.notify();
                         }))
-                        .child(control(kind, None, cx))
-                        .when(hovered == Some(kind), |button| {
-                            button.child(
-                                div()
-                                    .absolute()
-                                    .bottom_full()
-                                    .mb_2()
-                                    .when(kind == Kind::Meeting, |hint| hint.right_0())
-                                    .when(kind != Kind::Meeting, |hint| hint.left_0())
-                                    .debug_selector(|| "capture-hint".into())
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .shadow_md()
-                                    .bg(cx.theme().colors().elevated_surface_background)
-                                    .text_color(cx.theme().colors().text)
-                                    .text_size(px(13.))
-                                    .whitespace_nowrap()
-                                    .child(control_hint(kind, cx)),
-                            )
+                        .child(match item {
+                            Capture(kind) => control(kind, None, cx).into_any_element(),
+                            Tools => ui::ButtonLike::new("quick-tools")
+                                .cursor_style(gpui::CursorStyle::PointingHand)
+                                .size(ButtonSize::Compact)
+                                .child(Icon::new(IconName::BrainzQuickTools).size(IconSize::Small))
+                                .tab_index(0_isize)
+                                .aria_label("Quick Tools · Timer, time zones, unit converter and color palette")
+                                .on_click(|_, _, cx| open_tools(cx))
+                                .into_any_element(),
                         })
-                }))
-                .child(
-                    ui::ButtonLike::new("quick-tools")
-                        .cursor_style(gpui::CursorStyle::PointingHand)
-                        .size(ButtonSize::Compact)
-                        .child(
-                            Icon::new(IconName::BrainzQuickTools)
-                                .size(IconSize::Small)
-                                .color(Color::Default),
-                        )
-                        .tab_index(0_isize)
-                        .tooltip(ui::Tooltip::text("Quick tools"))
-                        .aria_label(
-                            "Quick Tools · Timer, time zones, unit converter and color palette",
-                        )
-                        .on_click(|_, _, cx| open_tools(cx)),
-                ),
+                })),
         )
+        .child(h_flex().h(gpui::rems(1.25)).w_full().px_1().when_some(hovered, |row, item| {
+            let hint = match item {
+                Capture(kind) => control_hint(kind, cx),
+                Tools => "Quick tools".to_owned(),
+            };
+            row.map(|row| match item {
+                Capture(Kind::Screenshot) => row,
+                Capture(Kind::Video) => row.pr(gpui::relative(0.3)).justify_center(),
+                Capture(Kind::Meeting) => row.pl(gpui::relative(0.3)).justify_center(),
+                Tools => row.justify_end(),
+            }).child(div().debug_selector(|| "capture-hint".into()).child(
+                Label::new(hint).size(LabelSize::Small).color(Color::Muted)
+            ))
+        }))
         .when_some(error, |view, error| {
             view.child(Label::new(error).size(LabelSize::Small).color(Color::Error))
         })
@@ -1482,6 +1565,9 @@ pub(super) fn listen(cx: &mut App) {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let Some((brain,meeting)) = cx.update(|cx| {
                 let recorder = &cx.try_global::<MenuState>()?.recorder;
+                if recorder.saving {
+                    return None;
+                }
                 let (Kind::Meeting, brain) = recorder.active.as_ref()? else {
                     return None;
                 };
@@ -1500,9 +1586,13 @@ pub(super) fn listen(cx: &mut App) {
                     let mut pending = std::mem::take(&mut pending);
                     async move {
                         let active=active_call(brain.as_deref());
-                        let next=active.as_ref().and_then(|(call,text)|text.clone().map(|text|(call.session,text)));
+                        let next = active.as_ref()
+                            .filter(|(call, _)| call.listening && call.stopped.is_none())
+                            .and_then(|(call, text)| text.clone().map(|text| (call.session, text)));
                         let live=active.map(|(call,_)|call);
-                        pending.retain(|item: &Pending| live.as_ref().is_some_and(|call|call.session==item.session));
+                        // Bind pending answers to the recording even between question files.
+                        let session = live.as_ref().filter(|call| call.stopped.is_none()).map(|call| call.session);
+                        pending.retain(|item: &Pending| Some(item.session) == session);
                         let mut cards = collect_answers(&mut pending);
                         let mut answered = false;
                         if let Some((session,text)) = next.as_ref().filter(|_| previous != next)
@@ -1512,11 +1602,7 @@ pub(super) fn listen(cx: &mut App) {
                             answered = matches!(&card.live, Some(crate::call_cards::Live::Working {key,..}) if key.starts_with("live:research:") || key.starts_with("live:calendar:"));
                             cards.push(card);
                         }
-                        // Answers can land after the question file is gone.
-                        let session = next
-                            .as_ref()
-                            .or(previous.as_ref())
-                            .map(|(session, _)| *session);
+                        let next = next.or_else(|| previous.filter(|(id, _)| Some(*id) == session));
                         (live, next, session, cards, pending, answered)
                     }
                 })
@@ -1555,7 +1641,7 @@ pub(super) fn listen(cx: &mut App) {
                     return;
                 };
                 let state = cx.default_global::<MenuState>();
-                if state.recorder.active.as_ref() == Some(&(Kind::Meeting, Some(brain))) {
+                if !state.recorder.saving && state.recorder.active.as_ref() == Some(&(Kind::Meeting, Some(brain))) {
                     // Oldest first, so the newest ends on top.
                     for card in cards {
                         state
@@ -1563,6 +1649,7 @@ pub(super) fn listen(cx: &mut App) {
                             .push_local(session, key.clone(), card, Instant::now());
                     }
                     sync_notice(cx);
+                    cx.refresh_windows();
                 }
             });
         }
@@ -1573,6 +1660,48 @@ pub(super) fn listen(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn widget_stream_follows_the_visible_card_in_this_recording() -> Result<()> {
+        let now = Instant::now();
+        let session = Uuid::new_v4();
+        let (sender, receiver) = smol::channel::bounded(1);
+        let mut recorder = Recorder {
+            notices: Some(WidgetNotices {
+                sender,
+                displayed: None,
+            }),
+            live: Some(LiveCall {
+                root: None,
+                session,
+                started: Local::now(),
+                listening: true,
+                stopped: None,
+            }),
+            ..Default::default()
+        };
+        let mut calls = crate::call_cards::Stack::default();
+        let hint = hint(
+            "What is our checkout conversion rate",
+            "Metrics.md\nCheckout conversion was 42%",
+        )
+        .context("expected grounded answer")?;
+        calls.push_local(Uuid::new_v4(), "sample".into(), hint.clone(), now);
+        recorder.sync_widget(&calls, now);
+        assert!(receiver.is_empty());
+        calls.push_local(session, "sample".into(), hint, now);
+        recorder.sync_widget(&calls, now);
+        let frame: serde_json::Value = serde_json::from_str(&receiver.try_recv()?)?;
+        assert_eq!(frame["session"], session.to_string());
+        assert_eq!(frame["notice"]["excerpt"], "Checkout conversion was 42%");
+        recorder.sync_widget(&calls, now);
+        assert!(receiver.is_empty());
+        calls.snooze(now);
+        recorder.sync_widget(&calls, now);
+        let clear: serde_json::Value = serde_json::from_str(&receiver.try_recv()?)?;
+        assert!(clear["notice"].is_null());
+        Ok(())
+    }
 
     #[gpui::test]
     fn live_corrections_replace_partials_and_stop_at_session_boundaries(

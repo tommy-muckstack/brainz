@@ -4,6 +4,11 @@ Open the floating avatar. Hover over the capture icons for their names and short
 Click a section header to expand or collapse it. Work, Calendar, Sticky Notes
 and Captures each remember your choice on this Mac. Captures appears once
 you have a saved item.
+Open the Work gear for **Activity on this Mac**. To attach a note, click
+**+** in Ask Brainz and hover over **Meeting notes** or **Brain notes**.
+Search in the side menu and select up to three notes. Click **Done** to
+return to your draft.
+
 A meeting alert also has **Record** beside Join. Joining never records.
 The bundled Mac helper runs without MyMan, a web service or an API key.
 Only Brainz recordings and screenshots appear in Captures. MyMan is an optional, manually added connector.
@@ -61,7 +66,11 @@ without identifying individual participants.
 
 ## Customize the avatar
 
-Right-click the avatar to open the picker. Try different shapes and colors
+Click the face beside **Ask Brainz** to see five random shape and color
+combinations. Choose one to update the composer and floating avatar.
+Your choice does not change who handles a task.
+
+Right-click the floating avatar to open the picker. Try different shapes and colors
 without reopening it. Click outside to close it. Brainz remembers your last choices.
 
 ![Avatar picker with the blue cat selected](images/avatar-palette.png)
@@ -119,7 +128,9 @@ capture. Existing MyMan recordings are not migrated.
 ### In-call suggestions
 
 During a Brainz meeting with local captions, English phrase rules check
-for concrete requests and suppress repeats. Questions need a relevant
+for concrete requests and suppress repeats. A finalized caption can include
+a factual question without a question mark or a question followed by more
+speech. Questions need a relevant
 excerpt from recent captions or a paired Brain note, a named and enabled
 research source, or Calendar availability for today or tomorrow. Calendar
 gaps use local time from 9 AM to 5 PM and a 15-minute minimum. General
@@ -132,6 +143,12 @@ from that meeting. For connected research, only read-only tools on matching
 sources are eligible. Existing permission checks apply. The worker can
 decline when the evidence is insufficient. It cannot send the draft, file
 a ticket or book a meeting through this flow.
+
+During a paired recording, the floating timer briefly shows the current
+suggestion or answer even when the avatar is hidden or its menu is open.
+Hover over the timer to read more. The app sends these previews over a
+private pipe for that recording. They stay out of the transcript and shared
+meeting notes. Dismissing or snoozing a card also clears its preview.
 
 **Review task** opens the Crew composer for suggestions that need review.
 **Thumbs down** saves a local preference, closes the card and deletes the
@@ -360,8 +377,9 @@ Open the four-square grid at the right of the avatar capture row. Quick
 Tools runs locally. It does not start a recording or send questions to a provider.
 
 - **Timer** accepts minutes or mm:ss, up to 24 hours. Start multiple timers.
-  Pause, mute, restart or dismiss them separately. Closing the panel leaves
-  timers in the menu bar until dismissed. Timers do not survive a restart.
+  Start tucks Quick Tools into the menu bar. Click the countdown to pause,
+  mute, restart or dismiss a timer. A checkmark indicates a finished timer.
+  Timers do not survive a restart.
 - **Time zones** converts the selected date and time. Search by city, swap
   zones or copy both times with offsets. Use Now to refresh the source time.
 - **Convert** supports length, weight, temperature, volume, area, speed and time.

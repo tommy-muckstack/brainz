@@ -41,24 +41,51 @@ struct MeetingSignals {
         }
     }
 
-    mutating func next(_ text: String, speaker: String, now: Date) -> String? {
+    mutating func next(_ text: String, speaker: String, now: Date, final: Bool = false) -> String? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let end = text.last, ".?!".contains(end),
-              let last = text.split(whereSeparator: { ".?!\n".contains($0) }).last else { return nil }
-        let line = last.trimmingCharacters(in: .whitespaces)
-        let lower = line.lowercased().replacingOccurrences(of: "’", with: "'")
+        let sentences = text.split(whereSeparator: { ".?!\n".contains($0) })
+        // A finalized speech segment can contain a question followed by a
+        // statement, or lack punctuation entirely. Partials can be cumulative.
+        for sentence in sentences.reversed().prefix(final ? 4 : 1) {
+            let end = sentence.endIndex == text.endIndex ? nil : text[sentence.endIndex]
+            guard final || end != nil else { return nil }
+            let line = sentence.trimmingCharacters(in: .whitespaces)
+            if let signal = classify(line, speaker: speaker, now: now, end: end,
+                                     final: final, latest: sentence.endIndex == sentences.last?.endIndex) {
+                return signal
+            }
+        }
+        return nil
+    }
+
+    private mutating func classify(_ line: String, speaker: String, now: Date, end: Character?,
+                                   final: Bool, latest: Bool) -> String? {
+        var line = line
+        let complete = latest && end != nil
+        var lower = line.lowercased().replacingOccurrences(of: "’", with: "'")
+        // Only strip conversational lead-ins for factual questions. Keep the
+        // stricter speaker, punctuation and prefix checks for starting work.
+        let task = complete && Self.isTask(line, speaker: speaker)
+        let suggest = complete && ["we need to ", "we should ", "let's ", "can we "].contains { prefix in
+            lower.hasPrefix(prefix) && Self.deliverables.contains(where: lower.dropFirst(prefix.count).hasPrefix)
+        }
+        if let prefix = ["so, ", "okay, ", "hey brainz, ", "brainz, ", "so "].first(where: lower.hasPrefix) {
+            line = String(line.dropFirst(prefix.count))
+            lower = String(lower.dropFirst(prefix.count))
+        }
         guard (18...240).contains(line.count), !previous.contains(lower) else { return nil }
+        let question = end == "?" || (final && (end == nil || end == "."))
         let kind: String
-        if Self.isTask(line, speaker: speaker), let request = Self.request(line, speaker: speaker) {
+        if task, let request = Self.request(line, speaker: speaker) {
             kind = Self.research.contains(where: request.hasPrefix) ? "Lookup" : "Task"
-        } else if let prefix = ["we need to ", "we should ", "let's ", "can we "].first(where: lower.hasPrefix),
-                  Self.deliverables.contains(where: lower.dropFirst(prefix.count).hasPrefix) {
+        } else if suggest {
             kind = "Suggest"
-        } else if end == "?", ["today", "tomorrow"].contains(where: lower.contains),
-                  ["are you free", "are you available", "do you have time", "when am i free", "when are you free"].contains(where: lower.contains) {
+        } else if question, ["today", "tomorrow"].contains(where: lower.contains),
+                  ["are you free", "are you available", "do you have time", "when am i free", "when are you free", "am i free", "am i available"].contains(where: lower.hasPrefix) {
             kind = "Calendar"
-        } else if end == "?", ["how many ", "how much ", "what was ", "what were ", "what is the ", "what's the ",
-                                "what did we ", "when did ", "when is ", "who owns ", "who is responsible for ",
+        } else if question, ["how many ", "how much ", "what was ", "what were ", "what is the ", "what's the ",
+                                "what is our ", "what's our ", "what are the ", "what are our ", "who's responsible for ",
+                                "do we know when ", "do we know how ", "can you remind me ", "what did we ", "when did ", "when is ", "who owns ", "who is responsible for ",
                                 "where is the ", "how did ", "why did "].contains(where: lower.hasPrefix) {
             kind = "Lookup"
         } else {
@@ -105,8 +132,36 @@ final class MeetingLog {
     }
 }
 
+struct MeetingNotice: Decodable, Equatable {
+    let label: String
+    let excerpt: String
+
+    struct Frame: Decodable {
+        let session: UUID
+        let notice: MeetingNotice?
+    }
+}
+
 @MainActor
 final class MeetingWidget: NSObject, ObservableObject {
+    @Published var notice: MeetingNotice?
+
+    // Only the managed recording reads this private stream. Notices are
+    // transient and never enter the transcript, highlights or shared notes.
+    func receiveNotices(from input: FileHandle, session: UUID) async {
+        defer { notice = nil }
+        do {
+            for try await line in input.bytes.lines {
+                guard !Task.isCancelled, !saving else { break }
+                guard let frame = try? JSONDecoder().decode(MeetingNotice.Frame.self, from: Data(line.utf8)),
+                      frame.session == session else { continue }
+                notice = frame.notice
+            }
+        } catch {
+            // The parent may close its end during shutdown. Keep recording.
+        }
+    }
+
     @Published var page = MeetingPage.transcript
     @Published var title = "Meeting"
     @Published var note = ""
@@ -329,7 +384,11 @@ struct MeetingPanel: View {
             HStack(spacing: 10) {
                 Circle().fill(.red).frame(width: 8, height: 8)
                 Text(model.elapsed).font(BrainzFont.font(13, .medium).monospacedDigit())
-                if !model.compact {
+                if model.compact, let notice = model.notice {
+                    Label(notice.label, systemImage: "sparkles")
+                        .font(BrainzFont.font(12, .semibold)).lineLimit(1)
+                        .foregroundStyle(Color.accentColor)
+                } else if !model.compact {
                     TextField("Meeting", text: $model.title).textFieldStyle(.plain).focused($focused)
                         .accessibilityLabel("Meeting title").disabled(model.saving)
                 }
@@ -338,7 +397,16 @@ struct MeetingPanel: View {
                     Label(model.saving ? "Saving…" : "Stop", systemImage: "stop.fill")
                 }.disabled(model.saving).accessibilityLabel("Stop and save meeting")
             }
-            if model.compact { ticker }
+            if let notice = model.notice {
+                VStack(alignment: .leading, spacing: 3) {
+                    if !model.compact {
+                        Label(notice.label, systemImage: "sparkles")
+                            .font(BrainzFont.font(12, .semibold)).foregroundStyle(Color.accentColor).lineLimit(1)
+                    }
+                    Text(notice.excerpt).font(BrainzFont.font(12))
+                        .lineLimit(model.compact ? 1 : 3).textSelection(.enabled)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            } else if model.compact { ticker }
             if !model.compact {
                 Picker("Recording details", selection: $model.page) {
                     ForEach(MeetingPage.allCases, id: \.self) { page in Text(page.rawValue).tag(page) }
@@ -790,7 +858,7 @@ final class StreamingCaptions: LiveCaptions {
         guard final, let line = partial else { return }
         latest = ""
         appendCaption(line, log: log, folder: folder)
-        offerQuestion(text, speaker: speaker, log: log, folder: folder)
+        offerQuestion(text, speaker: speaker, log: log, folder: folder, final: true)
     }
 
     func append(_ buffer: AVAudioPCMBuffer) {

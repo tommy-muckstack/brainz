@@ -679,6 +679,55 @@ pub(crate) fn matching_excerpts(brain: &Path, question: &str) -> Result<Vec<Stri
     excerpts(brain, question, 4)
 }
 
+pub(crate) fn search_picker(brain: &Path, query: &str) -> Result<Vec<String>> {
+    ensure!(brain.is_dir(), "Brain unavailable");
+    let query = query.to_lowercase();
+    let words: Vec<_> = query.split_whitespace().collect();
+    let mut files = notes(brain, &preferences_for(brain)?);
+    files.sort_by_cached_key(|(modified, path)| {
+        let name = path.to_string_lossy().to_lowercase();
+        std::cmp::Reverse((
+            words.iter().filter(|word| name.contains(**word)).count(),
+            *modified,
+        ))
+    });
+    let mut results = Vec::new();
+    for (modified, path) in files.into_iter().take(600) {
+        let Some(note) = read(&brain.join(&path)) else {
+            continue;
+        };
+        let name = path.to_string_lossy().to_lowercase();
+        let body = note.to_lowercase();
+        if note.trim().is_empty()
+            || !words
+                .iter()
+                .all(|word| name.contains(word) || body.contains(word))
+        {
+            continue;
+        }
+        let line = body
+            .lines()
+            .position(|line| words.iter().any(|word| line.contains(word)))
+            .unwrap_or(0);
+        let excerpt = note
+            .lines()
+            .skip(line.saturating_sub(2))
+            .take(30)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let date = DateTime::<Utc>::from(modified).date_naive();
+        results.push(format!(
+            "{}\nModified {date}\n{}",
+            path.display(),
+            excerpt.chars().take(1800).collect::<String>()
+        ));
+        if results.len() == 32 {
+            break;
+        }
+    }
+    Ok(results)
+}
+
 pub(crate) fn recent(brain: &Path) -> Result<Vec<String>> {
     ensure!(brain.is_dir(), "Brain unavailable");
     let mut files = notes(brain, &preferences_for(brain)?);
@@ -1943,6 +1992,29 @@ mod tests {
         let newest = text.find("2026-12-11").context("newest")?;
         let older = text.find("2026-11-20").context("older")?;
         assert!(newest < older);
+        Ok(())
+    }
+
+    #[test]
+    fn note_picker_finds_partial_names_and_content_outside_recent_notes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let brain = directory.path().canonicalize()?;
+        fs::write(brain.join("FY27-roadmap.md"), "Launch timing")?;
+        fs::write(brain.join(".private.md"), "FY27 launch")?;
+        fs::write(brain.join("Other.md"), "Launch timing")?;
+        for index in 0..20 {
+            fs::write(
+                brain.join(format!("Entry-{index}.md")),
+                format!("Note {index}"),
+            )?;
+        }
+        let results = search_picker(&brain, "FY27 laun")?;
+        assert_eq!(results.len(), 1);
+        assert!(
+            results
+                .first()
+                .is_some_and(|note| note.starts_with("FY27-roadmap.md"))
+        );
         Ok(())
     }
 

@@ -177,6 +177,9 @@ pub fn toggle_avatar(cx: &mut gpui::App) {
 pub fn toggle_avatar(_: &mut gpui::App) {}
 
 #[cfg(target_os = "macos")]
+pub(crate) use native::{AvatarLook, current_look};
+
+#[cfg(target_os = "macos")]
 mod native {
     use std::{ffi::c_void, sync::OnceLock};
 
@@ -347,6 +350,20 @@ mod native {
     pub(super) fn init(cx: &mut App) {
         cx.on_action(|_: &super::QuickCapture, cx| open(cx));
         AVATAR_HIDDEN.store(avatar_off_file().exists(), Ordering::Relaxed);
+        // Saved by name, so the choice survives the palette being reordered.
+        STANDARD_PALETTE.load();
+        WRENCH_PALETTE.load();
+        if let Some(saved) = std::fs::read_to_string(avatar_shape_file())
+            .ok()
+            .and_then(|saved| {
+                AVATAR_SHAPES
+                    .iter()
+                    .position(|shape| shape.name == saved.trim())
+            })
+        {
+            AVATAR_SHAPE.store(saved, Ordering::Relaxed);
+        }
+
         // The avatar lives only while a workspace window does: a lone
         // floating panel would count as an open window, so closing the last
         // real window would neither quit Brainz nor let the Dock reopen it.
@@ -645,6 +662,69 @@ mod native {
             .map_or(AVATAR_LIGHT_INK, |(_, color)| color)
     }
 
+    #[derive(Clone, Copy)]
+    pub(crate) struct AvatarLook {
+        shape: &'static Shape,
+        color: &'static str,
+    }
+
+    pub(crate) fn current_look() -> Option<AvatarLook> {
+        let shape = avatar_shape();
+        let (color, _) = shape
+            .palette
+            .swatches()
+            .nth(shape.palette.selected.load(Ordering::Relaxed))?;
+        Some(AvatarLook { shape, color })
+    }
+
+    impl AvatarLook {
+        pub(crate) fn choices() -> Vec<Self> {
+            use rand::seq::SliceRandom as _;
+            let mut shapes = AVATAR_SHAPES.iter().collect::<Vec<_>>();
+            let current = current_look().map(|look| look.color);
+            let mut colors = AVATAR_COLORS
+                .iter()
+                .map(|(name, _)| *name)
+                .filter(|name| Some(*name) != current)
+                .collect::<Vec<_>>();
+            let mut random = rand::rng();
+            shapes.shuffle(&mut random);
+            colors.shuffle(&mut random);
+            shapes
+                .into_iter()
+                .zip(colors)
+                .take(5)
+                .map(|(shape, color)| Self { shape, color })
+                .collect()
+        }
+
+        pub(crate) fn label(self) -> String {
+            format!("{} {}", self.color, self.shape.name)
+        }
+
+        pub(crate) fn artwork(self) -> (&'static str, &'static str) {
+            (self.shape.path, self.color)
+        }
+
+        pub(crate) fn apply(self, cx: &mut App) {
+            let Some(index) = AVATAR_SHAPES
+                .iter()
+                .position(|shape| shape.name == self.shape.name)
+            else {
+                return;
+            };
+            let palette = self.shape.palette;
+            AVATAR_SHAPE.store(index, Ordering::Relaxed);
+            palette
+                .selected
+                .store(palette.index_for(self.color), Ordering::Relaxed);
+            std::fs::write(avatar_shape_file(), self.shape.name).log_err();
+            std::fs::write(paths::data_dir().join(palette.file), self.color).log_err();
+            refresh_avatar(cx);
+            cx.defer(crate::sticky::refresh);
+        }
+    }
+
     pub(super) fn avatar_showing(cx: &App) -> bool {
         cx.windows()
             .into_iter()
@@ -663,19 +743,6 @@ mod native {
         let Some(display) = cx.primary_display() else {
             return;
         };
-        // Saved by name, so the choice survives the palette being reordered.
-        STANDARD_PALETTE.load();
-        WRENCH_PALETTE.load();
-        if let Some(saved) = std::fs::read_to_string(avatar_shape_file())
-            .ok()
-            .and_then(|saved| {
-                AVATAR_SHAPES
-                    .iter()
-                    .position(|shape| shape.name == saved.trim())
-            })
-        {
-            AVATAR_SHAPE.store(saved, Ordering::Relaxed);
-        }
         let screen = display.bounds();
         let bounds = Bounds {
             origin: point(
