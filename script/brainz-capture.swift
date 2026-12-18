@@ -378,6 +378,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         // A previous global preference cannot authorize this recording or destination.
         let destination = brain.flatMap(BrainDestination.init)
         let log = MeetingLog()
+        log.tekmetric = TranscriptText.isTekmetric(workspace)
         var captionStatus = "Transcription off · Audio only"
         var transcribe = false
         if meeting {
@@ -575,9 +576,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
                 }
             }
             if let widget, !sources.isEmpty {
-                let job = PendingTranscript(entry: entry, sources: sources, title: widget.title, notes: widget.note,
+                var job = PendingTranscript(entry: entry, sources: sources, title: widget.title, notes: widget.note,
                                             preamble: widget.preamble, saveToBrain: destination != nil, saved: saved)
                 do {
+                    job.liveWords = TranscriptText.counts(widget.snapshot.lines)
                     try job.store(in: folder)
                     TranscriptJob.launch(entry.id, workspace: workspace)
                 } catch {
@@ -942,6 +944,7 @@ struct PendingTranscript: Codable {
     let preamble: String
     let saveToBrain: Bool
     var saved: BrainDestination.Rendered?
+    var liveWords: [String: Int]?
     var attempts = 0
 
     func store(in folder: URL) throws {
@@ -1008,11 +1011,15 @@ enum TranscriptJob {
             job.attempts += 1
             try job.store(in: folder)
             if job.attempts > 1 { try await Task.sleep(for: .seconds(2 * (job.attempts - 1))) }
-            lines = try? await CallTranscript.lines(job.sources, in: folder)
+            if let candidate = try? await CallTranscript.lines(job.sources, in: folder, tekmetric: TranscriptText.isTekmetric(workspace)),
+               TranscriptText.coversLive(candidate, job.liveWords ?? [:]) {
+                lines = candidate
+            }
         }
         guard let lines else { return }
         if !lines.isEmpty {
-            try Data((job.preamble + CallTranscript.document(lines)).utf8)
+            let turns = TranscriptText.paragraphs(lines, oneGuest: job.saved?.guests?.count == 1)
+            try Data((job.preamble + CallTranscript.document(turns)).utf8)
                 .write(to: folder.appendingPathComponent("Text.md"), options: .atomic)
             if job.saveToBrain, let workspace, let destination = BrainDestination(workspace),
                let saved = try destination.upgrade(entry: job.entry, title: job.title, notes: job.notes,

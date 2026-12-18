@@ -122,6 +122,7 @@ struct MeetingSnapshot: Equatable {
 // The recorder's serial audio queue owns the log and both speech channels.
 final class MeetingLog {
     let started = Date()
+    var tekmetric = false
     var lines = [MeetingLine]()
     var warning: String?
     var signals = MeetingSignals()
@@ -738,7 +739,7 @@ final class BrainDestination {
         guard !lines.isEmpty else { return Rendered(name: name, note: note, transcript: nil, shots: kept, guests: people) }
         let call = Self.callLabel(guests)
         var transcript = metadata + "# \(heading) · Transcript\n\n[Meeting notes](../\(name))\n\n"
-        for line in lines {
+        for line in TranscriptText.paragraphs(lines, oneGuest: guests.count == 1) {
             let quote = line.text.split(whereSeparator: \.isNewline).joined(separator: " ")
             let speaker = line.speaker == "Call" ? call : line.speaker
             transcript += "> **\(line.time) · \(speaker)**  \(quote)\n\n"
@@ -794,6 +795,62 @@ enum Speakers {
     }
 }
 
+enum TranscriptText {
+    static func isTekmetric(_ workspace: URL?) -> Bool {
+        workspace?.lastPathComponent.lowercased().split(separator: "-").first == "tekmetric"
+    }
+
+    static func normalized(_ text: String, tekmetric: Bool) -> String {
+        guard tekmetric else { return text }
+        return text.replacingOccurrences(of: #"\btech[ -]?metric\b"#, with: "Tekmetric",
+                                         options: [.caseInsensitive, .regularExpression])
+    }
+
+    static func seconds(_ time: String) -> Int? {
+        let parts = time.split(separator: ":")
+        guard parts.count == 2, let minute = Int(parts[0]), let second = Int(parts[1]),
+              (0...100_000).contains(minute), (0..<60).contains(second) else { return nil }
+        return minute * 60 + second
+    }
+
+    // Keep short pauses together without crossing a speaker change or
+    // manufacturing a single turn from unidentified people on a group call.
+    static func paragraphs(_ lines: [MeetingLine], oneGuest: Bool) -> [MeetingLine] {
+        var turns: [MeetingLine] = []
+        var previous: Int?
+        for line in lines {
+            let time = seconds(line.time)
+            defer { previous = time }
+            guard let last = turns.last, last.speaker == line.speaker,
+                  oneGuest || line.speaker != "Call",
+                  let time, let previous, let start = seconds(last.time),
+                  (0...8).contains(time - previous), time - start <= 24,
+                  last.text.count + line.text.count < 360 else {
+                turns.append(line)
+                continue
+            }
+            turns[turns.count - 1] = MeetingLine(speaker: last.speaker, time: last.time,
+                                                text: last.text + " " + line.text)
+        }
+        return turns
+    }
+
+    static func counts(_ lines: [MeetingLine]) -> [String: Int] {
+        var totals: [String: Int] = [:]
+        for line in lines {
+            totals[line.speaker == "Me" ? "Me" : "Call", default: 0] += line.text.split(whereSeparator: \.isWhitespace).count
+        }
+        return totals
+    }
+
+    static func coversLive(_ final: [MeetingLine], _ live: [String: Int]) -> Bool {
+        let totals = counts(final)
+        return live.allSatisfy { key, count in
+            count <= 0 || (totals[key, default: 0] > 0 && totals[key, default: 0] >= count / 2)
+        }
+    }
+}
+
 enum CallTranscript {
     static var available: Bool {
         if #available(macOS 26.0, *) { return true }
@@ -809,12 +866,12 @@ enum CallTranscript {
     }
 
     /// Throws when a track could not be transcribed, so the caller can retry.
-    static func lines(_ sources: [Source], in folder: URL) async throws -> [MeetingLine] {
+    static func lines(_ sources: [Source], in folder: URL, tekmetric: Bool = false) async throws -> [MeetingLine] {
         guard #available(macOS 26.0, *) else { return [] }
         var lines = [(Double, MeetingLine)]()
         for source in sources {
             let url = folder.appendingPathComponent(source.file)
-            guard !source.file.contains("/"), regular(url) else { continue }
+            guard !source.file.contains("/"), regular(url) else { throw CaptureError.badAudio }
             do {
                 let phrases = try await transcribe(url)
                 // The call side can hold several people on one track: name
@@ -823,7 +880,7 @@ enum CallTranscript {
                 for (index, (offset, _, text)) in phrases.enumerated() {
                     let at = source.offset + offset
                     let speaker = voices?[index] ?? source.speaker
-                    lines.append((at, MeetingLine(speaker: speaker, time: clock(at), text: text)))
+                    lines.append((at, MeetingLine(speaker: speaker, time: clock(at), text: TranscriptText.normalized(text, tekmetric: tekmetric))))
                 }
             } catch {
                 FileHandle.standardError.write(Data("Transcription failed for \(source.speaker).\n".utf8))
@@ -942,7 +999,7 @@ final class StreamingCaptions: LiveCaptions {
 
     private func receive(_ text: String, start: Double, final: Bool) {
         guard !text.isEmpty else { return }
-        latest = text
+        latest = TranscriptText.normalized(text, tekmetric: log.tekmetric)
         latestStart = start
         guard final, let line = partial else { return }
         latest = ""
