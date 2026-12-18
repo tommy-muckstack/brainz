@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Improved
+
+- Open or create the meeting brief right from the recording window while the call keeps going.
+
+### Fixed
+
+- What's new shows the notes for the Brainz version you have installed, with a shorter title and a working release link.
+
 ## 0.1.130 (2026-12-18)
 
 ### Improved
