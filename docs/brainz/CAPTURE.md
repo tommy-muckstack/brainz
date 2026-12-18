@@ -119,6 +119,24 @@ own session, so quitting Brainz doesn't stop it. It retries up to three times.
 A job that was interrupted resumes when the next meeting starts. After three
 failed attempts the audio is kept and the marker becomes
 `Transcribe.failed.json`.
+
+**Who said what.** Your microphone is always "You". The call side can hold
+several people, so the job separates its voices on this Mac with
+`brainz-speakers` and names them:
+
+1. Voices you've met before are matched against the voice library,
+   `~/Library/Application Support/Brainz/Voices.json` (fingerprints only, never
+   audio, readable only by you).
+2. If exactly one voice and one invitee are left, that is who it is. On a
+   one-to-one call that's every call, and Brainz learns the voice.
+3. Anyone else is Speaker 2, Speaker 3… and the avatar asks "Who was Speaker
+   2?" with the remaining invitees as choices. Your answer teaches Brainz the
+   voice, settles the last voice by elimination, and renames the speaker in
+   `Text.md` and the Brain transcript. Open questions are kept in `Voices.json`
+   beside the meeting's audio for a week.
+
+A guess from the invite never overwrites a voice you named, and a stored voice
+that sounds clearly different from the invitee blocks the guess.
 The files can sync to GitHub and be found by Brain search and agents.
 Direct CLI and MCP recordings
 use the local library. An unavailable destination leaves the local copy intact.

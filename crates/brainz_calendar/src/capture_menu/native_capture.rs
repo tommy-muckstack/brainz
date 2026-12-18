@@ -6,6 +6,8 @@ use uuid::Uuid;
 
 #[path = "preview.rs"]
 mod preview;
+#[path = "voices.rs"]
+pub(crate) mod voices;
 pub(crate) use preview::{edit_screenshot, edit_video};
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]

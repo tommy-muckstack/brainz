@@ -237,6 +237,8 @@ struct MenuState {
     /// Meetings Brainz recorded this session, by notice key, so only the
     /// ones it missed get a Save call notes card afterwards.
     recorded: HashSet<String>,
+    /// Voices from recent calls still waiting for a name.
+    voices: Vec<native_capture::voices::Question>,
     /// Events the avatar already chimed for, so a notice that is hidden and
     /// shown again (behind the menu) does not chime twice.
     chimed: HashSet<String>,
@@ -309,6 +311,19 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
                 previous = active;
                 last_read = None;
             }
+            let scan = cx.update(|cx| {
+                crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned())
+            });
+            let voices = cx
+                .background_spawn(async move { native_capture::voices::pending(scan.as_deref()) })
+                .await;
+            cx.update(|cx| {
+                let state = cx.default_global::<MenuState>();
+                if state.voices != voices {
+                    state.voices = voices;
+                    sync_notice(cx);
+                }
+            });
             let mut fresh = None;
             if prefs.prep || last_read.is_none_or(|time| time.elapsed() >= CALENDAR_REFRESH) {
                 let loaded = cx.background_spawn(async { crate::load_events() }).await;
@@ -527,6 +542,8 @@ enum NoticeKind {
     WrapUp {
         key: String,
     },
+    /// A voice from a recent call that Brainz couldn't name.
+    Voice(Arc<native_capture::voices::Question>),
 }
 
 impl NoticeKind {
@@ -534,6 +551,7 @@ impl NoticeKind {
         match self {
             Self::Meeting(event) => notice_key(event),
             Self::Call(card, index, count) => format!("call-{}-{index}-{count}", card.id),
+            Self::Voice(question) => question.key.clone(),
             Self::Free { key, .. } | Self::WrapUp { key } | Self::SaveNotes { key, .. } => {
                 key.clone()
             }
@@ -549,6 +567,7 @@ fn pick_notice(
     now: DateTime<Local>,
     dismissed: &HashSet<String>,
     recorded: &HashSet<String>,
+    voices: &[native_capture::voices::Question],
 ) -> Option<NoticeKind> {
     if let Some(event) = notice_event(events, now, dismissed) {
         return Some(NoticeKind::Meeting(Arc::new(event.clone())));
@@ -559,6 +578,12 @@ fn pick_notice(
             recorded: recorded.contains(&notice_key(event)),
             event: Arc::new(event.clone()),
         });
+    }
+    if let Some(question) = voices
+        .iter()
+        .find(|question| !dismissed.contains(&question.key))
+    {
+        return Some(NoticeKind::Voice(Arc::new(question.clone())));
     }
     if let Some(todo) = top_today
         && let Some((key, until)) = avatar_help::free_time(events, now)
@@ -771,6 +796,7 @@ pub fn sync_notice(cx: &mut App) {
                 Local::now(),
                 &state.dismissed,
                 &state.recorded,
+                &state.voices,
             )
         })
         .flatten();
@@ -4389,6 +4415,15 @@ impl Render for NoticeView {
                 "That was the last meeting today".into(),
                 "Wrap up the day and plan tomorrow".into(),
             ),
+            NoticeKind::Voice(question) => (
+                IconName::BrainzMeeting,
+                format!("Who was {} in {}?", question.label, question.title).into(),
+                if question.quote.is_empty() {
+                    "Brainz will know their voice next time".into()
+                } else {
+                    format!("\u{201c}{}\u{201d}", question.quote).into()
+                },
+            ),
         };
         let mut buttons = Vec::new();
         match &self.kind {
@@ -4518,6 +4553,34 @@ impl Render for NoticeView {
                             this.save_notes(&event, window, cx)
                         })),
                 )
+            }
+            NoticeKind::Voice(question) => {
+                for (index, name) in question.candidates.iter().enumerate() {
+                    let (asked, name) = (question.clone(), name.clone());
+                    buttons.push(
+                        Button::new(("brainz-notice-voice", index), name.clone())
+                            .style(ButtonStyle::Subtle)
+                            .size(ButtonSize::Compact)
+                            .label_size(LabelSize::Small)
+                            .aria_label(format!("{} was {name}", asked.label))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                native_capture::voices::answer(&asked, Some(&name), cx);
+                                this.dismiss(window, cx);
+                            })),
+                    );
+                }
+                let asked = question.clone();
+                buttons.push(
+                    Button::new("brainz-notice-voice-skip", "Not sure")
+                        .style(ButtonStyle::Subtle)
+                        .size(ButtonSize::Compact)
+                        .label_size(LabelSize::Small)
+                        .aria_label("Leave this voice unnamed")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            native_capture::voices::answer(&asked, None, cx);
+                            this.dismiss(window, cx);
+                        })),
+                );
             }
             NoticeKind::WrapUp { .. } => buttons.push(
                 Button::new("brainz-notice-wrap", "Wrap up")
@@ -5186,7 +5249,7 @@ mod tests {
         let events = [call.clone()];
         let none = HashSet::new();
         let after = at(9, 50);
-        let kind = pick_notice(&events, None, after, &none, &none).expect("save notes");
+        let kind = pick_notice(&events, None, after, &none, &none, &[]).expect("save notes");
         let NoticeKind::SaveNotes {
             key,
             event: missed,
@@ -5203,7 +5266,7 @@ mod tests {
             event: done,
             recorded: true,
             ..
-        }) = pick_notice(&events, None, after, &none, &recorded)
+        }) = pick_notice(&events, None, after, &none, &recorded, &[])
         else {
             panic!("expected a recap");
         };
@@ -5218,10 +5281,10 @@ mod tests {
         assert!(recap.contains("Ada Lovelace, Grace Hopper:"));
         assert!(recap.contains("## Action items"));
         let dismissed = HashSet::from([key]);
-        assert!(pick_notice(&events, None, after, &dismissed, &none).is_none());
-        assert!(pick_notice(&events, None, at(10, 50), &none, &none).is_none());
+        assert!(pick_notice(&events, None, after, &dismissed, &none, &[]).is_none());
+        assert!(pick_notice(&events, None, at(10, 50), &none, &none, &[]).is_none());
         let solo = [event("Focus", at(9, 0), 45, false)];
-        assert!(pick_notice(&solo, None, after, &none, &none).is_none());
+        assert!(pick_notice(&solo, None, after, &none, &none, &[]).is_none());
     }
 
     #[gpui::test]
@@ -5235,6 +5298,7 @@ mod tests {
                 at(8, 55),
                 &HashSet::new(),
                 &HashSet::new(),
+                &[],
             )
             .expect("countdown")
         };
@@ -5283,7 +5347,7 @@ mod tests {
         let events = vec![standup, review];
         let dismissed = HashSet::new();
         let kind = |now, todo| {
-            pick_notice(&events, todo, now, &dismissed, &HashSet::new()).map(|kind| kind.key())
+            pick_notice(&events, todo, now, &dismissed, &HashSet::new(), &[]).map(|kind| kind.key())
         };
         // Just out of standup with the review well off: free time, if there
         // is something to do.
