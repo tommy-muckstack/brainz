@@ -38,6 +38,8 @@ const SERVICES: [&str; 12] = [
 
 pub(crate) fn label(server: &str) -> &str {
     match server {
+        "greenhouse" => "Greenhouse",
+        "brighthire" => "BrightHire",
         "mobbin" => "Mobbin",
         "mixpanel" => "Mixpanel",
         "looker" => "Looker",

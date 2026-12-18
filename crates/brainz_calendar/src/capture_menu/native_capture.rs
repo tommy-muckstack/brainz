@@ -1561,6 +1561,7 @@ pub(super) fn listen(cx: &mut App) {
         let mut previous = None;
         let mut pending = Vec::new();
         let mut last_answer: Option<Instant> = None;
+        let mut coach: Option<(Uuid, Option<codex_work::interview::Coach>)> = None;
         loop {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let Some((brain,meeting)) = cx.update(|cx| {
@@ -1575,12 +1576,13 @@ pub(super) fn listen(cx: &mut App) {
                 (brain == &current).then(|| (brain.clone(),recorder.meeting.clone()))
             }) else {
                 previous = None;
+                coach = None;
                 pending.clear();
                 last_answer = None;
                 continue;
             };
             let may_answer = last_answer.is_none_or(|last| last.elapsed() >= ANSWER_EVERY);
-            let (live, next, session, cards, still_pending, answered) = cx
+            let (live, next, session, cards, still_pending, answered, next_coach) = cx
                 .background_spawn({
                     let brain = brain.clone();
                     let mut pending = std::mem::take(&mut pending);
@@ -1594,6 +1596,19 @@ pub(super) fn listen(cx: &mut App) {
                         let session = live.as_ref().filter(|call| call.stopped.is_none()).map(|call| call.session);
                         pending.retain(|item: &Pending| Some(item.session) == session);
                         let mut cards = collect_answers(&mut pending);
+                        if let Some(call) = live.as_ref().filter(|call| call.listening && call.stopped.is_none())
+                            && let Some(brain) = brain.as_deref()
+                            && let Some(event) = meeting.as_ref().and_then(|m|m.event.as_deref())
+                        {
+                            if coach.as_ref().is_none_or(|(id,_)| *id != call.session) {
+                                coach = Some((call.session, codex_work::interview::Coach::start(brain,event).log_err().flatten()));
+                            }
+                            if cards.is_empty()
+                                && let Some((_,Some(coach))) = &mut coach
+                                && let Some(card) = coach.due((Local::now()-call.started).num_seconds()) {
+                                cards.push(card);
+                            }
+                        }
                         let mut answered = false;
                         if let Some((session,text)) = next.as_ref().filter(|_| previous != next)
                             && let Some(brain)=brain.as_deref()
@@ -1603,10 +1618,11 @@ pub(super) fn listen(cx: &mut App) {
                             cards.push(card);
                         }
                         let next = next.or_else(|| previous.filter(|(id, _)| Some(*id) == session));
-                        (live, next, session, cards, pending, answered)
+                        (live, next, session, cards, pending, answered, coach)
                     }
                 })
                 .await;
+            coach = next_coach;
             pending = still_pending;
             if answered {
                 last_answer = Some(Instant::now());

@@ -450,19 +450,11 @@ impl Server {
     }
 }
 
-async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
-    let market = job.market_topic().is_some();
-    let enabled = |name: &str| !market || super::market::source(name);
-    if job.slack_draft() || !job.tools.servers.iter().any(|name| enabled(name)) {
-        return Ok(Vec::new());
-    }
-    ensure!(
-        super::grants::Grants::load_for(root, job.provider)?
-            .session(root)?
-            .config
-            == job.tools.config,
-        "MCP permission changed"
-    );
+async fn remote_catalog(
+    root: &Path,
+    job: &Job,
+    enabled: impl Fn(&str) -> bool,
+) -> Result<(tempfile::TempDir, Server, String, Vec<Value>)> {
     let directory = tempfile::tempdir()?;
     let mut cmd = cli();
     cmd.current_dir(directory.path()).args([
@@ -521,6 +513,113 @@ async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
             }
         }
     }
+    Ok((directory, server, id.to_owned(), catalog))
+}
+
+pub(super) async fn interview_context(
+    root: &Path,
+    job: &Job,
+    ids: &super::interview::Invite,
+) -> Result<String> {
+    use super::{
+        grants::{Access, Grants},
+        proactive,
+    };
+    let grants = Grants::load_for(root, job.provider)?;
+    let mut scoped = job.clone();
+    scoped.tools = grants.session(root)?;
+    let servers = read_codex_servers();
+    let allowed = |name: &str| {
+        grants.access(name) == Some(Access::Research)
+            && servers
+                .get(name)
+                .and_then(|config| config.get("url")?.as_str())
+                .is_some_and(|url| ids.matches_server(name, url))
+    };
+    if !scoped.tools.servers.iter().any(|name| allowed(name)) {
+        return Ok(String::new());
+    }
+    let (_directory, mut server, id, catalog) = remote_catalog(root, &scoped, allowed).await?;
+    let mut result = String::new();
+    for name in ["greenhouse", "brighthire"] {
+        let Some((tool, arguments)) = catalog
+            .iter()
+            .filter(|entry| entry["server"] == name)
+            .filter_map(|entry| Some((entry["tool"].as_str()?, ids.arguments(entry)?)))
+            .min_by_key(|(tool, _)| *tool == "list_applications")
+        else {
+            continue;
+        };
+        let current = Grants::load_for(root, job.provider)?;
+        ensure!(
+            proactive::Settings::load(root)?.connected_prep
+                && current.access(name) == Some(Access::Research)
+                && current.session(root)?.config == scoped.tools.config,
+            "Interview permission changed"
+        );
+        super::stage(root, job, "Reading interview plan", Some(name))?;
+        let response = server
+            .request(
+                root,
+                job,
+                "mcpServer/tool/call",
+                json!({"threadId":id,"server":name,"tool":tool,"arguments":arguments}),
+            )
+            .await?;
+        if response["isError"] == true {
+            continue;
+        }
+        let text = if !response["structuredContent"].is_null() {
+            response["structuredContent"].to_string()
+        } else {
+            response["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let text = if tool == "list_applications" {
+            let Some(stage) = ids.stage(&text) else {
+                continue;
+            };
+            stage
+        } else {
+            text
+        };
+        if !text.trim().is_empty() {
+            result.push_str(&format!(
+                "\n\n{} · {} (reference only)\n{}",
+                super::integrations::label(name),
+                tool,
+                super::prep_context::excerpt(&text, 2400)
+            ));
+        }
+    }
+    Ok(result)
+}
+
+async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
+    let market = job.market_topic().is_some();
+    // Recruiting tools are available only through invitation-bound lookups.
+    let enabled = |name: &str| {
+        !matches!(
+            crate::mcp::connector_key(name).as_str(),
+            "greenhouse" | "brighthire"
+        ) && (!market || super::market::source(name))
+    };
+    if job.slack_draft() || !job.tools.servers.iter().any(|name| enabled(name)) {
+        return Ok(Vec::new());
+    }
+    ensure!(
+        super::grants::Grants::load_for(root, job.provider)?
+            .session(root)?
+            .config
+            == job.tools.config,
+        "MCP permission changed"
+    );
+    let (_directory, mut server, id, mut catalog) = remote_catalog(root, job, enabled).await?;
     catalog.retain(|entry| {
         let name = entry["server"].as_str().unwrap_or_default().to_lowercase();
         !(job.actions()

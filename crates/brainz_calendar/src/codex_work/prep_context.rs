@@ -69,6 +69,36 @@ pub(super) async fn gather(root: &Path, job: &Job, local: Option<&String>) -> Re
     let mut candidates = Vec::new();
     if let Some(event) = meeting.event.as_deref() {
         ensure!(proactive::key(event) == meeting.key, "Invite changed");
+        // Other applicants can share the same job title and calendar series.
+        if super::interview::hiring(event)
+            && let Some(brain) = &job.brain
+            && super::prompts::meeting_prep(brain, event)?.interview
+        {
+            ensure!(
+                proactive::route(brain)?.as_deref() == Some(root),
+                "Brain pairing changed"
+            );
+            let mut reference = super::interview::reference(brain, event)?;
+            let mut connected_notes = String::new();
+            if connected && let Some(ids) = super::interview::Invite::parse(event) {
+                use futures::FutureExt as _;
+                let fetch = super::tools::interview_context(root, job, &ids).fuse();
+                let timeout = smol::Timer::after(std::time::Duration::from_secs(20)).fuse();
+                futures::pin_mut!(fetch, timeout);
+                futures::select! {
+                    response=fetch=>if let Ok(text)=response {connected_notes=text;},
+                    _=timeout=>{}
+                }
+            }
+            if connected_notes.is_empty() {
+                reference.push_str(
+                    "\nNo connected interview plan retrieved. Use only the supplied materials.",
+                );
+            } else {
+                reference.push_str(&connected_notes);
+            }
+            return Ok(reference);
+        }
         if let Some(notes) = &event.notes {
             context.push(format!(
                 "Calendar invite · {}\n{}",

@@ -269,23 +269,49 @@ fn matches(prompt: &Prompt, text: &str) -> bool {
 
 pub(crate) const RESUME: &str = "Skip the meeting title, date and calendar header. When prior notes clearly match this meeting or discussion, begin with ## Where we left off. In up to three short bullets give the last decision, any outstanding commitment and its owner, and what still needs confirmation. Identify the prior date if known. Never infer completion or carry over unrelated work. Omit this section entirely without evidence. Use short ## headings for today's topics, avoid repeating the recap, and collect all cited filenames or links under a single final ## Sources heading.";
 
-pub(crate) fn meeting_prep(brain: &Path, title: &str) -> Result<String> {
-    let prompts = all(brain)?;
+pub(crate) struct MeetingPrompt {
+    pub instruction: String,
+    pub interview: bool,
+}
+
+pub(crate) fn meeting_prep(brain: &Path, event: &crate::CalendarEvent) -> Result<MeetingPrompt> {
+    select_meeting(&all(brain)?, event)
+}
+
+fn select_meeting(prompts: &[Prompt], event: &crate::CalendarEvent) -> Result<MeetingPrompt> {
+    let hiring = super::interview::hiring(event);
+    let eligible = |prompt: &&Prompt| prompt.enabled && prompt.trigger == "meeting";
     let selected = prompts
         .iter()
-        .find(|prompt| {
-            prompt.enabled
-                && prompt.trigger == "meeting"
-                && prompt.match_rule != "default"
-                && matches(prompt, title)
+        .filter(eligible)
+        .find(|p| {
+            hiring
+                && p.id == "interview-prep"
+                && p.match_rule == "title"
+                && (p.contains == ["interview"] || matches(p, &event.title))
         })
         .or_else(|| {
-            prompts.iter().find(|prompt| {
-                prompt.enabled && prompt.trigger == "meeting" && prompt.match_rule == "default"
+            prompts.iter().filter(eligible).find(|p| {
+                p.match_rule != "default" && p.id != "interview-prep" && matches(p, &event.title)
             })
         })
+        .or_else(|| {
+            prompts
+                .iter()
+                .filter(eligible)
+                .find(|p| p.match_rule == "default")
+        })
         .context("No enabled meeting prompt")?;
-    Ok(format!("{}\n\n{RESUME}", selected.body))
+    let interview = selected.id == "interview-prep" && hiring;
+    let guidance = if interview {
+        super::interview::GUIDE
+    } else {
+        RESUME
+    };
+    Ok(MeetingPrompt {
+        instruction: format!("{}\n\n{guidance}", selected.body),
+        interview,
+    })
 }
 
 /// Return (prompt body, actual request), supporting explicit `/prompt-id request` calls.
@@ -400,4 +426,90 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[test]
+fn interview_prompts_use_invite_evidence_and_respect_preferences() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let brain = dir.path().join("team");
+    fs::create_dir(&brain)?;
+    let mut prompts = read_prompts(&directory_in(&dir.path().join("data"), &brain)?)?;
+    let now = Local::now();
+    let mut event = crate::CalendarEvent {
+        id: "sample".into(),
+        title: "Intro".into(),
+        start: now,
+        end: now + chrono::Duration::minutes(45),
+        all_day: false,
+        skip_auto_prep: false,
+        calendar: "Work".into(),
+        attendees: 2,
+        has_other_attendees: Some(true),
+        location: None,
+        color: None,
+        external_uid: None,
+        url: None,
+        notes: None,
+        attendee_names: vec![],
+        organizer: None,
+        attendee_emails: vec![],
+        guest_names: vec![],
+    };
+    for title in [
+        "Interview Alex Sample - Senior Product Manager, Growth",
+        "Phone screen · PM",
+        "Hiring Manager Screen",
+        "Technical screen",
+        "Candidate panel",
+    ] {
+        event.title = title.into();
+        assert!(select_meeting(&prompts, &event)?.interview, "{title}");
+    }
+    for title in [
+        "Interviewer training",
+        "Interview prep",
+        "Candidate debrief",
+        "Interview feedback",
+        "User interview: onboarding",
+        "Customer interview",
+        "Growth hiring sync",
+        "Design panel",
+        "Intro",
+        "Review interview notes",
+    ] {
+        event.title = title.into();
+        assert!(!select_meeting(&prompts, &event)?.interview, "{title}");
+    }
+    event.title = "Conversation with Alex".into();
+    event.notes = Some("Interview type: Hiring Manager Interview".into());
+    assert!(select_meeting(&prompts, &event)?.interview);
+    event.notes = Some(
+        "https://app4.greenhouse.io/guides/123/people/456/interview?application_id=789".into(),
+    );
+    assert!(select_meeting(&prompts, &event)?.interview);
+    assert!(super::interview::Invite::parse(&event).is_some());
+    assert!(!super::interview::reference(&brain, &event)?.contains("application_id"));
+    event.notes = None;
+    event.attendee_emails = vec!["schedule@notgreenhouse.io".into()];
+    assert!(!select_meeting(&prompts, &event)?.interview);
+    event.attendee_emails = vec!["schedule@team.greenhouse.io".into()];
+    let interview = prompts
+        .iter_mut()
+        .find(|p| p.id == "interview-prep")
+        .context("prompt")?;
+    interview.body = "My custom interview questions".into();
+    let selected = select_meeting(&prompts, &event)?;
+    assert!(
+        selected.interview
+            && selected
+                .instruction
+                .contains("My custom interview questions")
+    );
+    prompts
+        .iter_mut()
+        .find(|p| p.id == "interview-prep")
+        .context("prompt")?
+        .enabled = false;
+    assert!(!select_meeting(&prompts, &event)?.interview);
+    Ok(())
 }
