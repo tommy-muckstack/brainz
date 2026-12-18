@@ -803,10 +803,23 @@ fn control_hint(kind: Kind, cx: &App) -> String {
     format!("{label}   {shortcut}")
 }
 
-pub(super) fn toolbar(hovered: Option<Kind>, cx: &Context<MenuView>) -> impl IntoElement {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum ToolbarItem {
+    Capture(Kind),
+    Tools,
+}
+
+pub(super) fn toolbar(hovered: Option<ToolbarItem>, cx: &Context<MenuView>) -> impl IntoElement {
+    use ToolbarItem::{Capture, Tools};
     let error = cx
         .try_global::<MenuState>()
         .and_then(|state| state.recorder.error);
+    let buttons = [
+        Capture(Kind::Screenshot),
+        Capture(Kind::Video),
+        Capture(Kind::Meeting),
+        Tools,
+    ];
     v_flex()
         .w_full()
         .child(
@@ -814,62 +827,48 @@ pub(super) fn toolbar(hovered: Option<Kind>, cx: &Context<MenuView>) -> impl Int
                 .w_full()
                 .justify_between()
                 .gap_1()
-                .px_1()
-                .py_1()
+                .p_1()
                 .rounded_lg()
                 .bg(cx.theme().colors().element_background)
-                .children([Kind::Screenshot, Kind::Video, Kind::Meeting].map(|kind| {
+                .children(buttons.into_iter().enumerate().map(|(index, item)| {
                     div()
-                        .relative()
-                        .id(("capture-hover", kind as usize))
-                        .debug_selector(move || format!("capture-hover-{}", kind as usize))
+                        .id(("capture-hover", index))
+                        .debug_selector(move || format!("capture-hover-{index}"))
                         .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                             if *over {
-                                this.hovered_capture = Some(kind);
-                            } else if this.hovered_capture == Some(kind) {
+                                this.hovered_capture = Some(item);
+                            } else if this.hovered_capture == Some(item) {
                                 this.hovered_capture = None;
                             }
                             cx.notify();
                         }))
-                        .child(control(kind, None, cx))
-                        .when(hovered == Some(kind), |button| {
-                            button.child(
-                                div()
-                                    .absolute()
-                                    .bottom_full()
-                                    .mb_2()
-                                    .when(kind == Kind::Meeting, |hint| hint.right_0())
-                                    .when(kind != Kind::Meeting, |hint| hint.left_0())
-                                    .debug_selector(|| "capture-hint".into())
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .shadow_md()
-                                    .bg(cx.theme().colors().elevated_surface_background)
-                                    .text_color(cx.theme().colors().text)
-                                    .text_size(px(13.))
-                                    .whitespace_nowrap()
-                                    .child(control_hint(kind, cx)),
-                            )
+                        .child(match item {
+                            Capture(kind) => control(kind, None, cx).into_any_element(),
+                            Tools => ui::ButtonLike::new("quick-tools")
+                                .cursor_style(gpui::CursorStyle::PointingHand)
+                                .size(ButtonSize::Compact)
+                                .child(Icon::new(IconName::BrainzQuickTools).size(IconSize::Small))
+                                .tab_index(0_isize)
+                                .aria_label("Quick Tools · Timer, time zones, unit converter and color palette")
+                                .on_click(|_, _, cx| open_tools(cx))
+                                .into_any_element(),
                         })
-                }))
-                .child(
-                    ui::ButtonLike::new("quick-tools")
-                        .cursor_style(gpui::CursorStyle::PointingHand)
-                        .size(ButtonSize::Compact)
-                        .child(
-                            Icon::new(IconName::BrainzQuickTools)
-                                .size(IconSize::Small)
-                                .color(Color::Default),
-                        )
-                        .tab_index(0_isize)
-                        .tooltip(ui::Tooltip::text("Quick tools"))
-                        .aria_label(
-                            "Quick Tools · Timer, time zones, unit converter and color palette",
-                        )
-                        .on_click(|_, _, cx| open_tools(cx)),
-                ),
+                })),
         )
+        .child(h_flex().h(gpui::rems(1.25)).w_full().px_1().when_some(hovered, |row, item| {
+            let hint = match item {
+                Capture(kind) => control_hint(kind, cx),
+                Tools => "Quick tools".to_owned(),
+            };
+            row.map(|row| match item {
+                Capture(Kind::Screenshot) => row,
+                Capture(Kind::Video) => row.pr(gpui::relative(0.3)).justify_center(),
+                Capture(Kind::Meeting) => row.pl(gpui::relative(0.3)).justify_center(),
+                Tools => row.justify_end(),
+            }).child(div().debug_selector(|| "capture-hint".into()).child(
+                Label::new(hint).size(LabelSize::Small).color(Color::Muted)
+            ))
+        }))
         .when_some(error, |view, error| {
             view.child(Label::new(error).size(LabelSize::Small).color(Color::Error))
         })

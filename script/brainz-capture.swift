@@ -98,10 +98,13 @@ func entries(_ root: URL) throws -> [Entry] {
     // A screenshot is ready to paste straight away, before text recognition.
     NSPasteboard.general.clearContents()
     NSPasteboard.general.setData(image, forType: .png)
-    let request = VNRecognizeTextRequest()
-    request.recognitionLevel = .accurate
-    do { try VNImageRequestHandler(url: url).perform([request]) } catch { return true }
-    let text = request.results?.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n") ?? ""
+    // Keep AppKit responsive while Vision processes the saved image.
+    let text = await Task.detached(priority: .utility) {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        do { try VNImageRequestHandler(url: url).perform([request]) } catch { return "" }
+        return request.results?.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n") ?? ""
+    }.value
     if !text.isEmpty {
         try text.write(to: url.deletingLastPathComponent().appendingPathComponent("Text.md"),
                        atomically: true, encoding: .utf8)

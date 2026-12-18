@@ -1236,6 +1236,7 @@ pub fn owns(window: gpui::AnyWindowHandle) -> bool {
 
 pub struct MenuView {
     command: command_center::Composer,
+    picker_space: Option<command_center::PickerSpace>,
     brain: Option<PathBuf>,
     editor: Entity<Editor>,
     ask: Entity<brainz_ai::QuickAsk>,
@@ -1245,7 +1246,7 @@ pub struct MenuView {
     projects: crate::avatar_projects::Projects,
     composing: bool,
     hovered_crew: Option<usize>,
-    hovered_capture: Option<native_capture::Kind>,
+    hovered_capture: Option<native_capture::ToolbarItem>,
     requested_slot: Option<usize>,
     suggestion_key: Option<String>,
     _task_input: gpui::Subscription,
@@ -1494,6 +1495,7 @@ impl MenuView {
         });
         Self {
             command: Default::default(),
+            picker_space: None,
             images: Default::default(),
             background: proactive::Settings::load(&dot_root)
                 .log_err()
@@ -1730,11 +1732,12 @@ impl MenuView {
             .dot_inbox
             .as_ref()
             .is_some_and(|inbox| inbox.can_prep() && self.dot_error.is_none());
-        let small = |id: &'static str, label: &'static str| {
-            Button::new((id, index), label)
+        let action = |id: &'static str, icon, label: &'static str| {
+            IconButton::new((id, index), icon)
+                .aria_label(label)
+                .icon_size(IconSize::Small)
                 .size(ButtonSize::Compact)
-                .label_size(LabelSize::Small)
-                .style(ButtonStyle::Filled)
+                .style(ButtonStyle::Subtle)
                 .tab_index(0_isize)
                 .cursor_style(gpui::CursorStyle::PointingHand)
         };
@@ -1746,47 +1749,56 @@ impl MenuView {
             .right_0()
             .bottom_0()
             .p(TILE_PADDING)
-            .gap_1()
+            .justify_around()
             .rounded_b_lg()
             .bg(colors.element_background)
             .visible_on_hover(group)
             .when_some(join, |row, link| {
                 row.child(
-                    small("brainz-event-join", "Join").on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        cx.open_url(&link);
-                    }),
+                    action("brainz-event-join", IconName::BrainzVideo, "Join").on_click(
+                        move |_, _, cx| {
+                            cx.stop_propagation();
+                            cx.open_url(&link);
+                        },
+                    ),
                 )
             })
             .when(
                 event.has_guests() && !native_capture::recording(cx),
                 |row| {
-                    row.child(small("brainz-event-record", "Record").on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            native_capture::record_meeting(meeting.clone(), cx);
-                            this.close(window, cx);
-                        },
-                    )))
+                    row.child(
+                        action("brainz-event-record", IconName::BrainzMeeting, "Record").on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                native_capture::record_meeting(meeting.clone(), cx);
+                                this.close(window, cx);
+                            }),
+                        ),
+                    )
                 },
             )
             .map(|row| match brief {
-                Some((id, true)) => row.child(small("brainz-event-brief", "Open brief").on_click(
-                    cx.listener(move |this, _, window, cx| {
+                Some((id, true)) => row.child(
+                    action(
+                        "brainz-event-brief",
+                        IconName::FileTextOutlined,
+                        "Open brief",
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.open_result(id, window, cx);
-                    }),
-                )),
-                Some((_, false)) => {
-                    row.child(small("brainz-event-brief", "Preparing…").disabled(true))
-                }
+                    })),
+                ),
+                Some((_, false)) => row.child(
+                    action("brainz-event-brief", IconName::Clock, "Preparing…").disabled(true),
+                ),
                 None if can_prep && event.has_guests() => row.child(
-                    small("brainz-event-brief", "Create brief").on_click(cx.listener(
-                        move |this, _, window, cx| {
+                    action("brainz-event-brief", IconName::Notepad, "Create brief").on_click(
+                        cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.start_brief(&event_id, window, cx);
-                        },
-                    )),
+                        }),
+                    ),
                 ),
                 None => row,
             })
@@ -3301,6 +3313,7 @@ fn tile_strip(id: &'static str) -> Stateful<Div> {
 
 impl Render for MenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_picker_space(window, cx);
         let now = Local::now();
         let steps = (!self.steps.is_empty() && !self.prep_in_crew())
             .then(|| self.render_steps(cx).into_any_element());
@@ -3704,7 +3717,7 @@ impl Render for MenuView {
                     .flex_none()
                     .px_3()
                     .pt_2()
-                    .pb_3()
+                    .pb_1()
                     .children(native_capture::permission_rows(cx))
                     .child(native_capture::toolbar(self.hovered_capture, cx)),
             );
@@ -3718,7 +3731,10 @@ impl Render for MenuView {
             .flex_col()
             .relative()
             .flex_none()
-            .w_full()
+            .w(MENU_WIDTH)
+            .when(self.picker_space.is_some_and(|space| space.left), |clip| {
+                clip.self_end()
+            })
             .when(!above, |this| this.justify_end())
             .child(div().flex_none().w_full().child(panel));
         let roll = move |clip: Div, shown: f32, spring: f32| {
@@ -4536,6 +4552,8 @@ mod tests {
             })
             .collect();
         events[0].notes = Some("https://docs.google.com/document/d/abc/edit".into());
+        events[1].attendees = 3;
+        events[1].url = Some("https://meet.google.com/abc-defg-hij".into());
         let (menu, cx) = cx.add_window_view(|window, cx| {
             let menu = MenuView::new(
                 None,
@@ -4584,6 +4602,7 @@ mod tests {
             }))
             .expect("empty task snapshot");
             inbox.signed_in = true;
+            inbox.supports_prep = true;
             menu.dot_inbox = Some(inbox);
             menu.dot_online = false;
             cx.notify();
@@ -4602,14 +4621,21 @@ mod tests {
         });
         assert!(cx.debug_bounds("section-stickies").is_some());
         assert!(cx.debug_bounds("calendar-tile-0").is_some());
-        for target in ["capture-hover-0", "capture-hover-1"] {
+        for target in [
+            "capture-hover-0",
+            "capture-hover-1",
+            "capture-hover-2",
+            "capture-hover-3",
+        ] {
             let control = cx.debug_bounds(target).expect("capture control");
             cx.simulate_mouse_move(control.center(), None, Default::default());
             cx.run_until_parked();
             let hint = cx
                 .debug_bounds("capture-hint")
                 .expect("immediate shortcut label");
-            assert!(hint.origin.y < control.origin.y);
+            assert!(hint.top() >= control.bottom() && hint.bottom() <= MENU_HEIGHT);
+            assert!(hint.left() <= control.center().x && hint.right() >= control.center().x);
+            assert_eq!(cx.debug_bounds(target), Some(control));
         }
         let calendar = cx
             .debug_bounds("section-calendar")
@@ -4631,6 +4657,13 @@ mod tests {
         let second = cx.debug_bounds("calendar-tile-1").expect("plain tile");
         assert_eq!(first.size.height, second.size.height);
         assert_eq!(first.origin.y, second.origin.y);
+        cx.simulate_mouse_move(second.center(), None, Default::default());
+        cx.run_until_parked();
+        let join = cx.debug_bounds("ICON-BrainzVideo").expect("join");
+        let record = cx.debug_bounds("ICON-BrainzMeeting").expect("record");
+        let brief = cx.debug_bounds("ICON-Notepad").expect("brief");
+        assert!(second.contains(&join.center()) && second.contains(&brief.center()));
+        assert!((brief.center().x + join.center().x - record.center().x * 2.).abs() <= px(2.));
         cx.simulate_event(gpui::ScrollWheelEvent {
             position: second.center(),
             delta: gpui::ScrollDelta::Pixels(point(px(-32.), px(-3.))),
