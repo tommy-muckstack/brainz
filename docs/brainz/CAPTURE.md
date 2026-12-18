@@ -79,8 +79,14 @@ without reopening it. Click outside to close it. Brainz remembers your last choi
 
 Choose **Record** on a calendar notice or **Meeting** in the avatar. You can
 also press Control Option M. Confirm recording on first use.
-A calendar notice supplies the event title only. Edit it in the widget.
-Click the arrows to collapse or expand the widget. Stop stays visible.
+Hover over the recording widget to expand it. You can edit the meeting
+title. Stop stays visible.
+
+For a calendar meeting in a paired Brain, choose **Open brief** beside the
+title on any tab. It brings the existing brief or its progress window forward
+while recording continues. If there’s no brief yet, **Create brief** starts
+one for a meeting with guests and a signed-in worker. Neither action requires
+live captions or changes the sharing checkbox.
 
 - **Notes** shows recent speech above a Markdown editor. Personal notes
   autosave on this Mac as you type. You can select a screenshot without

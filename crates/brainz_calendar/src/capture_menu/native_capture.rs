@@ -60,25 +60,59 @@ pub(super) struct CaptionFrame {
     pub partials: Vec<Caption>,
 }
 
-type CaptionSender = smol::channel::Sender<CaptionFrame>;
+#[derive(Clone, Copy, PartialEq, Debug, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum BriefAction {
+    Open,
+    Create,
+}
 
-// The capture helper streams caption frames out and receives only the current
-// card over its private stdin. Keep neither a backlog nor a file of excerpts.
+#[derive(Deserialize)]
+struct BriefRequest {
+    session: Uuid,
+    brief: BriefAction,
+}
+
+struct CaptionSender {
+    frames: smol::channel::Sender<CaptionFrame>,
+    // A new partial must never evict a button press.
+    requests: smol::channel::Sender<BriefRequest>,
+}
 struct MeetingStream {
     captions: CaptionSender,
     notices: smol::channel::Receiver<String>,
     executor: gpui::BackgroundExecutor,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct WidgetState {
+    session: Uuid,
+    card: Option<Uuid>,
+    brief: Option<BriefAction>,
+    failed: bool,
+}
+
 struct WidgetNotices {
     sender: smol::channel::Sender<String>,
-    displayed: Option<(Uuid, Uuid)>,
+    displayed: Option<WidgetState>,
+    brief_failed: bool,
 }
 
 impl WidgetNotices {
-    fn update(&mut self, card: Option<crate::call_cards::Card>, session: Uuid) {
+    fn update(
+        &mut self,
+        card: Option<crate::call_cards::Card>,
+        session: Uuid,
+        brief: Option<BriefAction>,
+    ) {
         use crate::call_cards::Live;
-        let id = card.as_ref().map(|card| (session, card.id));
+        let failed = self.brief_failed && brief.is_some();
+        let id = (card.is_some() || brief.is_some()).then(|| WidgetState {
+            session,
+            card: card.as_ref().map(|card| card.id),
+            brief,
+            failed,
+        });
         if self.displayed == id {
             return;
         }
@@ -95,7 +129,7 @@ impl WidgetNotices {
                 "excerpt": card.excerpt.chars().take(240).collect::<String>()
             })
         });
-        let frame = serde_json::json!({"session": session, "notice": notice});
+        let frame = serde_json::json!({"session": session, "notice": notice, "brief": brief, "briefFailed": failed});
         // The receiver closes as the helper exits.
         if self.sender.force_send(format!("{frame}\n")).is_err() {
             self.displayed = None;
@@ -123,7 +157,61 @@ fn caption_stream(cx: &mut App) -> (Entity<Option<CaptionFrame>>, CaptionSender)
         .detach();
         None
     });
-    (frames, sender)
+    let (requests, clicks) = smol::channel::bounded::<BriefRequest>(1);
+    cx.spawn(async move |cx| {
+        while let Ok(request) = clicks.recv().await {
+            let Some((brain, root, event)) = cx.update(|cx| {
+                let current = crate::github_sync::state(cx)?.read(cx).repo()?.clone();
+                let recorder = &cx.try_global::<MenuState>()?.recorder;
+                let call = recorder.request_call(&request, &current)?;
+                Some((
+                    current,
+                    call.root.clone()?,
+                    recorder.meeting.as_ref()?.event.clone()?,
+                ))
+            }) else {
+                continue;
+            };
+            let work = cx
+                .background_spawn({
+                    let brain = brain.clone();
+                    let root = root.clone();
+                    let action = request.brief;
+                    async move { resolve_brief(&brain, &root, &event, action) }
+                })
+                .await;
+            cx.update(|cx| {
+                if crate::github_sync::state(cx)
+                    .and_then(|state| state.read(cx).repo().cloned())
+                    .as_ref()
+                    != Some(&brain)
+                    || !cx.try_global::<MenuState>().is_some_and(|state| {
+                        state
+                            .recorder
+                            .current_call(request.session, &brain)
+                            .is_some_and(|call| call.root.as_ref() == Some(&root))
+                    })
+                {
+                    return;
+                }
+                let failed = work
+                    .and_then(|work| show_call_result(root, work, "Meeting brief", cx))
+                    .log_err()
+                    .is_none();
+                if let Some(notices) = &mut cx.default_global::<MenuState>().recorder.notices {
+                    notices.brief_failed = failed;
+                }
+            });
+        }
+    })
+    .detach();
+    (
+        frames,
+        CaptionSender {
+            frames: sender,
+            requests,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -138,6 +226,7 @@ pub(super) fn simulate_captions(root: &Path, meeting: dot_work::MeetingRef, cx: 
         started: Local::now(),
         listening: true,
         stopped: None,
+        brief: None,
     });
     recorder.captions = Some(frames);
     recorder.scorecard = Some((session, Default::default()));
@@ -159,9 +248,24 @@ pub(super) struct LiveCall {
     pub started: DateTime<Local>,
     pub listening: bool,
     pub stopped: Option<u64>,
+    brief: Option<BriefAction>,
 }
 
 impl Recorder {
+    fn current_call(&self, session: Uuid, brain: &Path) -> Option<&LiveCall> {
+        let call = self.live.as_ref()?;
+        (!self.saving
+            && call.session == session
+            && call.stopped.is_none()
+            && matches!(&self.active, Some((Kind::Meeting,Some(active))) if active == brain))
+        .then_some(call)
+    }
+
+    fn request_call(&self, request: &BriefRequest, brain: &Path) -> Option<&LiveCall> {
+        self.current_call(request.session, brain)
+            .filter(|call| call.brief == Some(request.brief))
+    }
+
     pub(super) fn sync_widget(&mut self, calls: &crate::call_cards::Stack, now: Instant) {
         let Some(notices) = &mut self.notices else {
             return;
@@ -170,9 +274,13 @@ impl Recorder {
             && !self.saving
             && call.stopped.is_none()
         {
-            notices.update(calls.current_for(call.session, now), call.session);
-        } else if let Some((session, _)) = notices.displayed {
-            notices.update(None, session);
+            notices.update(
+                calls.current_for(call.session, now),
+                call.session,
+                call.brief,
+            );
+        } else if let Some(displayed) = notices.displayed {
+            notices.update(None, displayed.session, None);
         }
     }
 
@@ -437,7 +545,11 @@ fn read_meeting_output(reader: impl std::io::BufRead, captions: CaptionSender) -
         let line = line?;
         if let Ok(frame) = serde_json::from_slice::<CaptionFrame>(&line) {
             // A closed brief must never interrupt the underlying recording.
-            if captions.force_send(frame).is_err() {
+            if captions.frames.force_send(frame).is_err() {
+                continue;
+            }
+        } else if let Ok(request) = serde_json::from_slice::<BriefRequest>(&line) {
+            if captions.requests.force_send(request).is_err() {
                 continue;
             }
         } else {
@@ -650,6 +762,7 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
         recorder.notices = Some(WidgetNotices {
             sender: outgoing,
             displayed: None,
+            brief_failed: false,
         });
         Some(MeetingStream {
             captions: sender,
@@ -1191,15 +1304,34 @@ pub(super) fn review(id: Uuid, cx: &mut App) {
 
 // The helper publishes active.json only once the stream actually starts.
 // This signal is independent of Question.txt, which can stay absent all call.
-fn active_call(brain: Option<&Path>) -> Option<(LiveCall, Option<String>)> {
+fn active_call(
+    brain: Option<&Path>,
+    meeting: Option<&dot_work::MeetingRef>,
+) -> Option<(LiveCall, Option<String>)> {
     let root = library(brain).ok()?;
     let entry: Entry =
         serde_json::from_str(&read_private(&root.join("active.json"), 2048)?).ok()?;
     if entry.kind != Kind::Meeting {
         return None;
     }
+    let work_root = brain.and_then(|brain| proactive::route(brain).ok().flatten());
+    let brief = work_root
+        .as_deref()
+        .zip(meeting)
+        .filter(|_| entry.duration_seconds.is_none())
+        .and_then(|(root, meeting)| {
+            let event = meeting.event.as_deref()?;
+            let (id, signed_in) =
+                codex_work::meeting::recording_brief(root, &meeting.key).log_err()?;
+            if id.is_some() {
+                Some(BriefAction::Open)
+            } else {
+                (signed_in && event.has_guests()).then_some(BriefAction::Create)
+            }
+        });
     let call = LiveCall {
-        root: brain.and_then(|brain| proactive::route(brain).ok().flatten()),
+        root: work_root,
+        brief,
         session: entry.id,
         started: entry.captured,
         listening: entry.live_captions == Some(true),
@@ -1483,35 +1615,61 @@ fn collect_answers(pending: &mut Vec<Pending>) -> Vec<crate::call_cards::Card> {
     cards
 }
 
-/// Opens what the crew made during the call.
+fn resolve_brief(
+    brain: &Path,
+    root: &Path,
+    event: &CalendarEvent,
+    action: BriefAction,
+) -> Result<dot_work::Work> {
+    let projects = crate::avatar_projects::Projects::load(
+        &paths::data_dir().join("avatar-projects"),
+        Some(brain),
+    )?;
+    let (current, mode) = projects.route(dot_work::root());
+    anyhow::ensure!(
+        current == root && mode == DotMode::Codex,
+        "Meeting workspace changed."
+    );
+    let key = proactive::key(event);
+    let (existing, signed_in) = codex_work::meeting::recording_brief(root, &key)?;
+    let id = if let Some(id) = existing {
+        id
+    } else {
+        // A stale Open click must never start a new worker.
+        anyhow::ensure!(
+            action == BriefAction::Create && signed_in && event.has_guests(),
+            "Brief unavailable."
+        );
+        let command = brief_command(event, Some(brain), mode, &projects, None);
+        dot_work::submit_for_brain(root, mode, command, Some(brain.to_path_buf()))?;
+        codex_work::meeting::recording_brief(root, &key)?
+            .0
+            .context("Brief unavailable.")?
+    };
+    codex_work::artifact(root, id)
+}
+
 pub(super) fn open_live(root: PathBuf, id: Uuid, cx: &mut App) {
+    codex_work::ready_result(&root, id)
+        .and_then(|work| show_call_result(root, work, "From the call", cx))
+        .log_err();
+}
+
+fn show_call_result(root: PathBuf, work: dot_work::Work, label: &str, cx: &mut App) -> Result<()> {
+    let id = work.id;
     let face = cx
         .default_global::<MenuState>()
         .worker_faces
         .result_face(id);
-    let opened = crate::codex_work::ready_result(&root, id).and_then(|work| {
-        let version = work.updated_at;
-        result_note::show_result(
-            root.clone(),
-            work,
-            "From the call".into(),
-            face,
-            true,
-            None,
-            cx,
-        )?;
-        Ok(version)
-    });
-    match opened {
-        Ok(version) => {
-            let state = cx.default_global::<MenuState>();
-            if state.work_root.as_deref() == Some(root.as_path()) {
-                state.viewed.insert((id, version));
-                cx.defer(quick_capture::refresh_avatar);
-            }
-        }
-        Err(error) => log::error!("brainz: couldn't open the call result: {error:#}"),
+    let version = work.updated_at;
+    let ready = work.status == dot_work::Status::Ready;
+    result_note::show_result(root.clone(), work, label.into(), face, true, None, cx)?;
+    let state = cx.default_global::<MenuState>();
+    if ready && state.work_root.as_deref() == Some(root.as_path()) {
+        state.viewed.insert((id, version));
+        cx.defer(quick_capture::refresh_avatar);
     }
+    Ok(())
 }
 
 fn expire_screenshot(folder: &Path, cutoff: DateTime<Local>) -> Result<()> {
@@ -1616,7 +1774,7 @@ pub(super) fn listen(cx: &mut App) {
                     let brain = brain.clone();
                     let mut pending = std::mem::take(&mut pending);
                     async move {
-                        let active=active_call(brain.as_deref());
+                        let active=active_call(brain.as_deref(),meeting.as_ref());
                         let next = active.as_ref()
                             .filter(|(call, _)| call.listening && call.stopped.is_none())
                             .and_then(|(call, text)| text.clone().map(|text| (call.session, text)));
@@ -1717,6 +1875,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn brief_requests_are_independent_of_speech_and_capture_results() -> Result<()> {
+        let (frames, captions) = smol::channel::bounded(1);
+        let (requests, clicks) = smol::channel::bounded(1);
+        let session = Uuid::new_v4();
+        let request = serde_json::json!({"session": session,"brief":"open"});
+        let caption = serde_json::json!({"session":session,"start":0,"lines":[],"partials":[]});
+        let result = r#"{"file":"Meeting.m4a"}"#;
+        let input = format!("{caption}\n{request}\n{caption}\n{result}\n");
+        assert_eq!(
+            read_meeting_output(input.as_bytes(), CaptionSender { frames, requests })?,
+            result.as_bytes()
+        );
+        let request = clicks.try_recv()?;
+        assert_eq!(captions.try_recv()?.session, request.session);
+        assert_eq!(request.brief, BriefAction::Open);
+        let brain = Path::new("/team");
+        let mut recorder = Recorder {
+            active: Some((Kind::Meeting, Some(brain.into()))),
+            live: Some(LiveCall {
+                session,
+                root: Some("/work".into()),
+                started: Local::now(),
+                listening: false,
+                stopped: None,
+                brief: Some(BriefAction::Open),
+            }),
+            ..Default::default()
+        };
+        assert!(recorder.request_call(&request, brain).is_some());
+        assert!(
+            recorder
+                .request_call(&request, Path::new("/other"))
+                .is_none()
+        );
+        assert!(
+            recorder
+                .request_call(
+                    &BriefRequest {
+                        session,
+                        brief: BriefAction::Create
+                    },
+                    brain
+                )
+                .is_none()
+        );
+        assert!(
+            recorder
+                .request_call(
+                    &BriefRequest {
+                        session: Uuid::new_v4(),
+                        brief: BriefAction::Open
+                    },
+                    brain
+                )
+                .is_none()
+        );
+        recorder.saving = true;
+        assert!(recorder.request_call(&request, brain).is_none());
+        recorder.saving = false;
+        recorder.live.as_mut().context("live")?.stopped = Some(20);
+        assert!(recorder.request_call(&request, brain).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn widget_stream_follows_the_visible_card_in_this_recording() -> Result<()> {
         let now = Instant::now();
         let session = Uuid::new_v4();
@@ -1725,6 +1948,7 @@ mod tests {
             notices: Some(WidgetNotices {
                 sender,
                 displayed: None,
+                brief_failed: false,
             }),
             live: Some(LiveCall {
                 root: None,
@@ -1732,6 +1956,7 @@ mod tests {
                 started: Local::now(),
                 listening: true,
                 stopped: None,
+                brief: None,
             }),
             ..Default::default()
         };
@@ -1751,10 +1976,21 @@ mod tests {
         assert_eq!(frame["notice"]["excerpt"], "Checkout conversion was 42%");
         recorder.sync_widget(&calls, now);
         assert!(receiver.is_empty());
+        recorder.live.as_mut().context("live")?.brief = Some(BriefAction::Create);
+        recorder.sync_widget(&calls, now);
+        let create: serde_json::Value = serde_json::from_str(&receiver.try_recv()?)?;
+        assert_eq!(create["brief"], "create");
+        assert_eq!(create["notice"], frame["notice"]);
+        recorder.live.as_mut().context("live")?.brief = Some(BriefAction::Open);
         calls.snooze(now);
         recorder.sync_widget(&calls, now);
         let clear: serde_json::Value = serde_json::from_str(&receiver.try_recv()?)?;
         assert!(clear["notice"].is_null());
+        assert_eq!(clear["brief"], "open");
+        recorder.saving = true;
+        recorder.sync_widget(&calls, now);
+        let stopped: serde_json::Value = serde_json::from_str(&receiver.try_recv()?)?;
+        assert!(stopped["brief"].is_null());
         Ok(())
     }
 
@@ -1776,6 +2012,7 @@ mod tests {
                 started: now,
                 listening: true,
                 stopped: None,
+                brief: None,
             }),
             captions: Some(frames),
             scorecard: Some((session, Default::default())),
@@ -1850,6 +2087,7 @@ mod tests {
             started: now,
             listening: true,
             stopped: None,
+            brief: None,
         });
         assert!(recorder.live_for(root, &meeting).is_some());
         assert!(recorder.live_for(Path::new("/other"), &meeting).is_none());

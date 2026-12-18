@@ -760,6 +760,32 @@ pub(crate) fn related(root: &Path, meeting: &MeetingRef) -> Option<Vec<Related>>
     )
 }
 
+// Poll just the matching job while recording. Cloning the whole inbox every
+// two seconds would also copy every other meeting's transcript excerpts.
+pub(crate) fn recording_brief(root: &Path, key: &str) -> Result<(Option<Uuid>, bool)> {
+    if !queues()?.contains_key(root) {
+        super::snapshot(root)?;
+    }
+    let queues = queues()?;
+    let queue = queues.get(root).context("Missing task queue")?;
+    let id = queue
+        .jobs
+        .iter()
+        .filter(|job| {
+            !job.dismissed
+                && job.monitor.is_none()
+                && job.work.prep_key.as_deref() == Some(key)
+                && (job.work.status == Status::Ready || job.work.status.active())
+                && job
+                    .work
+                    .temporary_until
+                    .is_none_or(|until| until > Utc::now())
+        })
+        .max_by_key(|job| (job.work.status == Status::Ready, job.work.updated_at))
+        .map(|job| job.work.id);
+    Ok((id, queue.authenticated))
+}
+
 pub(crate) fn attach_recording(
     root: &Path,
     meeting: MeetingRef,
@@ -1283,6 +1309,36 @@ pub(crate) mod tests {
         queue.save(root)?;
         queues()?.insert(root.into(), queue);
         Ok(())
+    }
+
+    #[test]
+    fn recording_opens_only_its_own_ready_or_pending_brief() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut ready = result("first", "prep", "Agenda");
+        ready.work.prep_key = Some("first".into());
+        let mut pending = result("second", "prep", "");
+        pending.work.prep_key = Some("second".into());
+        pending.update(Status::Working, "Preparing");
+        let mut removed = result("third", "prep", "");
+        removed.work.prep_key = Some("third".into());
+        removed.dismissed = true;
+        let ready_id = ready.work.id;
+        let pending_id = pending.work.id;
+        install(
+            root,
+            vec![
+                ready,
+                pending,
+                removed,
+                result("fourth", "question", "Answer"),
+            ],
+        )?;
+        assert_eq!(recording_brief(root, "first")?, (Some(ready_id), false));
+        assert_eq!(recording_brief(root, "second")?, (Some(pending_id), false));
+        assert_eq!(recording_brief(root, "third")?.0, None);
+        assert_eq!(recording_brief(root, "fourth")?.0, None);
+        uninstall_artifact(root)
     }
 
     #[test]
