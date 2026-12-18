@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.129 (2026-12-18)
+
 ### Improved
 
 - During a recorded call, Brainz's current suggestion or answer shows in the compact recording window; hover to read more. More natural spoken questions are picked up.
