@@ -83,6 +83,10 @@ pub(super) async fn gather(root: &Path, job: &Job, local: Option<&String>) -> Re
             if connected && let Some(ids) = super::interview::Invite::parse(event) {
                 use futures::FutureExt as _;
                 let fetch = super::tools::interview_context(root, job, &ids).fuse();
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "a real 20 s cap on external interview sources; there is no executor here"
+                )]
                 let timeout = smol::Timer::after(std::time::Duration::from_secs(20)).fuse();
                 futures::pin_mut!(fetch, timeout);
                 futures::select! {

@@ -1706,7 +1706,7 @@ mod tests {
         let plan = skip.plan("What should we try to improve retention?");
         assert!(plan.actions && plan.reviewer.is_none());
         let mut attached = Composer::default();
-        attached.sources.toggle("Private notes".into());
+        attached.sources.toggle("Private notes");
         assert!(!attached.plan("How can we improve conversion?").actions);
     }
 
