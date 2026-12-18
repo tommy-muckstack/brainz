@@ -151,6 +151,13 @@ pub struct Work {
     #[serde(skip)]
     pub(crate) lead: Option<crate::codex_work::specialists::Role>,
     #[cfg(target_os = "macos")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::codex_work::wireframe::decode"
+    )]
+    pub(crate) wireframes: Vec<crate::codex_work::wireframe::Frame>,
+    #[cfg(target_os = "macos")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) prototype: Vec<crate::codex_work::ownership::Screen>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

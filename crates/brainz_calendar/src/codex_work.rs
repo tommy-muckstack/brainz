@@ -17,6 +17,7 @@ mod prep_context;
 pub(crate) mod proactive;
 pub(crate) mod prompts;
 pub(crate) mod tools;
+pub(crate) mod wireframe;
 use crate::{
     dot_work::{Command, Inbox, Mode, Status, Work},
     mcp::McpClient,
@@ -296,6 +297,7 @@ impl Job {
             work: Work {
                 lead: None,
                 prototype: Vec::new(),
+                wireframes: Vec::new(),
                 suggestion: None,
                 sections: Vec::new(),
                 meeting: None,
@@ -1550,6 +1552,9 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
                     && answer.replace_selection
                     && answer.decision.is_empty()
                     && !answer.result.trim().is_empty();
+                if current.allows_wireframes() && answer.decision.is_empty() {
+                    current.work.wireframes = answer.wireframes;
+                }
                 current.work.prototype = answer.prototype;
                 current.work.result = Some(answer.result);
                 current.work.decision = None;
@@ -1606,6 +1611,8 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
 
 #[derive(Default, Deserialize)]
 struct Answer {
+    #[serde(default, deserialize_with = "wireframe::decode")]
+    wireframes: Vec<wireframe::Frame>,
     #[serde(default)]
     prototype: Vec<ownership::Screen>,
     #[serde(skip)]
@@ -2057,6 +2064,14 @@ async fn execute_pass(
             .context("Invalid response schema")?
             .push(json!("replace_selection"));
         stage.push_str(" Set replace_selection true only when the user asks to edit, transform or draft the current content and result is the complete ready-to-use replacement. Return just that content, preserving relevant facts and edits. For questions, uncertainty, incomplete input, suggested edits, explicit chat-only requests or tool status, set it false. Never infer personal opinions or interview feedback from job titles.");
+    }
+    if review.is_none() && job.allows_wireframes() {
+        shape["properties"]["wireframes"] = wireframe::schema();
+        shape["required"]
+            .as_array_mut()
+            .context("Invalid response schema")?
+            .push(json!("wireframes"));
+        stage.push_str(wireframe::GUIDANCE);
     }
     fs::write(&schema, shape.to_string())?;
     let preparation = if review.is_none()

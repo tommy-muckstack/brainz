@@ -669,3 +669,14 @@ swiftc -parse-as-library -D OAUTH_TEST script/brainz-chatgpt.swift \
 target/test-brainz-chatgpt
 python3 -m unittest discover -s script -p 'test_brainz_*.py'
 ```
+
+### Concept wireframes
+
+Ask for a sketch in a task, for example “Show an upgrade prompt with a second way to talk to sales.” Product opportunities and market inspiration can include a wireframe automatically. Try “Compare a docked assistant with a floating panel” or “Show that idea as an inline prompt” in task chat. A new drawing replaces the previous preview for that task. Text-only replies leave the preview in place.
+
+Click the picture or **Expand** for a larger view. **Copy PNG** copies the whole sheet at double resolution. **Back to brief** returns to the editable text. **Try prototype** opens the separate interactive flow when available.
+
+Brainz draws up to two concepts using seven local layouts. Labels come from the response. The surrounding placeholders and chart shapes are illustrative. Only the layout and bounded text fields are saved with the task. Unsupported drawings leave the written answer available.
+
+![A trial modal with the sales link annotated](images/concept-modal.png)
+![The same assistant docked and floating](images/concept-assistants.png)

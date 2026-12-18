@@ -75,9 +75,14 @@ fn render(drawing: &Drawing) -> Result<Vec<u8>> {
         left - 20.,
         top - 20.
     );
+    rasterize(&svg)
+}
+
+pub(in super::super) fn rasterize(svg: &str) -> Result<Vec<u8>> {
     let mut options = usvg::Options::default();
     options.fontdb_mut().load_system_fonts();
-    let tree = usvg::Tree::from_str(&svg, &options)?;
+    let tree = usvg::Tree::from_str(svg, &options)?;
+    let (w, h) = (tree.size().width(), tree.size().height());
     let scale = 2_f32.min(4096. / w.max(h));
     let mut image = tiny_skia::Pixmap::new((w * scale).ceil() as u32, (h * scale).ceil() as u32)
         .context("Invalid canvas size")?;
