@@ -15,6 +15,31 @@ pub(super) struct Photo {
     pub preview: Arc<Image>,
 }
 
+impl Photo {
+    pub(super) fn copyable_preview(&self, id: impl Into<gpui::ElementId>) -> AnyElement {
+        let photo = self.clone();
+        ui::right_click_menu(id)
+            .trigger(move |_, _, _| {
+                img(photo.preview)
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+            })
+            .menu(move |window, cx| {
+                let data = photo.data.clone();
+                ui::ContextMenu::build(window, cx, move |menu, _, _| {
+                    menu.entry("Copy Image", None, move |_, cx| {
+                        if let Some(bytes) = STANDARD.decode(data.as_bytes()).log_err() {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_image(
+                                &Image::from_bytes(ImageFormat::Jpeg, bytes),
+                            ));
+                        }
+                    })
+                })
+            })
+            .into_any_element()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Tray {
     pub items: Vec<Photo>,
@@ -341,11 +366,7 @@ impl Tray {
                     .rounded_lg()
                     .overflow_hidden()
                     .bg(cx.theme().colors().editor_background)
-                    .child(
-                        img(photo.preview.clone())
-                            .size_full()
-                            .object_fit(ObjectFit::Contain),
-                    )
+                    .child(photo.copyable_preview(("copy-chat-photo", index)))
                     .child(
                         div()
                             .debug_selector(move || format!("chat-remove-{index}"))

@@ -22,6 +22,12 @@ struct CaptureChecks {
                   .init(image: blue, frame: bottom, scaleFactor: 1)
               ], combinedFrame: top.union(bottom), scaleFactor: 2)
         else { throw CaptureError.noDisplay }
+        guard let single = CompositeCapture.compose([
+            .init(image: red, frame: top, scaleFactor: 2)
+        ], combinedFrame: top, scaleFactor: 2),
+              let detail = single.crop(to: CGRect(x: -10, y: 20, width: 25, height: 30))?
+                .cgImage(forProposedRect: nil, context: nil, hints: nil) else { throw CaptureError.interrupted }
+        precondition(detail.width == 50 && detail.height == 60)
         source.setFillColor(NSColor.green.cgColor)
         source.fill(area)
         let across = CGRect(x: -10, y: -20, width: 40, height: 40)

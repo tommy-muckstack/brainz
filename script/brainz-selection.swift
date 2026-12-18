@@ -55,6 +55,14 @@ struct CompositeCapture {
     static func compose(_ layers: [Layer], combinedFrame: CGRect, scaleFactor maxScale: CGFloat) -> CompositeCapture? {
         let pixelWidth = Int(combinedFrame.width * maxScale)
         let pixelHeight = Int(combinedFrame.height * maxScale)
+        // ScreenCaptureKit already returned the final, immutable pixels.
+        // Avoid allocating and redrawing a second full Retina desktop.
+        if layers.count == 1, let layer = layers.first, layer.frame == combinedFrame,
+           layer.scaleFactor == maxScale, layer.image.width == pixelWidth,
+           layer.image.height == pixelHeight {
+            return CompositeCapture(image: NSImage(cgImage: layer.image, size: combinedFrame.size),
+                                    combinedFrame: combinedFrame, scaleFactor: maxScale)
+        }
         guard pixelWidth > 0, pixelHeight > 0, let context = CGContext(
             data: nil, width: pixelWidth, height: pixelHeight,
             bitsPerComponent: 8, bytesPerRow: 0,
@@ -197,6 +205,24 @@ enum FrozenScreenshot {
     }
 
     private static func captureAllDisplaysComposite() async throws -> CompositeCapture {
+        // A single main display has the same origin in both coordinate systems.
+        // Capture its rect directly, without first enumerating apps and windows.
+        // Fall back to the display-specific API for permission handling or if
+        // the system returned lower-resolution pixels.
+        if #available(macOS 15.2, *), NSScreen.screens.count == 1, let screen = NSScreen.screens.first {
+            let frame = screen.frame
+            let scale = screen.backingScaleFactor
+            if frame.origin == .zero, let image = try? await SCScreenshotManager.captureImage(in: frame),
+               image.width == Int(frame.width * scale), image.height == Int(frame.height * scale) {
+                guard NSScreen.screens.count == 1, NSScreen.screens.first === screen,
+                      screen.frame == frame, screen.backingScaleFactor == scale else {
+                    throw CaptureError.interrupted
+                }
+                return CompositeCapture(image: NSImage(cgImage: image, size: frame.size),
+                                        combinedFrame: frame, scaleFactor: scale)
+            }
+        }
+
         // Like My Man, try the actual capture API before prompting. Reuse
         // the authorized result so normal shortcuts need only one query.
         let content: SCShareableContent
@@ -214,10 +240,18 @@ enum FrozenScreenshot {
         // crop math assumes, or selections on lower-DPI displays land wrong.
         let maxScale = displays.map(\.scaleFactor).max() ?? 2.0
 
-        var layers: [CompositeCapture.Layer] = []
-        for display in displays {
-            let image = try await snapshot(display)
-            layers.append(.init(image: image, frame: display.frame, scaleFactor: display.scaleFactor))
+        // Start every display request together, retaining display order for
+        // the compositor even when a secondary screen finishes first.
+        let layers = try await withThrowingTaskGroup(of: (Int, CGImage).self) { group in
+            for (index, display) in displays.enumerated() {
+                group.addTask { @MainActor in (index, try await snapshot(display)) }
+            }
+            var results: [(Int, CGImage)] = []
+            for try await result in group { results.append(result) }
+            return results.sorted { $0.0 < $1.0 }.map { index, image in
+                CompositeCapture.Layer(image: image, frame: displays[index].frame,
+                                       scaleFactor: displays[index].scaleFactor)
+            }
         }
 
         let current = DisplayLayout.allDisplays(from: content)
@@ -314,7 +348,6 @@ final class SelectionOverlayCoordinator {
     }
 
     private func showAll() {
-        frames = Self.windowFrames()
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -359,6 +392,8 @@ final class SelectionOverlayCoordinator {
             guard let self, self.isShowing else { return event }
             if event.keyCode == 49, self.selectionStart == nil {
                 if !event.isARepeat {
+                    // Region selection never needs a second window list.
+                    if self.frames.isEmpty { self.frames = Self.windowFrames() }
                     self.windowMode.toggle()
                     for window in self.childWindows { window.clearSelection() }
                     self.handleMove(at: NSEvent.mouseLocation)
