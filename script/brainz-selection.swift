@@ -180,6 +180,7 @@ enum FrozenScreenshot {
         config.width = display.pixelWidth
         config.height = display.pixelHeight
         config.showsCursor = false
+        if #available(macOS 14.0, *) { config.captureResolution = .best }
         if #available(macOS 14.0, *) {
             return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         }
@@ -752,6 +753,7 @@ enum ScrollingCapture {
         config.width = Int(area.width * screen.backingScaleFactor)
         config.height = Int(area.height * screen.backingScaleFactor)
         config.showsCursor = false
+        if #available(macOS 14.0, *) { config.captureResolution = .best }
 
         let guide = ScrollGuide(area: area)
         defer { guide.close() }

@@ -87,17 +87,14 @@ async fn play_shutter() {
 /// A saved screen recording: the helper has put the file on the clipboard
 /// and left a poster frame beside it.
 pub(super) fn video_saved(movie: PathBuf, cx: &mut App) {
-    let poster = movie.with_file_name("Poster.png");
-    if poster.is_file() {
-        open_preview(poster, Some(movie), cx);
-    }
+    open_preview(movie, true, cx);
 }
 
 pub(super) fn show(file: PathBuf, cx: &mut App) {
-    open_preview(file, None, cx);
+    open_preview(file, false, cx);
 }
 
-fn open_preview(file: PathBuf, movie: Option<PathBuf>, cx: &mut App) {
+fn open_preview(file: PathBuf, video: bool, cx: &mut App) {
     for window in cx.windows() {
         if let Some(preview) = window.downcast::<ScreenshotPreview>() {
             preview
@@ -116,6 +113,11 @@ fn open_preview(file: PathBuf, movie: Option<PathBuf>, cx: &mut App) {
         ),
         size: PREVIEW_SIZE,
     };
+    let poster = if video {
+        super::video_poster(&file)
+    } else {
+        Some(file.clone())
+    };
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -132,8 +134,9 @@ fn open_preview(file: PathBuf, movie: Option<PathBuf>, cx: &mut App) {
             cx.new(|cx| {
                 let mut preview = ScreenshotPreview {
                     file,
-                    copied: movie.is_some(),
-                    movie,
+                    poster,
+                    copied: false,
+                    video,
                     hovered: false,
                     generation: 0,
                 };
@@ -147,7 +150,8 @@ fn open_preview(file: PathBuf, movie: Option<PathBuf>, cx: &mut App) {
 
 pub(super) struct ScreenshotPreview {
     file: PathBuf,
-    movie: Option<PathBuf>,
+    poster: Option<PathBuf>,
+    video: bool,
     hovered: bool,
     copied: bool,
     generation: usize,
@@ -170,7 +174,8 @@ impl ScreenshotPreview {
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
-        if let Some(movie) = self.movie.clone() {
+        if self.video {
+            let movie = self.file.clone();
             cx.spawn(async move |this, cx| {
                 let copied = smol::process::Command::new("/usr/bin/osascript")
                     .arg("-e")
@@ -213,8 +218,8 @@ impl Render for ScreenshotPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors();
         let file = self.file.clone();
-        let movie = self.movie.clone();
-        let reveal = movie.clone().unwrap_or_else(|| self.file.clone());
+        let video = self.video;
+        let reveal = file.clone();
         v_flex()
             .id("brainz-screenshot-preview")
             .size_full()
@@ -243,8 +248,10 @@ impl Render for ScreenshotPreview {
                     .bg(colors.element_background)
                     .cursor_pointer()
                     .relative()
-                    .child(img(file.clone()).size_full().object_fit(ObjectFit::Contain))
-                    .when(movie.is_some(), |image| {
+                    .when_some(self.poster.clone(), |view, poster| {
+                        view.child(img(poster).size_full().object_fit(ObjectFit::Contain))
+                    })
+                    .when(video, |image| {
                         image.child(
                             div()
                                 .absolute()
@@ -269,9 +276,10 @@ impl Render for ScreenshotPreview {
                         )
                     })
                     .on_click(cx.listener(move |_, _, window, cx| {
-                        match &movie {
-                            Some(movie) => edit_video(movie, cx),
-                            None => edit_screenshot(&file, cx),
+                        if video {
+                            edit_video(&file, cx);
+                        } else {
+                            edit_screenshot(&file, cx);
                         }
                         window.remove_window();
                     })),
@@ -282,20 +290,20 @@ impl Render for ScreenshotPreview {
                     .gap_0p5()
                     .pl_1()
                     .child(
-                        Label::new(match (self.copied, self.movie.is_some()) {
+                        Label::new(match (self.copied, video) {
                             (true, _) => "Copied",
-                            (false, true) => "Click to edit",
+                            (false, true) => "Video saved",
                             (false, false) => "Click to edit",
                         })
                         .size(LabelSize::XSmall)
-                        .color(if self.copied {
+                        .color(if self.copied || video {
                             Color::Success
                         } else {
                             Color::Muted
                         }),
                     )
                     .child(div().flex_1())
-                    .when(self.movie.is_none(), |row| {
+                    .when(!video, |row| {
                         let pinned = self.file.clone();
                         row.child(
                             IconButton::new("brainz-preview-pin", IconName::Pin)
@@ -310,7 +318,7 @@ impl Render for ScreenshotPreview {
                     .child(
                         IconButton::new("brainz-preview-copy", IconName::Copy)
                             .icon_size(IconSize::XSmall)
-                            .aria_label(if self.movie.is_some() {
+                            .aria_label(if video {
                                 "Copy video"
                             } else {
                                 "Copy screenshot"

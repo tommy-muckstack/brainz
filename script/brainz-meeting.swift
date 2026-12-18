@@ -947,17 +947,14 @@ final class BrainDestination {
         guests.count == 1 ? guests[0] : "Call"
     }
 
-    /// A screenshot as the Brain keeps it: a JPEG at most 1600 points wide,
-    /// since the Brain syncs and full-size PNGs add up quickly.
+    // Map the original PNG instead of decoding and recompressing every shot at Stop.
     static func brainImage(_ url: URL) -> Data? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: 1600,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-        ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
-        return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.72])
+        guard regular(url), let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(source) == 1 else { return nil }
+        if CGImageSourceGetType(source) as String? == "public.png" { return data }
+        guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
     }
 
     /// Replaces an existing file atomically: the old version stays until the new one is complete.
@@ -1010,7 +1007,7 @@ final class BrainDestination {
     func saveRendered(entry: Entry, title: String, notes: String, lines: [MeetingLine],
                       shots: [URL] = [], guests: [String] = BrainDestination.guests) throws -> Rendered? {
         let images = shots.prefix(40).enumerated().compactMap { index, url in
-            Self.brainImage(url).map { ("Screenshot-\(index + 1).jpg", $0) }
+            Self.brainImage(url).map { ("Screenshot-\(index + 1).png", $0) }
         }
         guard let rendered = render(entry: entry, title: title, notes: notes, lines: lines,
                                     shots: images.map(\.0), guests: guests) else { return nil }
@@ -1761,10 +1758,13 @@ enum MeetingShots {
                   let print = fingerprint(image) else { continue }
             if let last, !changed(last, print) { continue }
             last = print
-            guard let data = NSBitmapImageRep(cgImage: image)
-                .representation(using: .jpeg, properties: [.compressionFactor: 0.72]) else { continue }
+            let png = await Task.detached(priority: .utility) {
+                NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+            }.value
+            guard !Task.isCancelled, !widget.saving else { return }
+            guard let data = png else { continue }
             taken += 1
-            let url = folder.appendingPathComponent("Auto-\(taken).jpg")
+            let url = folder.appendingPathComponent("Auto-\(taken).png")
             guard (try? data.write(to: url, options: .atomic)) != nil else { continue }
             widget.shots.append(url)
         }

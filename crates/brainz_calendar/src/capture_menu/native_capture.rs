@@ -80,6 +80,11 @@ struct CaptionSender {
     // A new partial must never evict a button press.
     requests: smol::channel::Sender<BriefRequest>,
 }
+enum CaptureStream {
+    Video(smol::channel::Sender<()>),
+    Meeting(MeetingStream),
+}
+
 struct MeetingStream {
     captions: CaptionSender,
     notices: smol::channel::Receiver<String>,
@@ -471,6 +476,14 @@ fn capture_entry(folder: &Path) -> Option<Entry> {
     Some(entry)
 }
 
+fn video_poster(movie: &Path) -> Option<PathBuf> {
+    let poster = movie.with_file_name("Poster.png");
+    poster
+        .symlink_metadata()
+        .is_ok_and(|file| file.is_file() && file.len() > 0)
+        .then_some(poster)
+}
+
 fn tile(folder: &Path) -> Option<Capture> {
     let entry = capture_entry(folder)?;
     let file = folder.join(entry.kind.file());
@@ -499,9 +512,13 @@ fn tile(folder: &Path) -> Option<Capture> {
     .then_some(transcript);
     Some(Capture {
         transcript,
+        thumbnail: if entry.kind == Kind::Video {
+            video_poster(&file)
+        } else {
+            None
+        },
         file,
         kind,
-        thumbnail: None,
         title: if entry.kind == Kind::Meeting {
             read_private(&folder.join("Title.txt"), 512)
                 .filter(|text| !text.trim().is_empty())
@@ -553,6 +570,25 @@ pub(super) fn recent(brain: Option<&Path>) -> Vec<Capture> {
     captures
 }
 
+fn read_video_output(
+    reader: impl std::io::BufRead,
+    saving: smol::channel::Sender<()>,
+) -> Result<Vec<u8>> {
+    let mut response = None;
+    for line in reader.split(b'\n') {
+        let line = line?;
+        if serde_json::from_slice::<serde_json::Value>(&line)
+            .is_ok_and(|frame| frame["status"] == "saving")
+        {
+            // The desktop may already have closed while the helper is exporting.
+            saving.try_send(()).ok();
+        } else if !line.is_empty() {
+            response = Some(line);
+        }
+    }
+    response.context("Missing video capture result")
+}
+
 fn read_meeting_output(reader: impl std::io::BufRead, captions: CaptionSender) -> Result<Vec<u8>> {
     let mut response = None;
     for line in reader.split(b'\n') {
@@ -581,7 +617,7 @@ fn invoke(
     title: Option<String>,
     guests: Vec<String>,
     ui_font: Option<String>,
-    stream: Option<MeetingStream>,
+    stream: Option<CaptureStream>,
 ) -> Result<(bool, Option<PathBuf>)> {
     let executable = std::env::current_exe()?;
     let mut command = Command::new(executable.with_file_name("brainz-capture"));
@@ -613,11 +649,26 @@ fn invoke(
             command.env("BRAINZ_UI_FONT", font);
         }
     }
-    let output = if let Some(MeetingStream {
+    let output = if let Some(CaptureStream::Video(saving)) = stream {
+        use std::process::Stdio;
+        let mut child = command
+            .env("BRAINZ_VIDEO_PROGRESS", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let result = child
+            .stdout
+            .take()
+            .context("Missing video pipe")
+            .and_then(|pipe| read_video_output(std::io::BufReader::new(pipe), saving));
+        anyhow::ensure!(child.wait()?.success(), "Video capture helper failed");
+        result?
+    } else if let Some(CaptureStream::Meeting(MeetingStream {
         captions,
         notices,
         executor,
-    }) = stream
+    })) = stream
     {
         use std::process::Stdio;
         let mut child = command
@@ -709,6 +760,14 @@ pub(super) fn recorder_error(cx: &App) -> Option<&'static str> {
         .and_then(|state| state.recorder.error)
 }
 
+pub(super) fn saving_video(brain: Option<&Path>, cx: &App) -> bool {
+    cx.try_global::<MenuState>().is_some_and(|state| {
+        state.recorder.saving
+            && matches!(&state.recorder.active,
+            Some((Kind::Video, active)) if active.as_deref() == brain)
+    })
+}
+
 pub(super) fn recording(cx: &App) -> bool {
     cx.try_global::<MenuState>()
         .is_some_and(|state| state.recorder.active.is_some())
@@ -755,7 +814,7 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
         .unwrap_or_default();
     let current = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
     let recorder = &mut cx.default_global::<MenuState>().recorder;
-    if recorder.selecting || recorder.saving {
+    if recorder.selecting || (recorder.saving && kind != Kind::Screenshot) {
         return;
     }
     let (brain, stop) = if kind == Kind::Screenshot {
@@ -785,11 +844,26 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
             displayed: None,
             brief_failed: false,
         });
-        Some(MeetingStream {
+        Some(CaptureStream::Meeting(MeetingStream {
             captions: sender,
             notices,
             executor: cx.background_executor().clone(),
+        }))
+    } else if kind == Kind::Video && !stop {
+        let (sender, receiver) = smol::channel::bounded(1);
+        cx.spawn(async move |cx| {
+            if receiver.recv().await.is_ok() {
+                cx.update(|cx| {
+                    let recorder = &mut cx.default_global::<MenuState>().recorder;
+                    if matches!(recorder.active, Some((Kind::Video, _))) {
+                        recorder.saving = true;
+                        cx.refresh_windows();
+                    }
+                });
+            }
         })
+        .detach();
+        Some(CaptureStream::Video(sender))
     } else {
         None
     };
@@ -929,13 +1003,21 @@ pub(super) fn control(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &Ap
         button.tooltip(ui::Tooltip::text(hint.clone()))
     })
     .start_icon(
-        Icon::new(if stop { IconName::Stop } else { icon })
-            .size(if notice {
-                IconSize::XSmall
-            } else {
-                IconSize::Small
-            })
-            .color(if stop { Color::Error } else { Color::Default }),
+        Icon::new(if stop && !saving {
+            IconName::Stop
+        } else {
+            icon
+        })
+        .size(if notice {
+            IconSize::XSmall
+        } else {
+            IconSize::Small
+        })
+        .color(if stop && !saving {
+            Color::Error
+        } else {
+            Color::Default
+        }),
     )
     .style(if stop {
         ButtonStyle::Filled
@@ -948,7 +1030,7 @@ pub(super) fn control(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &Ap
     .tab_index(0_isize)
     .cursor_style(gpui::CursorStyle::PointingHand)
     .disabled(
-        saving
+        (saving && kind != Kind::Screenshot)
             || state.is_some_and(|recorder| recorder.selecting)
             || (kind != Kind::Screenshot && active.is_some() && !stop),
     )
@@ -1916,6 +1998,68 @@ pub(super) fn listen(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_export_signals_saving_and_preserves_final_response() -> Result<()> {
+        let (sender, progress) = smol::channel::bounded(1);
+        let saved = br#"{"file":"Screen.mp4"}"#;
+        let frames = [b"{\"status\":\"saving\"}\n".as_slice(), saved].concat();
+        assert_eq!(read_video_output(&frames[..], sender)?, saved);
+        progress.try_recv()?;
+        let (sender, _) = smol::channel::bounded(1);
+        assert!(read_video_output(b"{\"status\":\"saving\"}\n".as_slice(), sender).is_err());
+        Ok(())
+    }
+
+    #[gpui::test]
+    fn video_progress_is_visible_only_in_the_recording_brain(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let brain = Path::new("/example");
+            let recorder = &mut cx.default_global::<MenuState>().recorder;
+            recorder.active = Some((Kind::Video, Some(brain.to_owned())));
+            assert!(!saving_video(Some(brain), cx));
+            cx.default_global::<MenuState>().recorder.saving = true;
+            assert!(saving_video(Some(brain), cx));
+            assert!(!saving_video(None, cx));
+            assert!(!saving_video(Some(Path::new("/other")), cx));
+            cx.default_global::<MenuState>().recorder.active = None;
+            assert!(!saving_video(Some(brain), cx));
+        });
+    }
+
+    #[test]
+    fn video_tiles_use_only_their_own_regular_poster() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let id = Uuid::new_v4();
+        let folder = dir
+            .path()
+            .canonicalize()?
+            .join(id.to_string().to_uppercase());
+        fs::create_dir(&folder)?;
+        fs::write(
+            folder.join("capture.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": id, "kind":"video", "captured": Local::now()
+            }))?,
+        )?;
+        let movie = folder.join("Screen.mp4");
+        fs::write(&movie, b"video")?;
+        let poster = folder.join("Poster.png");
+        assert!(
+            tile(&folder)
+                .context("movie without poster")?
+                .thumbnail
+                .is_none()
+        );
+        fs::write(&poster, b"poster")?;
+        let video = tile(&folder).context("movie")?;
+        assert_eq!(video.thumbnail.as_ref(), Some(&poster));
+        assert_eq!(video.file, movie);
+        fs::remove_file(&poster)?;
+        std::os::unix::fs::symlink(&movie, &poster)?;
+        assert!(tile(&folder).context("linked poster")?.thumbnail.is_none());
+        Ok(())
+    }
 
     #[test]
     fn brief_requests_are_independent_of_speech_and_capture_results() -> Result<()> {
