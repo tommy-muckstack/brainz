@@ -63,6 +63,34 @@ struct ReleaseNotesBody {
     release_notes: String,
 }
 
+fn brainz_release_notes(version: &Version) -> ReleaseNotesBody {
+    let label = auto_update::brainz_release_label(version);
+    let notes = auto_update::bundled_release_notes(version).unwrap_or_else(|| {
+        "No entry for this version. [Browse the Brainz changelog](https://github.com/tommy-muckstack/brainz/blob/main/CHANGELOG.md)".to_string()
+    });
+    ReleaseNotesBody {
+        title: format!("What's new in Brainz {label}"),
+        release_notes: format!("# Brainz {label}\n\n{notes}"),
+    }
+}
+
+#[test]
+fn packaged_brainz_shows_the_installed_releases_changes() {
+    let version = Version::parse("0.1.129+dev.40774.febbf784a386bc3f8d3179f8b1cac22fc66f0830")
+        .expect("packaged version");
+    let body = brainz_release_notes(&version);
+    assert_eq!(body.title, "What's new in Brainz 0.1.129");
+    assert!(
+        body.release_notes
+            .starts_with("# Brainz 0.1.129\n\n### Improved")
+    );
+    assert!(body.release_notes.contains("Market intelligence"));
+    assert!(body.release_notes.contains("screenshot overlay"));
+    assert!(!body.release_notes.contains("+dev"));
+    assert!(!body.release_notes.contains("## 0.1.128"));
+    assert!(!body.release_notes.contains("## 0.1.130"));
+}
+
 fn notify_release_notes_failed_to_show(
     workspace: &mut Workspace,
     _window: &mut Window,
@@ -106,12 +134,9 @@ fn view_release_notes_locally(
         return;
     }
 
-    let version = AppVersion::global(cx).to_string();
-    let local_notes = (release_channel == ReleaseChannel::Dev).then(|| ReleaseNotesBody {
-        title: format!("What's new in Brainz {version}"),
-        release_notes: auto_update::bundled_release_notes(&AppVersion::global(cx))
-            .unwrap_or_else(|| format!("# Brainz {version}\n\nRelease notes are not bundled with this development build.")),
-    });
+    let version = AppVersion::global(cx);
+    let local_notes =
+        (release_channel == ReleaseChannel::Dev).then(|| brainz_release_notes(&version));
 
     let client = client::Client::global(cx).http_client();
     let url = client.build_url(&format!(
