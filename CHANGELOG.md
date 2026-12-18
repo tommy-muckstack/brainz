@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Improved
+
+- Search your screenshots and recordings in Captures, jump to the moment something was said, copy full-size video frames, magnify selections, and control Mac audio separately.
+- Chat replies show up to six wireframes to browse, so you can insert the one you want, and bold text is easier to read on the light chat background.
+
 ## 0.1.135 (2026-12-18)
 
 ### Improved
