@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.131 (2026-12-18)
+
 ### Improved
 
 - Open or create the meeting brief right from the recording window while the call keeps going.
