@@ -1057,8 +1057,19 @@ fn demo_requires_a_standalone_command() {
 pub(super) fn open_demo(cx: &mut App) {
     launch_panel(
         "brainz-capture",
+        None,
         &["demo"],
         "Couldn’t open the demo. Check your Brainz installation.",
+        cx,
+    );
+}
+
+pub(super) fn open_library(brain: Option<PathBuf>, cx: &mut App) {
+    launch_panel(
+        "brainz-capture",
+        brain,
+        &["library"],
+        "Couldn’t open Captures. Check your Brainz installation.",
         cx,
     );
 }
@@ -1066,6 +1077,7 @@ pub(super) fn open_demo(cx: &mut App) {
 fn open_tools(cx: &mut App) {
     launch_panel(
         "brainz-tools",
+        None,
         &[],
         "Couldn’t open Quick Tools. Check your Brainz installation.",
         cx,
@@ -1074,6 +1086,7 @@ fn open_tools(cx: &mut App) {
 
 fn launch_panel(
     helper: &'static str,
+    brain: Option<PathBuf>,
     args: &'static [&'static str],
     error: &'static str,
     cx: &mut App,
@@ -1089,6 +1102,9 @@ fn launch_panel(
                         .env("BRAINZ_DEMO_PIPE", "1")
                         .stdin(std::process::Stdio::piped())
                         .stdout(std::process::Stdio::piped());
+                }
+                if let Some(brain) = brain {
+                    command.arg("--workspace").arg(brain);
                 }
                 command.args(args).spawn()
             })

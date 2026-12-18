@@ -158,10 +158,59 @@ enum Toast {
     }
 }
 
-/// Brainz indexes screenshot text itself, after the file changes.
 enum OCRStore {
-    static func invalidate(path: String) throws {}
-    static func refresh(image: NSImage, fileURL: URL) {}
+    static func isCapture(_ file: URL) -> Bool {
+        let folder = file.deletingLastPathComponent()
+        let root = folder.deletingLastPathComponent()
+        guard file.lastPathComponent == Kind.screenshot.file,
+              root.deletingLastPathComponent().standardizedFileURL.path == library.standardizedFileURL.path,
+              (try? root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false,
+              let id = UUID(uuidString: folder.lastPathComponent), folder.lastPathComponent == id.uuidString,
+              let entry = try? load(root, id) else { return false }
+        return entry.kind == .screenshot
+    }
+
+    static func schedule(_ file: URL) {
+        TranscriptJob.spawn(["ocr-shot", file.path])
+    }
+
+    // The editor can save while a separate Vision process is still reading the original.
+    // Serialize only the commit, never the expensive recognition pass.
+    static func withLock(_ file: URL, _ action: (URL) throws -> Void) throws {
+        let folder = file.deletingLastPathComponent()
+        let descriptor = open(folder.appendingPathComponent("capture.json").path, O_RDONLY | O_NOFOLLOW)
+        guard descriptor >= 0 else { throw CaptureError.missingCapture }
+        defer { close(descriptor) }
+        guard flock(descriptor, LOCK_EX) == 0 else { throw CaptureError.recordingBusy }
+        try action(folder.appendingPathComponent("Text.md"))
+    }
+
+    static func replace(_ file: URL, with image: Data) throws {
+        try withLock(file) { text in
+            if files.fileExists(atPath: text.path) { try files.removeItem(at: text) }
+            try image.write(to: file, options: .atomic)
+        }
+    }
+
+    static func recognize(_ file: URL, image: Data, registered: Bool) throws {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        do { try VNImageRequestHandler(data: image).perform([request]) } catch { return }
+        let text = request.results?.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n") ?? ""
+        guard !text.isEmpty else { return }
+        if registered {
+            try commit(text, for: file, image: image)
+        } else {
+            try Data(text.utf8).write(to: file.deletingLastPathComponent().appendingPathComponent("Text.md"), options: .atomic)
+        }
+    }
+
+    static func commit(_ text: String, for file: URL, image: Data) throws {
+        try withLock(file) { destination in
+            guard regular(file), try Data(contentsOf: file) == image else { return }
+            try Data(text.utf8).write(to: destination, options: .atomic)
+        }
+    }
 }
 
 // MARK: - EditorModel.swift
@@ -972,12 +1021,17 @@ final class EditorModel: ObservableObject {
         guard let tiff = final.tiffRepresentation,
               let rep = NSBitmapImageRep(data: tiff),
               let png = rep.representation(using: .png, properties: [:]) else { return nil }
-        guard (try? png.write(to: fileURL)) != nil else { return nil }
-        // Clear old OCR immediately: redacted/cropped text must not remain
-        // searchable while the replacement image is being recognized.
-        do { try OCRStore.invalidate(path: fileURL.path) }
-        catch { Toast.show("Image saved, but search text could not be cleared. Please retry saving.", systemImage: "exclamationmark.triangle"); return nil }
-        OCRStore.refresh(image: final, fileURL: fileURL)
+        do {
+            if OCRStore.isCapture(fileURL) {
+                try OCRStore.replace(fileURL, with: png)
+                OCRStore.schedule(fileURL)
+            } else {
+                try png.write(to: fileURL, options: .atomic)
+            }
+        } catch {
+            Toast.show("Couldn’t save your changes. Please retry saving.")
+            return nil
+        }
         copyToClipboard()
         return final
     }

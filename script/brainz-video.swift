@@ -64,6 +64,7 @@ final class VideoOptions: ObservableObject {
     var needsCameraChoice: Bool { defaults.object(forKey: "BrainzVideo.camera") == nil }
     @Published var source: VideoSource { didSet { defaults.set(source.rawValue, forKey: "BrainzVideo.source") } }
     @Published var camera: Bool { didSet { defaults.set(camera, forKey: "BrainzVideo.camera") } }
+    @Published var systemAudio: Bool { didSet { defaults.set(systemAudio, forKey: "BrainzVideo.systemAudio") } }
     @Published var microphone: Bool { didSet { defaults.set(microphone, forKey: "BrainzVideo.microphone") } }
     @Published var cameraID: String? { didSet { defaults.set(cameraID, forKey: "BrainzVideo.cameraID") } }
     @Published var microphoneID: String? { didSet { defaults.set(microphoneID, forKey: "BrainzVideo.microphoneID") } }
@@ -86,6 +87,7 @@ final class VideoOptions: ObservableObject {
         self.defaults = defaults
         source = VideoSource(rawValue: defaults.string(forKey: "BrainzVideo.source") ?? "") ?? .area
         camera = defaults.bool(forKey: "BrainzVideo.camera")
+        systemAudio = defaults.object(forKey: "BrainzVideo.systemAudio") as? Bool ?? true
         microphone = defaults.bool(forKey: "BrainzVideo.microphone")
         cameraID = defaults.string(forKey: "BrainzVideo.cameraID")
         microphoneID = defaults.string(forKey: "BrainzVideo.microphoneID")
@@ -712,6 +714,7 @@ private struct SetupToolbar: View {
                 divider
                 cameraMenu
                 microphoneMenu
+                toggle(options.systemAudio ? "speaker.wave.2.fill" : "speaker.slash.fill", "Mac audio", $options.systemAudio)
                 divider
                 toggle("cursorarrow.click.2", "Clicks", $options.clicks)
                 toggle("plus.magnifyingglass", "Zoom", $options.zoom)
@@ -1507,7 +1510,7 @@ extension Recorder {
         // A smooth cursor is drawn afterwards from the recorded moves.
         config.showsCursor = !options.smoothCursor
         config.preservesAspectRatio = true
-        config.capturesAudio = true
+        config.capturesAudio = options.systemAudio
         // The microphone is ours (see Narration): SCK echo-cancels it.
         config.captureMicrophone = false
         config.excludesCurrentProcessAudio = true

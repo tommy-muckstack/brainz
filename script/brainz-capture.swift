@@ -91,23 +91,17 @@ func entries(_ root: URL) throws -> [Entry] {
     }.sorted { $0.captured > $1.captured }
 }
 
-@MainActor func screenshot(_ url: URL, extractText: Bool = true) async throws -> Bool {
+@MainActor func screenshot(_ url: URL, extractText: Bool = true, deferOCR: Bool = false) async throws -> Bool {
     guard let image = try await FrozenScreenshot.select() else { return false }
     try image.write(to: url, options: .atomic)
     if !extractText { return true }
     // A screenshot is ready to paste straight away, before text recognition.
     NSPasteboard.general.clearContents()
     NSPasteboard.general.setData(image, forType: .png)
-    // Keep AppKit responsive while Vision processes the saved image.
-    let text = await Task.detached(priority: .utility) {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        do { try VNImageRequestHandler(url: url).perform([request]) } catch { return "" }
-        return request.results?.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n") ?? ""
-    }.value
-    if !text.isEmpty {
-        try text.write(to: url.deletingLastPathComponent().appendingPathComponent("Text.md"),
-                       atomically: true, encoding: .utf8)
+    if !deferOCR {
+        try await Task.detached(priority: .utility) {
+            try OCRStore.recognize(url, image: image, registered: false)
+        }.value
     }
     return true
 }
@@ -673,7 +667,7 @@ struct BrainzCapture {
         }
         #endif
         let recording = CommandLine.arguments.dropFirst().filter { $0 != "--managed" }.last
-        let hasMenu = recording == "screenshot" || recording == "demo" || recording == "evidence" || recording == "video" || recording == "meeting"
+        let hasMenu = recording == "library" || recording == "screenshot" || recording == "demo" || recording == "evidence" || recording == "video" || recording == "meeting"
         if hasMenu {
             let app = NSApplication.shared
             app.setActivationPolicy(.accessory)
@@ -746,6 +740,15 @@ struct BrainzCapture {
         try privateFolder(root)
         guard let command = args.first else { throw CaptureError.invalidCommand }
         switch command {
+        case "library":
+            await CaptureLibrary.open(root: root, name: workspace?.lastPathComponent ?? "On this Mac")
+        case "ocr-shot":
+            guard args.count == 2 else { throw CaptureError.invalidCommand }
+            let file = URL(fileURLWithPath: args[1])
+            guard OCRStore.isCapture(file) else { throw CaptureError.missingCapture }
+            try await Task.detached(priority: .utility) {
+                try OCRStore.recognize(file, image: Data(contentsOf: file), registered: true)
+            }.value
         case "list":
             try emit(try entries(root).prefix(50).map { $0.dictionary(in: root) })
         case "read":
@@ -798,7 +801,7 @@ struct BrainzCapture {
             let saved: Bool
             if kind == .screenshot {
                 do {
-                    saved = try await screenshot(folder.appendingPathComponent(kind.file))
+                    saved = try await screenshot(folder.appendingPathComponent(kind.file), deferOCR: managed)
                 } catch {
                     // No capture was registered. Remove the empty folder on permission failures.
                     if !regular(folder.appendingPathComponent(kind.file)) { try? files.removeItem(at: folder) }
@@ -812,6 +815,9 @@ struct BrainzCapture {
             } else { throw CaptureError.unsupportedMac }
             if saved {
                 try JSONEncoder().encode(entry).write(to: folder.appendingPathComponent("capture.json"), options: .atomic)
+                if kind == .screenshot && managed {
+                    OCRStore.schedule(folder.appendingPathComponent(kind.file))
+                }
                 try emit(entry.dictionary(in: root))
             } else {
                 try files.removeItem(at: folder)
@@ -1032,7 +1038,7 @@ enum TranscriptJob {
         defer { argv.forEach { free($0) } }
         var pid = pid_t()
         if posix_spawn(&pid, executable, &actions, &attributes, argv, environ) != 0 {
-            FileHandle.standardError.write(Data("Could not start the transcript job.\n".utf8))
+            FileHandle.standardError.write(Data("Could not start background processing.\n".utf8))
         }
     }
 

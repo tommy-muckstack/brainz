@@ -270,7 +270,7 @@ final class SelectionOverlayCoordinator {
     private var childWindows: [SelectionOverlayWindow] = []
     private var completion: CheckedContinuation<CGRect?, Never>?
     private var screenObserver: NSObjectProtocol?
-    private var windowMode = false
+    private(set) var windowMode = false
     /// S during selection: the area becomes a scrolling capture.
     private(set) var scrolling = false
 
@@ -388,6 +388,10 @@ final class SelectionOverlayCoordinator {
     }
 
     private func installEscapeMonitors() {
+        if let flags = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged, handler: { [weak self] event in
+            for window in self?.childWindows ?? [] { window.contentView?.needsDisplay = true }
+            return event
+        }) { keyMonitors.append(flags) }
         let isEscape: (NSEvent) -> Bool = { $0.type == .keyDown && $0.keyCode == 53 }
         if let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
             guard let self, self.isShowing else { return event }
@@ -544,6 +548,7 @@ final class SelectionOverlayView: NSView {
     private var selectionCurrent: CGPoint?
     private var mousePosition: CGPoint?
     private let croppedScreenshot: NSImage?
+    private let scale: CGFloat
 
     init(screenFrame: CGRect, coordinator: SelectionOverlayCoordinator, frozenCapture: CompositeCapture) {
         self.screenFrame = screenFrame
@@ -551,6 +556,7 @@ final class SelectionOverlayView: NSView {
         // Crop this screen's slice using the composite's OWN geometry —
         // recomputing from NSScreen.screens could disagree with the captured
         // display set during clamshell/hotplug transitions.
+        self.scale = frozenCapture.scaleFactor
         self.croppedScreenshot = frozenCapture.crop(to: screenFrame)
         super.init(frame: CGRect(origin: .zero, size: screenFrame.size))
     }
@@ -636,6 +642,12 @@ final class SelectionOverlayView: NSView {
                         operation: .copy, fraction: 1.0)
         }
 
+        defer {
+            if coordinator?.windowMode == false, NSEvent.modifierFlags.contains(.option) {
+                drawLens(at: selectionCurrent ?? toViewCoords(NSEvent.mouseLocation), context: context)
+            }
+        }
+
         if let start = selectionStart, let current = selectionCurrent {
             let selection = CGRect(
                 x: min(start.x, current.x), y: min(start.y, current.y),
@@ -665,7 +677,10 @@ final class SelectionOverlayView: NSView {
             context.setLineWidth(1.5)
             context.stroke(selection.insetBy(dx: -1, dy: -1))
 
-            drawDimensionLabel(for: selection, context: context)
+            let extent = CGRect(x: min(start.x, current.x), y: min(start.y, current.y),
+                                width: abs(current.x - start.x), height: abs(current.y - start.y))
+            let pixels = extent.applying(CGAffineTransform(scaleX: scale, y: scale)).integral.size
+            drawDimensionLabel(for: selection, pixels: pixels, context: context)
         } else {
             context.setFillColor(NSColor.black.withAlphaComponent(0.15).cgColor)
             context.fill(bounds)
@@ -685,9 +700,50 @@ final class SelectionOverlayView: NSView {
         }
     }
 
-    private func drawDimensionLabel(for selection: CGRect, context: CGContext) {
-        let text = "\(Int(selection.width)) × \(Int(selection.height))"
-            + (coordinator?.scrolling == true ? "  ·  Scrolling capture" : "  ·  S for scrolling")
+    static func lensRect(at point: CGPoint, in bounds: CGRect) -> CGRect {
+        let side: CGFloat = 108
+        let x = point.x + side + 26 <= bounds.maxX ? point.x + 20 : point.x - side - 20
+        let y = point.y + side + 26 <= bounds.maxY ? point.y + 20 : point.y - side - 20
+        return CGRect(x: max(6, x), y: max(6, y), width: side, height: side)
+    }
+
+    private func drawLens(at point: CGPoint, context: CGContext) {
+        guard bounds.contains(point), bounds.width > 280, bounds.height > 280, let frozen = croppedScreenshot else { return }
+        let lens = Self.lensRect(at: point, in: bounds)
+        context.saveGState()
+        defer { context.restoreGState() }
+        let border = CGPath(ellipseIn: lens, transform: nil)
+        context.addPath(border)
+        context.setFillColor(NSColor.black.cgColor)
+        context.setStrokeColor(NSColor.white.cgColor)
+        context.setLineWidth(4)
+        context.drawPath(using: .fillStroke)
+        context.addPath(border)
+        context.clip()
+        context.saveGState()
+        context.interpolationQuality = .none
+        context.translateBy(x: lens.midX, y: lens.midY)
+        context.scaleBy(x: 6, y: 6)
+        context.translateBy(x: -point.x, y: -point.y)
+        frozen.draw(in: bounds, from: NSRect(origin: .zero, size: frozen.size), operation: .copy, fraction: 1)
+        context.restoreGState()
+        for (width, color) in [(3.0, NSColor.black), (1.0, NSColor.systemYellow)] {
+            context.setStrokeColor(color.cgColor)
+            context.setLineWidth(width)
+            for sign: CGFloat in [-1, 1] {
+                context.move(to: CGPoint(x: lens.midX + sign * 3, y: lens.midY))
+                context.addLine(to: CGPoint(x: lens.midX + sign * 17, y: lens.midY))
+                context.move(to: CGPoint(x: lens.midX, y: lens.midY + sign * 3))
+                context.addLine(to: CGPoint(x: lens.midX, y: lens.midY + sign * 17))
+            }
+            context.strokePath()
+        }
+    }
+
+    private func drawDimensionLabel(for selection: CGRect, pixels: CGSize, context: CGContext) {
+        let text = "\(Int(pixels.width)) × \(Int(pixels.height)) px"
+            + (coordinator?.scrolling == true ? "  ·  Scrolling capture" : "  ·  S to scroll")
+            + (coordinator?.windowMode == false && bounds.width > 360 ? "  ·  ⌥ Magnify" : "")
         // Avoid NSString's AppKit font substitution path: on macOS 26 it
         // can raise an uncaught nil-attribute exception in TAttributes::ApplyFont.
         // Core Text owns both the concrete font and the drawing attributes.
@@ -705,8 +761,10 @@ final class SelectionOverlayView: NSView {
 
         var labelY = selection.minY - labelSize.height - 6
         if labelY < bounds.minY + 4 { labelY = selection.maxY + 6 }
+        guard bounds.width >= labelSize.width + 8 else { return }
         let labelRect = CGRect(
-            x: selection.midX - labelSize.width / 2, y: labelY,
+            x: min(max(4, selection.midX - labelSize.width / 2), bounds.maxX - labelSize.width - 4),
+            y: min(labelY, bounds.maxY - labelSize.height - 4),
             width: labelSize.width, height: labelSize.height
         )
 

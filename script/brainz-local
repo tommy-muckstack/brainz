@@ -128,7 +128,7 @@ DEVELOPER_DIR="$capture_developer_dir" \
 SDKROOT="$(DEVELOPER_DIR="$capture_developer_dir" xcrun --sdk macosx --show-sdk-path)" \
 swiftc -O -parse-as-library -module-cache-path "$repository/target/capture-swift-cache" \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$capture_plist" \
-    -o "$repository/target/brainz-capture" script/brainz-capture.swift script/brainz-selection.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-video-finish.swift script/brainz-video-editor.swift script/brainz-editor.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift
+    -o "$repository/target/brainz-capture" script/brainz-capture.swift script/brainz-library.swift script/brainz-selection.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-video-finish.swift script/brainz-video-editor.swift script/brainz-editor.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift
 # macOS aborts the process before Swift can handle a missing usage string.
 python3 - "$capture_plist" "$repository/target/brainz-capture" <<'PYTHON'
 from pathlib import Path
