@@ -21,6 +21,9 @@
 //! template = "meeting"
 //! auto = false                # suggest before applying to an empty note
 //!
+//! [transcript_words]          # your spellings for words transcripts mishear
+//! "acme labs" = "AcmeLabs"     # also catches "acme-labs" and "acmelabs"
+//!
 //! [calendar]
 //! prep_lead_minutes = 10      # the prep banner appears this long before an event
 //! match_dirs = ["companies", "projects"]   # folders whose children are matched
@@ -70,6 +73,9 @@ pub struct BrainConfig {
     /// The My Man export folder Brainz reads alongside the brain.
     pub myman: MyManConfig,
     pub templates: brainz_templates::TemplatesConfig,
+    /// Heard phrase → your spelling, applied to meeting captions and
+    /// transcripts. Lives in the Brain, so names stay out of the app.
+    pub transcript_words: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -136,6 +142,7 @@ impl Default for BrainConfig {
             themes: ThemesConfig::default(),
             myman: MyManConfig::default(),
             templates: brainz_templates::TemplatesConfig::default(),
+            transcript_words: Default::default(),
         }
     }
 }
@@ -225,13 +232,17 @@ mod tests {
     #[test]
     fn nested_tables_parse() {
         let config: BrainConfig = toml::from_str(
-            "stop_words = [\"ada\"]\n[calendar]\nprep_lead_minutes = 15\nmatch_dirs = [\"clients/\"]\n[themes]\nwindow_weeks = 4\nnoise_dirs = [\"drafts\"]\n",
+            "stop_words = [\"ada\"]\n[transcript_words]\n\"acme labs\" = \"AcmeLabs\"\n[calendar]\nprep_lead_minutes = 15\nmatch_dirs = [\"clients/\"]\n[themes]\nwindow_weeks = 4\nnoise_dirs = [\"drafts\"]\n",
         )
         .unwrap();
         assert_eq!(config.calendar.prep_lead_minutes, 15);
         assert_eq!(config.match_dirs(), vec!["clients".to_owned()]);
         assert_eq!(config.themes.noise_dirs, vec!["drafts".to_owned()]);
         assert_eq!(config.window_weeks(), 8);
+        assert_eq!(
+            config.transcript_words.get("acme labs").map(String::as_str),
+            Some("AcmeLabs")
+        );
         assert_eq!(config.owner_label(), "Ada");
         assert_eq!(BrainConfig::default().owner_label(), "you");
     }

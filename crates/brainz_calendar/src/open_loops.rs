@@ -178,7 +178,7 @@ mod tests {
 
     fn waiting(text: &str, who: Option<&str>) -> OpenLoop {
         OpenLoop {
-            file: "career/employers/tekmetric/CLAUDE.md".into(),
+            file: "work/acme/CLAUDE.md".into(),
             line: 3,
             text: text.into(),
             marker: "⏳".into(),
@@ -192,14 +192,14 @@ mod tests {
     fn board_line_says_who_and_where_from() {
         let lp = waiting("Lea to come back with the **counter**.", Some("Lea"));
         assert_eq!(
-            board_line(&lp, "Tommy"),
+            board_line(&lp, "Ada"),
             "- [ ] Waiting on Lea: Lea to come back with the counter (from CLAUDE) `from-note`"
         );
         let mut owed = waiting("send the Armature link", None);
         owed.marker = "⏰".into();
         assert_eq!(
-            board_line(&owed, "Tommy"),
-            "- [ ] Tommy owes: send the Armature link (from CLAUDE) `from-note`"
+            board_line(&owed, "Ada"),
+            "- [ ] Ada owes: send the Armature link (from CLAUDE) `from-note`"
         );
     }
 

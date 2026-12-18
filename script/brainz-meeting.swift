@@ -104,7 +104,7 @@ struct MeetingSignals {
 }
 
 enum MeetingPage: String, CaseIterable {
-    case transcript = "Live", notes = "Notes", highlights = "Highlights", shots = "Shots"
+    case transcript = "Live", notes = "Notes", highlights = "Highlights", shots = "Shots", suggestions = "Tips"
 }
 
 struct MeetingLine: Equatable, Codable {
@@ -122,6 +122,7 @@ struct MeetingSnapshot: Equatable {
 // The recorder's serial audio queue owns the log and both speech channels.
 final class MeetingLog {
     let started = Date()
+    var corrections = [String: String]()
     var lines = [MeetingLine]()
     var warning: String?
     var signals = MeetingSignals()
@@ -139,6 +140,8 @@ enum MeetingBriefAction: String, Decodable {
 }
 
 struct MeetingNotice: Decodable, Equatable {
+    var id: UUID?
+    var working: Bool?
     let label: String
     let excerpt: String
 
@@ -153,6 +156,30 @@ struct MeetingNotice: Decodable, Equatable {
 @MainActor
 final class MeetingWidget: NSObject, ObservableObject {
     @Published var notice: MeetingNotice?
+    struct Suggestion: Identifiable {
+        let id: UUID
+        let time: String
+        let notice: MeetingNotice
+    }
+    @Published private(set) var suggestions = [Suggestion]()
+    @Published private(set) var historyError = false
+
+    func saveSuggestions() {
+        guard !suggestions.isEmpty else { return }
+        let text = suggestions.map { "\($0.time) · \($0.notice.label)\n\($0.notice.excerpt)" }
+            .joined(separator: "\n\n")
+        do {
+            try Data(text.utf8).write(to: folder.appendingPathComponent("Suggestions.txt"), options: .atomic)
+            historyError = false
+        } catch { historyError = true }
+    }
+
+    private func remember(_ item: MeetingNotice) {
+        guard item.working != true, !item.excerpt.isEmpty,
+              !suggestions.contains(where: { $0.notice == item }) else { return }
+        suggestions.append(Suggestion(id: item.id ?? UUID(), time: elapsed, notice: item))
+        saveSuggestions()
+    }
     @Published private(set) var brief: MeetingBriefAction?
     @Published private(set) var briefFailed = false
     private var briefSession: UUID?
@@ -168,7 +195,7 @@ final class MeetingWidget: NSObject, ObservableObject {
     }
 
     // Only the managed recording reads this private stream. Notices are
-    // transient and never enter the transcript, highlights or shared notes.
+    // saved separately on this Mac and never enter the transcript or shared notes.
     func receiveNotices(from input: FileHandle, session: UUID) async {
         defer {
             notice = nil
@@ -181,6 +208,7 @@ final class MeetingWidget: NSObject, ObservableObject {
                 guard let frame = try? JSONDecoder().decode(MeetingNotice.Frame.self, from: Data(line.utf8)),
                       frame.session == session else { continue }
                 notice = frame.notice
+                if let notice { remember(notice) }
                 briefSession = session
                 brief = frame.brief
                 briefFailed = frame.briefFailed ?? false
@@ -191,10 +219,13 @@ final class MeetingWidget: NSObject, ObservableObject {
     }
 
     @Published var page = MeetingPage.transcript
-    @Published var title = "Meeting"
+    @Published var title = ""
     @Published var note = ""
-    var brainName: String?
-    @Published var shareMeeting = false
+    let brainName: String?
+    @Published var shareMeeting: Bool
+    @Published var shareShots = false
+    var publishMeeting: Bool { brainName != nil && shareMeeting }
+    var sharedShots: [URL] { publishMeeting && shareShots ? shots : [] }
     @Published var elapsed = "00:00"
     @Published var snapshot = MeetingSnapshot()
     @Published var shots = [URL]()
@@ -220,7 +251,9 @@ final class MeetingWidget: NSObject, ObservableObject {
     private var pending: Task<Void, Never>?
     var captureTask: Task<Void, Never>?
 
-    init(folder: URL, started: Date, status: String, stop: @escaping () -> Void) {
+    init(folder: URL, started: Date, status: String, brainName: String? = nil, stop: @escaping () -> Void) {
+        self.brainName = brainName
+        self.shareMeeting = brainName != nil
         self.folder = folder
         self.started = started
         self.status = status
@@ -330,10 +363,15 @@ final class MeetingWidget: NSObject, ObservableObject {
         }
     }
 
-    func finish() async throws {
+    func beginSaving() {
         saving = true
+        if historyError { saveSuggestions() }
+        close()
         pending?.cancel()
         flush()
+    }
+
+    func finish() async throws {
         await captureTask?.value
         let url = folder.appendingPathComponent("Text.md")
         var document = regular(url) ? try String(contentsOf: url, encoding: .utf8) : ""
@@ -342,8 +380,14 @@ final class MeetingWidget: NSObject, ObservableObject {
         let highlights = MeetingSignals.highlights(snapshot.lines.map(\.text))
         if !highlights.isEmpty { sections.append("## Highlights\n\n" + highlights.map { "- " + $0 }.joined(separator: "\n")) }
         if !shots.isEmpty { sections.append("## Screenshots\n\n" + shots.map { "![Meeting screenshot](\($0.lastPathComponent))" }.joined(separator: "\n")) }
-        if !sections.isEmpty {
-            preamble = "# Meeting\n\n" + sections.joined(separator: "\n\n") + "\n\n"
+        let heading = title.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(120)
+        if !heading.isEmpty {
+            do { try Data(heading.utf8).write(to: folder.appendingPathComponent("Title.txt"), options: .atomic) }
+            catch { NSLog("Could not save the recording label.") }
+        }
+        if !sections.isEmpty || !heading.isEmpty {
+            preamble = "# " + (heading.isEmpty ? "Meeting" : String(heading)) + "\n\n"
+            if !sections.isEmpty { preamble += sections.joined(separator: "\n\n") + "\n\n" }
             document = preamble + document
             try Data(document.utf8).write(to: url, options: .atomic)
         }
@@ -584,6 +628,20 @@ struct MeetingPanel: View {
     @ObservedObject var model: MeetingWidget
     @FocusState private var focused: Bool
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private func statusLabel(_ notice: MeetingNotice) -> some View {
+        HStack(spacing: 2) {
+            Text(notice.label).lineLimit(1)
+            if notice.working == true {
+                TimelineView(.periodic(from: .now, by: 0.35)) { tick in
+                    let count = reduceMotion ? 3 : Int(tick.date.timeIntervalSinceReferenceDate / 0.35) % 3 + 1
+                    Text(String(repeating: ".", count: count)).frame(width: 13, alignment: .leading)
+                }.accessibilityHidden(true)
+            }
+        }
+    }
+
     private var latest: MeetingLine? { model.snapshot.partials.last ?? model.snapshot.lines.last }
 
     private func line(_ item: MeetingLine) -> some View {
@@ -620,12 +678,29 @@ struct MeetingPanel: View {
                 Circle().fill(.red).frame(width: 8, height: 8)
                 Text(model.elapsed).font(BrainzFont.font(13, .medium).monospacedDigit())
                 if model.compact, let notice = model.notice {
-                    Label(notice.label, systemImage: "sparkles")
+                    statusLabel(notice)
                         .font(BrainzFont.font(12, .semibold)).lineLimit(1)
                         .foregroundStyle(Color.accentColor)
+                } else if model.compact, let name = model.brainName {
+                    Label(model.publishMeeting ? "Share to \(name)" : "Local only",
+                          systemImage: model.publishMeeting ? "arrow.up.doc" : "lock")
+                        .font(BrainzFont.font(11)).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(.secondary)
+                        .help(model.publishMeeting ? "Notes and transcript will go to \(name) on stop" : "Saved only on this Mac")
                 } else if !model.compact {
-                    TextField("Meeting", text: $model.title).textFieldStyle(.plain).focused($focused)
-                        .accessibilityLabel("Meeting title").disabled(model.saving)
+                    HStack(spacing: 5) {
+                        Image(systemName: "pencil").foregroundStyle(.secondary).accessibilityHidden(true)
+                        TextField("Add title", text: $model.title)
+                            .textFieldStyle(.plain).focused($focused)
+                            .accessibilityLabel("Meeting title").accessibilityIdentifier("meeting-title")
+                            .onSubmit { focused = false }
+                            .onChange(of: model.title) { _, title in
+                                if title.count > 120 { model.title = String(title.prefix(120)) }
+                            }
+                    }
+                    .padding(.horizontal, 7).padding(.vertical, 4)
+                    .background(.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
+                    .help("Name this recording and its notes").disabled(model.saving)
                 }
                 Spacer(minLength: 0)
                 if !model.compact, let brief = model.brief {
@@ -642,10 +717,10 @@ struct MeetingPanel: View {
                     Label(model.saving ? "Saving…" : "Stop", systemImage: "stop.fill")
                 }.disabled(model.saving).accessibilityLabel("Stop and save meeting")
             }
-            if let notice = model.notice {
+            if let notice = model.notice, model.compact || model.page != .suggestions {
                 VStack(alignment: .leading, spacing: 3) {
                     if !model.compact {
-                        Label(notice.label, systemImage: "sparkles")
+                        statusLabel(notice)
                             .font(BrainzFont.font(12, .semibold)).foregroundStyle(Color.accentColor).lineLimit(1)
                     }
                     Text(notice.excerpt).font(BrainzFont.font(12))
@@ -654,12 +729,37 @@ struct MeetingPanel: View {
             } else if model.compact { ticker }
             if !model.compact {
                 Picker("Recording details", selection: $model.page) {
-                    ForEach(MeetingPage.allCases, id: \.self) { page in Text(page.rawValue).tag(page) }
+                    ForEach(MeetingPage.allCases, id: \.self) { page in
+                        Text(page == .suggestions && !model.suggestions.isEmpty ? "Tips \(model.suggestions.count)" : page.rawValue).tag(page) }
                 }.pickerStyle(.segmented).labelsHidden()
                 if let warning = model.snapshot.warning, model.page != .transcript {
                     Text(warning).font(BrainzFont.font(11)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 switch model.page {
+                case .suggestions:
+                    HStack {
+                        Text("Suggestions").font(BrainzFont.font(12, .semibold))
+                        Spacer()
+                        if model.historyError { Button("Retry saving") { model.saveSuggestions() } }
+                        else { Text("Only on this Mac").foregroundStyle(.secondary) }
+                    }
+                    if model.suggestions.isEmpty {
+                        Text("Questions and suggestions will stay here during the call.")
+                            .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ScrollView {
+                            LazyVStack(spacing: 8) {
+                                ForEach(model.suggestions.reversed()) { tip in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("\(tip.time) · \(tip.notice.label)")
+                                            .font(BrainzFont.font(11, .semibold)).foregroundStyle(.secondary)
+                                        Text(tip.notice.excerpt).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                    }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                                }
+                            }
+                        }
+                    }
                 case .notes:
                     notesPanel
                 case .transcript:
@@ -691,6 +791,11 @@ struct MeetingPanel: View {
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                 case .shots:
+                    if model.publishMeeting {
+                        Toggle("Include screenshots, including automatic captures", isOn: $model.shareShots)
+                            .toggleStyle(.checkbox).font(BrainzFont.font(12)).disabled(model.saving)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     if model.shots.isEmpty {
                         Text("Choose a screen area to save with this meeting.")
                             .font(BrainzFont.font(12)).foregroundStyle(.secondary)
@@ -985,7 +1090,7 @@ final class BrainDestination {
         guard !lines.isEmpty else { return Rendered(name: name, note: note, transcript: nil, shots: kept, guests: people) }
         let call = Self.callLabel(guests)
         var transcript = metadata + "# \(heading) · Transcript\n\n[Meeting notes](../\(name))\n\n"
-        for line in lines {
+        for line in TranscriptText.paragraphs(lines, oneGuest: guests.count == 1) {
             let quote = line.text.split(whereSeparator: \.isNewline).joined(separator: " ")
             let speaker = line.speaker == "Call" ? call : line.speaker
             transcript += "> **\(line.time) · \(speaker)**  \(quote)\n\n"
@@ -1255,6 +1360,83 @@ struct VoiceQuestions: Codable {
     }
 }
 
+enum TranscriptText {
+    /// Your own spellings for words speech recognition gets wrong, from
+    /// `[transcript_words]` in the Brain's brainz.toml, passed in by Brainz
+    /// as JSON: {"heard": "Preferred"}. Kept to 100 short entries.
+    static var corrections: [String: String] {
+        guard let json = ProcessInfo.processInfo.environment["BRAINZ_TRANSCRIPT_WORDS"],
+              json.utf8.count <= 16_000,
+              let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: String] else { return [:] }
+        var kept = [String: String]()
+        for (heard, preferred) in object.sorted(by: { $0.key < $1.key }).prefix(100) {
+            let heard = heard.trimmingCharacters(in: .whitespaces), preferred = preferred.trimmingCharacters(in: .whitespaces)
+            if !heard.isEmpty, !preferred.isEmpty, heard.count <= 60, preferred.count <= 60 { kept[heard] = preferred }
+        }
+        return kept
+    }
+
+    /// Replaces each heard phrase, as whole words in any case, where its
+    /// words may also run together or be hyphenated ("acme labs",
+    /// "acme-labs", "acmelabs").
+    static func normalized(_ text: String, _ corrections: [String: String]) -> String {
+        var text = text
+        for (heard, preferred) in corrections.sorted(by: { $0.key.count > $1.key.count }) {
+            let words = heard.split(whereSeparator: { $0 == " " || $0 == "-" })
+                .map { NSRegularExpression.escapedPattern(for: String($0)) }
+            guard !words.isEmpty else { continue }
+            let pattern = "\\b" + words.joined(separator: "[ -]?") + "\\b"
+            text = text.replacingOccurrences(of: pattern, with: NSRegularExpression.escapedTemplate(for: preferred),
+                                             options: [.caseInsensitive, .regularExpression])
+        }
+        return text
+    }
+
+    static func seconds(_ time: String) -> Int? {
+        let parts = time.split(separator: ":")
+        guard parts.count == 2, let minute = Int(parts[0]), let second = Int(parts[1]),
+              (0...100_000).contains(minute), (0..<60).contains(second) else { return nil }
+        return minute * 60 + second
+    }
+
+    // Keep short pauses together without crossing a speaker change or
+    // manufacturing a single turn from unidentified people on a group call.
+    static func paragraphs(_ lines: [MeetingLine], oneGuest: Bool) -> [MeetingLine] {
+        var turns: [MeetingLine] = []
+        var previous: Int?
+        for line in lines {
+            let time = seconds(line.time)
+            defer { previous = time }
+            guard let last = turns.last, last.speaker == line.speaker,
+                  oneGuest || line.speaker != "Call",
+                  let time, let previous, let start = seconds(last.time),
+                  (0...8).contains(time - previous), time - start <= 24,
+                  last.text.count + line.text.count < 360 else {
+                turns.append(line)
+                continue
+            }
+            turns[turns.count - 1] = MeetingLine(speaker: last.speaker, time: last.time,
+                                                text: last.text + " " + line.text)
+        }
+        return turns
+    }
+
+    static func counts(_ lines: [MeetingLine]) -> [String: Int] {
+        var totals: [String: Int] = [:]
+        for line in lines {
+            totals[line.speaker == "Me" ? "Me" : "Call", default: 0] += line.text.split(whereSeparator: \.isWhitespace).count
+        }
+        return totals
+    }
+
+    static func coversLive(_ final: [MeetingLine], _ live: [String: Int]) -> Bool {
+        let totals = counts(final)
+        return live.allSatisfy { key, count in
+            count <= 0 || (totals[key, default: 0] > 0 && totals[key, default: 0] >= count / 2)
+        }
+    }
+}
+
 enum CallTranscript {
     static var available: Bool {
         if #available(macOS 26.0, *) { return true }
@@ -1274,13 +1456,14 @@ enum CallTranscript {
     /// of, and leaves Voices.json in the folder for the rest. Nothing is
     /// learned unless every track transcribed.
     static func lines(_ sources: [Source], in folder: URL, guests: [String] = [], title: String = "",
-                      voices: VoiceLibrary? = nil) async throws -> [MeetingLine] {
+                      voices: VoiceLibrary? = nil,
+                      corrections: [String: String] = [:]) async throws -> [MeetingLine] {
         guard #available(macOS 26.0, *) else { return [] }
         var lines = [(Double, MeetingLine)]()
         var resolution: Speakers.Resolution?
         for source in sources {
             let url = folder.appendingPathComponent(source.file)
-            guard !source.file.contains("/"), regular(url) else { continue }
+            guard !source.file.contains("/"), regular(url) else { throw CaptureError.badAudio }
             do {
                 let phrases = try await transcribe(url)
                 // The call side can hold several people on one track: name
@@ -1295,7 +1478,8 @@ enum CallTranscript {
                 for (index, (offset, _, text)) in phrases.enumerated() {
                     let at = source.offset + offset
                     let speaker = labels?[index] ?? source.speaker
-                    lines.append((at, MeetingLine(speaker: speaker, time: clock(at), text: text)))
+                    lines.append((at, MeetingLine(speaker: speaker, time: clock(at),
+                                                  text: TranscriptText.normalized(text, corrections))))
                 }
             } catch {
                 FileHandle.standardError.write(Data("Transcription failed for \(source.speaker).\n".utf8))
@@ -1419,7 +1603,7 @@ final class StreamingCaptions: LiveCaptions {
 
     private func receive(_ text: String, start: Double, final: Bool) {
         guard !text.isEmpty else { return }
-        latest = text
+        latest = TranscriptText.normalized(text, log.corrections)
         latestStart = start
         guard final, let line = partial else { return }
         latest = ""

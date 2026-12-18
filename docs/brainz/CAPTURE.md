@@ -79,8 +79,8 @@ without reopening it. Click outside to close it. Brainz remembers your last choi
 
 Choose **Record** on a calendar notice or **Meeting** in the avatar. You can
 also press Control Option M. Confirm recording on first use.
-Hover over the recording widget to expand it. You can edit the meeting
-title. Stop stays visible.
+Hover over the recording widget to expand it. Choose **Add title** or edit
+the calendar title beside the pencil. Stop stays visible.
 
 For a calendar meeting in a paired Brain, choose **Open brief** beside the
 title on any tab. It brings the existing brief or its progress window forward
@@ -97,14 +97,16 @@ live captions or changes the sharing checkbox.
   supported. Recognition can miss words. Check the recording when uncertain.
 - **Highlights** extracts candidate decisions and requests from English
   captions locally. Review the source before relying on them.
-- **Shots** shows the images you deliberately captured with the widget.
+- **Shots** shows manual and automatic screenshots.
   Local meeting Markdown links to them.
 
 ### Where the note goes
 
-Recordings start local, including after an upgrade. The old global export
-preference is ignored. To publish a single meeting, expand the widget and
-check **Share notes and transcript**. Check the destination before stopping.
+Paired meetings start with **Share notes and transcript** checked. The
+recorder names the destination. Uncheck it before stopping to keep this
+meeting on your Mac, including the full transcript processed later.
+Each new paired meeting starts checked. Under **Shots**, you can separately
+include screenshots, including automatic captures. This starts off.
 Anyone with repository access may read the text, including through Git history.
 When you stop with sharing enabled, Brainz creates a
 dated Markdown note under `meetings/`. If captions exist, it adds a linked
@@ -113,7 +115,7 @@ each other. The main note starts with your own writing. Generated highlights
 and transcript speech are quoted to keep them separate from to-do bullets.
 Your own task bullets are eligible for your normal meeting follow-up settings.
 
-Stop saves right away with your notes and the live captions. With
+Stop closes the panel and flushes your last edits. The menu bar shows Saving while Brainz mixes audio and finishes the files. With
 transcription on, a background job then transcribes the whole call from the
 saved audio and replaces the live captions in `Text.md` and in the Brain
 files. It skips any Brain file you have edited since Stop. The job runs in its
@@ -148,8 +150,7 @@ note in the paired workspace when available and falls back to the local
 meeting text if the file is missing. **Play** opens the recording.
 Audio, images and a local text copy stay in
 `~/Library/Application Support/Brainz/Captures/<workspace hash>/<ID>/`.
-Unpaired captures use the local folder. Media is never added to the repo by
-capture. Existing MyMan recordings are not migrated.
+Unpaired captures use the local folder. Audio stays local. Only explicitly enabled screenshots go to the Brain. Existing MyMan recordings are not migrated.
 
 ### In-call suggestions
 
@@ -172,9 +173,11 @@ a ticket or book a meeting through this flow.
 
 During a paired recording, the floating timer briefly shows the current
 suggestion or answer even when the avatar is hidden or its menu is open.
-Hover over the timer to read more. The app sends these previews over a
-private pipe for that recording. They stay out of the transcript and shared
-meeting notes. Dismissing or snoozing a card also clears its preview.
+Hover over the timer and select **Tips** to read earlier suggestions and
+answers with timestamps. After Stop, use **Suggestions** on the recording
+tile to reopen the history. It stays in Suggestions.txt on this Mac, outside
+the transcript and shared notes. Dismissing a card clears its preview.
+Temporary progress updates such as checking sources stay out of history.
 
 **Review task** opens the Crew composer for suggestions that need review.
 **Thumbs down** saves a local preference, closes the card and deletes the

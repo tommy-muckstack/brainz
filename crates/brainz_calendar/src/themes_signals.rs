@@ -384,7 +384,7 @@ pub fn has_loop_marker(line: &str) -> bool {
         .starts_with(WARNING_MARKER)
 }
 
-/// "2 owed by Tommy, 5 waiting, oldest 23 days" for callouts.
+/// "2 owed by Ada, 5 waiting, oldest 23 days" for callouts.
 pub fn open_loops_summary(loops: &[OpenLoop], owner: &str, today: NaiveDate) -> String {
     let owed = loops.iter().filter(|l| l.owed_by_owner()).count();
     let waiting = loops.len() - owed;

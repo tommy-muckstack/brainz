@@ -413,7 +413,31 @@ struct CaptureChecks {
         precondition(text.string == "  9) Example\n")
     }
 
+    static func transcriptTextChecks() {
+        let sample = "Acme Labs and acmelabs, acme-labs. Check acme laboratories. Pay $5."
+        let words = ["acme labs": "AcmeLabs", "pay": "Pay $1\\"]
+        precondition(TranscriptText.normalized(sample, words) == "AcmeLabs and AcmeLabs, AcmeLabs. Check acme laboratories. Pay $1\\ $5.")
+        precondition(TranscriptText.normalized(sample, [:]) == sample)
+        setenv("BRAINZ_TRANSCRIPT_WORDS", #"{"acme labs":"AcmeLabs","":"x","bad":""}"#, 1)
+        precondition(TranscriptText.corrections == ["acme labs": "AcmeLabs"])
+        setenv("BRAINZ_TRANSCRIPT_WORDS", "not json", 1)
+        precondition(TranscriptText.corrections.isEmpty)
+        unsetenv("BRAINZ_TRANSCRIPT_WORDS")
+        let phrases = [MeetingLine(speaker: "Me", time: "00:00", text: "One."),
+                       MeetingLine(speaker: "Me", time: "00:03", text: "Two."),
+                       MeetingLine(speaker: "Call", time: "00:05", text: "Three."),
+                       MeetingLine(speaker: "Call", time: "00:06", text: "Four."),
+                       MeetingLine(speaker: "Call", time: "00:30", text: "Five.")]
+        let turns = TranscriptText.paragraphs(phrases, oneGuest: true)
+        precondition(turns.count == 3 && turns.first?.text == "One. Two." && turns.first?.time == "00:00")
+        precondition(TranscriptText.paragraphs(phrases, oneGuest: false).count == 4)
+        precondition(!TranscriptText.coversLive(turns, ["Call": 100]))
+        precondition(!TranscriptText.coversLive([], ["Me": 1]))
+        precondition(TranscriptText.coversLive(turns, TranscriptText.counts(phrases)))
+    }
+
     @MainActor static func main() async throws {
+        transcriptTextChecks()
         try setupChecks()
         if let folder = ProcessInfo.processInfo.environment["BRAINZ_CHROME_IMAGES"] {
             VideoChromeImages.write(to: URL(fileURLWithPath: folder))
@@ -495,6 +519,22 @@ struct CaptureChecks {
         try privateFolder(meeting)
         meetingNoteChecks()
         let widget = MeetingWidget(folder: meeting, started: now, status: "", stop: {})
+        precondition(!widget.publishMeeting)
+        let paired = MeetingWidget(folder: meeting, started: now, status: "", brainName: "Example", stop: {})
+        paired.shots = [meeting.appendingPathComponent("sample.png")]
+        precondition(paired.shareMeeting && paired.publishMeeting && paired.sharedShots.isEmpty)
+        paired.shareShots = true
+        precondition(paired.sharedShots == paired.shots)
+        paired.shareMeeting = false
+        precondition(!paired.publishMeeting && paired.sharedShots.isEmpty)
+        let saving = MeetingWidget(folder: root, started: now, status: "", stop: {})
+        saving.title = " Weekly  planning "
+        saving.edit("Last edit before Stop")
+        saving.beginSaving()
+        let flushed = try String(contentsOf: root.appendingPathComponent("Notes.md"), encoding: .utf8)
+        precondition(saving.saving && flushed == saving.note)
+        try await saving.finish()
+        precondition(saving.preamble.hasPrefix("# Weekly planning\n\n## My notes"))
         let pipe = Pipe()
         let session = UUID()
         let reader = Task { await widget.receiveNotices(from: pipe.fileHandleForReading, session: session) }
@@ -512,6 +552,9 @@ struct CaptureChecks {
         precondition(widget.brief == nil && widget.notice == nil)
         try pipe.fileHandleForWriting.close()
         await reader.value
+        precondition(widget.suggestions.count == 1)
+        let tips = try String(contentsOf: meeting.appendingPathComponent("Suggestions.txt"), encoding: .utf8)
+        precondition(tips.contains("Private answer"))
         print("PASS live notices from a private pipe, session isolation and clearing")
         widget.edit("First note")
         widget.flush()
@@ -523,6 +566,7 @@ struct CaptureChecks {
         try await widget.finish()
         let document = try String(contentsOf: transcript, encoding: .utf8)
         precondition(document.contains("My edited note") && !document.contains("First note"))
+        precondition(!document.contains("Private answer"))
         precondition(document.contains("Existing transcript") && document.contains("Shot-1.png"))
         precondition(document.contains("We agreed to a pilot on Tuesday"))
         print("PASS meeting notes, highlights, screenshot links, transcript retention and nudge limits")

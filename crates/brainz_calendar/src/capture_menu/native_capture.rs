@@ -127,8 +127,9 @@ impl WidgetNotices {
                 None => &card.title,
             };
             serde_json::json!({
+                "id": card.id, "working": matches!(card.live, Some(Live::Working { .. })),
                 "label": label.chars().take(80).collect::<String>(),
-                "excerpt": card.excerpt.chars().take(240).collect::<String>()
+                "excerpt": card.excerpt.chars().take(2000).collect::<String>()
             })
         });
         let frame = serde_json::json!({"session": session, "notice": notice, "brief": brief, "briefFailed": failed});
@@ -254,6 +255,11 @@ pub(super) struct LiveCall {
 }
 
 impl Recorder {
+    pub(super) fn meeting_in_progress(&self) -> bool {
+        // The helper returns only after the audio export and local save finish.
+        matches!(self.active, Some((Kind::Meeting, _)))
+    }
+
     fn current_call(&self, session: Uuid, brain: &Path) -> Option<&LiveCall> {
         let call = self.live.as_ref()?;
         (!self.saving
@@ -496,7 +502,13 @@ fn tile(folder: &Path) -> Option<Capture> {
         file,
         kind,
         thumbnail: None,
-        title: title.into(),
+        title: if entry.kind == Kind::Meeting {
+            read_private(&folder.join("Title.txt"), 512)
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or_else(|| title.to_owned())
+        } else {
+            title.into()
+        },
         ocr_text,
         captured: entry.captured,
     })
@@ -589,6 +601,13 @@ fn invoke(
         }
         if !guests.is_empty() {
             command.env("BRAINZ_MEETING_GUESTS", guests.join("\n"));
+        }
+        if let Some(words) = brain
+            .map(|brain| crate::brain_config::BrainConfig::load(brain).transcript_words)
+            .filter(|words| !words.is_empty())
+            && let Ok(json) = serde_json::to_string(&words)
+        {
+            command.env("BRAINZ_TRANSCRIPT_WORDS", json);
         }
         if let Some(font) = ui_font {
             command.env("BRAINZ_UI_FONT", font);
@@ -774,6 +793,9 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
     } else {
         None
     };
+    if kind == Kind::Meeting {
+        cx.defer(sync_notice);
+    }
     cx.refresh_windows();
     let joined_notice = meeting
         .as_ref()
