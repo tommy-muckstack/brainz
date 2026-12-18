@@ -128,7 +128,9 @@ capture. Existing MyMan recordings are not migrated.
 ### In-call suggestions
 
 During a Brainz meeting with local captions, English phrase rules check
-for concrete requests and suppress repeats. Questions need a relevant
+for concrete requests and suppress repeats. A finalized caption can include
+a factual question without a question mark or a question followed by more
+speech. Questions need a relevant
 excerpt from recent captions or a paired Brain note, a named and enabled
 research source, or Calendar availability for today or tomorrow. Calendar
 gaps use local time from 9 AM to 5 PM and a 15-minute minimum. General
@@ -141,6 +143,12 @@ from that meeting. For connected research, only read-only tools on matching
 sources are eligible. Existing permission checks apply. The worker can
 decline when the evidence is insufficient. It cannot send the draft, file
 a ticket or book a meeting through this flow.
+
+During a paired recording, the floating timer briefly shows the current
+suggestion or answer even when the avatar is hidden or its menu is open.
+Hover over the timer to read more. The app sends these previews over a
+private pipe for that recording. They stay out of the transcript and shared
+meeting notes. Dismissing or snoozing a card also clears its preview.
 
 **Review task** opens the Crew composer for suggestions that need review.
 **Thumbs down** saves a local preference, closes the card and deletes the

@@ -381,6 +381,16 @@ struct CaptureChecks {
             var quiet = MeetingSignals()
             precondition(quiet.next(fragment, speaker: "Call", now: now) == nil)
         }
+        var speech = MeetingSignals()
+        let factual = "So, what's our checkout conversion rate"
+        precondition(speech.next(factual, speaker: "Call", now: now) == nil)
+        precondition(speech.next(factual, speaker: "Call", now: now, final: true) == "Lookup: what's our checkout conversion rate")
+        precondition(speech.next(factual + "?", speaker: "Call", now: now.addingTimeInterval(30), final: true) == nil)
+        precondition(speech.next("Okay. When did the pilot launch? Thanks.", speaker: "Me", now: now.addingTimeInterval(40), final: true) == "Lookup: When did the pilot launch")
+        precondition(speech.next("What is our rollout date.", speaker: "Call", now: now.addingTimeInterval(70), final: true) == "Lookup: What is our rollout date")
+        precondition(speech.next("Am I free tomorrow afternoon", speaker: "Me", now: now.addingTimeInterval(100), final: true) == "Calendar: Am I free tomorrow afternoon")
+        precondition(speech.next("Could you draft the launch checklist", speaker: "Call", now: now.addingTimeInterval(130), final: true) == nil)
+        precondition(speech.next("Could you draft the launch checklist? Actually, never mind.", speaker: "Call", now: now.addingTimeInterval(160), final: true) == nil)
         var checks = MeetingSignals()
         precondition(checks.next("Could you check Jira for the launch blocker?", speaker: "Call", now: now)?.hasPrefix("Lookup: ") == true)
         precondition(checks.next("Are you free for a review tomorrow?", speaker: "Call", now: now.addingTimeInterval(24))?.hasPrefix("Calendar: ") == true)
@@ -400,6 +410,20 @@ struct CaptureChecks {
         let meeting = root.appendingPathComponent("meeting")
         try privateFolder(meeting)
         let widget = MeetingWidget(folder: meeting, started: now, status: "", stop: {})
+        let pipe = Pipe()
+        let session = UUID()
+        let reader = Task { await widget.receiveNotices(from: pipe.fileHandleForReading, session: session) }
+        let answer = #"{"session":"\#(session)","notice":{"label":"Answer ready","excerpt":"Private answer"}}"#
+        let unrelated = #"{"session":"\#(UUID())","notice":null}"#
+        try pipe.fileHandleForWriting.write(contentsOf: Data("\(answer)\n\(unrelated)\n".utf8))
+        for _ in 0..<100 where widget.notice == nil { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(widget.notice?.excerpt == "Private answer")
+        try pipe.fileHandleForWriting.write(contentsOf: Data("{\"session\":\"\(session)\",\"notice\":null}\n".utf8))
+        for _ in 0..<100 where widget.notice != nil { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(widget.notice == nil)
+        try pipe.fileHandleForWriting.close()
+        await reader.value
+        print("PASS live notices from a private pipe, session isolation and clearing")
         widget.edit("First note")
         widget.flush()
         widget.edit("My edited note")

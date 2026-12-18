@@ -366,6 +366,7 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
                     let now = Instant::now();
                     let before = state.calls.current(now - Duration::from_secs(1));
                     state.calls.expire(key.as_deref(), now);
+                    state.recorder.sync_widget(&state.calls, now);
                     if before != state.calls.current(now) {
                         sync_notice(cx)
                     }

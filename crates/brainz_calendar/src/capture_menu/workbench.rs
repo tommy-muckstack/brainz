@@ -1857,8 +1857,8 @@ impl MenuView {
         if full || (codex && running.is_empty()) {
             queue = Some(
                 ui::ButtonLike::new("queue-task")
-                    .aria_label("New task with Brain sources")
-                    .tooltip(ui::Tooltip::text("New task with Brain sources"))
+                    .aria_label("Open task composer and topic options")
+                    .tooltip(ui::Tooltip::text("Open task composer and topic options"))
                     .tab_index(0_isize)
                     .size(ButtonSize::None)
                     .width(px(26.))
@@ -1869,11 +1869,7 @@ impl MenuView {
                             .debug_selector(|| "queue-task-plus".into())
                             .size(px(24.))
                             .justify_center()
-                            .rounded_full()
-                            .border_1()
-                            .border_dashed()
-                            .border_color(cx.theme().colors().text_muted)
-                            .child(Icon::new(IconName::Plus).size(IconSize::XSmall)),
+                            .child(Icon::new(IconName::Pencil).size(IconSize::Small)),
                     )
                     .on_click(
                         cx.listener(|this, _, window, cx| this.choose_worker(None, window, cx)),
