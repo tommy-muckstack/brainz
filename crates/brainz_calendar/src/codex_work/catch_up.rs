@@ -210,7 +210,7 @@ impl Evidence {
             }
         } else {
             for part in &work.sections {
-                if part.done {
+                if part.done || part.kind() == "Scorecard" {
                     continue;
                 }
                 let decision = part.kind() == "Decision";

@@ -140,6 +140,7 @@ pub(super) fn simulate_captions(root: &Path, meeting: dot_work::MeetingRef, cx: 
         stopped: None,
     });
     recorder.captions = Some(frames);
+    recorder.scorecard = Some((session, Default::default()));
     let input = format!(
         "{}\n{{\"status\":\"cancelled\"}}\n",
         serde_json::json!({
@@ -192,6 +193,16 @@ impl Recorder {
             .filter(|frame| frame.session == live.session)
     }
 
+    pub(super) fn scorecard_for(
+        &self,
+        root: &Path,
+        meeting: &dot_work::MeetingRef,
+    ) -> Option<&codex_work::interview::Scorecard> {
+        let live = self.live_for(root, meeting)?;
+        let (session, draft) = self.scorecard.as_ref()?;
+        (live.session == *session && live.listening && live.stopped.is_none()).then_some(draft)
+    }
+
     fn notice_to_retire(&self, now: DateTime<Local>) -> Option<String> {
         let call = self.live.as_ref()?;
         let event = self.meeting.as_ref()?.event.as_deref()?;
@@ -224,6 +235,7 @@ pub(super) struct Review {
 #[derive(Default)]
 pub(super) struct Recorder {
     live: Option<LiveCall>,
+    scorecard: Option<(Uuid, codex_work::interview::Scorecard)>,
     notices: Option<WidgetNotices>,
     captions: Option<Entity<Option<CaptionFrame>>>,
     meeting: Option<dot_work::MeetingRef>,
@@ -311,7 +323,21 @@ fn link_recording(brain: &Path, meeting: Option<dot_work::MeetingRef>, file: &Pa
     meeting.duration_seconds = entry.duration_seconds;
     let notes = read_private(&folder.join("Notes.md"), 256_000).unwrap_or_default();
     codex_work::snapshot(&root)?;
-    codex_work::meeting::attach_recording(&root, meeting, notes)
+    // capture.json stores duration, but only active.json has the live caption flag.
+    // Use the saved transcript immediately, before the full audio pass finishes.
+    let scorecard = meeting
+        .event
+        .as_deref()
+        .and_then(|event| {
+            codex_work::interview::Coach::start(brain, event)
+                .log_err()
+                .flatten()
+        })
+        .map(|coach| {
+            let text = read_private(&folder.join("Text.md"), 1_000_000).unwrap_or_default();
+            coach.finish(&text)
+        });
+    codex_work::meeting::attach_recording(&root, meeting, notes, scorecard)
 }
 
 pub(super) fn latest_transcript(brain: Option<&Path>) -> Option<PathBuf> {
@@ -610,6 +636,7 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
         (brain.clone(), true)
     } else {
         recorder.live = None;
+        recorder.scorecard = None;
         recorder.meeting = meeting.clone();
         recorder.active = Some((kind, current.clone()));
         (current, false)
@@ -683,6 +710,7 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
                 recorder.active = None;
                 recorder.meeting = None;
                 recorder.live=None;
+                recorder.scorecard=None;
                 recorder.captions=None;
                 recorder.notices=None;
                 recorder.saving = false;
@@ -1309,6 +1337,7 @@ fn dispatch(
                     .sections
                     .iter()
                     .rev()
+                    .filter(|part| part.kind() != "Scorecard")
                     .find_map(|part| hint(phrase, &format!("{}\n{}", part.kind(), part.body)))
             })
             .or_else(|| {
@@ -1603,10 +1632,16 @@ pub(super) fn listen(cx: &mut App) {
                             if coach.as_ref().is_none_or(|(id,_)| *id != call.session) {
                                 coach = Some((call.session, codex_work::interview::Coach::start(brain,event).log_err().flatten()));
                             }
-                            if cards.is_empty()
-                                && let Some((_,Some(coach))) = &mut coach
-                                && let Some(card) = coach.due((Local::now()-call.started).num_seconds()) {
-                                cards.push(card);
+                            if let Some((_,Some(coach))) = &mut coach {
+                                let seconds = (Local::now()-call.started).num_seconds();
+                                if let Ok(folder) = library(Some(brain))
+                                    && let Some(text) = read_private(&folder.join(call.session.to_string().to_uppercase()).join("Text.md"), 1_000_000)
+                                {
+                                    coach.observe(&text, seconds);
+                                }
+                                if cards.is_empty() && let Some(card) = coach.due(seconds) {
+                                    cards.push(card);
+                                }
                             }
                         }
                         let mut answered = false;
@@ -1631,7 +1666,11 @@ pub(super) fn listen(cx: &mut App) {
             cx.update(|cx|{
                 let state=cx.default_global::<MenuState>();
                 if !matches!(&state.recorder.active,Some((Kind::Meeting,active)) if active==&brain){return;}
-                let changed=state.recorder.live!=live;
+                let scorecard = coach.as_ref().and_then(|(id,coach)| {
+                    coach.as_ref().map(|coach| (*id,coach.scorecard.clone()))
+                });
+                let changed=state.recorder.live!=live || state.recorder.scorecard != scorecard;
+                state.recorder.scorecard = scorecard;
                 state.recorder.live=live;
                 if let Some(key)=state.recorder.notice_to_retire(Local::now()) && state.dismissed.insert(key) {
                     cx.defer(sync_notice);
@@ -1739,6 +1778,7 @@ mod tests {
                 stopped: None,
             }),
             captions: Some(frames),
+            scorecard: Some((session, Default::default())),
             ..Default::default()
         };
         let mut input = String::new();
@@ -1759,6 +1799,12 @@ mod tests {
         );
         cx.run_until_parked();
         cx.update(|cx| {
+            assert!(recorder.scorecard_for(root, &meeting).is_some());
+            assert!(
+                recorder
+                    .scorecard_for(Path::new("/other"), &meeting)
+                    .is_none()
+            );
             let frame = recorder.captions_for(root, &meeting, cx).expect("current");
             assert_eq!(frame.partials.len(), 1);
             assert_eq!(frame.partials.first().expect("corrected").text, "Thursday");
@@ -1769,14 +1815,17 @@ mod tests {
             );
             recorder.live.as_mut().expect("call").listening = false;
             assert!(recorder.captions_for(root, &meeting, cx).is_none());
+            assert!(recorder.scorecard_for(root, &meeting).is_none());
             let live = recorder.live.as_mut().expect("call");
             live.listening = true;
             live.stopped = Some(5);
             assert!(recorder.captions_for(root, &meeting, cx).is_none());
+            assert!(recorder.scorecard_for(root, &meeting).is_none());
             let live = recorder.live.as_mut().expect("call");
             live.stopped = None;
             live.session = Uuid::new_v4();
             assert!(recorder.captions_for(root, &meeting, cx).is_none());
+            assert!(recorder.scorecard_for(root, &meeting).is_none());
         });
     }
 

@@ -270,11 +270,39 @@ checks `wiki/management/interviewing/interviewing.md`, `wiki/interviewing.md`,
 `Interviewing playbook.md` and `Interviewing.md` in that order, respecting
 excluded folders. Absent a playbook, questions are suggestions. The guide
 asks for concrete work, decisions, motivation and measurable results.
-When meeting prep is enabled and you record with live captions, a short
-opening reminder appears after ten seconds. Interviews scheduled for at least
-ten minutes can also show a question about outcomes halfway through the
-scheduled duration, measured from the start of capture. The reminders are
-timed locally. They do not evaluate answers or submit feedback.
+
+### During an interview
+
+Keep meeting prep and **Interview prep** enabled. Record from the calendar tile
+to tie the call to that invite. The recording shortcut can also match a single
+active meeting. With live captions, open **Scorecard** in the brief to follow
+the evidence as it comes in.
+
+- The widget and live panel suggest follow-ups based on completed call captions.
+  For example, “we launched” can prompt a question about individual ownership.
+  A measured change can prompt a question about the baseline or other causes.
+  The local rules also look for disagreements, trade-offs and setbacks.
+- Brainz shows an opening reminder after ten seconds unless a follow-up came
+  first. It spaces follow-ups at least 75 seconds apart, skips repeated topics
+  and limits them to six per recording. This includes a possible midpoint
+  question about missing results for interviews scheduled for ten minutes or
+  longer. Dismiss or snooze the cards using the usual call controls.
+- Brainz uses local English phrase matching. It can miss answers or misread a
+  caption. The Call track may include several people or other system audio.
+  Check speaker and wording against the recording.
+
+When recording saves, reopen the meeting artifact or choose **Review interview
+scorecard** in the ended call panel. The editable draft groups up to three
+timestamped excerpts per area and flags gaps. Without usable captions it
+provides an empty template. The draft uses the saved captions available at
+Stop. Later transcription never overwrites edits.
+
+The playbook’s “Attributes rated on a five-point scale” line can supply
+comma-separated rating fields. Otherwise the draft uses the four evidence
+areas. Fill in your own ratings, takeaways and overall assessment. Brainz
+doesn't grade candidates or submit feedback. The draft lives in the local
+artifact. Asking Brainz a question with that section selected includes its
+text in the request.
 
 ### Optional recruiting connections
 

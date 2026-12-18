@@ -132,7 +132,7 @@ fn brief_source(work: &dot_work::Work) -> Option<String> {
     let mut sections = work
         .sections
         .iter()
-        .filter(|section| !section.body.trim().is_empty())
+        .filter(|section| section.kind() != "Scorecard" && !section.body.trim().is_empty())
         .collect::<Vec<_>>();
     sections.sort_by_key(|section| std::cmp::Reverse((section.author == "You", section.at)));
     if sections.is_empty() {
@@ -1832,12 +1832,14 @@ mod tests {
             "meeting":{"title":"Pilot sync","key":"test","start":"2026-12-15T11:00:00Z","calendar":"Demo"},
             "sections":[
                 {"key":"live:prep:1","title":"Agenda","body":"Old agenda","done":false},
+                {"key":"live:scorecard:3","title":"Interview scorecard","body":"Private evidence","done":false},
                 {"key":"live:notes:2","title":"Notes","author":"You","body":"Approved date","done":false,
                 "history":[{"body":"Private previous version","author":"You","done":false}]}
             ]
         }))?;
         let preview = brief_source(&work).context("expected preview")?;
         assert!(preview.starts_with("Pilot sync"));
+        assert!(!preview.contains("Private evidence"));
         assert!(preview.contains("Approved date") && !preview.contains("Private previous version"));
         assert!(preview.find("Approved date") < preview.find("Old agenda"));
         Ok(())

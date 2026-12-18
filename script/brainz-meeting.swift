@@ -380,7 +380,8 @@ struct MeetingPanel: View {
     }
 
     var body: some View {
-        VStack(spacing: 12) {
+        let compactNotice = model.compact && model.notice != nil
+        VStack(spacing: compactNotice ? 6 : 12) {
             HStack(spacing: 10) {
                 Circle().fill(.red).frame(width: 8, height: 8)
                 Text(model.elapsed).font(BrainzFont.font(13, .medium).monospacedDigit())
@@ -404,7 +405,7 @@ struct MeetingPanel: View {
                             .font(BrainzFont.font(12, .semibold)).foregroundStyle(Color.accentColor).lineLimit(1)
                     }
                     Text(notice.excerpt).font(BrainzFont.font(12))
-                        .lineLimit(model.compact ? 1 : 3).textSelection(.enabled)
+                        .lineLimit(model.compact ? 2 : 3).textSelection(.enabled)
                 }.frame(maxWidth: .infinity, alignment: .leading)
             } else if model.compact { ticker }
             if !model.compact {
@@ -495,7 +496,8 @@ struct MeetingPanel: View {
         .font(BrainzFont.font(13))
         .onHover { model.hover($0) }
         .onChange(of: focused) { _, editing in model.editing = editing }
-        .padding(14).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .padding(.horizontal, 14).padding(.vertical, compactNotice ? 9 : 14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor)).ignoresSafeArea()
     }
 

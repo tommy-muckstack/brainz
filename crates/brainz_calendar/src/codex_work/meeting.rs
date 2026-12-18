@@ -281,6 +281,7 @@ pub(super) fn add_context(job: &mut Job, jobs: &[Job]) {
             let body = part.body.trim();
             // Private notes only enter the worker context on a deliberate chat request.
             !body.is_empty()
+                && part.kind() != "Scorecard"
                 && (manual(job) || !matches!(part.kind(), "Notes" | "Decision" | "Discovery"))
                 && !selected.ends_with(&body.chars().take(6000).collect::<String>())
                 && seen.insert(body)
@@ -317,7 +318,11 @@ fn rebuild(work: &mut Work) {
         return;
     }
     let mut text = String::new();
-    for part in &work.sections {
+    for part in work
+        .sections
+        .iter()
+        .filter(|part| part.kind() != "Scorecard")
+    {
         text.push_str(&format!(
             "## {}{}\n\n{}\n\n{}\n\n",
             part.kind(),
@@ -746,12 +751,18 @@ pub(crate) fn related(root: &Path, meeting: &MeetingRef) -> Option<Vec<Related>>
     )
 }
 
-pub(crate) fn attach_recording(root: &Path, meeting: MeetingRef, notes: String) -> Result<()> {
+pub(crate) fn attach_recording(
+    root: &Path,
+    meeting: MeetingRef,
+    notes: String,
+    scorecard: Option<String>,
+) -> Result<()> {
     let capture = meeting.capture.context("Recording missing")?;
     let mut queues = queues()?;
     let queue = queues.get_mut(root).context("Missing task queue")?;
     let mut jobs = queue.jobs.clone();
     let key = format!("live:notes:{capture}");
+    let scorecard_key = format!("live:scorecard:{capture}");
     let index = if let Some(index) = jobs
         .iter()
         .position(|job| !job.dismissed && same(&job.work, &meeting))
@@ -772,7 +783,12 @@ pub(crate) fn attach_recording(root: &Path, meeting: MeetingRef, notes: String) 
         jobs.len() - 1
     };
     let parent = jobs.get_mut(index).context("Missing meeting")?;
-    if parent.work.sections.iter().any(|part| part.key == key) {
+    if parent
+        .work
+        .sections
+        .iter()
+        .any(|part| part.key == key || part.key == scorecard_key)
+    {
         return Ok(());
     }
     parent.automatic = None;
@@ -793,6 +809,16 @@ pub(crate) fn attach_recording(root: &Path, meeting: MeetingRef, notes: String) 
             title: "Recording notes".into(),
             body: notes,
             author: "You".into(),
+            at: Some(Utc::now()),
+            ..Default::default()
+        });
+    }
+    if let Some(body) = scorecard {
+        parent.work.sections.push(Section {
+            key: scorecard_key,
+            title: "Interview scorecard".into(),
+            body,
+            author: "Brainz".into(),
             at: Some(Utc::now()),
             ..Default::default()
         });
@@ -1430,20 +1456,48 @@ pub(crate) mod tests {
         };
         queues()?.insert(root.into(), queue);
         meeting.capture = Some(Uuid::new_v4());
-        attach_recording(root, meeting.clone(), "Personal notes".into())?;
-        attach_recording(root, meeting.clone(), "Duplicate".into())?;
+        attach_recording(
+            root,
+            meeting.clone(),
+            "Personal notes".into(),
+            Some("Private evidence".into()),
+        )?;
+        let key = format!("live:scorecard:{}", meeting.capture.context("capture")?);
+        edit(
+            root,
+            id,
+            &key,
+            Change::Type("Private evidence · edited".into()),
+        )?;
+        attach_recording(
+            root,
+            meeting.clone(),
+            "Duplicate".into(),
+            Some("Duplicate".into()),
+        )?;
         let jobs = queues()?.remove(root).context("queue")?.jobs;
         assert_eq!(jobs.len(), 1);
         let brief = &jobs.first().context("brief")?.work;
         assert_eq!(brief.id, id);
         assert_eq!(brief.meeting.as_ref(), Some(&meeting));
-        assert_eq!(brief.sections.len(), 2);
+        assert_eq!(brief.sections.len(), 3);
+        let draft = brief.sections.last().context("scorecard")?;
+        assert_eq!(draft.kind(), "Scorecard");
+        assert_eq!(draft.body, "Private evidence · edited");
+        assert!(
+            !brief
+                .result
+                .as_deref()
+                .context("result")?
+                .contains("Private evidence")
+        );
         for (category, include_notes) in [("question", true), ("research", false)] {
             let mut job = result("a", category, "");
             add_context(&mut job, &jobs);
             let context = job.note.context("context")?;
             assert!(context.contains("Before"));
             assert_eq!(context.contains("Personal notes"), include_notes);
+            assert!(!context.contains("Private evidence"));
         }
         Ok(())
     }

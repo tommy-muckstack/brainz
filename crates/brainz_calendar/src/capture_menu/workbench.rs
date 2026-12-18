@@ -2460,7 +2460,13 @@ impl MenuView {
                         .or_else(|| {
                             work.sections
                                 .last()
-                                .map(|part| part.body.as_str())
+                                .map(|part| {
+                                    if part.kind() == "Scorecard" {
+                                        "Interview scorecard ready for review"
+                                    } else {
+                                        part.body.as_str()
+                                    }
+                                })
                                 .or(work.edited_result.as_deref())
                                 .or(work.result.as_deref())
                         })
