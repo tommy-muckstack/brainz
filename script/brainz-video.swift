@@ -1094,7 +1094,6 @@ final class RecordingBar: ObservableObject {
     @Published var started: Date?
     @Published var pausedAt: Date?
     @Published var pausedFor: TimeInterval = 0
-    @Published var saving = false
     @Published var camera = false
     @Published var microphone = false
     var onStop: () -> Void = {}
@@ -1198,35 +1197,30 @@ private struct RecordingBarView: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            if bar.saving {
-                ProgressView().controlSize(.small).padding(.leading, 4)
-                Text("Saving…").font(BrainzFont.font(12, .medium))
+            icon(bar.microphone ? "mic.fill" : "mic.slash.fill", bar.microphone ? "Mute microphone" : "Unmute microphone",
+                 tint: bar.microphone ? honey : .white.opacity(0.6), action: bar.onMicrophone)
+            if live.cameraState == .blocked || live.cameraState == .unavailable {
+                icon("exclamationmark.triangle.fill", live.cameraState == .blocked
+                     ? "Allow camera access in System Settings → Privacy & Security → Camera, then retry" : "Camera unavailable · Retry",
+                     tint: honey, action: bar.onCamera)
             } else {
-                icon(bar.microphone ? "mic.fill" : "mic.slash.fill", bar.microphone ? "Mute microphone" : "Unmute microphone",
-                     tint: bar.microphone ? honey : .white.opacity(0.6), action: bar.onMicrophone)
-                if live.cameraState == .blocked || live.cameraState == .unavailable {
-                    icon("exclamationmark.triangle.fill", live.cameraState == .blocked
-                         ? "Allow camera access in System Settings → Privacy & Security → Camera, then retry" : "Camera unavailable · Retry",
-                         tint: honey, action: bar.onCamera)
-                } else {
-                    icon(bar.camera ? "video.fill" : "video.slash.fill", bar.camera ? "Hide camera" : "Show camera",
-                         tint: bar.camera ? honey : .white.opacity(0.6), action: bar.onCamera)
-                        .disabled(live.cameraState == .starting)
-                }
-                Rectangle().fill(.white.opacity(0.14)).frame(width: 1, height: 18).padding(.horizontal, 2)
-                status
-                icon(bar.paused ? "play.fill" : "pause.fill", bar.paused ? "Resume" : "Pause", action: bar.onPause)
-                icon("arrow.counterclockwise", "Restart", action: bar.onRestart)
-                Button(action: bar.onStop) {
-                    RoundedRectangle(cornerRadius: 2.5).fill(Color.black).frame(width: 10, height: 10)
-                        .frame(width: 28, height: 28)
-                        .background(honey, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .help("Stop and save")
-                .accessibilityLabel("Stop and save")
-                icon("xmark", "Discard recording", action: bar.onDiscard)
+                icon(bar.camera ? "video.fill" : "video.slash.fill", bar.camera ? "Hide camera" : "Show camera",
+                     tint: bar.camera ? honey : .white.opacity(0.6), action: bar.onCamera)
+                    .disabled(live.cameraState == .starting)
             }
+            Rectangle().fill(.white.opacity(0.14)).frame(width: 1, height: 18).padding(.horizontal, 2)
+            status
+            icon(bar.paused ? "play.fill" : "pause.fill", bar.paused ? "Resume" : "Pause", action: bar.onPause)
+            icon("arrow.counterclockwise", "Restart", action: bar.onRestart)
+            Button(action: bar.onStop) {
+                RoundedRectangle(cornerRadius: 2.5).fill(Color.black).frame(width: 10, height: 10)
+                    .frame(width: 28, height: 28)
+                    .background(honey, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Stop and save")
+            .accessibilityLabel("Stop and save")
+            icon("xmark", "Discard recording", action: bar.onDiscard)
         }
         .padding(.horizontal, 6)
         .frame(height: 38)
@@ -1552,8 +1546,8 @@ extension Recorder {
             } else {
                 // Off from the start: begin narrating now.
                 Task { @MainActor in
-                    guard await VideoDevices.allowed(.audio), let device = VideoDevices.microphone(options.microphoneID),
-                          narration.listen(to: device) else { return }
+                    guard await VideoDevices.allowed(.audio), bar.panel != nil,
+                          let device = VideoDevices.microphone(options.microphoneID), narration.listen(to: device) else { return }
                     narration.onLevel = { [weak live] level in live?.level = level }
                     narration.beginWriting()
                     // A restart keeps narrating.
@@ -1645,20 +1639,31 @@ extension Recorder {
             try? await stream.stopCapture()
             throw error
         }
-        if end == .saved { bar.saving = true }
+        // Stop showing live controls and release inputs before waiting for
+        // ScreenCaptureKit to flush the movie or the editor to export it.
+        let stoppedAt = videoTime()
+        bar.close()
+        status.isVisible = false
         pointer.hide()
+        let voice = narration.finish()
+        if end != .restart {
+            camera.hide()
+            narration.stop()
+        }
+        if end == .saved && managed && ProcessInfo.processInfo.environment["BRAINZ_VIDEO_PROGRESS"] == "1" {
+            try? emit(["status": "saving"])
+        }
         try await stream.stopCapture()
         for _ in 0..<150 {
             if queue.sync(execute: { videoDone || failure != nil }) { break }
             try await Task.sleep(for: .milliseconds(100))
         }
-        let stoppedAt = videoTime()
         if let since = pausedSince { take.pauses.append(VideoSpan(start: since, end: stoppedAt)) }
         if let since = mutedSince { mutes.append(VideoSpan(start: since, end: stoppedAt)) }
         if let error = queue.sync(execute: { failure }), end == .saved { throw error }
         guard end == .saved else { return (end, take) }
         guard queue.sync(execute: { videoDone }) else { throw CaptureError.recordingFailed }
-        if let voice = narration.finish(), let start = videoStart {
+        if let voice, let start = videoStart {
             take.narration = VideoNarration(url: voice.url, offset: voice.start - start, gain: voice.gain, mutes: mutes)
         }
         let cuts = take.pauses

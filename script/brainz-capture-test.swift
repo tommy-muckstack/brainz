@@ -236,7 +236,7 @@ struct CaptureChecks {
     }
 
     /// A red test movie plus separate narration ends as one H.264 and one
-    /// AAC track; with a background it keeps its size and gains the frame.
+    /// AAC track; with a background it keeps every source pixel inside the frame.
     @available(macOS 15.0, *)
     static func videoChecks(_ root: URL) async throws {
         let size = CGSize(width: 640, height: 360)
@@ -308,13 +308,21 @@ struct CaptureChecks {
             let audioTracks = try await asset.loadTracks(withMediaType: .audio)
             precondition(videoTracks.count == 1 && audioTracks.count == 1, "\(style.backdrop): tracks")
             let natural = try await videoTracks[0].load(.naturalSize)
-            precondition(natural == size)
+            precondition(natural == (style.backdrop == .none ? size : CGSize(width: 690, height: 410)), "Canvas size \(natural)")
             let generator = AVAssetImageGenerator(asset: asset)
             let (image, _) = try await generator.image(at: CMTime(seconds: 0.1, preferredTimescale: 600))
             guard let pixels = NSBitmapImageRep(cgImage: image).colorAt(x: 2, y: 2) else { throw CaptureError.recordingFailed }
             let red = pixels.redComponent > 0.6 && pixels.blueComponent < 0.3
             precondition(style.backdrop == .none ? red : !red, "\(style.backdrop): corner \(pixels)")
-            if style.backdrop == .custom { precondition(pixels.greenComponent > 0.7 && pixels.blueComponent < 0.3) }
+            if style.backdrop == .custom {
+                precondition(pixels.greenComponent > 0.7 && pixels.blueComponent < 0.3)
+                // A display-scaled mask used to clip the left and bottom of the card.
+                let bitmap = NSBitmapImageRep(cgImage: image)
+                for (x, y) in [(30, 205), (659, 205), (345, 30), (345, 379)] {
+                    guard let edge = bitmap.colorAt(x: x, y: y) else { throw CaptureError.recordingFailed }
+                    precondition(edge.redComponent > 0.6 && edge.greenComponent < 0.3, "Missing card edge at \(x), \(y)")
+                }
+            }
             if style.backdrop == .ocean { precondition(pixels.blueComponent > 0.6) }
             VideoFinish.poster(for: output, to: root.appendingPathComponent("Poster.png"))
             precondition(regular(root.appendingPathComponent("Poster.png")))
@@ -617,7 +625,7 @@ struct CaptureChecks {
         precondition(empty == nil, "a meeting with no notes or captions stays out of the Brain")
         let page2 = try String(contentsOf: repo.appendingPathComponent("meetings/\(audioOnly)"), encoding: .utf8)
         precondition(!page2.contains("](transcripts/"))
-        // Screenshots go beside the note as small JPEGs, and a later transcript pass keeps the links.
+        // Screenshots go beside the note as original PNGs, and a later transcript pass keeps the links.
         let shotFile = root.appendingPathComponent("Shot-1.png")
         let big = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 3200, pixelsHigh: 1800, bitsPerSample: 8,
                                    samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -628,12 +636,14 @@ struct CaptureChecks {
                                                            lines: live, shots: [shotFile])
         else { throw CaptureError.invalidWorkspace }
         let stem = String(withShots.name.dropLast(3))
-        let copied = repo.appendingPathComponent("meetings/screenshots/\(stem)/Screenshot-1.jpg")
-        precondition(withShots.note.contains("](screenshots/\(stem)/Screenshot-1.jpg)") && withShots.shots == ["Screenshot-1.jpg"])
+        let copied = repo.appendingPathComponent("meetings/screenshots/\(stem)/Screenshot-1.png")
+        precondition(withShots.note.contains("](screenshots/\(stem)/Screenshot-1.png)") && withShots.shots == ["Screenshot-1.png"])
         let copiedImage = NSBitmapImageRep(data: try Data(contentsOf: copied))
-        precondition(copiedImage.map { max($0.pixelsWide, $0.pixelsHigh) <= 1600 } == true, "screenshots are downsized")
+        precondition(copiedImage?.pixelsWide == 3200 && copiedImage?.pixelsHigh == 1800)
+        let unchanged = try Data(contentsOf: copied) == Data(contentsOf: shotFile)
+        precondition(unchanged, "Keep the original lossless PNG")
         let reshot = try destination.upgrade(entry: pictured, title: "Shared screen", notes: "", lines: full, previous: withShots)
-        precondition(reshot?.note.contains("Screenshot-1.jpg") == true)
+        precondition(reshot?.note.contains("Screenshot-1.png") == true)
         // A one-to-one call names the other speaker, and the transcript pass keeps the name.
         let named = Entry(id: UUID(), kind: .meeting, captured: formatter.string(from: now))
         guard let withGuest = try destination.saveRendered(entry: named, title: "Catch up", notes: "",

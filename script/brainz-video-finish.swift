@@ -478,7 +478,7 @@ enum VideoFinish {
         let composition = try await AVMutableVideoComposition.videoComposition(with: asset) { request in
             request.finish(with: styler.render(request.sourceImage, at: request.compositionTime.seconds), context: nil)
         }
-        composition.renderSize = natural
+        composition.renderSize = styler.canvasSize
         composition.frameDuration = CMTime(value: 1, timescale: 60)
         return composition
     }
@@ -602,6 +602,7 @@ enum VideoZoom {
 
 final class VideoStyler: @unchecked Sendable {
     let size: CGSize
+    let canvasSize: CGSize
     private let windows: [VideoZoom.Window]
     private let track: [(Double, Double, Bool)]
     private let cursor: CIImage?
@@ -625,27 +626,36 @@ final class VideoStyler: @unchecked Sendable {
                 image.draw(in: rect)
                 return true
             }
-            cursor = drawn.cgImage(forProposedRect: nil, context: nil, hints: nil).map { CIImage(cgImage: $0) }
+            cursor = drawn.cgImage(forProposedRect: nil, context: nil, hints: nil).map { bitmap in
+                let factor = height / CGFloat(bitmap.height)
+                return CIImage(cgImage: bitmap).transformed(by: CGAffineTransform(scaleX: factor, y: factor))
+            }
             hotSpot = CGPoint(x: arrow.hotSpot.x * scale, y: arrow.hotSpot.y * scale)
         } else {
             cursor = nil
             hotSpot = .zero
         }
-        let canvas = CGRect(origin: .zero, size: size)
         guard style.backdrop != .none else {
-            backdrop = nil; mask = nil; shadow = nil; card = canvas
+            canvasSize = size
+            backdrop = nil; mask = nil; shadow = nil; card = CGRect(origin: .zero, size: size)
             return
         }
+        // Give the margin its own pixels so fine text stays on the source
+        // pixel grid. Near the encoder limit, fit the frame within 4K.
         let pad = max(24, (min(size.width, size.height) * 0.07).rounded())
-        let fit = min((size.width - pad * 2) / size.width, (size.height - pad * 2) / size.height)
-        card = CGRect(x: (size.width - size.width * fit) / 2, y: (size.height - size.height * fit) / 2,
-                      width: size.width * fit, height: size.height * fit)
+        let limit = size.width >= size.height ? CGSize(width: 3840, height: 2160) : CGSize(width: 2160, height: 3840)
+        let fit = min(1, (limit.width - 2 * pad) / size.width, (limit.height - 2 * pad) / size.height)
+        let width = (size.width * fit / 2).rounded(.down) * 2
+        let height = (size.height * fit / 2).rounded(.down) * 2
+        card = CGRect(x: pad, y: pad, width: max(2, width), height: max(2, height))
+        canvasSize = CGSize(width: card.width + 2 * pad, height: card.height + 2 * pad)
+        let canvas = CGRect(origin: .zero, size: canvasSize)
         if let colors = style.backdrop.colors {
             let gradient = CIFilter.linearGradient()
             gradient.color0 = CIColor(color: colors[0]) ?? .white
             gradient.color1 = CIColor(color: colors[1]) ?? .black
-            gradient.point0 = CGPoint(x: 0, y: size.height)
-            gradient.point1 = CGPoint(x: size.width, y: 0)
+            gradient.point0 = CGPoint(x: 0, y: canvas.height)
+            gradient.point1 = CGPoint(x: canvas.width, y: 0)
             backdrop = gradient.outputImage?.cropped(to: canvas)
         } else {
             backdrop = CIImage(color: CIColor(color: style.custom.usingColorSpace(.sRGB) ?? style.custom) ?? .white).cropped(to: canvas)
@@ -688,21 +698,26 @@ final class VideoStyler: @unchecked Sendable {
                 .cropped(to: bounds)
         }
         guard let backdrop, let mask, let shadow else { return frame }
+        if card.size != size {
+            let scale = card.height / size.height
+            frame = frame.applyingFilter("CILanczosScaleTransform", parameters: [
+                kCIInputScaleKey: scale, kCIInputAspectRatioKey: card.width / size.width / scale
+            ])
+        }
         let placed = frame
-            .transformed(by: CGAffineTransform(scaleX: card.width / size.width, y: card.height / size.height))
             .transformed(by: CGAffineTransform(translationX: card.minX, y: card.minY))
             .applyingFilter("CIBlendWithAlphaMask", parameters: [kCIInputBackgroundImageKey: CIImage.empty(), kCIInputMaskImageKey: mask])
-        return placed.composited(over: shadow.composited(over: backdrop)).cropped(to: bounds)
+        return placed.composited(over: shadow.composited(over: backdrop)).cropped(to: CGRect(origin: .zero, size: canvasSize))
     }
 
     private static func rounded(_ rect: CGRect, radius: CGFloat, canvas: CGRect) -> CIImage {
-        let image = NSImage(size: canvas.size, flipped: false) { _ in
-            NSColor.white.setFill()
-            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
-            return true
-        }
-        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return CIImage.empty() }
-        return CIImage(cgImage: cgImage)
+        // NSImage rasterization follows display scale. The mask must instead
+        // share the exact pixel coordinates of the encoded video.
+        let shape = CIFilter.roundedRectangleGenerator()
+        shape.extent = rect
+        shape.radius = Float(radius)
+        shape.color = .white
+        return shape.outputImage?.cropped(to: canvas) ?? CIImage.empty()
     }
 }
 

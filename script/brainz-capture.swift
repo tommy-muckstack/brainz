@@ -447,12 +447,13 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
             let own = content.applications.filter {
                 $0.processID == getpid() || $0.bundleIdentifier == "app.brainz.desktop"
             }
+            let shotFilter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
             let shots = SCStreamConfiguration()
-            let scale = min(1, 1600 / Double(max(display.width, 1)))
-            shots.width = Int(Double(display.width) * scale)
-            shots.height = Int(Double(display.height) * scale)
+            shots.width = Int((shotFilter.contentRect.width * CGFloat(shotFilter.pointPixelScale)).rounded())
+            shots.height = Int((shotFilter.contentRect.height * CGFloat(shotFilter.pointPixelScale)).rounded())
+            shots.captureResolution = .best
             shots.showsCursor = false
-            shotSource = (SCContentFilter(display: display, excludingApplications: own, exceptingWindows: []), shots)
+            shotSource = (shotFilter, shots)
         }
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         status.button?.title = "● Brainz · Stop"

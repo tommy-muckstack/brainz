@@ -2733,6 +2733,25 @@ impl MenuView {
         let colors = cx.theme().colors();
         tile_strip("brainz-captures")
             .debug_selector(|| "capture-strip".into())
+            .when(
+                native_capture::saving_video(self.brain.as_deref(), cx),
+                |row| {
+                    row.child(
+                        v_flex()
+                            .flex_none()
+                            .w(CAPTURE_TILE_WIDTH)
+                            .h(CAPTURE_THUMB_HEIGHT)
+                            .rounded_lg()
+                            .gap_1()
+                            .bg(colors.element_background)
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(IconName::BrainzVideo).size(IconSize::Small))
+                            .debug_selector(|| "saving-video".into())
+                            .child(Label::new("Saving video…").size(LabelSize::Small)),
+                    )
+                },
+            )
             .children(self.captures.iter().enumerate().map(|(index, capture)| {
                 let copied = self.copied == Some(index);
                 let group = SharedString::from(format!("brainz-capture-tile-{index}"));
@@ -2743,173 +2762,186 @@ impl MenuView {
                 let file_name = file
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned());
-                let thumb =
-                    div()
-                        .relative()
-                        .w_full()
-                        .h(CAPTURE_THUMB_HEIGHT)
-                        .rounded_lg()
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(colors.border_variant)
-                        .bg(colors.element_background)
-                        .map(|this| match (&capture.thumbnail, capture.kind) {
-                            (Some(thumbnail), CaptureKind::Screenshot) => this.child(
-                                img(thumbnail.clone())
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover),
-                            ),
-                            // No thumbnail yet: the screenshot itself, never
-                            // a play button.
-                            (None, CaptureKind::Screenshot) => this.child(
-                                img(capture.file.clone())
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover),
-                            ),
-                            _ => this.flex().items_center().justify_center().child(
+                let thumb = div()
+                    .relative()
+                    .w_full()
+                    .h(CAPTURE_THUMB_HEIGHT)
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(colors.border_variant)
+                    .bg(colors.element_background)
+                    .map(|this| match (&capture.thumbnail, capture.kind) {
+                        (Some(thumbnail), CaptureKind::Screenshot) => this.child(
+                            img(thumbnail.clone())
+                                .size_full()
+                                .object_fit(ObjectFit::Cover),
+                        ),
+                        // No thumbnail yet: the screenshot itself, never
+                        // a play button.
+                        (None, CaptureKind::Screenshot) => this.child(
+                            img(capture.file.clone())
+                                .size_full()
+                                .object_fit(ObjectFit::Cover),
+                        ),
+                        (poster, CaptureKind::Recording) => this
+                            .when_some(poster.clone(), |tile, poster| {
+                                tile.child(img(poster).size_full().object_fit(ObjectFit::Contain))
+                            })
+                            .child(
                                 div()
-                                    .size(px(30.))
-                                    .rounded_full()
-                                    .bg(colors.elevated_surface_background)
+                                    .absolute()
+                                    .inset_0()
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .child(
-                                        Icon::new(IconName::PlayFilled)
-                                            .size(IconSize::Small)
-                                            .color(Color::Default),
+                                        div()
+                                            .size(px(30.))
+                                            .rounded_full()
+                                            .bg(colors.elevated_surface_background)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                Icon::new(IconName::PlayFilled)
+                                                    .size(IconSize::Small)
+                                                    .color(Color::Default),
+                                            ),
                                     ),
                             ),
-                        })
-                        .child(
-                            h_flex()
+                    })
+                    .child(
+                        h_flex()
+                            .absolute()
+                            .top_1()
+                            .right_1()
+                            .gap_0p5()
+                            .p_0p5()
+                            .rounded_md()
+                            .bg(colors.elevated_surface_background)
+                            .when(screenshot_can_trash, |this| {
+                                this.child(
+                                    IconButton::new(
+                                        ("brainz-capture-trash", index),
+                                        IconName::Trash,
+                                    )
+                                    .icon_size(IconSize::XSmall)
+                                    .tab_index(0_isize)
+                                    .aria_label(format!("Move {} to Trash", capture.title))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if !this.trashing {
+                                                this.confirm_trash = this
+                                                    .captures
+                                                    .get(index)
+                                                    .map(|capture| capture.file.clone());
+                                                cx.notify();
+                                            }
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(
+                                IconButton::new(("brainz-capture-copy", index), IconName::Copy)
+                                    .icon_size(IconSize::XSmall)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.copy(index, cx)
+                                    })),
+                            )
+                            .child(
+                                IconButton::new(
+                                    ("brainz-capture-reveal", index),
+                                    IconName::FolderOpen,
+                                )
+                                .icon_size(IconSize::XSmall)
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    crate::reveal_in_finder(&file, cx)
+                                }),
+                            ),
+                    )
+                    .when(selected_for_trash, |this| {
+                        this.child(
+                            v_flex()
                                 .absolute()
-                                .top_1()
-                                .right_1()
+                                .bottom_0()
+                                .left_0()
+                                .w_full()
                                 .gap_0p5()
-                                .p_0p5()
-                                .rounded_md()
+                                .p_1()
                                 .bg(colors.elevated_surface_background)
-                                .when(screenshot_can_trash, |this| {
+                                .child(Label::new("Move to Trash?").size(LabelSize::XSmall))
+                                .when_some(file_name, |this, name| {
                                     this.child(
-                                        IconButton::new(
-                                            ("brainz-capture-trash", index),
-                                            IconName::Trash,
-                                        )
-                                        .icon_size(IconSize::XSmall)
-                                        .tab_index(0_isize)
-                                        .aria_label(format!("Move {} to Trash", capture.title))
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                if !this.trashing {
-                                                    this.confirm_trash = this
-                                                        .captures
-                                                        .get(index)
-                                                        .map(|capture| capture.file.clone());
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        ),
+                                        Label::new(name)
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted)
+                                            .truncate(),
                                     )
                                 })
                                 .child(
-                                    IconButton::new(("brainz-capture-copy", index), IconName::Copy)
-                                        .icon_size(IconSize::XSmall)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.copy(index, cx)
-                                        })),
-                                )
-                                .child(
-                                    IconButton::new(
-                                        ("brainz-capture-reveal", index),
-                                        IconName::FolderOpen,
-                                    )
-                                    .icon_size(IconSize::XSmall)
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            crate::reveal_in_finder(&file, cx)
-                                        },
-                                    ),
-                                ),
-                        )
-                        .when(selected_for_trash, |this| {
-                            this.child(
-                                v_flex()
-                                    .absolute()
-                                    .bottom_0()
-                                    .left_0()
-                                    .w_full()
-                                    .gap_0p5()
-                                    .p_1()
-                                    .bg(colors.elevated_surface_background)
-                                    .child(Label::new("Move to Trash?").size(LabelSize::XSmall))
-                                    .when_some(file_name, |this, name| {
-                                        this.child(
-                                            Label::new(name)
-                                                .size(LabelSize::XSmall)
-                                                .color(Color::Muted)
-                                                .truncate(),
-                                        )
-                                    })
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .child(
-                                                Button::new(
-                                                    ("brainz-capture-trash-cancel", index),
-                                                    "Cancel",
-                                                )
-                                                .size(ButtonSize::Compact)
-                                                .tab_index(0_isize)
-                                                .disabled(self.trashing)
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new(
+                                                ("brainz-capture-trash-cancel", index),
+                                                "Cancel",
+                                            )
+                                            .size(ButtonSize::Compact)
+                                            .tab_index(0_isize)
+                                            .disabled(self.trashing)
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     this.confirm_trash = None;
                                                     cx.notify();
-                                                })),
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            Button::new(
+                                                ("brainz-capture-trash-confirm", index),
+                                                "Trash",
                                             )
-                                            .child(
-                                                Button::new(
-                                                    ("brainz-capture-trash-confirm", index),
-                                                    "Trash",
-                                                )
-                                                .size(ButtonSize::Compact)
-                                                .tab_index(0_isize)
-                                                .disabled(self.trashing)
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                            .size(ButtonSize::Compact)
+                                            .tab_index(0_isize)
+                                            .disabled(self.trashing)
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     this.trash_screenshot(cx);
-                                                })),
+                                                }),
                                             ),
-                                    ),
-                            )
-                        })
-                        .when(copied && !selected_for_trash, |this| {
-                            this.child(
-                                h_flex()
-                                    .absolute()
-                                    .bottom_1()
-                                    .left_1()
-                                    .gap_1()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .bg(colors.elevated_surface_background)
-                                    .child(
-                                        Icon::new(IconName::Check)
-                                            .size(IconSize::XSmall)
-                                            .color(Color::Success),
-                                    )
-                                    .child(
-                                        Label::new("Copied")
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Success),
-                                    ),
-                            )
-                        });
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(copied && !selected_for_trash, |this| {
+                        this.child(
+                            h_flex()
+                                .absolute()
+                                .bottom_1()
+                                .left_1()
+                                .gap_1()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(colors.elevated_surface_background)
+                                .child(
+                                    Icon::new(IconName::Check)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Success),
+                                )
+                                .child(
+                                    Label::new("Copied")
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Success),
+                                ),
+                        )
+                    });
                 v_flex()
                     .id(("brainz-capture", index))
                     .group(group)
@@ -3529,11 +3561,16 @@ impl Render for MenuView {
             }),
             cx,
         );
+        let saving_video = native_capture::saving_video(self.brain.as_deref(), cx);
         let captures_header = collapsible_header(
             "captures",
             captures_open,
             IconName::BrainzScreenshot,
-            "Captures",
+            if saving_video && !captures_open {
+                "Captures · Saving video…"
+            } else {
+                "Captures"
+            },
             Some(self.captures.len()),
             cx,
         );
@@ -3763,7 +3800,7 @@ impl Render for MenuView {
                     cx,
                 ))
             })
-            .when(!self.captures.is_empty(), |this| {
+            .when(saving_video || !self.captures.is_empty(), |this| {
                 this.child(captures_header).when(captures_open, |this| {
                     this.child(self.render_captures(now, cx))
                 })
