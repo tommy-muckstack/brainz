@@ -40,7 +40,11 @@ pub fn init(cx: &mut App) {
             else {
                 return;
             };
-            let Some(root) = roots.into_iter().find(|root| path.starts_with(root)) else {
+            let Some(root) = roots
+                .into_iter()
+                .filter(|root| path.starts_with(root))
+                .max_by_key(|root| root.components().count())
+            else {
                 return;
             };
             let owner = cx.weak_entity();

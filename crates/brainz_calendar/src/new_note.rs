@@ -82,6 +82,26 @@ pub(super) fn render_in_note(
     brainz_templates::render(&template, &request)
 }
 
+/// Keep a personal note and its templates in the same repository even if
+/// the personal checkout lives inside a larger work checkout.
+fn active_root(workspace: &Workspace, cx: &App) -> Option<PathBuf> {
+    let roots = workspace.root_paths(cx);
+    let active = workspace
+        .active_item(cx)
+        .and_then(|item| item.project_path(cx))
+        .and_then(|path| {
+            workspace
+                .project()
+                .read(cx)
+                .worktree_for_id(path.worktree_id, cx)
+        })
+        .map(|tree| tree.read(cx).abs_path());
+    active
+        .filter(|path| roots.contains(path))
+        .or_else(|| roots.first().cloned())
+        .map(|root| root.to_path_buf())
+}
+
 fn open(workspace: &mut Workspace, daily: bool, window: &mut Window, cx: &mut Context<Workspace>) {
     open_with_template(workspace, daily, None, window, cx);
 }
@@ -97,11 +117,7 @@ pub(super) fn open_with_template(
         Editor::new_file(workspace, &workspace::NewFile, window, cx);
         return;
     }
-    let Some(root) = workspace
-        .root_paths(cx)
-        .first()
-        .map(|root| root.to_path_buf())
-    else {
+    let Some(root) = active_root(workspace, cx) else {
         Editor::new_file(workspace, &workspace::NewFile, window, cx);
         return;
     };
@@ -125,10 +141,7 @@ fn blank_template() -> anyhow::Result<Template> {
 
 /// Creates "Untitled" in Notes and opens it, skipping the picker.
 fn open_blank(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
-    let root = workspace
-        .root_paths(cx)
-        .first()
-        .map(|root| root.to_path_buf());
+    let root = active_root(workspace, cx);
     let Some(root) = root.filter(|_| workspace.project().read(cx).is_local()) else {
         Editor::new_file(workspace, &workspace::NewFile, window, cx);
         return;
@@ -196,10 +209,6 @@ pub(super) fn save_as_template(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let root = workspace
-        .root_paths(cx)
-        .first()
-        .map(|root| root.to_path_buf());
     let note = workspace.active_item(cx).and_then(|item| {
         let path = item.project_path(cx)?;
         let project = workspace.project().read(cx);
@@ -210,6 +219,11 @@ pub(super) fn save_as_template(
         note.extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
     });
+    let root = workspace
+        .root_paths(cx)
+        .into_iter()
+        .filter(|root| note.as_ref().is_some_and(|path| path.starts_with(root)))
+        .max_by_key(|root| root.components().count());
     let (Some(root), Some(note)) = (root, note) else {
         show_template_toast(
             "Open a note first, then save it as a template.",
@@ -295,11 +309,16 @@ pub(super) fn insert_template_with_mode(
         return;
     }
     let path = target.path(cx);
-    let Some(root) = workspace
-        .root_paths(cx)
-        .into_iter()
-        .find(|root| path.as_ref().is_none_or(|path| path.starts_with(root)))
-    else {
+    let roots = workspace.root_paths(cx);
+    let Some(root) = path.as_ref().map_or_else(
+        || roots.first(),
+        |path| {
+            roots
+                .iter()
+                .filter(|root| path.starts_with(root))
+                .max_by_key(|root| root.components().count())
+        },
+    ) else {
         return;
     };
     let folder = path
@@ -1338,6 +1357,22 @@ impl Render for NotePicker {
                             "New note"
                         })
                         .weight(gpui::FontWeight::SEMIBOLD),
+                    )
+                    .when(
+                        self.project.read(cx).visible_worktrees(cx).nth(1).is_some(),
+                        |row| {
+                            row.child(
+                                Label::new(
+                                    self.root
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                        .into_owned(),
+                                )
+                                .color(Color::Muted)
+                                .truncate(),
+                            )
+                        },
                     ),
             )
             .when(self.loading, |this| {

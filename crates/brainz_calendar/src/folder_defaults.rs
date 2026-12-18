@@ -188,7 +188,8 @@ fn attach(
     let Some(root) = workspace
         .root_paths(cx)
         .into_iter()
-        .find(|root| path.starts_with(root))
+        .filter(|root| path.starts_with(root))
+        .max_by_key(|root| root.components().count())
     else {
         return;
     };

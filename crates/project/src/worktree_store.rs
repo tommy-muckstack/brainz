@@ -466,15 +466,24 @@ impl WorktreeStore {
         cx: &App,
     ) -> Option<(Entity<Worktree>, Arc<RelPath>)> {
         let abs_path = SanitizedPath::new(abs_path.as_ref());
-        for tree in self.worktrees() {
-            let path_style = tree.read(cx).path_style();
-            if let Some(relative_path) =
-                path_style.strip_prefix(abs_path.as_ref(), tree.read(cx).abs_path().as_ref())
-            {
-                return Some((tree.clone(), relative_path.into_arc()));
-            }
-        }
-        None
+        // A mounted repository may live inside another root. Resolve absolute
+        // paths to the same visible tree the sidebar uses for opening files.
+        self.worktrees()
+            .filter_map(|tree| {
+                let worktree = tree.read(cx);
+                let relative = worktree
+                    .path_style()
+                    .strip_prefix(abs_path.as_ref(), worktree.abs_path().as_ref())?
+                    .into_arc();
+                Some((tree, relative))
+            })
+            .min_by_key(|(tree, relative)| {
+                if tree.read(cx).is_visible() {
+                    relative.len()
+                } else {
+                    usize::MAX
+                }
+            })
     }
 
     pub fn project_path_for_absolute_path(&self, abs_path: &Path, cx: &App) -> Option<ProjectPath> {
