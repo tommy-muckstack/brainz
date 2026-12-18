@@ -8,6 +8,9 @@
 - After a call, Recap call and Save call notes pull from the notetakers you've connected (Granola, Wispr Flow or My Man) and say which ones.
 - Pin a screenshot: the new pin button on the screenshot preview floats it above every window. Drag to move, scroll or pinch to resize, double-click to edit, Esc to close.
 - Releases finish faster: the second copy of the installer is copied on the server instead of uploaded again.
+- Hiring interviews: Brainz recognizes interview invites, prepares questions (with Greenhouse and BrightHire context if you've allowed it to read them), suggests follow-up questions from live captions, and saves a draft scorecard for you to review. Nothing is submitted for you.
+- Opportunity discovery: start from a goal or customer friction to find product opportunities, with interactive prototypes and an optional independent feasibility review.
+- Product concepts show expandable wireframes and side-by-side comparisons, and export them as PNG.
 
 ## 0.1.129 (2026-12-18)
 
