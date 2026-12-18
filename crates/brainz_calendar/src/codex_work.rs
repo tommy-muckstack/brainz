@@ -2197,7 +2197,8 @@ async fn execute_pass(
             .as_array_mut()
             .context("Invalid response schema")?
             .push(json!("replace_selection"));
-        stage.push_str(" Set replace_selection true only when the user asks to edit, transform or draft the current content and result is the complete ready-to-use replacement. Return just that content, preserving relevant facts and edits. For questions, uncertainty, incomplete input, suggested edits, explicit chat-only requests or tool status, set it false. Never infer personal opinions or interview feedback from job titles.");
+        stage.push_str(" Answer chat questions directly in 60 words or fewer by default. Lead with the answer. Use short Markdown bullets for options and bold only the key words. Skip restating the question, introductions, recaps and unsolicited next steps. Keep citations compact and at the end. Preserve requested detail, complete drafts, reports and document edits.");
+        stage.push_str(" Set replace_selection true only when the user asks to edit, transform or draft the current content and result is the complete ready-to-use replacement. Return just that content, preserving relevant facts and edits. For questions, image or wireframe requests, uncertainty, incomplete input, suggested edits, explicit chat-only requests or tool status, set it false. Never infer personal opinions or interview feedback from job titles.");
     }
     if review.is_none() && job.allows_wireframes() {
         shape["properties"]["wireframes"] = wireframe::schema();

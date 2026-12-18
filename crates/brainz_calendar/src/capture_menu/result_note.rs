@@ -2227,9 +2227,14 @@ mod tests {
         });
         let report = "Month | Rate\n---|---\n2026-01 | 15%\n2026-02 | 19%\n2026-03 | 20%";
         let question = "Please revise the summary to add a sentence about what changed during the first quarter and what we should do next.";
+        let source = "team/wiki/strategy/attachments/a-long-user-guide-file-2026-12-18.md";
+        let reply = format!(
+            "I found **the overview** and the guide.\n\n## Details\n\n{}\n\n**Sources**\n- `{source}`\n- `team/docs/overview.md`",
+            "- **Review** the guide before starting.\n".repeat(14)
+        );
         let work = serde_json::from_value(serde_json::json!({
             "id":Uuid::new_v4(),"title":"Growth","status":"ready","result":report,
-            "sections":[{"key":"live:task:one","title":"Growth","body":report,"done":false},{"key":"live:question:two","title":question,"body":"A response.","author":"Strategy + Coding","done":false}],
+            "sections":[{"key":"live:task:one","title":"Growth","body":report,"done":false},{"key":"live:question:two","title":question,"body":reply,"author":"Strategy + Coding","done":false}],
             "milestone":"Finished","updated_at":chrono::Utc::now()
         })).expect("fixture");
         let (note, cx) = cx.add_window_view(|window, cx| {
@@ -2258,6 +2263,23 @@ mod tests {
                 && bounds.size.height > px(54.),
             "question {bounds:?} panel {panel:?}"
         );
+        let body = cx
+            .debug_bounds("paper-chat-markdown")
+            .expect("rendered reply");
+        let first = cx.debug_bounds("paper-source-0").expect("first source");
+        let second = cx.debug_bounds("paper-source-1").expect("second source");
+        assert!(body.size.height > px(0.) && body.bottom() <= first.top());
+        assert!(first.left() >= panel.left() && first.right() <= panel.right());
+        assert_eq!(first.size.height, px(26.));
+        assert!(first.bottom() <= second.top());
+        cx.simulate_click(first.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(source)
+        );
         cx.simulate_click(bounds.center(), Default::default());
         cx.dispatch_action(editor::actions::SelectAll);
         cx.dispatch_action(editor::actions::Copy);
@@ -2274,6 +2296,14 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(cx.debug_bounds("chart-grid").is_some(), data);
         }
+        let toggle = cx.debug_bounds("toggle-reply").expect("show more");
+        cx.simulate_click(
+            gpui::point(toggle.left() + px(22.), toggle.center().y),
+            Default::default(),
+        );
+        cx.run_until_parked();
+        let expanded = cx.debug_bounds("paper-chat-markdown").expect("full reply");
+        assert!(expanded.size.height > body.size.height);
         note.read_with(cx, |note, cx| {
             assert_eq!(note.editor.read(cx).text(cx), report)
         });
@@ -2492,16 +2522,21 @@ mod tests {
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             editor::init(cx);
         });
-        let work = serde_json::from_value(serde_json::json!({
+        use crate::codex_work::meeting::tests;
+        let directory = tempfile::tempdir().expect("temp fixture");
+        let root = directory.path();
+        let work: crate::dot_work::Work = serde_json::from_value(serde_json::json!({
             "id":Uuid::new_v4(),"title":"Increase texting adoption","status":"ready","worker":"Research","result":"Test an inline prompt",
             "milestone":"Finished","updated_at":chrono::Utc::now(),
-            "wireframes":[{"layout":"inline","title":"Ready to send","caption":"Inline prompt","detail":"Repair order","primary":"Preview","secondary":"","labels":[],"callout":""}],
+            "wireframes":[{"layout":"sidebar","title":"Review text","caption":"Sidebar","detail":"","primary":"Review","secondary":"","labels":[],"callout":""},{"layout":"inline","title":"Ready to send","caption":"Inline prompt","detail":"Repair order","primary":"Preview","secondary":"","labels":[],"callout":""}],
             "prototype":[{"title":"Send an update","body":"Example repair order","choices":[{"label":"Preview text","target":1}]},
                          {"title":"Preview","body":"Nothing sent","choices":[]}]
         })).expect("fixture");
+        let id = work.id;
+        tests::install_artifact(root, work.clone()).expect("task store");
         let (note, cx) = cx.add_window_view(|window, cx| {
             ResultNote::new(
-                PathBuf::new(),
+                root.to_owned(),
                 work,
                 "Growth".into(),
                 worker_faces::FACES[0],
@@ -2512,7 +2547,13 @@ mod tests {
         });
         cx.simulate_resize(gpui::size(px(1000.), px(680.)));
         cx.run_until_parked();
-        let preview = cx.debug_bounds("concept-image").expect("inline wireframe");
+        let preview = cx.debug_bounds("concept-image").expect("chat wireframe");
+        assert!(preview.origin.x > px(600.));
+        assert!(cx.debug_bounds("insert-concept").is_some());
+        assert!(cx.debug_bounds("remove-concept").is_none());
+        let next = cx.debug_bounds("next-concept").expect("carousel");
+        cx.simulate_click(next.center(), Default::default());
+        cx.run_until_parked();
         cx.simulate_click(preview.center(), Default::default());
         cx.run_until_parked();
         assert!(
@@ -2522,6 +2563,9 @@ mod tests {
                 .height
                 > preview.size.height
         );
+        let center = cx.debug_bounds("concept-image").expect("expanded").center();
+        cx.simulate_mouse_move(center, None, Default::default());
+        cx.run_until_parked();
         for button in ["copy-wireframe", "expand-wireframe"] {
             let bounds = cx.debug_bounds(button).expect("wireframe control");
             cx.simulate_click(bounds.center(), Default::default());
@@ -2534,6 +2578,18 @@ mod tests {
                 .first(),
             Some(gpui::ClipboardEntry::Image(_))
         ));
+        let insert = cx.debug_bounds("insert-concept").expect("insert button");
+        cx.simulate_click(insert.center(), Default::default());
+        cx.run_until_parked();
+        let saved = codex_work::ready_result(root, id).expect("saved");
+        assert_eq!(saved.sections[0].images, vec![saved.wireframes[1].clone()]);
+        assert!(cx.debug_bounds("insert-concept").is_none());
+        let remove = cx.debug_bounds("remove-concept").expect("document image");
+        assert!(remove.center().x < preview.origin.x);
+        cx.simulate_click(remove.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("insert-concept").is_some());
+        assert!(cx.debug_bounds("remove-concept").is_none());
         for (button, screen) in [
             ("toggle-opportunity", Some("prototype-screen-0")),
             ("opportunity-choice-0", Some("prototype-screen-1")),
@@ -2552,6 +2608,7 @@ mod tests {
             assert_eq!(note.editor.read(cx).text(cx), "Test an inline prompt");
             assert!(!note.dirty);
         });
+        tests::uninstall_artifact(root).expect("remove task fixture");
     }
 
     #[gpui::test]
