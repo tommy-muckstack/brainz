@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.130 (2026-12-18)
+
 ### Improved
 
 - Group calls: Brainz tells the voices on the call apart on this Mac, so transcripts say Speaker 2, Speaker 3 and so on instead of one "Call". Recap call then names each person from the invite where it can tell who's who.
