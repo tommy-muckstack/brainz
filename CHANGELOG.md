@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Improved
+
+- Meeting briefs share speaker names across the call, group live captions by speaker, show live interview quote cards, and can hold inline screenshots and checklists.
+- In notes, typing -> makes an arrow (→).
+
+### Fixed
+
+- ⌘I works in the brief editor.
+
 ## 0.1.136 (2026-12-18)
 
 ### Improved
