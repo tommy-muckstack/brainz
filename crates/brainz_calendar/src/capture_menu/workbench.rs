@@ -443,6 +443,22 @@ impl MenuView {
                         },
                     ),
             );
+            if !self.projects.editing
+                && self
+                    .dot_inbox
+                    .as_ref()
+                    .is_some_and(|inbox| inbox.mode == DotMode::Codex)
+            {
+                panel = panel.child(
+                    action("project-catch-up", "Catch me up")
+                        .start_icon(Icon::new(IconName::HistoryRerun).size(IconSize::XSmall))
+                        .aria_label(format!("Catch me up on {}", pin.name))
+                        .disabled(self.dot_submitting || !self.dot_online)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.catch_up(None, window, cx)),
+                        ),
+                );
+            }
         }
         panel
     }

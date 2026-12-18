@@ -231,7 +231,7 @@ pub(super) fn read(path: &Path) -> Option<String> {
     Some(text)
 }
 
-fn notes(brain: &Path, config: &BrainConfig) -> Vec<(SystemTime, PathBuf)> {
+pub(super) fn notes(brain: &Path, config: &BrainConfig) -> Vec<(SystemTime, PathBuf)> {
     let mut stack = vec![brain.to_owned()];
     let mut files = Vec::new();
     let mut remaining = 25000usize;
@@ -318,7 +318,7 @@ pub(super) fn terms(text: &str) -> HashSet<String> {
         .collect()
 }
 
-fn preferences_for(brain: &Path) -> Result<BrainConfig> {
+pub(super) fn preferences_for(brain: &Path) -> Result<BrainConfig> {
     match brain.join(CONFIG_FILE).symlink_metadata() {
         Ok(_) => Ok(toml::from_str::<BrainConfig>(
             &read(&brain.join(CONFIG_FILE)).context("Could not read Brain preferences")?,

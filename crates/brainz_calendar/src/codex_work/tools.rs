@@ -717,7 +717,13 @@ pub(super) fn review(job: &mut Job, call: Value) -> Result<()> {
         arguments.len() <= if job.actions() { 16000 } else { 4000 },
         "Argument preview too large"
     );
-    if call["server"] == super::meeting_source::SERVER {
+    if call["server"] == super::meeting_source::SERVER && call["tool"] == "project_catch_up" {
+        job.work.decision = Some("Use these project sources?".into());
+        job.work.reason = Some(format!(
+            "Share excerpts with {} for this catch-up only. Read only the listed Slack threads.",
+            job.provider.name()
+        ));
+    } else if call["server"] == super::meeting_source::SERVER {
         job.work.decision = Some(
             if call["source"].is_null() {
                 "Search Brain notes?"

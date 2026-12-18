@@ -395,6 +395,44 @@ impl MenuView {
             .is_some_and(|inbox| inbox.mode == DotMode::Codex)
     }
 
+    pub(super) fn catch_up(
+        &mut self,
+        text: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use codex_work::catch_up::{REQUEST, project};
+        let Some(pin) = project(&self.projects, text.as_deref().unwrap_or(REQUEST)) else {
+            self.error =
+                Some("Choose a project in Settings or ask “Catch me up on Growth”.".into());
+            cx.notify();
+            return;
+        };
+        let id = pin.id.clone();
+        self.dot_expanded = true;
+        self.submit_dot_command(
+            DotMode::Codex,
+            DotCommand::Start {
+                plan: Some(Plan {
+                    lead: Role::Strategy,
+                    actions: false,
+                    reviewer: None,
+                }),
+                worker_slot: None,
+                meeting: None,
+                prep_key: None,
+                series_key: None,
+                note: None,
+                project_id: Some(id),
+                instruction: REQUEST.into(),
+            },
+            None,
+            text,
+            window,
+            cx,
+        );
+    }
+
     pub(super) fn send_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dismiss_add_menu(window, cx) {
             return;
@@ -425,6 +463,13 @@ impl MenuView {
         {
             self.error = Some("Reconnect the current Brain and provider before starting.".into());
             cx.notify();
+            return;
+        }
+        if self.command.sources.selected.is_empty()
+            && !self.command.actions
+            && codex_work::catch_up::requested(&text)
+        {
+            self.catch_up(Some(text), window, cx);
             return;
         }
         self.dot_expanded = true;
