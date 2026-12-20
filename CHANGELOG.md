@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.139 (2026-12-20)
+
 ### Improved
 
 - Notes keep bold formatting when you press Enter or Backspace, and indented Markdown bullets become nested bullets.
