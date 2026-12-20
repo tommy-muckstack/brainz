@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Improved
+
+- Notes keep bold formatting when you press Enter or Backspace, and indented Markdown bullets become nested bullets.
+- Record audio for phone calls made through your Mac, including Mac audio and your microphone.
+
 ## 0.1.138 (2026-12-18)
 
 ### Improved

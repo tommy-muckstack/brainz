@@ -352,6 +352,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
 
     @MainActor func record(_ entry: Entry, root: URL, managed: Bool, brain: URL?, workspace: URL?) async throws -> Bool {
         let meeting = entry.kind == .meeting
+        let phoneCall = meeting && ProcessInfo.processInfo.environment["BRAINZ_MEETING_TITLE"] == "Phone call"
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         app.activate(ignoringOtherApps: true)
@@ -362,10 +363,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         let firstRecording = !defaults.bool(forKey: "BrainzMeeting.agreed")
         if firstRecording || (destination != nil && !defaults.bool(forKey: "BrainzMeeting.sharingNotice")) {
             let confirm = NSAlert()
-            confirm.messageText = "Record meetings with Brainz?"
-            confirm.informativeText = "Brainz saves your microphone, all Mac audio and a screenshot whenever your screen changes, on this Mac. Make sure everyone agrees. Stop from the meeting window, the menu bar or the avatar.\n\nFor paired meetings, notes and transcripts are shared with the Brain on stop by default. Anyone with repository access can read them. Uncheck Share in the recorder to keep a meeting local. Screenshots stay local unless enabled under Shots."
+            confirm.messageText = "Record calls and meetings with Brainz?"
+            confirm.informativeText = "Brainz saves your microphone and Mac audio on this Mac. Meeting recordings can also save screenshots when your screen changes; phone call recordings do not. Make sure everyone agrees. Stop from the recording window, the menu bar or the avatar.\n\nFor paired calls and meetings, notes and transcripts are shared with the Brain on stop by default. Anyone with repository access can read them. Uncheck Share in the recorder to keep a recording local. Screenshots stay local unless enabled under Shots."
             if let destination {
-                confirm.informativeText += "\n\nThis meeting will share with \(destination.root.lastPathComponent)."
+                confirm.informativeText += "\n\nThis recording will share with \(destination.root.lastPathComponent)."
             }
             confirm.addButton(withTitle: "Start recording")
             confirm.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
@@ -471,7 +472,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
             widget?.title = String(title.prefix(120))
         }
         widget?.show()
-        let autoShots: Task<Void, Never>? = (meeting && shotSource != nil && widget != nil) ? Task { @MainActor in
+        let autoShots: Task<Void, Never>? = (meeting && !phoneCall && shotSource != nil && widget != nil) ? Task { @MainActor in
             guard let (filter, config) = shotSource, let widget else { return }
             await MeetingShots.watch(filter: filter, config: config, folder: folder, widget: widget)
         } : nil

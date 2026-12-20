@@ -576,7 +576,7 @@ fn tile(folder: &Path) -> Option<Capture> {
             });
             (CaptureKind::Screenshot, "Screenshot")
         }
-        Kind::Meeting => (CaptureKind::Recording, "Meeting audio"),
+        Kind::Meeting => (CaptureKind::Recording, "Call or meeting audio"),
         Kind::Video => (CaptureKind::Recording, "Screen recording"),
     };
     let transcript = folder.join("Text.md");
@@ -872,6 +872,17 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
         (kind == Kind::Meeting)
             .then(|| active_meeting(&cx.default_global::<MenuState>().events, Local::now()))
             .flatten()
+    });
+    let meeting = meeting.or_else(|| {
+        (kind == Kind::Meeting).then(|| dot_work::MeetingRef {
+            event: None,
+            key: format!("phone-call:{}", Uuid::new_v4()),
+            capture: None,
+            duration_seconds: None,
+            title: "Phone call".into(),
+            calendar: "Phone call".into(),
+            start: Local::now(),
+        })
     });
     let title = meeting.as_ref().map(|meeting| meeting.title.clone());
     let guests = meeting
@@ -1217,7 +1228,7 @@ fn control_hint(kind: Kind, cx: &App) -> String {
     let (label, shortcut) = match kind {
         Kind::Screenshot => ("Screenshot", "⇧⌘S"),
         Kind::Video => ("Record video", "⌃⌥V"),
-        Kind::Meeting => ("Record meeting", "⌃⌥M"),
+        Kind::Meeting => ("Record call or meeting", "⌃⌥M"),
     };
     let label = if let Some(recorder) = state
         && recorder
