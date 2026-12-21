@@ -84,6 +84,17 @@ impl Projects {
         (root.join("codex").join(key), crate::dot_work::Mode::Codex)
     }
 
+    pub(crate) fn recent_path(&self) -> Option<PathBuf> {
+        let file = self.file.as_ref()?;
+        Some(
+            file.parent()?
+                .parent()?
+                .join("recent-context")
+                .join(file.file_stem()?)
+                .join("state.json"),
+        )
+    }
+
     pub(crate) fn layout_context(&self) -> Option<Vec<u8>> {
         let pin = self.selected_pin()?;
         let file = self.file.as_ref()?;

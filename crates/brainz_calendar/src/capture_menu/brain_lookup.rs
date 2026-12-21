@@ -14,6 +14,9 @@ impl MenuView {
     }
 
     pub(super) fn ask_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sources_current(cx) {
+            return;
+        }
         let question = self.images.question(&self.editor.read(cx).text(cx));
         if self.images.blocked() || self.closing || question.is_empty() {
             return;

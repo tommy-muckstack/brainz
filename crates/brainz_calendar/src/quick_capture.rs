@@ -373,6 +373,11 @@ mod native {
     }
 
     fn toggle_flyout(cx: &mut App) {
+        let (anchor, display) = flyout_anchor(cx);
+        crate::capture_menu::toggle(anchor, display, cx);
+    }
+
+    fn flyout_anchor(cx: &mut App) -> (Bounds<Pixels>, Option<gpui::DisplayId>) {
         let placement = avatar_window(cx).and_then(|avatar| {
             avatar
                 .update(cx, |_, window, cx| {
@@ -393,7 +398,7 @@ mod native {
                 None,
             )
         });
-        crate::capture_menu::toggle(anchor, display, cx);
+        (anchor, display)
     }
 
     extern "C" fn on_hot_key(_: *mut c_void, event: EventRef, _: *mut c_void) -> OsStatus {
@@ -459,6 +464,8 @@ mod native {
         })
         .detach();
         crate::capture_menu::init(avatar_window, cx);
+        crate::capture_menu::quick_actions::install(flyout_anchor, cx);
+        crate::desktop::dispatch(crate::desktop::INIT, &[]);
         let (sender, receiver) = smol::channel::bounded(1);
         if PRESSED.set(sender).is_err() {
             return;
@@ -508,7 +515,6 @@ mod native {
                 log::warn!("brainz: shortcut {shortcut:?} could not be registered");
             }
         }
-        crate::desktop::dispatch(crate::desktop::INIT, &[]);
         cx.spawn(async move |cx| {
             while let Ok(index) = receiver.recv().await {
                 cx.update(|cx| match SHORTCUTS.get(index as usize) {

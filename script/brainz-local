@@ -79,6 +79,12 @@ metadata = {
     'NSSpeechRecognitionUsageDescription': 'Brainz can transcribe meetings and screen recordings on this Mac.',
     'NSAppleEventsUsageDescription': 'Brainz brings Finder to the front when you choose Show in Finder.',
     # The CLI hands files to a running Brainz through these URL schemes.
+    'NSServices': [{
+        'NSMenuItem': {'default': 'Use Selection in Brainz'},
+        'NSMessage': 'useBrainzSelection', 'NSPortName': 'Brainz',
+        'NSSendTypes': ['public.utf8-plain-text', 'NSStringPboardType'],
+        'NSRequiredContext': {},
+    }],
     'CFBundleURLTypes': [{
         'CFBundleURLName': 'app.brainz.desktop',
         'CFBundleURLSchemes': ['zed', 'zed-cli', 'brainz'],

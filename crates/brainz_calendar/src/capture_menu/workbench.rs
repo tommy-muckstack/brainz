@@ -275,10 +275,16 @@ impl MenuView {
             .selected_pin()
             .and_then(|pin| pin.target.as_deref())
             .context("Save a note or canvas first.")?;
-        self.open_project_file(target, self.projects.layout_context(), cx)
+        self.open_project_file(target, self.projects.layout_context(), cx)?;
+        self.note_activity(target, false, cx);
+        Ok(())
     }
 
-    fn open_brain_file(&self, target: &std::path::Path, cx: &mut Context<Self>) -> Result<()> {
+    pub(super) fn open_brain_file(
+        &self,
+        target: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         self.open_project_file(target, None, cx)
     }
 
@@ -1735,6 +1741,9 @@ impl MenuView {
             panel = panel.child(small(error.clone()).color(Color::Error));
         }
         let Some(inbox) = &self.dot_inbox else {
+            if let Some(recent) = self.recent_panel(false, cx) {
+                panel = panel.child(recent);
+            }
             return panel.child(small("Checking work connection…"));
         };
         let busy = self.dot_submitting || self.dot_error.is_some() || !self.dot_online;
@@ -1770,6 +1779,9 @@ impl MenuView {
         };
         if let Some(work) = current {
             panel = panel.child(self.decision_card(work, &decisions, position, busy, cx));
+        }
+        if let Some(recent) = self.recent_panel(false, cx) {
+            panel = panel.child(recent);
         }
         let running = self.running_workers(cx);
         const CARD_WIDTH: Pixels = px(163.);
@@ -2454,6 +2466,19 @@ impl MenuView {
                                 "{status} · {}",
                                 age(work.updated_at.with_timezone(&Local), Local::now())
                             )))
+                        },
+                    )
+                    .when(
+                        work.status == Status::Waiting
+                            && (work.milestone.starts_with("Watching ·")
+                                || work.milestone.starts_with("Paused ·")),
+                        |card| {
+                            card.child(self.watch_controls(
+                                id,
+                                card_index,
+                                work.milestone.starts_with("Paused"),
+                                cx,
+                            ))
                         },
                     )
                     .child(self.work_actions(work, busy, cx)),

@@ -8,7 +8,12 @@ mod brain_lookup;
 mod chat_images;
 mod command_center;
 pub(crate) mod native_capture;
+pub(crate) mod quick_actions;
 mod result_note;
+mod shelf;
+mod shelf_ui;
+mod watch_setup;
+pub(crate) mod work_tabs;
 mod workbench;
 mod worker_faces;
 use crate::codex_work::{self, proactive};
@@ -223,6 +228,7 @@ fn brief_command(
 
 #[derive(Default)]
 struct MenuState {
+    selection: Option<(Instant, String)>,
     opening: bool,
     calls: crate::call_cards::Stack,
     recorder: native_capture::Recorder,
@@ -1308,17 +1314,20 @@ fn open_menu(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) {
         .take()
         .filter(|draft| Some(&draft.brain) == brain.as_ref());
     let capture_brain = brain.clone();
+    let selection_open = cx.default_global::<MenuState>().selection.is_some();
     cx.spawn(async move |cx| {
-        let captures = cx
-            .background_spawn(async move { native_capture::recent(capture_brain.as_deref()) });
+        let captures =
+            cx.background_spawn(async move { native_capture::recent(capture_brain.as_deref()) });
         // Read the calendar again on every open, so an event moved since
         // the last background refresh shows at its new time.
-        let loaded = cx.background_spawn(async { crate::load_events() });
+        let loaded = cx.background_spawn(async move { (!selection_open).then(crate::load_events) });
         let (captures, loaded) = futures::join!(captures, loaded);
         cx.update(|cx| {
-            match loaded {
-                Ok((state, events)) => store_events(state, events, cx),
-                Err(error) => log::warn!("brainz: calendar read on open failed: {error:#}"),
+            if let Some(loaded) = loaded {
+                match loaded {
+                    Ok((state, events)) => store_events(state, events, cx),
+                    Err(error) => log::warn!("brainz: calendar read on open failed: {error:#}"),
+                }
             }
             let steps = next_steps(cx);
             let state = cx.default_global::<MenuState>();
@@ -1349,6 +1358,7 @@ fn open_menu(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) {
                             cx,
                         )
                     });
+                    view.update(cx, |this, cx| this.refresh_recent(cx));
                     focus_input_panel(view.read(cx).focus_handle(cx), window, cx);
                     if let Some(draft) = draft {
                         view.update(cx, |menu, cx| {
@@ -1360,6 +1370,13 @@ fn open_menu(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) {
                                     editor.set_text(draft.instruction, window, cx)
                                 });
                             }
+                        });
+                    }
+                    if let Some((at, text)) = cx.default_global::<MenuState>().selection.take()
+                        && at.elapsed() < Duration::from_secs(20)
+                    {
+                        view.update(cx, |this, cx| {
+                            this.preview_selection(text, true, window, cx)
                         });
                     }
                     view
@@ -1389,6 +1406,8 @@ pub fn owns(window: gpui::AnyWindowHandle) -> bool {
 }
 
 pub struct MenuView {
+    shelf: shelf_ui::Shelf,
+    selection: Option<quick_actions::Preview>,
     command: command_center::Composer,
     picker_space: Option<command_center::PickerSpace>,
     brain: Option<PathBuf>,
@@ -1485,7 +1504,10 @@ impl MenuView {
         });
         let ask = cx.new(brainz_ai::QuickAsk::new);
         let observer = cx.observe(&ask, |_, _, cx| cx.notify());
-        let ask_input = cx.subscribe(&editor, |_, _, event: &editor::EditorEvent, cx| {
+        let ask_input = cx.subscribe(&editor, |this, _, event: &editor::EditorEvent, cx| {
+            if matches!(event, editor::EditorEvent::BufferEdited) {
+                this.rank_recent(cx);
+            }
             if matches!(
                 event,
                 editor::EditorEvent::BufferEdited
@@ -1676,6 +1698,8 @@ impl MenuView {
             }
         });
         Self {
+            shelf: Default::default(),
+            selection: None,
             command: Default::default(),
             picker_space: None,
             images: Default::default(),
@@ -3871,7 +3895,9 @@ impl Render for MenuView {
                 match key.key.as_str() {
                     "escape" => {
                         cx.stop_propagation();
-                        if !this.dismiss_add_menu(window, cx) {
+                        if this.selection.is_some() {
+                            this.cancel_selection(window, cx);
+                        } else if !this.dismiss_add_menu(window, cx) {
                             this.close(window, cx);
                         }
                     }
@@ -3921,7 +3947,11 @@ impl Render for MenuView {
                     .px_3()
                     .pt_3()
                     .pb_1()
-                    .child(self.pinned_composer(window, cx)),
+                    .child(if self.selection.is_some() {
+                        self.selection_panel(cx)
+                    } else {
+                        self.pinned_composer(window, cx)
+                    }),
             )
             .child(
                 div()

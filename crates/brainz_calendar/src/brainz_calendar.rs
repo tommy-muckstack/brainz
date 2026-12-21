@@ -99,6 +99,8 @@ pub fn reveal_in_finder(path: &std::path::Path, cx: &mut App) {
 
 pub fn init(cx: &mut App) {
     gpui::LineLayout::enable_color_swatches();
+    #[cfg(target_os = "macos")]
+    capture_menu::work_tabs::resume();
     mcp::init(cx);
     todo::init(cx);
     themes::init(cx);
@@ -956,3 +958,6 @@ impl Render for CalendarView {
             )
     }
 }
+
+#[cfg(target_os = "macos")]
+pub use capture_menu::work_tabs::native_host;
