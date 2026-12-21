@@ -535,6 +535,55 @@ Tools runs locally. It does not start a recording or send questions to a provide
 - **Convert** supports length, weight, temperature, volume, area, speed and time.
 - **Palette** accepts a hex color or an eyedropper selection. Choose one
   swatch to copy it, or copy all five colors.
+- **Windows** lets you arrange several apps on one display or move a
+  single window. It’s built into Brainz Quick Tools.
+
+### Arrange windows
+
+1. Choose a display and a layout. Drag an app icon onto each pane you want
+   to fill, or click a pane and choose an app. Leave other panes empty.
+2. Drag panes to swap them. Drag the vertical divider to adjust the split.
+   Click a filled pane to choose a specific window once that app allows
+   access. Otherwise Brainz uses its focused window.
+3. Click **Apply layout**. On macOS 27.3 and later, Brainz asks for control
+   of just the apps in the layout that still need access. Approve the apps
+   you want to move, then click **Apply layout** again. Older versions of
+   macOS use the system Accessibility permission.
+4. Use **Undo** to restore windows from the last layout. Brainz skips
+   windows that moved again after you applied it.
+
+Planning and editing a layout do not move windows. The draft lasts for the
+Quick Tools session. Exit full screen before arranging a window. Some apps
+enforce a minimum size.
+
+### Single window
+
+Choose **Single window**, select an app, then click a layout to move its
+window immediately. **Restore** returns it to its position before the first
+consecutive layout change. Brainz remembers up to 32 windows per session.
+
+Both background controls start off. Enable **Shortcuts** to arrange the
+focused window from any app. Hold Control and Option (⌃⌥) with these keys.
+Hover a layout to see its shortcut and whether registration succeeded.
+
+| Keys | Layout |
+| --- | --- |
+| ←, →, ↑, ↓ | Left, right, top or bottom half |
+| U, I, J, K | Top left, top right, bottom left or bottom right quarter |
+| D, F, G | Left, middle or right third |
+| E, T | Left or right two thirds |
+| Return, C, Delete | Maximize, center or restore |
+
+Enable **Drag to snap** to preview a layout while dragging a window by its
+title bar. Release at a side for a half, a corner for a quarter, the top
+for maximize or the bottom for thirds. Move away before releasing to cancel.
+Avoid running two window managers with the same shortcuts or edge actions.
+
+With either control enabled, closing Quick Tools leaves the feature running.
+Click the split rectangle in the menu bar to reopen Windows and switch the
+controls off. Quitting the parent Brainz app also ends these controls.
+
+### Quick Tools commands
 
 Agents can open the panel with the bundled helper. Starting a timer is a
 user action. The following read-only commands return JSON without opening a panel.
@@ -546,4 +595,4 @@ tools=/Applications/Brainz.app/Contents/MacOS/brainz-tools
 "$tools" palette '#E6BE58'
 ```
 
-Run the local checks with `swiftc -parse-as-library -D TOOLS_TEST script/brainz-tools.swift script/brainz-tools-test.swift -o target/tools-test && target/tools-test`.
+Run the local checks with `swiftc -parse-as-library -D TOOLS_TEST script/brainz-tools.swift script/brainz-windows.swift script/brainz-tools-test.swift -o target/tools-test && target/tools-test`.

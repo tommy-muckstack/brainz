@@ -2,10 +2,14 @@ import AppKit
 import SwiftUI
 
 // Use the property wrapper on Command Line Tools installations without SwiftUIMacros.
-private typealias Stored<Value> = SwiftUI.State<Value>
+typealias Stored<Value> = SwiftUI.State<Value>
 
 enum Tool: String, CaseIterable {
-    case timer = "Timer", zones = "Time zones", units = "Convert", palette = "Palette"
+    case timer = "Timer", zones = "Time zones", units = "Convert", palette = "Palette", windows = "Windows"
+
+    var panelSize: CGSize {
+        self == .windows ? CGSize(width: 476, height: 512) : CGSize(width: 420, height: 336)
+    }
 
     var icon: String {
         switch self {
@@ -13,6 +17,7 @@ enum Tool: String, CaseIterable {
         case .zones: return "globe"
         case .units: return "arrow.left.arrow.right"
         case .palette: return "swatchpalette"
+        case .windows: return "rectangle.split.2x1"
         }
     }
 }
@@ -130,27 +135,48 @@ enum Palette {
 
 @MainActor
 final class Shelf: NSObject, ObservableObject, NSWindowDelegate {
-    @Published var tab = Tool.timer
+    @Published var tab = Tool.timer {
+        didSet {
+            guard let window, oldValue.panelSize != tab.panelSize else { return }
+            window.isMovableByWindowBackground = tab != .windows
+            var rect = window.frame
+            rect.origin.y += rect.height - tab.panelSize.height
+            rect.origin.x += (rect.width - tab.panelSize.width) / 2
+            rect.size = tab.panelSize
+            window.setFrame(window.constrainFrameRect(rect, to: window.screen), display: true)
+        }
+    }
     @Published var timers = [Countdown]()
     @Published var duration = "10"
     private var ticker: Timer?
     private var status: NSStatusItem?
     private var window: NSWindow?
 
+    let windows = WindowManager()
+    var visible: Bool { window?.isVisible == true }
+
+    override init() {
+        super.init()
+        windows.shelf = self
+    }
+
     func show() {
+        if tab == .windows { windows.refresh() }
         if window == nil {
-            let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 336),
+            let panel = NSWindow(contentRect: NSRect(origin: .zero, size: tab.panelSize),
                                  styleMask: [.titled, .closable, .fullSizeContentView],
                                  backing: .buffered, defer: false)
             panel.title = "Brainz Quick Tools"
             panel.titleVisibility = .hidden
             panel.titlebarAppearsTransparent = true
             panel.isReleasedWhenClosed = false
-            panel.isMovableByWindowBackground = true
+            panel.isMovableByWindowBackground = tab != .windows
             panel.level = .floating
             panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
             panel.delegate = self
-            panel.contentView = NSHostingView(rootView: ToolsPanel(shelf: self))
+            let host = NSHostingView(rootView: ToolsPanel(shelf: self))
+            host.sizingOptions = []
+            panel.contentView = host
             panel.center()
             window = panel
         }
@@ -162,7 +188,7 @@ final class Shelf: NSObject, ObservableObject, NSWindowDelegate {
     @objc func showTimers() { tab = .timer; show() }
 
     func windowWillClose(_ notification: Notification) {
-        if timers.isEmpty { NSApp.terminate(nil) }
+        if timers.isEmpty && !windows.active { NSApp.terminate(nil) }
     }
 
     func start() {
@@ -519,10 +545,11 @@ struct ToolsPanel: View {
                 ZoneView(copy: copy).visible(shelf.tab == .zones)
                 UnitView(copy: copy).visible(shelf.tab == .units)
                 PaletteView(copy: copy).visible(shelf.tab == .palette)
+                if shelf.tab == .windows { WindowsView(manager: shelf.windows) }
             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .padding(.horizontal, 18).padding(.top, 31).padding(.bottom, 16)
-        .frame(width: 420, height: 336)
+        .frame(width: shelf.tab.panelSize.width, height: shelf.tab.panelSize.height)
         .overlay(alignment: .topTrailing) {
             if copied { Label("Copied", systemImage: "checkmark").foregroundStyle(.secondary).padding(.trailing, 20).padding(.top, 7) }
         }

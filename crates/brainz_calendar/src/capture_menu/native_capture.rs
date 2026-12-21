@@ -1297,7 +1297,7 @@ pub(super) fn toolbar(hovered: Option<ToolbarItem>, cx: &Context<MenuView>) -> i
                                 .size(ButtonSize::Compact)
                                 .child(Icon::new(IconName::BrainzQuickTools).size(IconSize::Small))
                                 .tab_index(0_isize)
-                                .aria_label("Quick Tools · Timer, time zones, unit converter and color palette")
+                                .aria_label("Quick Tools · Timer, time zones, unit converter, color palette and window layouts")
                                 .on_click(|_, _, cx| open_tools(cx))
                                 .into_any_element(),
                         })

@@ -144,7 +144,7 @@ PYTHON
 cp "$repository/target/brainz-capture" "$application/Contents/MacOS/brainz-capture"
 
 swiftc -O -parse-as-library -module-cache-path "$repository/target/tools-swift-cache" \
-    -o "$repository/target/brainz-tools" script/brainz-tools.swift
+    -o "$repository/target/brainz-tools" script/brainz-tools.swift script/brainz-windows.swift
 cp "$repository/target/brainz-tools" "$application/Contents/MacOS/brainz-tools"
 
 # Speaker separation for meeting transcripts (FluidAudio, on device). A
