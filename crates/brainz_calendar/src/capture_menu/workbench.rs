@@ -18,7 +18,7 @@ fn action(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> But
 }
 
 fn small(text: impl Into<SharedString>) -> Label {
-    Label::new(text).size(LabelSize::XSmall).color(Color::Muted)
+    Label::new(text).size(LabelSize::Small).color(Color::Muted)
 }
 
 fn workspace_for(
@@ -61,7 +61,12 @@ impl MenuView {
                     .child(div().flex_1().min_w_0().child(self.editor.clone()))
                     .child(
                         action("ask-submit", "Ask")
-                            .disabled(!state.configured())
+                            .disabled(
+                                !state.configured()
+                                    && !native_capture::demo_command(
+                                        &self.editor.read(cx).text(cx),
+                                    ),
+                            )
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.ask_question(window, cx)),
                             ),
@@ -702,7 +707,6 @@ impl MenuView {
                             },
                         )
                         .start_icon(Icon::new(IconName::Pencil).size(IconSize::XSmall))
-                        .label_size(LabelSize::XSmall)
                         .disabled(busy)
                         .aria_label(format!("Revise {}", work.title))
                         .on_click(cx.listener(
@@ -715,7 +719,6 @@ impl MenuView {
                 row.child(
                     action(SharedString::from(format!("steer-{id}")), "Steer")
                         .start_icon(Icon::new(IconName::Pencil).size(IconSize::XSmall))
-                        .label_size(LabelSize::XSmall)
                         .aria_label(format!("Steer {}", work.title))
                         .disabled(busy || pending)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -725,7 +728,6 @@ impl MenuView {
                 .child(
                     action(SharedString::from(format!("stop-{id}")), "Stop")
                         .start_icon(Icon::new(IconName::Stop).size(IconSize::XSmall))
-                        .label_size(LabelSize::XSmall)
                         .aria_label(format!("Stop {}", work.title))
                         .disabled(busy || pending)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -883,14 +885,8 @@ impl MenuView {
                             cx.spawn(async move |this, cx| {
                                 let path = cx
                                     .background_spawn(async move {
-                                        if let Some(path) =
-                                            native_capture::latest_transcript(brain.as_deref())
-                                        {
-                                            return Ok(path);
-                                        }
-                                        MyMan::detect_for(brain.as_deref())
-                                            .context("No local meeting transcript yet.")?
-                                            .latest_transcript()
+                                        native_capture::latest_transcript(brain.as_deref())
+                                            .context("No local meeting transcript yet.")
                                     })
                                     .await;
                                 this.update(cx, |this, cx| {
@@ -1842,18 +1838,20 @@ impl MenuView {
                                                 work.worker.clone().unwrap_or_else(|| "Task".into())
                                             },
                                         )
+                                        .color(Color::Custom(colors.text.opacity(0.84)))
                                         .truncate(),
                                     ),
                             ),
                     )
                     .child(
                         Label::new(work.title.clone())
-                            .size(LabelSize::Small)
+                            .size(LabelSize::Default)
+                            .weight(gpui::FontWeight::SEMIBOLD)
                             .truncate(),
                     )
                     .child(
                         div()
-                            .h(px(34.))
+                            .h(gpui::rems(39. / 16.))
                             .overflow_hidden()
                             .child(small(milestone).color(Color::Default).line_clamp(2)),
                     )
@@ -1944,7 +1942,7 @@ impl MenuView {
                                     .cursor_style(gpui::CursorStyle::PointingHand)
                                     .size(ButtonSize::None)
                                     .width(CARD_WIDTH - px(2.))
-                                    .height(px(106.).into())
+                                    .height(gpui::rems(121. / 16.).into())
                                     .tab_index(0_isize)
                                     .child(
                                         v_flex()
@@ -1961,7 +1959,11 @@ impl MenuView {
                                                             .flex_1()
                                                             .min_w_0()
                                                             .child(self.project_label(work))
-                                                            .child(small(label)),
+                                                            .child(small(label).color(
+                                                                Color::Custom(
+                                                                    colors.text.opacity(0.84),
+                                                                ),
+                                                            )),
                                                     )
                                                     .child(
                                                         Icon::new(if unread {
@@ -1984,20 +1986,24 @@ impl MenuView {
                                                         .unwrap_or(&work.title)
                                                         .to_owned(),
                                                 )
-                                                .size(LabelSize::Small)
+                                                .size(LabelSize::Default)
+                                                .weight(gpui::FontWeight::SEMIBOLD)
                                                 .truncate(),
                                             )
                                             .child(
-                                                div().h(px(34.)).overflow_hidden().child(
-                                                    small(
-                                                        preview
-                                                            .chars()
-                                                            .take(160)
-                                                            .collect::<String>(),
-                                                    )
-                                                    .color(Color::Default)
-                                                    .line_clamp(2),
-                                                ),
+                                                div()
+                                                    .h(gpui::rems(39. / 16.))
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        small(
+                                                            preview
+                                                                .chars()
+                                                                .take(160)
+                                                                .collect::<String>(),
+                                                        )
+                                                        .color(Color::Default)
+                                                        .line_clamp(2),
+                                                    ),
                                             ),
                                     )
                                     .on_click(cx.listener(move |this, _, window, cx| {

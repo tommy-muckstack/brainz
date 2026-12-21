@@ -167,7 +167,12 @@ pub(super) fn note_editor(
         editor.set_show_wrap_guides(false, cx);
         editor.set_soft_wrap();
         editor.set_text_style_refinement(gpui::TextStyleRefinement {
-            font_family: Some("DM Sans".into()),
+            font_family: Some(
+                <theme_settings::ThemeSettings as settings::Settings>::get_global(cx)
+                    .ui_font
+                    .family
+                    .clone(),
+            ),
             font_size: Some(px(16.).into()),
             ..Default::default()
         });

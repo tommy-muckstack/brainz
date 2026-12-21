@@ -683,12 +683,12 @@ impl Vocabulary {
         // prose labels handled below. Explicit participant lists also identify
         // people who are only named by their given name.
         for key in ["participants", "attendees", "speakers"] {
-            for name in crate::myman::list_values(text, key) {
+            for name in list_values(text, key) {
                 self.add_entity(&name, ThemeCategory::People);
             }
         }
         for key in ["topics", "tags"] {
-            for topic in crate::myman::list_values(text, key) {
+            for topic in list_values(text, key) {
                 self.add_entity(&topic, ThemeCategory::Things);
             }
         }
@@ -2966,4 +2966,48 @@ mod real_brain {
         assert_eq!(loop_line("- ⏳"), None);
         assert_eq!(loop_line("Sent thank-yous; ⏳ Toni to reply"), None);
     }
+}
+
+pub(crate) fn list_values(note: &str, key: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut inside = false;
+    let mut in_front = false;
+    for (ix, line) in note.lines().enumerate() {
+        if ix == 0 {
+            in_front = line.trim() == "---";
+            continue;
+        }
+        if !in_front {
+            break;
+        }
+        if line.trim() == "---" {
+            break;
+        }
+        if inside {
+            if let Some(item) = line.trim().strip_prefix("- ") {
+                values.push(item.trim().trim_matches('"').to_owned());
+                continue;
+            }
+            if line.starts_with(' ') {
+                continue;
+            }
+            inside = false;
+        }
+        if let Some(rest) = line.strip_prefix(key)
+            && let Some(rest) = rest.strip_prefix(':')
+        {
+            let rest = rest.trim();
+            if let Some(inline) = rest.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+                values.extend(
+                    inline
+                        .split(',')
+                        .map(|item| item.trim().trim_matches('"').to_owned())
+                        .filter(|item| !item.is_empty()),
+                );
+            } else if rest.is_empty() {
+                inside = true;
+            }
+        }
+    }
+    values
 }

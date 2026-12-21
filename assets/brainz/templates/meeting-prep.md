@@ -11,7 +11,7 @@ path: '{{#if match}}{{match.folder}}/{{date event.start}}/{{slug match.who}}-pre
 applies_to: ["**/*-prep.md"]
 inputs:
   - { id: event, type: calendar.event, label: Which event?, default: calendar.current_or_next, required: true }
-context: [match, people, related, last_meeting, myman.last_transcript, todo.open]
+context: [match, people, related, last_meeting, todo.open]
 ---
 # {{default match.who event.title}} .. {{date event.start "%Y-%m-%d, %-I:%M %p"}} ET .. prep
 
@@ -29,12 +29,12 @@ Draft 3 to 5 agenda bullets for this call, ordered by importance. Use only facts
 {{/ai}}
 
 ## Questions to ask
-{{#ai "questions" context="event,related,last_meeting,myman.last_transcript" format="bullets" words=100}}
+{{#ai "questions" context="event,related,last_meeting" format="bullets" words=100}}
 List 3 to 5 sharp questions for this call. Prefer open threads from the last meeting and the folder's status callout. No generic questions.
 {{/ai}}
 
 ## Open threads from last time
-{{#ai "threads" context="last_meeting,myman.last_transcript,todo.open" format="bullets" words=80}}
+{{#ai "threads" context="last_meeting,todo.open" format="bullets" words=80}}
 List commitments either side made last time that are still open. Cite the note or transcript for each. If none, say "None found."
 {{/ai}}
 

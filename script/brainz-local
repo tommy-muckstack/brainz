@@ -116,12 +116,12 @@ capture.update(CFBundleIdentifier='app.brainz.desktop.capture', CFBundleName='Br
 with open(sys.argv[2], 'wb') as file:
     plistlib.dump(capture, file)
 PYTHON
-swiftc -O -parse-as-library -module-cache-path "$repository/target/brainz-swift-cache" \
+swiftc -O -parse-as-library -module-cache-path "$repository/target/tools-swift-cache" \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$capture_plist" \
-    -o "$repository/target/brainz-capture" script/brainz-capture.swift
+    -o "$repository/target/brainz-capture" script/brainz-capture.swift script/brainz-meeting.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift
 cp "$repository/target/brainz-capture" "$application/Contents/MacOS/brainz-capture"
 
-swiftc -O -parse-as-library -module-cache-path "$repository/target/brainz-swift-cache" \
+swiftc -O -parse-as-library -module-cache-path "$repository/target/tools-swift-cache" \
     -o "$repository/target/brainz-tools" script/brainz-tools.swift
 cp "$repository/target/brainz-tools" "$application/Contents/MacOS/brainz-tools"
 

@@ -81,7 +81,7 @@ fn read_private(path: &Path, limit: u64) -> Option<String> {
 }
 
 pub(super) fn latest_transcript(brain: Option<&Path>) -> Option<PathBuf> {
-    recent(brain, None)
+    recent(brain)
         .into_iter()
         .find_map(|capture| capture.transcript)
 }
@@ -127,8 +127,8 @@ fn tile(folder: &Path) -> Option<Capture> {
     })
 }
 
-pub(super) fn recent(brain: Option<&Path>, myman: Option<&MyMan>) -> Vec<Capture> {
-    let mut captures = myman.map(recent_captures).unwrap_or_default();
+pub(super) fn recent(brain: Option<&Path>) -> Vec<Capture> {
+    let mut captures = Vec::new();
     if let Some(folders) = library(brain)
         .ok()
         .and_then(|folder| fs::read_dir(folder).ok())
@@ -309,28 +309,78 @@ pub(super) fn control(kind: Kind, title: Option<String>, cx: &App) -> Button {
         })
 }
 
+pub(super) fn demo_command(question: &str) -> bool {
+    question.trim().eq_ignore_ascii_case("demo brainz")
+}
+
+#[test]
+fn demo_requires_a_standalone_command() {
+    assert!(demo_command("  demo Brainz "));
+    assert!(!demo_command("Can you demo Brainz?"));
+    assert!(!demo_command("demo Brainz then send"));
+}
+
+pub(super) fn open_demo(cx: &mut App) {
+    launch_panel(
+        "brainz-capture",
+        &["demo"],
+        "Couldn’t open the demo. Check your Brainz installation.",
+        cx,
+    );
+}
+
 fn open_tools(cx: &mut App) {
+    launch_panel(
+        "brainz-tools",
+        &[],
+        "Couldn’t open Quick Tools. Check your Brainz installation.",
+        cx,
+    );
+}
+
+fn launch_panel(
+    helper: &'static str,
+    args: &'static [&'static str],
+    error: &'static str,
+    cx: &mut App,
+) {
     cx.default_global::<MenuState>().recorder.error = None;
     cx.spawn(async move |cx| {
         let started = cx
-            .background_spawn(async {
-                let helper = std::env::current_exe()?.with_file_name("brainz-tools");
-                smol::process::Command::new(helper).spawn()
+            .background_spawn(async move {
+                let path = std::env::current_exe()?.with_file_name(helper);
+                let mut command = smol::process::Command::new(path);
+                if args == ["demo"] {
+                    command
+                        .env("BRAINZ_DEMO_PIPE", "1")
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped());
+                }
+                command.args(args).spawn()
             })
             .await;
         match started {
             Ok(mut child) => {
                 cx.update(close_menu);
+                if args == ["demo"] {
+                    cx.background_spawn(async move {
+                        crate::codex_work::tools::slack::review_pipe(&mut child)
+                            .await
+                            .log_err();
+                        child.status().await.log_err();
+                    })
+                    .detach();
+                    return;
+                }
                 let result = child.status().await;
                 if result.is_ok_and(|status| status.success()) {
                     return;
                 }
             }
-            Err(error) => log::error!("Cannot launch Quick Tools: {error}"),
+            Err(error) => log::error!("Cannot launch {helper}: {error}"),
         }
         cx.update(|cx| {
-            cx.default_global::<MenuState>().recorder.error =
-                Some("Couldn’t open Quick Tools. Check your Brainz installation.");
+            cx.default_global::<MenuState>().recorder.error = Some(error);
             cx.refresh_windows();
         });
     })

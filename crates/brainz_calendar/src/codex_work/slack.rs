@@ -66,6 +66,10 @@ fn direct(text: &str) -> Option<Destination> {
 }
 
 enum Action<'a> {
+    Profile,
+    Upload(usize),
+    Complete(&'a str),
+    WithImage(&'a str, &'a str, &'a str),
     Find(&'a str),
     Save(&'a Destination, &'a str),
 }
@@ -73,6 +77,19 @@ enum Action<'a> {
 impl Action<'_> {
     fn request(&self) -> (&'static str, Value) {
         match self {
+            Self::Profile => ("slack.slack_read_user_profile", json!({})),
+            Self::Upload(size) => (
+                "slack.slack_get_file_upload_url",
+                json!({"filename":"Brainz-review.png","content_length":size}),
+            ),
+            Self::Complete(file) => (
+                "slack.slack_complete_file_upload",
+                json!({"file_id":file,"title":"Brainz review"}),
+            ),
+            Self::WithImage(id, message, file) => (
+                DRAFT,
+                json!({"channel_id":id,"message":message,"file_ids":[file]}),
+            ),
             Self::Find(name) => (
                 LIST,
                 json!({"query":name,"exclude_archived":true,"limit":30}),
@@ -85,7 +102,14 @@ impl Action<'_> {
     }
 }
 
-async fn invoke(action: Action<'_>) -> Result<Value> {
+struct Connection {
+    _directory: tempfile::TempDir,
+    server: Server,
+    id: String,
+    tools: Value,
+}
+
+async fn connect() -> Result<Connection> {
     let directory = tempfile::tempdir()?;
     let mut cmd = cli();
     cmd.current_dir(directory.path()).args([
@@ -144,21 +168,33 @@ async fn invoke(action: Action<'_>) -> Result<Value> {
         .as_array()
         .and_then(|list| list.iter().find(|entry| entry["name"] == "codex_apps"))
         .context("Apps unavailable")?;
-    let (tool, arguments) = action.request();
     ensure!(
         apps["authStatus"] != "notLoggedIn"
             && apps["toolsError"].is_null()
-            && apps["tools"][DRAFT].is_object()
-            && apps["tools"][tool].is_object(),
+            && apps["tools"][DRAFT].is_object(),
         "Connect Slack"
     );
-    server
-        .exchange(
-            "mcpServer/tool/call",
-            json!({"threadId":id,"server":"codex_apps","tool":tool,"arguments":arguments}),
-            || Ok(()),
-        )
-        .await
+    Ok(Connection {
+        _directory: directory,
+        server,
+        id: id.to_owned(),
+        tools: apps["tools"].clone(),
+    })
+}
+
+impl Connection {
+    async fn invoke(&mut self, action: Action<'_>) -> Result<Value> {
+        let (tool, arguments) = action.request();
+        ensure!(self.tools[tool].is_object(), "Slack tool unavailable");
+        let id = &self.id;
+        self.server
+            .exchange(
+                "mcpServer/tool/call",
+                json!({"threadId":id,"server":"codex_apps","tool":tool,"arguments":arguments}),
+                || Ok(()),
+            )
+            .await
+    }
 }
 
 #[allow(
@@ -166,7 +202,7 @@ async fn invoke(action: Action<'_>) -> Result<Value> {
     reason = "a real 40 s cap on the external Codex process; there is no executor here"
 )]
 async fn call(action: Action<'_>) -> Result<Value> {
-    smol::future::race(invoke(action), async {
+    smol::future::race(async { connect().await?.invoke(action).await }, async {
         smol::Timer::after(Duration::from_secs(40)).await;
         anyhow::bail!("Slack timeout")
     })
@@ -308,4 +344,177 @@ mod tests {
         );
         Ok(())
     }
+}
+
+fn payload(response: &Value) -> Result<Value> {
+    ensure!(response["isError"] != true, "Slack unavailable");
+    if response["structuredContent"].is_object() {
+        return Ok(response["structuredContent"].clone());
+    }
+    let text = response["content"][0]["text"]
+        .as_str()
+        .context("Missing response")?;
+    Ok(serde_json::from_str(text).unwrap_or_else(|_| json!({"result":text})))
+}
+
+fn own_profile(data: &Value) -> Result<(String, String)> {
+    let line = |label: &str| {
+        data["result"]
+            .as_str()?
+            .lines()
+            .find_map(|line| line.strip_prefix(label))
+            .map(str::trim)
+    };
+    let user = &data["user"];
+    let id = user["id"]
+        .as_str()
+        .or_else(|| line("User ID:"))
+        .context("Missing Slack user")?;
+    let name = user["name"]
+        .as_str()
+        .or_else(|| line("Username:"))
+        .context("Missing Slack username")?
+        .trim_start_matches('@');
+    ensure!(
+        valid_id(id, &['U', 'W'])
+            && !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-')),
+        "Invalid profile"
+    );
+    Ok((id.into(), name.into()))
+}
+
+// This private pipe accepts a reviewed DM link, never a public channel, file ID or API method.
+#[derive(Default)]
+struct Review {
+    connection: Option<Connection>,
+    profile: Option<(String, String)>,
+    direct_message: Option<String>,
+    upload: Option<String>,
+}
+
+impl Review {
+    async fn call(&mut self, action: Action<'_>) -> Result<Value> {
+        if self.connection.is_none() {
+            self.connection = Some(connect().await?);
+        }
+        self.connection
+            .as_mut()
+            .context("Slack connection unavailable")?
+            .invoke(action)
+            .await
+    }
+
+    async fn step(&mut self, request: &Value) -> Result<Value> {
+        match request["step"].as_str() {
+            Some("profile") => {
+                *self = Self::default();
+                let (id, name) = own_profile(&payload(&self.call(Action::Profile).await?)?)?;
+                self.profile = Some((id.clone(), name.clone()));
+                if request["settings"] == true {
+                    self.connection = None;
+                }
+                Ok(json!({"id":id,"name":name}))
+            }
+            Some("upload") => {
+                ensure!(
+                    self.profile.is_some() && self.upload.is_none(),
+                    "Review the account"
+                );
+                if let Some(link) = request["dm"].as_str().filter(|link| !link.is_empty()) {
+                    let channel = direct(link)
+                        .filter(|item| item.id.starts_with('D'))
+                        .context("Invalid DM")?;
+                    self.direct_message = Some(channel.id);
+                }
+                let length = request["size"]
+                    .as_u64()
+                    .filter(|n| (1..=32_000_000).contains(n))
+                    .context("Invalid image")?;
+                let data = payload(&self.call(Action::Upload(length as usize)).await?)?;
+                let file = data["file_id"]
+                    .as_str()
+                    .filter(|id| valid_id(id, &['F']))
+                    .context("Missing file")?;
+                let url = data["upload_url"].as_str().context("No upload URL")?;
+                ensure!(
+                    dot_work::external(url).is_some_and(|parsed| parsed.scheme() == "https"
+                        && parsed.host_str() == Some("files.slack.com")),
+                    "Invalid upload"
+                );
+                self.upload = Some(file.to_owned());
+                Ok(json!({"url":url}))
+            }
+            Some("draft") => {
+                let (id, name) = self.profile.take().context("No account")?;
+                let file = self.upload.take().context("No file")?;
+                let message = request["message"]
+                    .as_str()
+                    .filter(|m| (1..=5000).contains(&m.len()))
+                    .context("Invalid draft")?;
+                ensure!(
+                    own_profile(&payload(&self.call(Action::Profile).await?)?)?
+                        == (id.clone(), name),
+                    "Slack account changed"
+                );
+                let id = self.direct_message.take().unwrap_or(id);
+                let complete = payload(&self.call(Action::Complete(&file)).await?)?;
+                ensure!(complete["ok"] != false, "Upload failed");
+                let response = self.call(Action::WithImage(&id, message, &file)).await?;
+                self.connection = None;
+                if response["isError"] == true
+                    && response.to_string().contains("attached_draft_exists")
+                {
+                    return Ok(json!({"exists":true}));
+                }
+                let link = saved(
+                    response,
+                    &Destination {
+                        id,
+                        label: String::new(),
+                    },
+                )?;
+                Ok(json!({"link":link}))
+            }
+            _ => anyhow::bail!("Invalid demo request"),
+        }
+    }
+}
+
+pub(crate) async fn review_pipe(child: &mut smol::process::Child) -> Result<()> {
+    use futures::StreamExt as _;
+    use smol::io::AsyncWriteExt as _;
+    let mut lines = BufReader::new(child.stdout.take().context("Missing pipe")?).lines();
+    let mut input = child.stdin.take().context("Missing reply pipe")?;
+    let mut review = Review::default();
+    while let Some(line) = lines.next().await {
+        let line = line?;
+        ensure!(line.len() < 16000, "Invalid demo request");
+        let request: Value = serde_json::from_str(&line)?;
+        let result = match review.step(&request).await {
+            Ok(value) => value,
+            Err(_) => json!({"error":true}),
+        };
+        input.write_all(format!("{result}\n").as_bytes()).await?;
+    }
+    Ok(())
+}
+
+#[test]
+fn image_draft_never_shares_a_file_or_posts_a_message() -> Result<()> {
+    let profile = json!({"result":"User ID: U12345678\nUsername: demo_user\n"});
+    assert_eq!(
+        own_profile(&profile)?,
+        ("U12345678".into(), "demo_user".into())
+    );
+    assert!(own_profile(&json!({"result":"Username: demo_user"})).is_err());
+    let (method, params) = Action::Complete("F12345678").request();
+    assert_eq!(method, "slack.slack_complete_file_upload");
+    assert!(params.get("channel_id").is_none());
+    let (method, params) = Action::WithImage("U12345678", "Review", "F12345678").request();
+    assert_eq!(method, DRAFT);
+    assert_eq!(params["file_ids"], json!(["F12345678"]));
+    Ok(())
 }

@@ -17,7 +17,12 @@ impl MenuView {
         if self.closing || question.is_empty() {
             return;
         }
-        if !self.same_brain(cx) {
+        if native_capture::demo_command(&question) {
+            self.editor
+                .update(cx, |editor, cx| editor.set_text("", window, cx));
+            self.error = None;
+            native_capture::open_demo(cx);
+        } else if !self.same_brain(cx) {
             self.error = Some("Brain changed. Reopen the avatar before asking.".into());
         } else if self.ask.read(cx).provider != brainz_ai::AvatarProvider::current() {
             self.error = Some("Provider changed. Reopen the avatar to ask.".into());

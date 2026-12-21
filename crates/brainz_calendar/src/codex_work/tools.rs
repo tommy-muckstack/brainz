@@ -25,6 +25,13 @@ pub(super) struct Session {
 }
 
 pub(super) fn eligible(root: &Path, server: &toml::Value) -> bool {
+    if server
+        .get("env")
+        .and_then(|env| env.get("MYMAN_BRAIN_ROOT"))
+        .is_some()
+    {
+        return false;
+    }
     if server.get("enabled").and_then(|value| value.as_bool()) == Some(false) {
         return false;
     }
@@ -44,7 +51,6 @@ pub(super) fn eligible(root: &Path, server: &toml::Value) -> bool {
                 .find(|pair| pair.first().and_then(|v| v.as_str()) == Some("--workspace"))
         })
         .and_then(|pair| pair.last())
-        .or_else(|| server.get("env")?.get("MYMAN_BRAIN_ROOT"))
         .and_then(|value| value.as_str());
     workspace.is_some_and(|path| {
         super::proactive::route(Path::new(path))
@@ -60,6 +66,155 @@ pub(super) fn fingerprint(name: &str, config: &toml::Value) -> String {
     hash.update(name);
     hash.update(config.to_string());
     format!("{:x}", hash.finalize())
+}
+
+const EVIDENCE: &str = "brainz:evidence";
+
+fn wants_evidence(job: &Job) -> bool {
+    job.automatic.is_none()
+        && job.work.prep_key.is_none()
+        && job.instructions.iter().any(|instruction| {
+            let instruction = instruction.to_lowercase();
+            [
+                "screenshot",
+                "screen shot",
+                "visual evidence",
+                "before and after",
+                "before/after",
+                "annotate",
+                "mark up",
+                "markup",
+            ]
+            .iter()
+            .any(|phrase| instruction.contains(phrase))
+        })
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "checks for a stop while the user reviews the capture"
+)]
+async fn evidence_helper(
+    root: &Path,
+    job: &Job,
+    brain: &Path,
+    request: Option<&Value>,
+) -> Result<Value> {
+    let check = || -> Result<()> {
+        ensure!(
+            with_job(root, job.work.id, |current| current.work.status
+                == Status::Working
+                && current.revision == job.revision
+                && !current.dismissed)?,
+            "Task changed"
+        );
+        Ok(())
+    };
+    check()?;
+    let mut command =
+        std::process::Command::new(std::env::current_exe()?.with_file_name("brainz-capture"));
+    super::prepare_child_signals(&mut command);
+    command
+        .arg("--workspace")
+        .arg(brain)
+        .arg(if request.is_some() {
+            "evidence"
+        } else {
+            "evidence-tools"
+        });
+    let mut child = smol::process::Command::from(command)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let Some(call) = request {
+        let body = json!({"name":call["tool"], "arguments":call["arguments"]});
+        child
+            .stdin
+            .take()
+            .context("Capture disconnected")?
+            .write_all(&serde_json::to_vec(&body)?)
+            .await?;
+    }
+    let mut lines = BufReader::new(child.stdout.take().context("Capture disconnected")?).lines();
+    let start = Instant::now();
+    loop {
+        check()?;
+        ensure!(
+            start.elapsed() < Duration::from_secs(300),
+            "Capture timed out"
+        );
+        if let Some(line) = lines.next().now_or_never() {
+            let reply = line.context("Capture failed")??;
+            ensure!(
+                reply.len() <= 32000 && child.status().await?.success(),
+                "Capture failed"
+            );
+            return Ok(serde_json::from_str(&reply)?);
+        }
+        smol::Timer::after(Duration::from_millis(100)).await;
+    }
+}
+
+fn local_tools(schemas: &Value, draft: bool) -> Result<Vec<Value>> {
+    Ok(schemas.as_array().context("Invalid capture tools")?.iter()
+        .filter(|schema| matches!(schema["name"].as_str(), Some("evidence_capture" | "evidence_markup" | "evidence_copy"))
+            || (!draft && schema["name"] == "evidence_attach"))
+        .map(|schema| json!({"server": EVIDENCE, "tool": schema["name"], "description":schema["description"],"input":schema["inputSchema"]}))
+        .collect())
+}
+
+pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
+    ensure!(
+        !job.tools.servers.iter().any(|server| server == EVIDENCE),
+        "Reserved server name"
+    );
+    let local = job
+        .tools
+        .approved
+        .as_ref()
+        .is_some_and(|call| call["server"] == EVIDENCE);
+    let mut catalog = Vec::new();
+    if wants_evidence(job)
+        && let Some(brain) = job.brain.as_deref()
+        && super::proactive::route(brain)?.as_deref() == Some(root)
+        && std::env::current_exe()?
+            .with_file_name("brainz-capture")
+            .is_file()
+    {
+        let schemas = evidence_helper(root, job, brain, None).await?;
+        catalog = local_tools(&schemas, job.slack_draft())?;
+        if local {
+            let call = job.tools.approved.take().context("Capture expired")?;
+            ensure!(
+                permitted(&catalog, &call),
+                "Capture tool no longer available"
+            );
+            crate::activity::record(
+                root,
+                job.provider.name(),
+                "Brainz capture",
+                Some(job.work.id),
+                call["tool"].as_str().unwrap_or_default(),
+            );
+            let response = evidence_helper(root, job, brain, Some(&call)).await?;
+            job.tools
+                .history
+                .push(json!({"call":call,"response":response}));
+            with_job(root, job.work.id, |current| {
+                if current.revision == job.revision && current.work.status == Status::Working {
+                    current.tools.history = job.tools.history.clone();
+                }
+            })?;
+        }
+    }
+    ensure!(
+        !local || job.tools.approved.is_none(),
+        "Capture workspace changed"
+    );
+    catalog.extend(discover_remote(root, job).await?);
+    Ok(catalog)
 }
 
 impl Session {
@@ -170,7 +325,7 @@ impl Server {
     }
 }
 
-pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
+async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
     if job.slack_draft() || job.tools.servers.is_empty() {
         return Ok(Vec::new());
     }
@@ -355,6 +510,23 @@ pub(super) fn review(job: &mut Job, call: Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_is_explicit_and_slack_never_has_uploads() -> Result<()> {
+        let mut job = Job::new("Draft Slack update".to_owned(), None, None);
+        assert!(!wants_evidence(&job));
+        job.instructions.push("Use before/after screenshots".into());
+        assert!(wants_evidence(&job));
+        let tools =
+            json!([{"name":"evidence_capture"},{"name":"evidence_attach"},{"name":"capture_read"}]);
+        assert_eq!(local_tools(&tools, job.slack_draft())?.len(), 1);
+        assert_eq!(local_tools(&tools, false)?.len(), 2);
+        assert!(!eligible(
+            Path::new("unused"),
+            &toml::from_str("url='https://example.org/mcp'\n[env]\nMYMAN_BRAIN_ROOT='legacy'")?
+        ));
+        Ok(())
+    }
+
     #[test]
     fn slack_delivery_is_not_a_reviewable_tool() {
         let read = json!({"annotations":{"readOnlyHint":true}});

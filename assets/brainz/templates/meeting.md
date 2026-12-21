@@ -10,7 +10,7 @@ path: '{{#if match}}{{match.folder}}/{{date}}/{{slug event.title}}.md{{else}}mee
 applies_to: ["**/meetings/**"]
 inputs:
   - { id: event, type: calendar.event, label: Which meeting?, default: calendar.current_or_next }
-context: [match, people, myman.last_transcript]
+context: [match, people, last_meeting]
 ---
 # {{event.title}} .. {{date event.start "%Y-%m-%d"}}
 
@@ -28,4 +28,4 @@ context: [match, people, myman.last_transcript]
 - [ ] 
 
 ## Sources
-{{#if myman.last_transcript}}- My Man transcript: [{{myman.last_transcript.title}}]({{myman.last_transcript.path}}){{/if}}
+{{#if last_meeting}}- [{{last_meeting.title}}]({{link last_meeting.path}}){{/if}}

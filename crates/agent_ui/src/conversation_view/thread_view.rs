@@ -12653,13 +12653,8 @@ impl ThreadView {
         self.brainz_mcp_connect_pending = Some(hosted);
         self.brainz_mcp_connect_error = None;
         let client = self.brainz_mcp_client();
-        let brain_root = self
-            .workspace
-            .upgrade()
-            .and_then(|workspace| workspace.read(cx).root_paths(cx).first().cloned());
-        let myman = brainz_calendar::myman::MyMan::detect_for(brain_root.as_deref());
         if brainz_calendar::mcp::server_name_for(client, hosted.name).is_none()
-            && let Err(error) = hosted.add(client, myman.as_ref())
+            && let Err(error) = hosted.add(client, None)
         {
             log::error!("brainz mcp connect {}: {error:#}", hosted.name);
             self.brainz_mcp_connect_error =
