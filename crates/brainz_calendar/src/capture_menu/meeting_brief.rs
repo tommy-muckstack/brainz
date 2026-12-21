@@ -1102,7 +1102,8 @@ impl ResultNote {
                                 .child(brief.meeting.title.clone()),
                         )
                         .when(work.status == Status::Working, |body| {
-                            body.child(self.face.building(cx.reduce_motion()))
+                            let source = work.milestone.split_once(" · ").map(|(_, name)| name);
+                            body.child(self.face.building(cx.reduce_motion(), source))
                         })
                         .when(
                             !detail.trim().is_empty() && !detail.eq_ignore_ascii_case(status),

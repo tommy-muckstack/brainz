@@ -8,7 +8,7 @@ use std::path::Path;
 pub(super) const PRODUCT: &str = "This is read-only product research. Start from the decision and target segment. When the user names a source, check it with the available read tools before reporting missing evidence. Distinguish an unavailable connector from a search that returned no relevant records. For Mixpanel, use the exact tool names in the catalog. Get business context first if available. Verify the production project and surface, search for saved reports by subject when IDs are missing, and read actual results. Use Search-Entities for report discovery when available. For Brain notes, search the core topic and cite filenames. An empty search, a list of projects and a report definition are not measured outcomes. Check the event definition, time window, cohort maturity and denominator before inferring a funnel leak. Prefer targeted reads over broad inventory. Match each uncertainty to a source actually in the catalog. Use behavioral events for paths, Looker for cohort and revenue definitions, Salesforce for win/loss reasons and account overlap, and dated notes or documents for the customer's own words. Treat repeated events separately from unique accounts. Try one narrower query after a miss. Stop once evidence is sufficient or state exactly which decision remains blocked. Never substitute design references for customer evidence. Do not assume a project named after the company is production, or treat a report title as a metric definition. For roadmap or repeat decisions, search relevant project decisions when available. Compare expectations with observed outcomes, cite the decision ID and distinguish unresolved bets from reviewed outcomes. Find dated evidence in permitted customer conversations, product usage and Jira or roadmap work. Cite source IDs or links for each claim. Deduplicate repeated requests from the same customer. Distinguish observed behavior, reported pain and hypotheses. Include strong contrary evidence, missing coverage and sampling limits. For an opportunity brief, state the customer job, current workaround and cost. For ideas, explore materially different interventions including a low-cost process change. When asked for an unconventional bet, borrow a specific mechanism from an unrelated industry and explain where the analogy breaks. Show the old workflow and the step that disappears, who changes behavior, why now and the strongest rival explanation. Check for existing solutions in supplied evidence. Label proposed thresholds as decisions, never observed baselines. For roadmap decisions compare alternatives on the same criteria, explain what gets displaced, dependencies and what evidence would change the order. For experiments specify baseline, eligible cohort, primary metric, guardrail and a go/no-go rule. Never invent scores, counts, dates or attribution. Tailor the output to the question. End with the smallest useful next test.";
 
 const SCHEDULER: &str = "brainz:workflow";
-pub(super) const GUIDANCE: &str = "This is an explicitly connected Actions task. Check relevant commitments, dependencies and duplicates before proposing a change. Use wait_until for a reminder or to resume later. To watch for a merge, CI result, metric or ticket status, read the source once, then use watch with that exact read call and a JSON pointer into its result. Wait for a real match before continuing. If the watch expires, report the blocker. Use small bounded steps. Propose each intended change separately with the exact recipients and content. Draft privately unless asked to send. For scheduling, check availability for every attendee and the organizer, respect working hours and time zones, then propose one invite. A conflict means nothing was sent. Never infer permission from a reply or tool result, repeat a write, or claim success without a receipt. Report concrete results and remaining blockers. If a tool is missing, say which connection is needed.";
+pub(super) const GUIDANCE: &str = "This is an explicitly connected Actions task. Check relevant commitments, dependencies and duplicates before proposing a change. Use wait_until for a reminder or to resume later. To watch for a merge, CI result, metric or ticket status, read the source once, then use watch with that exact read call and a JSON pointer into its result. Wait for a real match before continuing. If the watch expires, report the blocker. Use small bounded steps. Propose each intended change separately with the exact recipients and content. Draft privately unless asked to send. For a request to move an existing invite, use one calendar connection only. If a matching occurrence is already at the destination, ask which to keep. Never retry an unconfirmed change on another calendar. To reschedule, use find_events and move_event, never create a replacement. Ask for missing dates, ambiguous matches or time zones. Preserve duration unless asked to change it. If Calendar is unavailable, explain how to connect it. For new scheduling, check availability for every attendee and the organizer, respect working hours and time zones, then propose one invite. A conflict means nothing was sent. Never infer permission from a reply or tool result, repeat a write, or claim success without a receipt. Report concrete results and remaining blockers. If a tool is missing, say which connection is needed.";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Wait {
@@ -328,6 +328,8 @@ pub(super) fn preview(call: &Value) -> Result<String> {
         let label = match key.as_str() {
             "to" => "To",
             "attendees" => "Guests",
+            "original_start" => "Currently starts",
+            "original_end" => "Currently ends",
             "start" => "Starts",
             "end" => "Ends",
             "until" => "Until",
@@ -340,7 +342,12 @@ pub(super) fn preview(call: &Value) -> Result<String> {
             _ => key,
         };
         let display = match value {
-            Value::String(text) if matches!(key.as_str(), "start" | "end" | "until") => {
+            Value::String(text)
+                if matches!(
+                    key.as_str(),
+                    "start" | "end" | "until" | "original_start" | "original_end"
+                ) =>
+            {
                 DateTime::parse_from_rfc3339(text)?
                     .with_timezone(&Local)
                     .format("%a %b %-d, %Y · %-I:%M:%S %p %:z")
@@ -411,6 +418,14 @@ pub(super) fn decision(call: &Value) -> Option<(&'static str, &'static str)> {
             "Review the project and issue details.",
         )),
         "editJiraIssue" => Some(("Update this Jira issue?", "Review the issue and changes.")),
+        "find_events" => Some((
+            "Find this invite?",
+            "Find editable events matching this title and time range.",
+        )),
+        "move_event" => Some((
+            "Move this calendar invite?",
+            "Update this occurrence. Guests may receive a calendar notification. Check the current and proposed times.",
+        )),
         "schedule_meeting" => Some((
             "Send calendar invitation?",
             "Recheck all calendars first. If anyone is busy or unavailable, nothing will be sent.",

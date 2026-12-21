@@ -521,9 +521,8 @@ impl MenuView {
             let key = step.key.clone();
             let instruction = match &step.action {
                 StepAction::Claude { prompt } => prompt.clone(),
-                _ => format!(
-                    "Draft a first pass for this to-do using relevant Brain context. Keep the result private and leave the original to-do open. Task: {title}"
-                ),
+                _ if super::command_center::requests_action(&title) => title.clone(),
+                _ => format!("{}{title}", codex_work::TODO_DRAFT),
             };
             row = row.child(
                 h_flex()

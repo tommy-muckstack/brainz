@@ -383,7 +383,8 @@ impl Face {
         Self { color, ..face }
     }
 
-    pub(super) fn building(self, reduced_motion: bool) -> Div {
+    pub(super) fn building(self, reduced_motion: bool, source: Option<&str>) -> Div {
+        let logo = source.and_then(crate::mcp::logo_for);
         use gpui::{Animation, AnimationExt as _, rgb};
         let scene = move |frame: Div, time: f32| {
             let step = (time * 4.).floor().min(3.);
@@ -460,6 +461,27 @@ impl Face {
                         .h(px(11.))
                         .rounded_md()
                         .bg(rgb(color)),
+                );
+            }
+            if let Some(path) = logo {
+                let fade = (time * std::f32::consts::PI).sin().min(0.5) * 2.;
+                desk = desk.child(
+                    div()
+                        .absolute()
+                        .left(px(77.))
+                        .top(px(8.))
+                        .size(px(32.))
+                        .rounded_full()
+                        .bg(rgb(0xffffff))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .opacity(if reduced_motion { 1. } else { fade.max(0.) })
+                        .child(
+                            gpui::img(path.to_owned())
+                                .size(px(22.))
+                                .object_fit(gpui::ObjectFit::Contain),
+                        ),
                 );
             }
             if step == 3. {

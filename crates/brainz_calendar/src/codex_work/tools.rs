@@ -692,7 +692,7 @@ async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
         );
         super::stage(root, job, "Using tool", call["server"].as_str())?;
         let result=server.request(root,job,"mcpServer/tool/call",json!({"threadId":id,"server":call["server"],"tool":call["tool"],"arguments":call["arguments"]})).await?;
-        super::stage(root, job, "Reading result", None)?;
+        super::stage(root, job, "Reading result", call["server"].as_str())?;
         ensure!(result["isError"] != true, "Connector returned an error");
         job.record(root, "MCP response");
         let text = result["content"]

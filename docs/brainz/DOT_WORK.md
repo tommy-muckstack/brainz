@@ -695,3 +695,25 @@ Brainz draws up to six concepts per reply using seven local layouts. Labels come
 
 ![A trial modal with the sales link annotated](images/concept-modal.png)
 ![The same assistant docked and floating](images/concept-assistants.png)
+
+### Suggested tasks and calendar moves
+
+Suggested tasks show a short heading derived from the original to-do. The
+full request stays in the task. The working animation shows a connector
+icon during supported tool stages. Reduce Motion keeps it still.
+
+In the paired Brain, select a suggestion like “Move our Studio meeting
+to Friday at 11 AM” or enter that request in the avatar. Review the
+request and send it. Brainz uses Actions for direct scheduling requests
+and leaves drafts private. A calendar search identifies an editable timed
+occurrence. Review the current time, proposed time and guest notification
+before approving the move. A conflicting event blocks the move. Resolve
+overlaps manually before trying again.
+
+Mac Calendar requires Calendar access and an editable, organized event.
+It saves only this occurrence and verifies the local copy. Account sync and
+guest delivery depend on the server. Google Calendar uses the connected
+Workspace CLI, checks the primary calendar and organizer, changes the
+start and end of the existing invite, requests guest updates and reads it
+back. A missing connection, ambiguity or failed verification requires
+attention. Check the calendar before retrying an uncertain operation.

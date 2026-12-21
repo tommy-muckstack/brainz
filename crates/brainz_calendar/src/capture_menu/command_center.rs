@@ -312,7 +312,7 @@ fn requests_research(text: &str) -> bool {
     })
 }
 
-fn requests_action(text: &str) -> bool {
+pub(super) fn requests_action(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
     if [
         "slack",
@@ -338,6 +338,18 @@ fn requests_action(text: &str) -> bool {
         .or_else(|| lower.strip_prefix("could you "))
         .unwrap_or(&lower);
     let request = request.strip_prefix("please ").unwrap_or(request);
+    let words: Vec<_> = request.split(|ch: char| !ch.is_alphanumeric()).collect();
+    if matches!(
+        words.first(),
+        Some(&("move" | "reschedule" | "shift" | "push"))
+    ) && words.iter().any(|word| {
+        matches!(
+            *word,
+            "meeting" | "invite" | "event" | "sync" | "appointment" | "standup" | "call"
+        )
+    }) {
+        return true;
+    }
     [
         "create a jira ticket",
         "file a jira issue",
@@ -1727,6 +1739,24 @@ mod tests {
         let mut attached = Composer::default();
         attached.sources.toggle("Private notes");
         assert!(!attached.plan("How can we improve conversion?").actions);
+    }
+
+    #[test]
+    fn calendar_moves_use_actions_only_on_direct_requests() {
+        for text in [
+            "Move my calendar invite to Friday",
+            "Please reschedule our team sync",
+        ] {
+            assert!(Composer::default().route(text, true).actions);
+            assert!(!Composer::default().route(text, false).actions);
+        }
+        for text in [
+            "Draft a message to move my meeting",
+            "Don't move the meeting",
+            "Move this file",
+        ] {
+            assert!(!requests_action(text));
+        }
     }
 
     #[test]

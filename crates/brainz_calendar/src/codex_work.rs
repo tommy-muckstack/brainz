@@ -257,6 +257,31 @@ pub(super) fn mentions_slack(text: &str) -> bool {
         .any(|word| word.eq_ignore_ascii_case("slack"))
 }
 
+pub(crate) const TODO_DRAFT: &str = "Draft a first pass for this to-do using relevant Brain context. Keep the result private and leave the original to-do open. Task: ";
+
+fn task_heading(text: &str) -> String {
+    let text = text.strip_prefix(TODO_DRAFT).unwrap_or(text).trim();
+    let first = text.lines().next().unwrap_or_default();
+    if first.chars().count() > 56
+        && let Some((goal, _)) = first.split_once(" as a ")
+        && goal.starts_with("Move ")
+        && goal.contains(" to ")
+        && goal.chars().count() <= 56
+    {
+        return goal.to_owned();
+    }
+    if first.chars().count() <= 56 {
+        return first.to_owned();
+    }
+    let prefix: String = first.chars().take(55).collect();
+    let title = prefix
+        .rsplit_once(char::is_whitespace)
+        .map(|(part, _)| part)
+        .filter(|part| part.chars().count() >= 28)
+        .unwrap_or(&prefix);
+    format!("{}…", title.trim_end())
+}
+
 impl Job {
     fn actions(&self) -> bool {
         self.plan.is_some_and(|plan| plan.actions)
@@ -276,13 +301,7 @@ impl Job {
 
     fn new(instruction: String, note: Option<String>, project_id: Option<String>) -> Self {
         let id = Uuid::new_v4();
-        let title = instruction
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .take(90)
-            .collect();
+        let title = task_heading(&instruction);
         let provider = AvatarProvider::current();
         Self {
             provider,
@@ -344,11 +363,17 @@ impl Job {
 
     fn display_work(&self) -> Work {
         let mut work = self.work.clone();
+        if let Some(prompt) = self.instructions.first()
+            && prompt.starts_with(TODO_DRAFT)
+            && prompt.starts_with(&work.title)
+        {
+            work.title = task_heading(prompt);
+        }
         // Older meeting jobs saved a truncated prompt as their title. Only
         // recognize the generated template, never rewrite a user's task.
         if work.title.starts_with("Prepare for ")
             && let Some(prompt) = self.instructions.first()
-            && prompt.starts_with(&work.title)
+            && prompt.starts_with(work.title.trim_end_matches('…'))
             && let Some((quoted, rest)) = prompt
                 .strip_prefix("Prepare for ")
                 .and_then(|text| text.rsplit_once(" at "))
@@ -1353,6 +1378,13 @@ fn stage(root: &Path, job: &Job, step: &'static str, server: Option<&str>) -> Re
             "Granola",
             "Drive",
             "Calendar",
+            "Gmail",
+            "Salesforce",
+            "Atlassian",
+            "Slides",
+            "Sheets",
+            "Figma",
+            "Linear",
             "Notes",
             "Greenhouse",
             "BrightHire",
@@ -2595,6 +2627,25 @@ mod tests {
         }
         assert!(child.status()?.success());
         Ok(())
+    }
+
+    #[test]
+    fn suggested_titles_keep_the_task_and_preserve_custom_names() {
+        let mut job = Job::new(
+            format!("{TODO_DRAFT}Move growth sync to Friday"),
+            None,
+            None,
+        );
+        assert_eq!(job.work.title, "Move growth sync to Friday");
+        assert_eq!(
+            task_heading("Move the Studio meeting to Jan 11 as a welcome-back and metrics kickoff"),
+            "Move the Studio meeting to Jan 11"
+        );
+        job.work.title = job.instructions[0].chars().take(90).collect();
+        assert_eq!(job.display_work().title, "Move growth sync to Friday");
+        job.work.title = "My custom title".into();
+        assert_eq!(job.display_work().title, "My custom title");
+        assert_eq!(task_heading(&"📆".repeat(80)).chars().count(), 56);
     }
 
     #[test]
