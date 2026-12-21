@@ -176,7 +176,11 @@ several people, so the job separates its voices on this Mac with
 2. If exactly one voice and one invitee are left, that is who it is. On a
    one-to-one call that's every call, and Brainz learns the voice.
 3. Anyone else is Speaker 2, Speaker 3… and the avatar asks "Who was Speaker
-   2?" with the remaining invitees as choices. Your answer teaches Brainz the
+   2?" with the remaining invitees as choices. Click **Play clip 1** or
+   **Play clip 2** when available to hear up to five seconds from the saved
+   meeting. Older meetings use approximate transcript times. Hover over a
+   shortened name to see the full address. Choose **Not sure** to skip.
+   Picking a name teaches Brainz the
    voice, settles the last voice by elimination, and renames the speaker in
    `Text.md` and the Brain transcript. Open questions are kept in `Voices.json`
    beside the meeting's audio for a week.
