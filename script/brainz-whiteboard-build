@@ -12,4 +12,22 @@ if [[ ! -f node_modules/.brainz-lock || "$(cat node_modules/.brainz-lock)" != "$
     npm ci --no-audit --no-fund
     printf '%s' "$lock_hash" > node_modules/.brainz-lock
 fi
-npm run build
+# Keep the pinned submodule clean. Apply Brainz-only editor changes to a build copy.
+stage="$repository/target/note-frontend"
+mkdir -p "$stage"
+python3 - "$frontend" "$stage" <<'PYTHON'
+import shutil, sys
+from pathlib import Path
+source, stage = map(Path, sys.argv[1:])
+for name in ("src", "public", "scripts", "tests", "unit"):
+    if (stage / name).exists():
+        shutil.rmtree(stage / name)
+    shutil.copytree(source / name, stage / name)
+for name in ("package.json", "tsconfig.json", "index.html", "note.html", "vite.config.ts", "playwright.config.ts", "vitest.config.ts"):
+    shutil.copyfile(source / name, stage / name)
+if not (stage / "node_modules").is_symlink():
+    (stage / "node_modules").symlink_to(source / "node_modules", target_is_directory=True)
+PYTHON
+cd "$stage"
+patch -s -p2 < "$repository/script/brainz-note.patch"
+npm run build -- --outDir "$frontend/dist" --emptyOutDir

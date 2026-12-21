@@ -600,6 +600,9 @@ mod native {
         Open {
             href: String,
         },
+        OpenNote {
+            path: PathBuf,
+        },
         Error {
             message: String,
         },
@@ -806,13 +809,24 @@ mod native {
             let Some(path) = super::resolve_note_link(&self.path, &href) else {
                 return;
             };
-            let Some(workspace) = self.workspace.upgrade() else {
-                return;
-            };
-            workspace.update(cx, |workspace, cx| {
+            self.open_note_tab(path, window, cx);
+        }
+
+        fn open_note_tab(&self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+            let workspace = self.workspace.clone();
+            let source = cx.entity_id();
+            // Loading an item enumerates the pane, including the note handling this click.
+            window.defer(cx, move |window, cx| {
                 workspace
-                    .open_abs_path(path, OpenOptions::default(), window, cx)
-                    .detach_and_log_err(cx);
+                    .update(cx, |workspace, cx| {
+                        workspace
+                            .active_pane()
+                            .update(cx, |pane, _| pane.unpreview_item_if_preview(source));
+                        workspace
+                            .open_abs_path(path, OpenOptions::default(), window, cx)
+                            .detach_and_log_err(cx);
+                    })
+                    .log_err();
             });
         }
 
@@ -1108,6 +1122,16 @@ mod native {
                     self.apply_page_text(revision, markdown, cx)
                 }
                 Message::Open { href } => self.open_link(href, window, cx),
+                Message::OpenNote { path } => {
+                    if let Some((tree, _)) = self.project.read(cx).find_worktree(&self.path, cx)
+                        && path.extension().is_some_and(|extension| extension == "md")
+                        && let Some(checked) =
+                            crate::avatar_projects::checked_target(&tree.read(cx).abs_path(), &path)
+                                .log_err()
+                    {
+                        self.open_note_tab(checked, window, cx);
+                    }
+                }
                 Message::Error { message } => {
                     log::error!(
                         "Note editor: {}",
