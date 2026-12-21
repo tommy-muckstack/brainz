@@ -298,6 +298,14 @@ struct CaptureChecks {
         try await VideoFinish.shareReady(movie, narration: nil, to: silent)
         let silentTracks = try await AVURLAsset(url: silent).loadTracks(withMediaType: .audio)
         precondition(silentTracks.isEmpty)
+        let noEvents = VideoStyle(backdrop: .none, custom: .white, zoom: true, pointer: VideoPointer(moves: [], height: 0.04))
+        let unchanged = root.appendingPathComponent("Unchanged.mp4")
+        try await VideoFinish.render(silent, style: noEvents, clicks: [], trim: nil, to: unchanged)
+        precondition(files.contentsEqual(atPath: silent.path, andPath: unchanged.path), "No events should preserve the original bitstream")
+        let click = VideoClick(time: 0.5, x: 0.5, y: 0.5)
+        precondition(noEvents.needsRendering(clicks: [click]))
+        let pointer = VideoPointer(moves: [click], height: 0.04)
+        precondition(VideoStyle(backdrop: .none, custom: .white, zoom: false, pointer: pointer).needsRendering(clicks: []))
         let spoken = root.appendingPathComponent("Narration.aiff"), narration = root.appendingPathComponent("Microphone.caf")
         for (tool, arguments) in [("/usr/bin/say", ["-o", spoken.path, "Checkout"]),
                                   ("/usr/bin/afconvert", ["-f", "caff", "-d", "LEF32@48000", "-c", "1", spoken.path, narration.path])] {
@@ -305,14 +313,15 @@ struct CaptureChecks {
             process.waitUntilExit()
         }
         for style in [VideoStyle(backdrop: .none, custom: .white, zoom: false),
+                      VideoStyle(backdrop: .honey, custom: .white, zoom: false, pointer: pointer),
                       VideoStyle(backdrop: .ocean, custom: .white, zoom: true),
                       VideoStyle(backdrop: .custom, custom: .green, zoom: false)] {
             let output = root.appendingPathComponent("Screen-\(style.backdrop.rawValue).mp4")
             try await VideoFinish.finish(capture: movie, narration: VideoNarration(url: narration, offset: 0.2, gain: 2,
                                                                                     mutes: [VideoSpan(start: 1, end: 1.4)]),
-                                         style: style, clicks: [VideoClick(time: 0.5, x: 0.5, y: 0.5)], to: output)
+                                         style: style, clicks: [click], to: output)
             // A styled video keeps its clean master beside it for the editor.
-            precondition(regular(root.appendingPathComponent(VideoEdit.master)) == style.restyles, "\(style.backdrop): master")
+            precondition(regular(root.appendingPathComponent(VideoEdit.master)) == (style.backdrop != .none), "\(style.backdrop): master")
             let asset = AVURLAsset(url: output)
             let videoTracks = try await asset.loadTracks(withMediaType: .video)
             let audioTracks = try await asset.loadTracks(withMediaType: .audio)
@@ -337,6 +346,16 @@ struct CaptureChecks {
                 }
             }
             if style.backdrop == .ocean { precondition(pixels.blueComponent > 0.6) }
+            if style.backdrop == .honey {
+                let bitmap = NSBitmapImageRep(cgImage: image)
+                guard let opposite = bitmap.colorAt(x: bitmap.pixelsWide - 3, y: bitmap.pixelsHigh - 3),
+                      let shadow = bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh - 21),
+                      let margin = bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh - 3) else {
+                    throw CaptureError.recordingFailed
+                }
+                precondition(pixels.greenComponent > opposite.greenComponent + 0.12, "Honey gradient orientation")
+                precondition(shadow.redComponent < margin.redComponent - 0.03, "Shadow under the card")
+            }
             VideoFinish.poster(for: output, to: root.appendingPathComponent("Poster.png"))
             precondition(regular(root.appendingPathComponent("Poster.png")))
         }
