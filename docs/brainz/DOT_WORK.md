@@ -1,5 +1,7 @@
 # Work from the Brainz avatar
 
+See [Quick Actions, Recent and Watch](QUICK_ACTIONS.md) for the macOS selection Service, opt-in work tabs, source review, privacy controls and notification-only Actions.
+
 ## Start locally
 
 Open the avatar to capture a screenshot, record a meeting, or create a sticky.
