@@ -398,6 +398,13 @@ enum WindowAccess {
 
 @MainActor
 final class WindowManager: NSObject, ObservableObject {
+    @Published var projectVisible = false
+    @Published var presenting = false
+    lazy var projects: ProjectSession = {
+        let session = ProjectSession()
+        session.manager = self
+        return session
+    }()
     @Published private(set) var trusted = false
     @Published private(set) var apps: [NSRunningApplication] = []
     @Published private(set) var selected: NSRunningApplication?
@@ -468,6 +475,17 @@ final class WindowManager: NSObject, ObservableObject {
             do { try await Task.sleep(for: .milliseconds(750)) } catch { return }
             guard let self else { return }
             self.refresh()
+            if !self.presenting {
+                let screens = self.areas
+                for entry in self.undoFrames {
+                    if let frame = entry.target.bounds, !screens.contains(where: { $0.intersects(frame) }) {
+                        if !entry.target.window.place(Placement.fit(frame, in: screens), from: frame) {
+                            self.feedback = "A window could not return to this display."
+                        }
+                    }
+                }
+                self.projects.changedScreens()
+            }
         }
     }
 
@@ -484,6 +502,7 @@ final class WindowManager: NSObject, ObservableObject {
     }
 
     func dismiss() {
+        if projectVisible { projects.clear() }
         outline(nil)
         swap = nil
         recordingKey = nil
@@ -549,7 +568,7 @@ final class WindowManager: NSObject, ObservableObject {
     }
 
     @Published fileprivate var plan = Arrangement<PaneApp>()
-    @Published fileprivate var feedback = ""
+    @Published var feedback = ""
     @Published var single = false
     @Published private var accessHint = ""
 
@@ -852,6 +871,14 @@ struct WindowsView: View {
     @Stored private var resizing = false
 
     var body: some View {
+        if manager.projectVisible {
+            ProjectLayoutView(session: manager.projects, manager: manager)
+        } else {
+            manual
+        }
+    }
+
+    private var manual: some View {
         VStack(spacing: 11) {
             HStack {
                 Picker("Mode", selection: $manager.single) {

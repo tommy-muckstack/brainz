@@ -9,7 +9,13 @@ import AppKit
     let windows = desktop.windows
     switch action {
     case 0: windows.start(register)
-    case 1: desktop.show()
+    case 1:
+        windows.projectVisible = false
+        desktop.show()
+    case 2...4:
+        guard let bytes, let project = try? JSONDecoder().decode(ProjectScope.self, from: Data(bytes: bytes, count: length)),
+              project.valid else { return false }
+        windows.projects.handle(action, project)
     case 1000...: windows.shortcut(Int(action - 1000))
     default: return false
     }

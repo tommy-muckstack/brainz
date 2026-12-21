@@ -45,7 +45,44 @@ struct ToolsChecks {
         precondition(Palette.colors("#DE5278").map(Palette.hex).first == "#DE5278")
         precondition(Palette.colors("123456").count == 5)
         checkWindows()
+        try checkWorkspaces()
         print("Passed timer, conversion, time zone, palette, layout, pane assignment, split sizing, swap, rollback and restore checks")
+    }
+
+    static func checkWorkspaces() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let a = ProjectScope(directory: root.path, brain: String(repeating: "a", count: 64), projectID: "sample", name: "Demo")
+        let b = ProjectScope(directory: root.path, brain: String(repeating: "b", count: 64), projectID: "sample", name: "Demo")
+        let screen = CGRect(x: -1441, y: 26, width: 1441, height: 831)
+        let desk = UUID().uuidString
+        func slot(_ display: String, _ index: Int, unique: Bool = true) -> DeskSlot {
+            DeskSlot(bundle: "org.example.Test", display: display, frame: Tiling.desk.frames(in: screen)[index], area: screen, unique: unique)
+        }
+        let left = slot(desk, 0), right = slot(desk, 2)
+        precondition(left.frame(in: screen) == Tiling.desk.frames(in: screen)[0])
+        let laptop = DeskLayout(projectID: "sample", profile: ["built-in"], resume: false, automatic: false, slots: [slot("built-in", 1)])
+        let wide = DeskLayout(projectID: "sample", profile: [desk], resume: true, automatic: false, slots: [left, right])
+        try LayoutStore.update(a, profile: laptop.profile, with: laptop)
+        try LayoutStore.update(a, profile: wide.profile, with: wide)
+        let saved = try LayoutStore.load(a), untouched = try LayoutStore.load(b)
+        precondition(saved.layouts.count == 2 && untouched.layouts.isEmpty)
+        let ambiguous = [left.bundle: [1, 2]]
+        precondition(wide.match(available: ambiguous, live: [:]).isEmpty)
+        precondition(wide.match(available: ambiguous, live: [left.id: 1, right.id: 1]).count == 1)
+        precondition(wide.match(available: ambiguous, live: [left.id: 2, right.id: 1]).count == 2)
+        precondition(wide.match(available: [left.bundle: [3]], live: [left.id: 2, right.id: 1]).isEmpty)
+        precondition(laptop.match(available: [left.bundle: [3]], live: [:]).count == 1)
+        precondition(laptop.match(available: ambiguous, live: [:]).isEmpty)
+        try LayoutStore.update(a, profile: wide.profile, with: nil)
+        let remaining = try LayoutStore.load(a)
+        precondition(remaining.layouts == [laptop])
+        for bytes in [Data("bad data".utf8), Data(#"{"version":2,"layouts":[]}"#.utf8)] {
+            try bytes.write(to: a.url)
+            do { try LayoutStore.update(a, profile: laptop.profile, with: laptop); preconditionFailure("overwritten") }
+            catch { let old = try Data(contentsOf: a.url); precondition(old == bytes) }
+        }
+        print("Passed workspace scope, persistence, display round trip, matching and recovery checks")
     }
 
     static func checkWindows() {

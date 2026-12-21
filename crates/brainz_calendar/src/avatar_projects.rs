@@ -84,6 +84,20 @@ impl Projects {
         (root.join("codex").join(key), crate::dot_work::Mode::Codex)
     }
 
+    pub(crate) fn layout_context(&self) -> Option<Vec<u8>> {
+        let pin = self.selected_pin()?;
+        let file = self.file.as_ref()?;
+        let key = file.file_stem()?.to_str()?;
+        let directory = file.parent()?.parent()?.join("desktop-layouts");
+        serde_json::to_vec(&serde_json::json!({
+            "directory": directory,
+            "brain": key,
+            "projectID": pin.id,
+            "name": pin.name
+        }))
+        .ok()
+    }
+
     pub fn selected_pin(&self) -> Option<&Pin> {
         self.pins
             .iter()
@@ -242,6 +256,29 @@ pub fn note_text(brain: &Path, relative: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_layouts_use_the_canonical_pin_key_and_stable_id() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().join("avatar-projects");
+        let context = |root: &Path| -> Result<Vec<u8>> {
+            fs::create_dir_all(root)?;
+            let mut projects = Projects::load(&data, Some(root))?;
+            projects.selected = Some("growth".into());
+            let initial = projects.layout_context().context("missing layout scope")?;
+            projects.edit(Change::Color)?;
+            projects.edit(Change::First)?;
+            assert_eq!(projects.layout_context(), Some(initial.clone()));
+            projects.edit(Change::Remove)?;
+            assert!(projects.layout_context().is_none());
+            Ok(initial)
+        };
+        assert_ne!(
+            context(&temp.path().join("one"))?,
+            context(&temp.path().join("two"))?
+        );
+        Ok(())
+    }
+
     #[test]
     fn meeting_projects_require_a_single_explicit_match() {
         let mut projects = Projects {

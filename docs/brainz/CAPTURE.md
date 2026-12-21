@@ -588,4 +588,4 @@ tools=/Applications/Brainz.app/Contents/MacOS/brainz-tools
 "$tools" palette '#E6BE58'
 ```
 
-Run the local checks with `swiftc -parse-as-library -D TOOLS_TEST script/brainz-tools.swift script/brainz-windows.swift script/brainz-tools-test.swift -o target/tools-test && target/tools-test`.
+Run the local checks with `swiftc -parse-as-library -D TOOLS_TEST script/brainz-tools.swift script/brainz-windows.swift script/brainz-workspaces.swift script/brainz-tools-test.swift -o target/tools-test && target/tools-test`.

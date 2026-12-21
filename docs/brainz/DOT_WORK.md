@@ -242,7 +242,19 @@ to pair it with an open Markdown note or canvas in this Brain. **Edit**
 lets you pin the current file as another project, cycle tab colors, move
 a pin first or unpin it. Unpinning leaves files in place.
 
-**Resume workspace** opens only the saved file. **Next** offers a linked
+Choose a project in the Work gear, then **Edit → Window layout…**.
+Choose **Add windows from…**, check individual windows and save. Each
+project has a separate layout per display setup on this Mac. Use **Update
+layout**, **Restore layout** or **Forget layout** for the current setup.
+Select **Always restore when this setup reconnects** only if you want
+automatic placement. Otherwise a matching setup offers a restore.
+
+**Resume workspace** opens the saved file and then restores its layout
+if **Restore with Resume workspace** was checked. Missing or ambiguous
+windows require a choice. **Undo** moves unchanged windows back and keeps
+the note open. Project layouts live under `desktop-layouts/<key>.json`
+in local app data. They store display identifiers, app identifiers and
+relative bounds, without window titles or document paths. **Next** offers a linked
 review, result or tagged meeting document separately. This prepares visible
 context for a live session with you. Brainz does not launch or monitor
 Skydive. A project filters the crew, decisions and results together.

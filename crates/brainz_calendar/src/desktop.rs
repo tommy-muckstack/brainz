@@ -5,6 +5,9 @@ type Dispatch = unsafe extern "C" fn(u32, *const u8, usize, Register) -> bool;
 
 pub(crate) const INIT: u32 = 0;
 pub(crate) const TOOLS: u32 = 1;
+pub(crate) const PROJECT: u32 = 2;
+pub(crate) const RESUME: u32 = 3;
+pub(crate) const UNPIN: u32 = 4;
 pub(crate) const FIRST_KEY: u32 = 1000;
 
 fn load() -> Option<Dispatch> {
