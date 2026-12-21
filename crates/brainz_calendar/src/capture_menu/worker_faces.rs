@@ -363,6 +363,21 @@ pub(super) struct Portrait {
 }
 
 impl Face {
+    pub(super) fn from_look(look: quick_capture::AvatarLook) -> Self {
+        let (body, color) = look.artwork();
+        let face = FACES
+            .iter()
+            .find(|face| face.body == body)
+            .copied()
+            .unwrap_or(Face {
+                body,
+                color,
+                eye_y: 45.,
+                character: Character::Gumdrop,
+            });
+        Self { color, ..face }
+    }
+
     pub(super) fn miniature(self, phase: f32) -> Div {
         let mut portrait = self.portrait(None);
         portrait.pose.lift = 10. * phase;
@@ -418,7 +433,14 @@ impl Portrait {
             ui::BRAINZ_TAB_COLORS
                 .iter()
                 .find(|(name, _)| *name == face.color)
-                .map_or(0x9aa5b1, |(_, color)| *color)
+                .map_or(
+                    if face.color == "Orange" {
+                        0xf0572a
+                    } else {
+                        0x9aa5b1
+                    },
+                    |(_, color)| *color,
+                )
         };
         let oval = |x: f32, y: f32, w: f32, h: f32, fill: u32| {
             div()
@@ -437,7 +459,11 @@ impl Portrait {
                 face.eye_y + 10. - height / 2. - pose.look_up,
                 11.,
                 height,
-                0x2b2b2b,
+                if face.color == "Black" {
+                    0xf3f0e8
+                } else {
+                    0x2b2b2b
+                },
             )
         };
         div()

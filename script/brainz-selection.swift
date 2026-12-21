@@ -337,9 +337,12 @@ final class SelectionOverlayCoordinator {
         for monitor in keyMonitors { NSEvent.removeMonitor(monitor) }
         keyMonitors = []
         for window in childWindows {
+            window.ignoresMouseEvents = true
+            window.disableCursorRects()
             window.orderOut(nil)
         }
         NSCursor.pop()
+        NSCursor.arrow.set()
     }
 
     private func installEscapeMonitors() {
@@ -378,7 +381,18 @@ final class SelectionOverlayCoordinator {
     func handleSelectionStart(at point: CGPoint) {
         guard !windowMode else { handleMove(at: point); return }
         selectionStart = point
-        idleTimer?.invalidate(); idleTimer = nil
+        idleTimer?.invalidate()
+        // A release delivered to another app or display can bypass mouseUp.
+        // Do not leave a frozen desktop with the idle timeout suspended.
+        let monitor = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isShowing, self.selectionStart != nil,
+                      NSEvent.pressedMouseButtons & 1 == 0 else { return }
+                self.handleSelectionEnd(at: NSEvent.mouseLocation)
+            }
+        }
+        idleTimer = monitor
+        RunLoop.main.add(monitor, forMode: .common)
         updateAll(current: point)
     }
 
@@ -499,14 +513,6 @@ final class SelectionOverlayView: NSView {
         return nil
     }
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if window != nil {
-            NSCursor.crosshair.set()
-            window?.invalidateCursorRects(for: self)
-        }
-    }
-
     override func resetCursorRects() {
         super.resetCursorRects()
         addCursorRect(bounds, cursor: .crosshair)
@@ -523,6 +529,7 @@ final class SelectionOverlayView: NSView {
     }
 
     override func cursorUpdate(with event: NSEvent) {
+        guard coordinator?.isShowing == true else { return }
         NSCursor.crosshair.set()
     }
 

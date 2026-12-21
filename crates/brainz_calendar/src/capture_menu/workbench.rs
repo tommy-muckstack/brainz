@@ -929,7 +929,9 @@ impl MenuView {
         IconButton::new("background-settings", IconName::BrainzSettings)
             .tab_index(0_isize)
             .aria_label("Crew settings")
-            .tooltip(ui::Tooltip::text("Projects, automation and access"))
+            .tooltip(ui::Tooltip::text(
+                "Activity, projects, automation and access",
+            ))
             .toggle_state(self.background_edit)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.background_edit = !this.background_edit;
@@ -1912,19 +1914,7 @@ impl MenuView {
                             }),
                     )
                     .children(queue)
-                    .child(
-                        IconButton::new("activity", IconName::HistoryRerun)
-                            .tab_index(0_isize)
-                            .aria_label("Open local activity")
-                            .tooltip(ui::Tooltip::text("Activity on this Mac"))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_activity(window, cx)),
-                            ),
-                    )
-                    .when(
-                        codex || self.brain.is_some() || !self.projects.pins.is_empty(),
-                        |row| row.child(self.background_button(cx)),
-                    ),
+                    .child(self.background_button(cx)),
             )
             .when_some(self.observing.filter(|_| codex), |panel, id| {
                 let colors = cx.theme().colors();
@@ -2041,7 +2031,16 @@ impl MenuView {
                 })
             });
         if self.background_edit {
-            panel = panel.child(self.project_row(cx));
+            panel = panel
+                .child(
+                    Button::new("activity", "Activity on this Mac")
+                        .start_icon(Icon::new(IconName::HistoryRerun).size(IconSize::Small))
+                        .tab_index(0_isize)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_activity(window, cx)),
+                        ),
+                )
+                .child(self.project_row(cx));
             if codex {
                 panel = panel
                     .child(self.agent_settings(cx))
