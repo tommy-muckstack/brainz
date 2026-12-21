@@ -2828,6 +2828,73 @@ mod tests {
     }
 
     #[gpui::test]
+    fn inline_chat_approval_stays_in_the_document_and_checks_the_brain(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::codex_work::meeting::tests;
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let directory = tempfile::tempdir().expect("fixture");
+        let root = directory.path();
+        let work: Work = serde_json::from_value(serde_json::json!({
+            "id":Uuid::new_v4(),"title":"Product review","status":"ready","result":"Leave this draft alone",
+            "milestone":"Finished","updated_at":chrono::Utc::now()
+        })).expect("fixture");
+        let child = tests::install_chat_approval(root, work.clone()).expect("install prompt");
+        let (note, cx) = cx.add_window_view(|window, cx| {
+            ResultNote::new(
+                root.into(),
+                work,
+                "Growth".into(),
+                worker_faces::FACES[0],
+                true,
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(px(940.), px(600.)));
+        cx.run_until_parked();
+        let preview = cx
+            .debug_bounds("chat-approval-preview")
+            .expect("inline preview");
+        let approve = cx.debug_bounds("chat-approve").expect("one-time approval");
+        let input = cx.debug_bounds("result-input").expect("composer");
+        assert!(preview.bottom() <= approve.top() && approve.bottom() < input.top());
+        cx.simulate_click(approve.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            codex_work::artifact(root, child)
+                .expect("still pending")
+                .status,
+            Status::NeedsYou
+        );
+        cx.simulate_click(input.center(), Default::default());
+        cx.simulate_keystrokes("h i");
+        cx.run_until_parked();
+        let deny = cx.debug_bounds("chat-deny").expect("deny here");
+        cx.simulate_click(deny.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            codex_work::artifact(root, child).expect("denied").status,
+            Status::Stopped
+        );
+        assert!(cx.debug_bounds("chat-approve").is_none());
+        note.read_with(cx, |note, cx| {
+            assert_eq!(note.editor.read(cx).text(cx), "Leave this draft alone");
+            assert_eq!(
+                note.brief.as_ref().expect("brief").input.read(cx).text(cx),
+                "hi"
+            );
+        });
+        tests::uninstall_artifact(root).expect("remove fixture");
+    }
+
+    #[gpui::test]
     fn approval_artifact_preserves_literal_preview_and_revision_input(
         cx: &mut gpui::TestAppContext,
     ) {

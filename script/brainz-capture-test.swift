@@ -807,6 +807,18 @@ struct CaptureChecks {
         precondition(unknown.labels == ["Speaker 2", "Speaker 3", "Speaker 2", "Call"] && unknown.learned.isEmpty)
         precondition(unknown.questions.map(\.label) == ["Speaker 2", "Speaker 3"]
                      && unknown.questions[0].candidates == ["Ada", "Grace", "Lin"])
+        let shifted = Speakers.resolve(phrases, three, guests: ["Ada", "Grace"], library: [], mixOffset: 0.5)
+        precondition(shifted.questions[0].clips == [.init(start: 0.5, duration: 4.5), .init(start: 9.7, duration: 12 - 9.2)])
+        precondition(shifted.questions[1].clips?.count == 1)
+        let overlap = voices + [Speakers.Segment(speaker: "3", start: 2, end: 3),
+                                Speakers.Segment(speaker: "7", start: 20, end: 45)]
+        let clips = Speakers.clips(for: "7", segments: overlap, offset: 0)
+        precondition(clips.count == 2 && clips.first == .init(start: 20, duration: 5) && clips.last?.start == 9.2)
+        let clean = Speakers.clips(for: "7", segments: voices, offset: 0.5, excluding: [0..<3, 9..<15])
+        precondition(clean == [.init(start: 3, duration: 2)])
+        let legacy = Data(#"{"label":"Speaker 2","embedding":[],"quote":"hi","candidates":["Ada"]}"#.utf8)
+        let oldQuestion = try JSONDecoder().decode(Speakers.Question.self, from: legacy)
+        precondition(oldQuestion.clips == nil)
         // One-to-one: the one voice is the one guest, learned for next time.
         let solo = Speakers.Analysis(segments: [Speakers.Segment(speaker: "1", start: 0, end: 40)], voices: ["1": unit(4)])
         let pair = Speakers.resolve(phrases, solo, guests: ["Ada"], library: [])
@@ -892,6 +904,13 @@ struct CaptureChecks {
             let mixed = try AVAudioFile(forReading: output)
             let duration = Double(mixed.length) / mixed.processingFormat.sampleRate
             precondition((1.45...1.55).contains(duration))
+            let preview = try VoicePreview.read(output, start: 0.5, duration: 0.25)
+            precondition(preview.frameLength == AVAudioFrameCount(preview.format.sampleRate / 4))
+            let tail = try VoicePreview.read(output, start: 1, duration: 5)
+            precondition(Double(tail.frameLength) / tail.format.sampleRate < 0.6)
+            for (start, length) in [(-1.0, 1.0), (0, 6), (0, 0), (10, 1), (Double.nan, 1)] {
+                precondition((try? VoicePreview.read(output, start: start, duration: length)) == nil)
+            }
             precondition(tracks.allSatisfy { !files.fileExists(atPath: $0.url.path) })
             print("PASS offset microphone and system audio mixed to M4A")
         }

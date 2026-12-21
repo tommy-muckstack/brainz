@@ -1436,6 +1436,46 @@ enum Speakers {
         let embedding: [Float]
         let quote: String
         var candidates: [String]
+        var clips: [Clip]? = nil
+    }
+
+    struct Clip: Codable, Equatable {
+        let start: Double
+        let duration: Double
+    }
+
+    // The mix starts with whichever track began first. The speaker analysis
+    // starts at the first sample of the call track, which can be later.
+    static func clips(for voice: String, segments: [Segment], offset: Double,
+                      excluding microphone: [Range<Double>] = []) -> [Clip] {
+        let others = segments.compactMap { segment -> Range<Double>? in
+            guard segment.speaker != voice, segment.end > segment.start else { return nil }
+            return (segment.start + offset)..<(segment.end + offset)
+        }
+        let blocked = (others + microphone).sorted { $0.lowerBound < $1.lowerBound }
+        var choices = [Clip]()
+        func offer(_ start: Double, _ end: Double) {
+            if end - start >= 1 { choices.append(Clip(start: start, duration: min(5, end - start))) }
+        }
+        var index = 0
+        for segment in segments.filter({ $0.speaker == voice }).sorted(by: { $0.start < $1.start }) {
+            var start = max(0, segment.start) + offset
+            let end = segment.end + offset
+            while index < blocked.count && blocked[index].upperBound <= start { index += 1 }
+            for overlap in blocked[index...] {
+                if overlap.lowerBound >= end { break }
+                offer(start, overlap.lowerBound)
+                start = max(start, overlap.upperBound)
+                if start >= end { break }
+            }
+            offer(start, end)
+        }
+        choices.sort { $0.duration == $1.duration ? $0.start < $1.start : $0.duration > $1.duration }
+        guard let first = choices.first else { return [] }
+        guard let second = choices.first(where: {
+            $0.start >= first.start + first.duration || first.start >= $0.start + $0.duration
+        }) else { return [first] }
+        return [first, second]
     }
 
     struct Resolution: Equatable {
@@ -1451,7 +1491,8 @@ enum Speakers {
     /// who it is, and Brainz learns them. Everyone else is Speaker 2, 3… and
     /// gets a question with the invitees still unaccounted for.
     static func resolve(_ phrases: [(Double, Double, String)], _ analysis: Analysis?, guests: [String],
-                        library: [VoiceLibrary.Profile]) -> Resolution {
+                        library: [VoiceLibrary.Profile], mixOffset: Double = 0,
+                        microphone: [Range<Double>] = []) -> Resolution {
         guard let analysis else { return Resolution(labels: nil) }
         let owners = phrases.map { start, end, _ -> String? in
             var best: (String, Double)?
@@ -1514,7 +1555,9 @@ enum Speakers {
                 let said = zip(owners, phrases).filter { $0.0 == voice }.map { $0.1.2 }
                 let quote = said.first { $0.split(separator: " ").count >= 5 } ?? said.first ?? ""
                 questions.append(Question(label: label, embedding: print, quote: String(quote.prefix(160)),
-                                          candidates: Array(open.prefix(4))))
+                                          candidates: Array(open.prefix(4)),
+                                          clips: clips(for: voice, segments: analysis.segments, offset: mixOffset,
+                                                       excluding: microphone)))
             }
         }
         return Resolution(labels: labels, learned: learned, questions: questions)
@@ -1739,7 +1782,9 @@ enum CallTranscript {
         guard #available(macOS 26.0, *) else { return [] }
         var lines = [(Double, MeetingLine)]()
         var resolution: Speakers.Resolution?
-        for source in sources {
+        let first = sources.map(\.offset).min() ?? 0
+        var microphone = [Range<Double>]()
+        for source in sources.sorted(by: { $0.speaker == "Me" && $1.speaker != "Me" }) {
             let url = folder.appendingPathComponent(source.file)
             guard !source.file.contains("/"), regular(url) else { throw CaptureError.badAudio }
             do {
@@ -1747,9 +1792,14 @@ enum CallTranscript {
                 // The call side can hold several people on one track: name
                 // each voice when the separation helper tells them apart.
                 var labels: [String]?
-                if source.speaker == "Call" && speakers.all == nil {
+                let mixOffset = source.offset - first
+                if source.speaker == "Me" {
+                    for (start, end, _) in phrases where end > start {
+                        microphone.append((mixOffset + start)..<(mixOffset + end))
+                    }
+                } else if source.speaker == "Call" && speakers.all == nil {
                     let resolved = Speakers.resolve(phrases, Speakers.analyze(url), guests: guests,
-                                                    library: voices?.profiles ?? [])
+                                                    library: voices?.profiles ?? [], mixOffset: mixOffset, microphone: microphone)
                     labels = resolved.labels
                     resolution = resolved
                 }

@@ -158,6 +158,12 @@ A job that was interrupted resumes when the next meeting starts. After three
 failed attempts the audio is kept and the marker becomes
 `Transcribe.failed.json`.
 
+**Ask about a meeting.** If Brain notes is set to **Auto-read**, chat can
+use matching notes and the saved transcript to answer your question.
+With **Review**, chat shows which sources your provider would receive
+excerpts from. Choose **Approve once** or **Deny** right there. If Brainz
+closed while you were reviewing, choose **Check sources again**.
+
 **Who said what.** Click a remote name or **Call** in the recorder, the
 brief’s **Speakers** section, the live transcript or an interview quote.
 Choose an invitee or type a name. **This turn** applies until the next
@@ -176,7 +182,11 @@ several people, so the job separates its voices on this Mac with
 2. If exactly one voice and one invitee are left, that is who it is. On a
    one-to-one call that's every call, and Brainz learns the voice.
 3. Anyone else is Speaker 2, Speaker 3… and the avatar asks "Who was Speaker
-   2?" with the remaining invitees as choices. Your answer teaches Brainz the
+   2?" with the remaining invitees as choices. Click **Play clip 1** or
+   **Play clip 2** when available to hear up to five seconds from the saved
+   meeting. Older meetings use approximate transcript times. Hover over a
+   shortened name to see the full address. Choose **Not sure** to skip.
+   Picking a name teaches Brainz the
    voice, settles the last voice by elimination, and renames the speaker in
    `Text.md` and the Brain transcript. Open questions are kept in `Voices.json`
    beside the meeting's audio for a week.

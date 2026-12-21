@@ -757,6 +757,12 @@ fn notice_size(kind: &NoticeKind, _actions: &NoticeActions, cx: &App) -> Size<Pi
     // The text follows the UI font size, so the card grows with it.
     let scale =
         (f32::from(theme_settings::ThemeSettings::get_global(cx).ui_font_size(cx)) / 16.).max(1.);
+    if let NoticeKind::Voice(question) = kind {
+        return Size {
+            width: (px(316.) * scale).round(),
+            height: (px(88. + 26. * question.candidates.len() as f32) * scale).round(),
+        };
+    }
     if matches!(kind, NoticeKind::Call(..)) {
         return Size {
             width: (px(316.) * scale).round(),
@@ -857,7 +863,14 @@ pub fn sync_notice(cx: &mut App) {
             let changed = notice
                 .update(cx, |notice, _, cx| {
                     let changed = notice.kind.key() != kind.key();
+                    let voice_updated = matches!((&notice.kind, &kind),
+                        (NoticeKind::Voice(old), NoticeKind::Voice(new)) if old != new);
+                    if changed || voice_updated {
+                        notice.playback = None;
+                        notice.playback_failed = false;
+                    }
                     if changed
+                        || voice_updated
                         || notice.actions != actions
                         || matches!(kind, NoticeKind::Free { .. })
                     {
@@ -4072,6 +4085,8 @@ impl Render for MenuView {
 pub struct NoticeView {
     kind: NoticeKind,
     actions: NoticeActions,
+    playback: Option<(usize, gpui::Task<()>)>,
+    playback_failed: bool,
     /// The brief Auto-prep finished for this meeting, with its work folder.
     brief: Option<(PathBuf, uuid::Uuid)>,
     _transparency: gpui::Subscription,
@@ -4088,6 +4103,8 @@ impl NoticeView {
         Self {
             kind,
             actions,
+            playback: None,
+            playback_failed: false,
             brief: None,
             _transparency: keep_transparent(window, cx),
             _tick: cx.spawn(async move |this, cx| {
@@ -4140,7 +4157,37 @@ impl NoticeView {
         }
     }
 
+    fn toggle_clip(&mut self, index: usize, cx: &mut Context<Self>) {
+        let NoticeKind::Voice(question) = &self.kind else {
+            return;
+        };
+        let Some(&clip) = question.clips.get(index) else {
+            return;
+        };
+        let id = question.id;
+        let previous = self.playback.take().map(|(playing, _)| playing);
+        self.playback_failed = false;
+        cx.notify();
+        if previous == Some(index) {
+            return;
+        }
+        let brain = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(native_capture::voices::play(brain, id, clip))
+                .await;
+            this.update(cx, |notice, cx| {
+                notice.playback = None;
+                notice.playback_failed = result.log_err().is_none();
+                cx.notify();
+            })
+            .log_err();
+        });
+        self.playback = Some((index, task));
+    }
+
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.playback = None;
         if let NoticeKind::Call(card, ..) = &self.kind {
             cx.default_global::<MenuState>().calls.dismiss(card.id);
         } else {
@@ -4572,7 +4619,9 @@ impl Render for NoticeView {
             NoticeKind::Voice(question) => (
                 IconName::BrainzMeeting,
                 format!("Who was {} in {}?", question.label, question.title).into(),
-                if question.quote.is_empty() {
+                if self.playback_failed {
+                    "Couldn’t play this clip. Try again.".into()
+                } else if question.quote.is_empty() {
                     "Brainz will know their voice next time".into()
                 } else {
                     format!("\u{201c}{}\u{201d}", question.quote).into()
@@ -4580,6 +4629,8 @@ impl Render for NoticeView {
             ),
         };
         let mut buttons = Vec::new();
+        let mut candidates = Vec::new();
+        let mut voice_controls = Vec::new();
         match &self.kind {
             NoticeKind::Call(..) => unreachable!(),
             NoticeKind::Meeting(event) if !event.has_guests() => {}
@@ -4709,12 +4760,41 @@ impl Render for NoticeView {
                 )
             }
             NoticeKind::Voice(question) => {
+                for (index, _) in question.clips.iter().enumerate() {
+                    let playing = self
+                        .playback
+                        .as_ref()
+                        .is_some_and(|(active, _)| *active == index);
+                    let action = if playing { "Stop" } else { "Play" };
+                    let icon = if playing {
+                        IconName::Stop
+                    } else {
+                        IconName::PlayFilled
+                    };
+                    voice_controls.push(
+                        Button::new(
+                            ("voice-clip", index),
+                            format!("{action} clip {}", index + 1),
+                        )
+                        .style(ButtonStyle::Filled)
+                        .size(ButtonSize::Default)
+                        .label_size(LabelSize::Small)
+                        .start_icon(Icon::new(icon).size(IconSize::XSmall))
+                        .aria_label(format!("{action} {} clip {}", question.label, index + 1))
+                        .tab_index(0_isize)
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_clip(index, cx))),
+                    );
+                }
                 for (index, name) in question.candidates.iter().enumerate() {
                     let (asked, name) = (question.clone(), name.clone());
-                    buttons.push(
+                    candidates.push(
                         Button::new(("brainz-notice-voice", index), name.clone())
-                            .style(ButtonStyle::Subtle)
-                            .size(ButtonSize::Compact)
+                            .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                            .size(ButtonSize::Default)
+                            .full_width()
+                            .truncate(true)
+                            .tooltip(ui::Tooltip::text(name.clone()))
+                            .tab_index(0_isize)
                             .label_size(LabelSize::Small)
                             .aria_label(format!("{} was {name}", asked.label))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -4724,10 +4804,11 @@ impl Render for NoticeView {
                     );
                 }
                 let asked = question.clone();
-                buttons.push(
+                voice_controls.push(
                     Button::new("brainz-notice-voice-skip", "Not sure")
                         .style(ButtonStyle::Subtle)
-                        .size(ButtonSize::Compact)
+                        .size(ButtonSize::Default)
+                        .tab_index(0_isize)
                         .label_size(LabelSize::Small)
                         .aria_label("Leave this voice unnamed")
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -4756,6 +4837,9 @@ impl Render for NoticeView {
             .border_1()
             .border_color(tint.unwrap_or(colors.text_accent))
             .bg(surface)
+            .when(matches!(self.kind, NoticeKind::Voice(_)), |card| {
+                card.overflow_hidden()
+            })
             .child(
                 h_flex()
                     .w_full()
@@ -4786,6 +4870,38 @@ impl Render for NoticeView {
                             .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))),
                     ),
             )
+            .when(!candidates.is_empty(), |card| {
+                card.child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1()
+                        .pr_1()
+                        .child(
+                            h_flex().w_full().justify_between().gap_1().children(
+                                voice_controls
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(index, button)| {
+                                        div()
+                                            .flex_none()
+                                            .debug_selector(move || {
+                                                format!("voice-control-{index}")
+                                            })
+                                            .child(button)
+                                    }),
+                            ),
+                        )
+                        .children(candidates.into_iter().enumerate().map(|(index, button)| {
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .debug_selector(move || format!("voice-choice-{index}"))
+                                .child(button)
+                        })),
+                )
+            })
             .when(!buttons.is_empty(), |this| {
                 this.child(h_flex().pl(px(22.)).gap_1().children(buttons).when(
                     matches!(self.kind, NoticeKind::Free { .. }),
@@ -4867,6 +4983,85 @@ mod tests {
             guest_names: Vec::new(),
             self_email: None,
         }
+    }
+
+    #[gpui::test]
+    fn voice_notice_keeps_clips_and_long_addresses_inside_the_card(cx: &mut gpui::TestAppContext) {
+        use native_capture::voices::{Clip, Question};
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let kind = NoticeKind::Voice(Arc::new(Question {
+            key: "voice-test".into(),
+            id: uuid::Uuid::new_v4(),
+            title: "Team meeting ".repeat(8),
+            label: "Speaker 2".into(),
+            quote: "A very long quote ".repeat(10),
+            candidates: (0..4)
+                .map(|index| format!("guest{index}@{}.example", "department".repeat(8)))
+                .collect(),
+            clips: vec![
+                Clip {
+                    start: 1.,
+                    duration: 5.,
+                },
+                Clip {
+                    start: 12.,
+                    duration: 3.,
+                },
+            ],
+        }));
+        let actions = NoticeActions::default();
+        let size = cx.update(|cx| notice_size(&kind, &actions, cx));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NoticeView::new(kind, actions, window, cx));
+        cx.simulate_resize(size);
+        cx.run_until_parked();
+        let mut right = px(3.);
+        let mut bottom = px(3.);
+        for control in ["voice-control-0", "voice-control-1", "voice-control-2"] {
+            let bounds = cx.debug_bounds(control).expect("clip or skip");
+            assert!(
+                bounds.left() >= right && bounds.right() < size.width - px(3.),
+                "{bounds:?}"
+            );
+            right = bounds.right();
+            bottom = bounds.bottom();
+        }
+        for choice in [
+            "voice-choice-0",
+            "voice-choice-1",
+            "voice-choice-2",
+            "voice-choice-3",
+        ] {
+            let bounds = cx.debug_bounds(choice).expect("invitee");
+            assert!(
+                bounds.left() > px(3.) && bounds.right() < size.width - px(3.),
+                "{bounds:?}"
+            );
+            assert!(
+                bounds.top() >= bottom
+                    && bounds.bottom() < size.height - px(3.)
+                    && bounds.size.height > px(15.),
+                "{bounds:?}"
+            );
+            bottom = bounds.bottom();
+        }
+        view.update(cx, |notice, cx| {
+            notice.toggle_clip(0, cx);
+            assert_eq!(notice.playback.as_ref().map(|value| value.0), Some(0));
+            notice.toggle_clip(1, cx);
+            assert_eq!(notice.playback.as_ref().map(|value| value.0), Some(1));
+            notice.toggle_clip(1, cx);
+            assert!(notice.playback.is_none());
+        });
+        view.update_in(cx, |notice, window, cx| {
+            notice.toggle_clip(0, cx);
+            notice.dismiss(window, cx);
+            assert!(notice.playback.is_none());
+        });
     }
 
     #[gpui::test]

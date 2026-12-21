@@ -779,6 +779,14 @@ struct BrainzCapture {
         case "transcribe":
             guard args.count == 2, let id = UUID(uuidString: args[1]) else { throw CaptureError.invalidCommand }
             try await TranscriptJob.run(root.appendingPathComponent(id.uuidString), workspace: workspace)
+        case "play-voice":
+            guard args.count == 4, let id = UUID(uuidString: args[1]),
+                  let start = Double(args[2]), let duration = Double(args[3]),
+                  try load(root, id).kind == .meeting else { throw CaptureError.invalidCommand }
+            let audio = root.appendingPathComponent(id.uuidString).appendingPathComponent(Kind.meeting.file)
+            try await Task.detached {
+                try VoicePreview.play(VoicePreview.read(audio, start: start, duration: duration))
+            }.value
         case "name-voice":
             // name-voice <meeting id> <Speaker N> <name>; an empty name means "not sure".
             guard args.count == 4, let id = UUID(uuidString: args[1]) else { throw CaptureError.invalidCommand }
@@ -987,6 +995,36 @@ struct PendingTranscript: Codable {
 
     func store(in folder: URL) throws {
         try JSONEncoder().encode(self).write(to: folder.appendingPathComponent(Self.file), options: .atomic)
+    }
+}
+
+enum VoicePreview {
+    // Only hand the player the requested frames, even if playback stalls.
+    static func read(_ url: URL, start: Double, duration: Double) throws -> AVAudioPCMBuffer {
+        guard start.isFinite, start >= 0, duration > 0, duration <= 5 else { throw CaptureError.badAudio }
+        let file = try AVAudioFile(forReading: url)
+        let format = file.processingFormat
+        let rate = format.sampleRate
+        guard rate > 0, rate <= 384000, start * rate < Double(file.length),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(duration * rate))
+        else { throw CaptureError.badAudio }
+        file.framePosition = AVAudioFramePosition(start * rate)
+        try file.read(into: buffer)
+        guard buffer.frameLength > 0 else { throw CaptureError.noAudio }
+        return buffer
+    }
+
+    static func play(_ buffer: AVAudioPCMBuffer) throws {
+        let engine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: buffer.format)
+        try engine.start()
+        defer { engine.stop() }
+        let finished = DispatchSemaphore(value: 0)
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { _ in finished.signal() }
+        player.play()
+        guard finished.wait(timeout: .now() + 8) == .success else { throw CaptureError.interrupted }
     }
 }
 
