@@ -2040,6 +2040,9 @@ impl ThreadView {
                 ThreadError::NoModelSelected => {
                     ("no_model_selected", None, "No model selected.".into())
                 }
+                ThreadError::OutOfCredits { message } => {
+                    ("out_of_credits", None, message.clone())
+                }
                 ThreadError::ApiError { provider } => (
                     "api_error",
                     None,
@@ -12259,6 +12262,9 @@ impl ThreadView {
                 false,
                 cx,
             ),
+            ThreadError::OutOfCredits { message } => {
+                self.render_out_of_credits_error(message.clone(), cx)
+            }
             ThreadError::NoModelSelected => self
                 .render_model_not_available_error(cx)
                 .unwrap_or_else(|| {
@@ -12821,6 +12827,23 @@ impl ThreadView {
                     .gap_0p5()
                     .child(self.upgrade_button(cx))
                     .child(self.create_copy_button(ERROR_MESSAGE)),
+            )
+            .dismiss_action(self.dismiss_error_button(cx))
+    }
+
+    /// Brainz: out of usage credits. Says so plainly and offers the model
+    /// picker, instead of the raw provider error.
+    fn render_out_of_credits_error(&self, message: SharedString, cx: &mut Context<Self>) -> Callout {
+        Callout::new()
+            .severity(Severity::Warning)
+            .icon(IconName::Warning)
+            .title("Out of usage credits")
+            .description("This model has no credits left. Pick another model to keep going.")
+            .actions_slot(
+                h_flex()
+                    .gap_0p5()
+                    .child(self.open_model_selector_button(cx))
+                    .child(self.create_copy_button(message)),
             )
             .dismiss_action(self.dismiss_error_button(cx))
     }

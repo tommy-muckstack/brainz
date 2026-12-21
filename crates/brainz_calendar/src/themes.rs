@@ -404,18 +404,28 @@ impl ThemesView {
         let config = self.config.clone();
         self._load = Some(cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { signals::load_signals(&repo, &config) })
+                .background_spawn(
+                    async move { signals::load_signals_even_if_stale(&repo, &config) },
+                )
                 .await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok(signals) => {
+                    Ok((signals, current)) => {
+                        // Out of date: keep showing these while a fresh pass
+                        // runs (once; its result reloads this view).
+                        if !current && this.reload_attempts < MAX_RELOAD_ATTEMPTS {
+                            this.reload_attempts += 1;
+                            log::info!("themes out of date; showing saved ones while refreshing");
+                            this.run_now(cx);
+                        } else {
+                            this.reload_attempts = 0;
+                        }
                         if let Some(insight) = &this.insight {
                             let context = crate::insights::themes_context(&signals);
                             insight.update(cx, |insight, cx| insight.set_context(context, cx));
                         }
                         this.signals = Some(signals);
                         this.error = None;
-                        this.reload_attempts = 0;
                     }
                     Err(error) => {
                         // A file another Brainz wrote, or a half-written one,

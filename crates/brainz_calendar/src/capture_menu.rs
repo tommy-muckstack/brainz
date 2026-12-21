@@ -1440,6 +1440,8 @@ pub struct MenuView {
     dot_changed: HashSet<uuid::Uuid>,
     dot_pending_stops: HashSet<uuid::Uuid>,
     _dot_refresh: gpui::Task<()>,
+    /// Keeps the Calendar row current while the menu stays open.
+    _calendar_refresh: gpui::Task<()>,
     /// Whether the menu sits above the avatar, and so grows upward from it.
     above: bool,
     needs_permission: bool,
@@ -1516,6 +1518,27 @@ impl MenuView {
         let panel_scroll = gpui::ScrollHandle::new();
         let (dot_root, mode) = projects.route(dot_root);
         let refresh_root = dot_root.clone();
+        // The background loop reads the calendar every minute; pick up what
+        // it read, and redraw so "in N min" labels keep counting down.
+        let calendar_refresh = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(20))
+                    .await;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        let latest = cx.default_global::<MenuState>().events.clone();
+                        if !latest.is_empty() || this.events.is_empty() {
+                            this.events = latest;
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        });
         let dot_refresh = cx.spawn(async move |this, cx| {
             loop {
                 let root = refresh_root.clone();
@@ -1706,6 +1729,7 @@ impl MenuView {
             dot_changed: HashSet::new(),
             dot_pending_stops: HashSet::new(),
             _dot_refresh: dot_refresh,
+            _calendar_refresh: calendar_refresh,
             above,
             needs_permission,
             copied: None,

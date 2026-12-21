@@ -261,7 +261,7 @@ fn pasted_text_preview(text: &str) -> String {
 
 /// Brainz: how long a send waits for a screenshot's OCR text before going
 /// without it.
-const OCR_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+const OCR_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// Brainz: text read from one attached image plus what it looks like.
 #[derive(Debug)]

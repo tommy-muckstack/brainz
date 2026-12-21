@@ -323,6 +323,12 @@ type MissingGlyphCallback = Box<dyn FnMut(&[MissingGlyph], &mut App) + 'static>;
 pub(crate) type KeystrokeObserver =
     Box<dyn FnMut(&KeystrokeEvent, &mut Window, &mut App) -> bool + 'static>;
 type QuitHandler = Box<dyn FnOnce(&mut App) -> LocalBoxFuture<'static, ()> + 'static>;
+
+thread_local! {
+    /// Where each quit handler still running was registered.
+    static PENDING_QUIT_HANDLERS: std::cell::RefCell<Vec<&'static std::panic::Location<'static>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 type WindowClosedHandler = Box<dyn FnMut(&mut App, WindowId)>;
 type ReleaseListener = Box<dyn FnOnce(&mut dyn Any, &mut App) + 'static>;
 type NewEntityListener = Box<dyn FnMut(AnyEntity, &mut Option<&mut Window>, &mut App) + 'static>;
@@ -1076,7 +1082,14 @@ impl App {
             .block_with_timeout(SHUTDOWN_TIMEOUT, futures)
             .is_err()
         {
-            log::error!("timed out waiting on app_will_quit");
+            let pending = PENDING_QUIT_HANDLERS.with_borrow(|pending| {
+                pending
+                    .iter()
+                    .map(|location| format!("{}:{}", location.file(), location.line()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
+            log::error!("timed out waiting on app_will_quit; still running: {pending}");
         }
         #[cfg(target_family = "wasm")]
         self.foreground_executor.spawn(futures).detach();
@@ -2455,8 +2468,22 @@ impl App {
 
     /// Register a callback to be invoked when the application is about to quit.
     /// It is not possible to cancel the quit event at this point.
+    #[track_caller]
     pub fn on_app_quit<Fut>(
         &self,
+        on_quit: impl FnMut(&mut App) -> Fut + 'static,
+    ) -> Subscription
+    where
+        Fut: 'static + Future<Output = ()>,
+    {
+        self.on_app_quit_from(std::panic::Location::caller(), on_quit)
+    }
+
+    /// [`Self::on_app_quit`], naming where it was registered so a handler
+    /// that outlives [`SHUTDOWN_TIMEOUT`] can be reported by name.
+    pub(crate) fn on_app_quit_from<Fut>(
+        &self,
+        location: &'static std::panic::Location<'static>,
         mut on_quit: impl FnMut(&mut App) -> Fut + 'static,
     ) -> Subscription
     where
@@ -2466,7 +2493,16 @@ impl App {
             (),
             Box::new(move |cx| {
                 let future = on_quit(cx);
-                future.boxed_local()
+                PENDING_QUIT_HANDLERS.with_borrow_mut(|pending| pending.push(location));
+                async move {
+                    future.await;
+                    PENDING_QUIT_HANDLERS.with_borrow_mut(|pending| {
+                        if let Some(index) = pending.iter().position(|at| *at == location) {
+                            pending.swap_remove(index);
+                        }
+                    });
+                }
+                .boxed_local()
             }),
         );
         activate();

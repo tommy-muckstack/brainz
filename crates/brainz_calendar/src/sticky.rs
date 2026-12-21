@@ -1241,6 +1241,14 @@ mod windows {
                 cx.set_global(settings);
                 theme_settings::init(theme::LoadThemes::JustBase, cx);
                 editor::init(cx);
+                // The real macOS keymap, so a shortcut the editor already
+                // binds (⌘U, ⌘I, Tab) can't silently win over the sticky's.
+                let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                    "keymaps/default-macos.json",
+                    cx,
+                )
+                .unwrap();
+                cx.bind_keys(bindings);
             });
         }
 
@@ -1461,6 +1469,54 @@ mod windows {
             cx.simulate_keystrokes("cmd-u");
             cx.run_until_parked();
             assert_eq!(text_and_cursor(&view, cx).0, "call mom");
+        }
+
+        #[gpui::test]
+        fn command_i_and_command_s_italicise_and_strike(cx: &mut TestAppContext) {
+            for (keys, expected) in [
+                ("cmd-i", "call <i>mom</i>"),
+                ("cmd-s", "call ~~mom~~"),
+                ("cmd-b", "call **mom**"),
+            ] {
+                init(cx);
+                let (view, cx) = open("call mom", cx);
+                view.update_in(cx, |view, window, cx| {
+                    window.focus(&view.editor.focus_handle(cx), cx);
+                    view.editor.update(cx, |editor, cx| {
+                        editor.change_selections(Default::default(), window, cx, |selections| {
+                            selections.select_ranges([
+                                editor::MultiBufferOffset(5)..editor::MultiBufferOffset(8)
+                            ])
+                        });
+                    });
+                });
+                cx.simulate_keystrokes(keys);
+                cx.run_until_parked();
+                assert_eq!(text_and_cursor(&view, cx).0, expected, "{keys}");
+            }
+        }
+
+        /// Tab on an empty checkbox indents it; Shift-Tab brings it back.
+        #[gpui::test]
+        fn tab_indents_an_empty_checkbox(cx: &mut TestAppContext) {
+            init(cx);
+            let (view, cx) = open("☐ milk", cx);
+            view.update_in(cx, |view, window, cx| {
+                window.focus(&view.editor.focus_handle(cx), cx);
+                view.editor.update(cx, |editor, cx| {
+                    editor.move_to_end(&editor::actions::MoveToEnd, window, cx)
+                });
+            });
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            cx.simulate_keystrokes("tab");
+            cx.run_until_parked();
+            assert_eq!(text_and_cursor(&view, cx), ("☐ milk\n    ☐ ".into(), 17));
+            cx.simulate_input("eggs");
+            cx.run_until_parked();
+            cx.simulate_keystrokes("shift-tab");
+            cx.run_until_parked();
+            assert_eq!(text_and_cursor(&view, cx).0, "☐ milk\n☐ eggs");
         }
 
         /// Enter at the very start of a plain line under a checkbox only

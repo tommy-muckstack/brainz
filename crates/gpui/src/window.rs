@@ -1853,22 +1853,35 @@ impl Window {
                     .log_err();
             }
         }));
-        platform_window.on_resize(Box::new({
-            let mut cx = cx.to_async();
-            move |_, _| {
-                handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
-                    .log_err();
-            }
-        }));
-        platform_window.on_moved(Box::new({
-            let mut cx = cx.to_async();
+        // Resizing or moving a window from inside an update (setting a
+        // popup's frame, say) makes AppKit call back while App is already
+        // borrowed. Try now; if App is busy, catch up once it is free
+        // instead of dropping the new bounds.
+        let bounds_changed = {
+            let cx = cx.to_async();
+            let foreground_executor = cx.foreground_executor().clone();
             move || {
-                handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
-                    .log_err();
+                let mut now = cx.clone();
+                if handle
+                    .update(&mut now, |_, window, cx| window.bounds_changed(cx))
+                    .is_err()
+                {
+                    let mut later = cx.clone();
+                    foreground_executor
+                        .spawn(async move {
+                            handle
+                                .update(&mut later, |_, window, cx| window.bounds_changed(cx))
+                                .ok();
+                        })
+                        .detach();
+                }
             }
+        };
+        platform_window.on_resize(Box::new({
+            let bounds_changed = bounds_changed.clone();
+            move |_, _| bounds_changed()
         }));
+        platform_window.on_moved(Box::new(bounds_changed));
         platform_window.on_appearance_changed(Box::new({
             let cx = cx.to_async();
             let foreground_executor = cx.foreground_executor().clone();

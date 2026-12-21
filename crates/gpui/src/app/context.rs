@@ -197,6 +197,7 @@ impl<'a, T: 'static> Context<'a, T> {
 
     /// Arrange for the given function to be invoked whenever the application is quit.
     /// The future returned from this callback will be polled for up to [crate::SHUTDOWN_TIMEOUT] until the app fully quits.
+    #[track_caller]
     pub fn on_app_quit<Fut>(
         &self,
         mut on_quit: impl FnMut(&mut T, &mut Context<T>) -> Fut + 'static,
@@ -206,7 +207,7 @@ impl<'a, T: 'static> Context<'a, T> {
         T: 'static,
     {
         let handle = self.weak_entity();
-        self.app.on_app_quit(move |cx| {
+        self.app.on_app_quit_from(std::panic::Location::caller(), move |cx| {
             let future = handle.update(cx, |entity, cx| on_quit(entity, cx)).ok();
             async move {
                 if let Some(future) = future {

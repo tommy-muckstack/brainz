@@ -21,6 +21,8 @@ pub struct OpenClaudePrefilled {
 }
 
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
+/// How soon to look again when the calendar couldn't be read.
+const UNREADABLE_RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Banner {
@@ -232,11 +234,14 @@ impl PrepState {
         self.banner = None;
         crate::memory_share::ensure_once(repo.clone(), workspace, cx);
         self._poll = Some(cx.spawn(async move |this, cx| {
+            let mut quick_retries = 0;
             loop {
                 let repo = repo.clone();
                 let dismissed = this
                     .read_with(cx, |this, _| this.dismissed.clone())
                     .unwrap_or_default();
+                let unreadable = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let flag = unreadable.clone();
                 let banner = cx
                     .background_spawn(async move {
                         let config = BrainConfig::load(&repo);
@@ -248,7 +253,10 @@ impl PrepState {
                             }
                         };
                         if state != LoadState::Ready {
-                            log::warn!("brainz prep: calendar not readable: {state:?}");
+                            // Right after launch macOS can briefly report
+                            // calendar access as undecided; try again soon.
+                            log::info!("brainz prep: calendar not readable yet: {state:?}");
+                            flag.store(true, std::sync::atomic::Ordering::Relaxed);
                             return None;
                         }
                         let index = BrainIndex::load(&repo, &config);
@@ -281,7 +289,15 @@ impl PrepState {
                 if !keep_going {
                     break;
                 }
-                cx.background_executor().timer(POLL_INTERVAL).await;
+                let wait = if unreadable.load(std::sync::atomic::Ordering::Relaxed)
+                    && quick_retries < 6
+                {
+                    quick_retries += 1;
+                    UNREADABLE_RETRY
+                } else {
+                    POLL_INTERVAL
+                };
+                cx.background_executor().timer(wait).await;
             }
         }));
     }

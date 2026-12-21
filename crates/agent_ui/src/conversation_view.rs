@@ -153,6 +153,10 @@ pub(crate) enum ThreadError {
     },
     MaxOutputTokens,
     NoModelSelected,
+    /// Brainz: the agent's account has run out of usage credits.
+    OutOfCredits {
+        message: SharedString,
+    },
     ApiError {
         provider: SharedString,
     },
@@ -240,6 +244,9 @@ impl From<anyhow::Error> for ThreadError {
                 .downcast_ref::<acp_v1::Error>()
                 .map(|acp_error| SharedString::from(acp_error.code.to_string()));
 
+            if message.to_lowercase().contains("out of usage credits") {
+                return Self::OutOfCredits { message };
+            }
             Self::Other {
                 message,
                 acp_error_code,
@@ -3941,6 +3948,17 @@ pub(crate) mod tests {
     use crate::thread_metadata_store::ThreadMetadataStore;
 
     use super::*;
+
+    #[test]
+    fn out_of_credits_errors_get_their_own_card() {
+        let error = ThreadError::from(anyhow!(
+            "Internal error: You're out of usage credits. Switch to another model."
+        ));
+        assert!(
+            matches!(error, ThreadError::OutOfCredits { .. }),
+            "got {error:?}"
+        );
+    }
 
     #[test]
     fn test_data_retention_error_maps_from_provider_error() {

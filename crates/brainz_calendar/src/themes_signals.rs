@@ -2216,16 +2216,23 @@ pub(super) fn source_fingerprint(repo: &Path, config: &BrainConfig) -> Result<St
 }
 
 pub fn load_signals(repo: &Path, config: &BrainConfig) -> Result<Signals> {
+    let (signals, current) = load_signals_even_if_stale(repo, config)?;
+    anyhow::ensure!(current, "Theme sources have changed. Refreshing themes.");
+    Ok(signals)
+}
+
+/// The saved signals, and whether they still match the brain. Out-of-date
+/// signals from the same schema are still worth showing while a fresh pass
+/// runs, instead of a blank page.
+pub fn load_signals_even_if_stale(repo: &Path, config: &BrainConfig) -> Result<(Signals, bool)> {
     let path = config.themes_path(repo, SIGNALS_NAME);
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let signals: Signals =
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    anyhow::ensure!(
-        signals.schema == SCHEMA && signals.source_fingerprint == source_fingerprint(repo, config)?,
-        "Theme sources have changed. Refreshing themes."
-    );
-    Ok(signals)
+    anyhow::ensure!(signals.schema == SCHEMA, "Themes were saved by another Brainz version.");
+    let current = signals.source_fingerprint == source_fingerprint(repo, config)?;
+    Ok((signals, current))
 }
 
 /// The bot-written narrative block of `themes.md`, if any.

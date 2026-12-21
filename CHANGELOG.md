@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 0.1.141 (2026-12-21)
+
+### Improved
+
+- The avatar's Calendar card stays current while it's open, and "in N min" keeps counting down.
+- Running out of usage credits shows a clear card with a button to pick another model.
+- Themes keep showing while they refresh, instead of going blank.
+- Meeting prep reads your calendar within seconds of launch, not a minute later.
+- Screenshot text gets more time to be read before a message is sent.
+
+### Fixed
+
+- A window resized or moved while Brainz was busy no longer loses its new size or position.
+- Quitting now logs which save didn't finish in time, so slow shutdowns can be traced.
+
 ## 0.1.140 (2026-12-21)
 
 ### Improved
