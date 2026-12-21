@@ -45,14 +45,12 @@ struct ToolsChecks {
         precondition(Palette.colors("#DE5278").map(Palette.hex).first == "#DE5278")
         precondition(Palette.colors("123456").count == 5)
         checkWindows()
-        print("Passed timer, conversion, time zone, palette, layout, pane assignment, split sizing, shortcut, drag and restore checks")
+        print("Passed timer, conversion, time zone, palette, layout, pane assignment, split sizing, swap, rollback and restore checks")
     }
 
     static func checkWindows() {
         let layouts = WindowLayout.allCases
-        precondition(layouts.count == 16 && Set(layouts.map { $0.key.0 }).count == layouts.count)
-        // Control-Option-N/V/M already belong to the avatar.
-        precondition(Set(layouts.map { $0.key.0 }).isDisjoint(with: [0x2D, 0x09, 0x2E]))
+        precondition(Set(layouts.map(\.rawValue)).count == layouts.count)
         let main = CGRect(x: 0, y: 26, width: 1440, height: 830)
         let other = CGRect(x: -1919, y: -402, width: 1919, height: 1031)
         let window = CGRect(x: -545, y: 48, width: 655, height: 405)
@@ -85,10 +83,33 @@ struct ToolsChecks {
             precondition(edge(0.5, 0) == .fill && edge(0.5, 0.5) == nil && edge(-0.1, 0) == nil)
             precondition(edge(0.2, 1) == .first && edge(0.5, 1) == .middle && edge(0.8, 1) == .last)
         }
-        let start = CGPoint(x: 90, y: 120), end = CGPoint(x: 0, y: 210)
-        precondition(WindowManager.followsPointer(from: .zero, to: CGPoint(x: -90, y: -90), start: start, end: end))
-        precondition(!WindowManager.followsPointer(from: .zero, to: .zero, start: start, end: end))
-        precondition(!WindowManager.followsPointer(from: .zero, to: CGPoint(x: 10, y: -10), start: start, end: end))
+        let wide = CGRect(x: 0, y: 0, width: 5120, height: 1440)
+        precondition(Tiling.desk.frames(in: wide).map(\.width) == [1280, 2560, 1280])
+        for width in [3440, 1471, 1080] {
+            let area = CGRect(x: -40, y: 25, width: width, height: 1441)
+            let columns = [WindowLayout.outerLeft, .innerLeft, .innerRight, .outerRight].map { $0.frame(in: area, current: area) }
+            precondition(columns.map(\.width).reduce(0, +) == area.width)
+            precondition(columns[1].union(columns[2]) == Tiling.desk.frames(in: area)[1])
+            precondition(columns[3].maxX == area.maxX)
+        }
+        precondition(Placement.fit(other, in: [main]) == main)
+        precondition(Placement.close(main, main.offsetBy(dx: 2, dy: -1)))
+        precondition(!Placement.close(main, main.offsetBy(dx: 3, dy: 0)))
+        let pair = [Move(target: 0, before: main, after: other), Move(target: 1, before: other, after: main)]
+        var frames = [main, other]
+        let failed = Placement.execute(pair, atomic: true, read: { frames[$0] }, write: { change in
+            guard change.target != 1 else { return false }
+            frames[change.target] = change.after
+            return true
+        })
+        precondition(failed.changes.isEmpty && frames == [main, other])
+        let swapped = Placement.execute(pair, atomic: true, read: { frames[$0] }, write: { frames[$0.target] = $0.after; return true })
+        precondition(swapped.changes.count == 2 && frames == [other, main])
+        frames[1] = window
+        let undo = Placement.execute(pair.map { $0.reversed() }, atomic: false, read: { frames[$0] }, write: { frames[$0.target] = $0.after; return true })
+        precondition(undo.missed == 1 && frames == [main, window])
+        let unavailable = Placement.execute(pair, atomic: true, read: { _ in nil }, write: { _ in fatalError() })
+        precondition(unavailable.missed == 2)
         var draft = Arrangement<Int>()
         draft.assign(1, to: 0)
         draft.assign(2, to: 1)

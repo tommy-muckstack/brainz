@@ -177,7 +177,7 @@ pub fn toggle_avatar(cx: &mut gpui::App) {
 pub fn toggle_avatar(_: &mut gpui::App) {}
 
 #[cfg(target_os = "macos")]
-pub(crate) use native::{AvatarLook, current_look};
+pub(crate) use native::{AvatarLook, current_look, register_layout_key};
 
 #[cfg(target_os = "macos")]
 mod native {
@@ -234,6 +234,7 @@ mod native {
             used: *mut u32,
             value: *mut c_void,
         ) -> OsStatus;
+        fn UnregisterEventHotKey(key: *mut c_void) -> OsStatus;
         fn RegisterEventHotKey(
             key_code: u32,
             modifiers: u32,
@@ -292,6 +293,83 @@ mod native {
                     .any(|(other, flags, _)| other == key && flags == modifiers)
             );
         }
+    }
+
+    thread_local! {
+        static LAYOUT_KEYS: std::cell::RefCell<std::collections::BTreeMap<u32, (*mut c_void, u32, u32)>> =
+            const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    }
+
+    fn reserved(key: u32, modifiers: u32) -> bool {
+        SHORTCUTS
+            .iter()
+            .any(|&(code, flags, _)| (key, modifiers) == (code, flags))
+            || (key == 0x06 && modifiers == COMMAND_KEY)
+    }
+
+    pub(crate) extern "C" fn register_layout_key(id: u32, key: u32, modifiers: u32) -> bool {
+        let Some(id) = crate::desktop::FIRST_KEY.checked_add(id) else {
+            return false;
+        };
+        if key != u32::MAX
+            && (key > 127
+                || reserved(key, modifiers)
+                || modifiers & (COMMAND_KEY | CONTROL_KEY | OPTION_KEY) == 0)
+        {
+            return false;
+        }
+        LAYOUT_KEYS.with_borrow_mut(|keys| {
+            let mut replacement = std::ptr::null_mut();
+            if key != u32::MAX {
+                if let Some((&owner, _)) = keys
+                    .iter()
+                    .find(|(_, (_, code, flags))| *code == key && *flags == modifiers)
+                {
+                    return owner == id;
+                }
+                // SAFETY: register on Carbon's main thread using the same owner as capture.
+                if unsafe {
+                    RegisterEventHotKey(
+                        key,
+                        modifiers,
+                        EventHotKeyId {
+                            signature: SIGNATURE,
+                            id,
+                        },
+                        GetApplicationEventTarget(),
+                        1,
+                        &mut replacement,
+                    )
+                } != 0
+                {
+                    return false;
+                }
+            }
+            if let Some(&(old, _, _)) = keys.get(&id) {
+                // SAFETY: these handles come from successful calls above and are removed once.
+                if unsafe { UnregisterEventHotKey(old) } != 0 {
+                    if !replacement.is_null() && unsafe { UnregisterEventHotKey(replacement) } != 0
+                    {
+                        log::error!("Failed to release replacement window shortcut");
+                    }
+                    return false;
+                }
+            }
+            keys.remove(&id);
+            if !replacement.is_null() {
+                keys.insert(id, (replacement, key, modifiers));
+            }
+            true
+        })
+    }
+
+    #[test]
+    fn window_keys_leave_existing_commands_alone() {
+        for (key, flags, _) in SHORTCUTS {
+            assert!(reserved(key, flags));
+        }
+        assert!(reserved(0x06, COMMAND_KEY));
+        assert!(!reserved(0x7b, OPTION_KEY | CONTROL_KEY));
     }
 
     fn toggle_flyout(cx: &mut App) {
@@ -430,12 +508,16 @@ mod native {
                 log::warn!("brainz: shortcut {shortcut:?} could not be registered");
             }
         }
+        crate::desktop::dispatch(crate::desktop::INIT, &[]);
         cx.spawn(async move |cx| {
             while let Ok(index) = receiver.recv().await {
                 cx.update(|cx| match SHORTCUTS.get(index as usize) {
                     Some((_, _, Shortcut::Capture(kind))) => native_capture::trigger(*kind, cx),
                     Some((_, _, Shortcut::Inbox)) => open(cx),
                     Some((_, _, Shortcut::Flyout)) => toggle_flyout(cx),
+                    None if index >= crate::desktop::FIRST_KEY => {
+                        crate::desktop::dispatch(index, &[]);
+                    }
                     None => {}
                 });
             }

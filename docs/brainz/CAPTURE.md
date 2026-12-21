@@ -562,26 +562,19 @@ Choose **Single window**, select an app, then click a layout to move its
 window immediately. **Restore** returns it to its position before the first
 consecutive layout change. Brainz remembers up to 32 windows per session.
 
-Both background controls start off. Enable **Shortcuts** to arrange the
-focused window from any app. Hold Control and Option (⌃⌥) with these keys.
-Hover a layout to see its shortcut and whether registration succeeded.
+**Bring to Center** uses the middle half. It swaps with a known occupant
+or one unambiguous matching frame. Repeat with the same unchanged pair to
+reverse it. For **Swap Windows**, choose the first window, click Swap,
+choose the second and confirm. Escape cancels. **Undo Layout** skips
+windows that have moved since the change. These actions and shortcuts live
+in Brainz, so dismissing Quick Tools keeps the last undo available.
 
-| Keys | Layout |
-| --- | --- |
-| ←, →, ↑, ↓ | Left, right, top or bottom half |
-| U, I, J, K | Top left, top right, bottom left or bottom right quarter |
-| D, F, G | Left, middle or right third |
-| E, T | Left or right two thirds |
-| Return, C, Delete | Maximize, center or restore |
-
-Enable **Drag to snap** to preview a layout while dragging a window by its
-title bar. Release at a side for a half, a corner for a quarter, the top
-for maximize or the bottom for thirds. Move away before releasing to cancel.
-Avoid running two window managers with the same shortcuts or edge actions.
-
-With either control enabled, closing Quick Tools leaves the feature running.
-Click the split rectangle in the menu bar to reopen Windows and switch the
-controls off. Quitting the parent Brainz app also ends these controls.
+Use the keyboard button in **Single window** to record or clear a global
+shortcut. New actions start unassigned. The existing capture, Inbox and
+flyout shortcuts and Command-Z are reserved. Layout diagrams distinguish
+the four full-height columns from corner quarters. The wide-screen preset
+uses 25%, 50% and 25% of usable display width. Dragging an app within
+the preview does not intercept drags elsewhere on the desktop.
 
 ### Quick Tools commands
 

@@ -19,6 +19,8 @@ mod codex_work;
 #[cfg(target_os = "macos")]
 mod connector_secrets;
 pub mod create;
+#[cfg(target_os = "macos")]
+mod desktop;
 #[cfg(any(target_os = "macos", test))]
 mod dot_work;
 mod folder_defaults;

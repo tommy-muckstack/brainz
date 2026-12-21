@@ -1,0 +1,17 @@
+import AppKit
+
+@MainActor private let desktop = Shelf()
+
+@_cdecl("brainz_desktop")
+@MainActor public func brainzDesktop(_ action: UInt32, _ bytes: UnsafePointer<UInt8>?, _ length: Int,
+                                    _ register: @escaping @convention(c) (UInt32, UInt32, UInt32) -> Bool) -> Bool {
+    guard Thread.isMainThread, (0...8192).contains(length) else { return false }
+    let windows = desktop.windows
+    switch action {
+    case 0: windows.start(register)
+    case 1: desktop.show()
+    case 1000...: windows.shortcut(Int(action - 1000))
+    default: return false
+    }
+    return true
+}

@@ -1161,6 +1161,10 @@ pub(super) fn open_library(brain: Option<PathBuf>, cx: &mut App) {
 }
 
 fn open_tools(cx: &mut App) {
+    if crate::desktop::dispatch(crate::desktop::TOOLS, &[]) {
+        close_menu(cx);
+        return;
+    }
     launch_panel(
         "brainz-tools",
         None,

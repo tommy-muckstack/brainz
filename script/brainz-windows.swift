@@ -6,28 +6,9 @@ enum WindowLayout: String, CaseIterable {
     case left = "Left half", right = "Right half", top = "Top half", bottom = "Bottom half", fill = "Maximize"
     case northwest = "Top left", northeast = "Top right", southwest = "Bottom left", southeast = "Bottom right", center = "Center"
     case first = "Left third", middle = "Middle third", last = "Right third", leading = "Left two thirds", trailing = "Right two thirds"
-    case restore = "Restore"
-
-    var key: (Int, String) {
-        switch self {
-        case .left: (kVK_LeftArrow, "←")
-        case .right: (kVK_RightArrow, "→")
-        case .top: (kVK_UpArrow, "↑")
-        case .bottom: (kVK_DownArrow, "↓")
-        case .fill: (kVK_Return, "↩")
-        case .northwest: (kVK_ANSI_U, "U")
-        case .northeast: (kVK_ANSI_I, "I")
-        case .southwest: (kVK_ANSI_J, "J")
-        case .southeast: (kVK_ANSI_K, "K")
-        case .center: (kVK_ANSI_C, "C")
-        case .first: (kVK_ANSI_D, "D")
-        case .middle: (kVK_ANSI_F, "F")
-        case .last: (kVK_ANSI_G, "G")
-        case .leading: (kVK_ANSI_E, "E")
-        case .trailing: (kVK_ANSI_T, "T")
-        case .restore: (kVK_Delete, "⌫")
-        }
-    }
+    case outerLeft = "Left quarter", middleHalf = "Center half", outerRight = "Right quarter"
+    case innerLeft = "Second quarter", innerRight = "Third quarter", bring = "Bring to Center"
+    case restore = "Restore", undo = "Undo Layout"
 
     // Accessibility uses a top-left origin. Round boundaries so adjacent tiles share an edge.
     func frame(in area: CGRect, current: CGRect) -> CGRect {
@@ -57,7 +38,12 @@ enum WindowLayout: String, CaseIterable {
             return CGRect(x: area.minX + max(0, (area.width - current.width) / 2).rounded(),
                           y: area.minY + max(0, (area.height - current.height) / 2).rounded(),
                           width: current.width, height: current.height)
-        case .restore: return current
+        case .outerLeft: return tile(0, 0, (area.width / 4).rounded(), area.height)
+        case .innerLeft: return tile((area.width / 4).rounded(), 0, half, area.height)
+        case .innerRight: return tile(half, 0, (area.width * 0.75).rounded(), area.height)
+        case .outerRight: return tile((area.width * 0.75).rounded(), 0, area.width, area.height)
+        case .middleHalf, .bring: return tile((area.width / 4).rounded(), 0, (area.width * 0.75).rounded(), area.height)
+        case .restore, .undo: return current
         }
     }
 
@@ -80,12 +66,15 @@ enum WindowLayout: String, CaseIterable {
         CGRect(x: rect.minX, y: primaryHeight - rect.maxY, width: rect.width, height: rect.height)
     }
 
-    static func display(for rect: CGRect, in areas: [CGRect]) -> CGRect? {
+    static func display(for rect: CGRect, in areas: [CGRect], preferred: CGRect? = NSScreen.main.map { LiveWindow.flip($0.visibleFrame) }) -> CGRect? {
         func overlap(_ area: CGRect) -> CGFloat {
             let intersection = area.intersection(rect)
             return intersection.width * intersection.height
         }
-        return areas.max { overlap($0) < overlap($1) }
+        let sorted = areas.sorted { ($0.minX, $0.minY) < ($1.minX, $1.minY) }
+        guard let best = sorted.max(by: { overlap($0) < overlap($1) }) else { return nil }
+        if let preferred, areas.contains(preferred), overlap(preferred) == overlap(best) { return preferred }
+        return best
     }
 }
 
@@ -131,26 +120,169 @@ private extension AXUIElement {
     }
 }
 
-private struct WindowTarget {
-    let app: NSRunningApplication
-    let window: AXUIElement
+enum LiveWindow: Equatable {
+    case external(AXUIElement)
+    case document(NSWindow)
 
-    init(app: NSRunningApplication, window: AXUIElement) {
+    static func flip(_ rect: CGRect) -> CGRect {
+        WindowLayout.flip(rect, primaryHeight: NSScreen.screens.first?.frame.height ?? 0)
+    }
+
+    var bounds: CGRect? {
+        switch self {
+        case .external(let element):
+            guard element.read(kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
+                  element.read(kAXMinimizedAttribute) as? Bool == false,
+                  element.read(kAXModalAttribute) as? Bool != true,
+                  element.read("AXFullScreen") as? Bool != true,
+                  element.movable(kAXPositionAttribute), element.movable(kAXSizeAttribute) else { return nil }
+            return element.bounds
+        case .document(let window):
+            guard window.isVisible, window.isOnActiveSpace, !window.isMiniaturized, window.level == .normal,
+                  window.styleMask.contains(.resizable), !window.styleMask.contains(.fullScreen),
+                  window.attachedSheet == nil, window.sheetParent == nil, !(window is NSPanel),
+                  window.identifier?.rawValue != "BrainzTools" else { return nil }
+            return Self.flip(window.frame)
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .external(let element): return element.read(kAXTitleAttribute) as? String ?? ""
+        case .document(let window): return window.title
+        }
+    }
+
+    func place(_ rect: CGRect, from before: CGRect) -> Bool {
+        switch self {
+        case .document(let window): window.setFrame(Self.flip(rect), display: true); return true
+        case .external(let element): return element.place(rect, from: before)
+        }
+    }
+
+    func raise() {
+        switch self {
+        case .external(let element): AXUIElementPerformAction(element, kAXRaiseAction as CFString)
+        case .document(let window): window.makeKeyAndOrderFront(nil)
+        }
+    }
+}
+
+struct WindowTarget: Equatable {
+    let app: NSRunningApplication
+    let window: LiveWindow
+
+    init(app: NSRunningApplication, window: LiveWindow) {
         self.app = app
         self.window = window
     }
 
-    init?(_ application: NSRunningApplication?) {
-        guard let application, application.processIdentifier != getpid(), !application.isTerminated else { return nil }
-        let root = AXUIElementCreateApplication(application.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, 0.25)
-        guard let element = root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute),
-              element.read(kAXMinimizedAttribute) as? Bool != true else { return nil }
-        app = application
-        window = element
+    static func root(_ app: NSRunningApplication) -> AXUIElement {
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.08)
+        return root
     }
 
-    var fullScreen: Bool { window.read("AXFullScreen") as? Bool == true }
+    static func external(_ element: AXUIElement) -> LiveWindow {
+        AXUIElementSetMessagingTimeout(element, 0.08)
+        return .external(element)
+    }
+
+    static func windows(_ app: NSRunningApplication) -> [LiveWindow] {
+        guard !app.isTerminated, WindowAccess.allowed([app]) else { return [] }
+        let windows: [LiveWindow]
+        if app.processIdentifier == getpid() {
+            windows = NSApp.orderedWindows.map(LiveWindow.document)
+        } else {
+            let list = root(app).read(kAXWindowsAttribute) as? [AXUIElement] ?? []
+            windows = list.prefix(64).map(external)
+        }
+        return windows.filter { $0.bounds != nil }
+    }
+
+    init?(_ app: NSRunningApplication?) {
+        guard let app, !app.isTerminated, WindowAccess.allowed([app]) else { return nil }
+        let live: LiveWindow
+        if app.processIdentifier == getpid() {
+            guard let key = NSApp.keyWindow else { return nil }
+            live = .document(key)
+        } else {
+            guard let element = Self.root(app).element(kAXFocusedWindowAttribute) else { return nil }
+            live = Self.external(element)
+        }
+        guard live.bounds != nil else { return nil }
+        self.init(app: app, window: live)
+    }
+
+    var bounds: CGRect? {
+        guard !app.isTerminated, WindowAccess.allowed([app]) else { return nil }
+        return window.bounds
+    }
+
+    func activate() {
+        window.raise()
+        app.activate(options: [])
+    }
+}
+
+struct Move<Key: Equatable> {
+    let target: Key
+    let before: CGRect
+    let after: CGRect
+    func reversed() -> Self { Self(target: target, before: after, after: before) }
+}
+
+enum Placement {
+    static func close(_ a: CGRect, _ b: CGRect, tolerance: CGFloat = 2) -> Bool {
+        [a.minX - b.minX, a.minY - b.minY, a.maxX - b.maxX, a.maxY - b.maxY].allSatisfy { abs($0) <= tolerance }
+    }
+
+    static func fit(_ frame: CGRect, in areas: [CGRect]) -> CGRect {
+        guard !areas.contains(where: { $0.contains(frame) }) else { return frame }
+        func distance(_ area: CGRect) -> CGFloat {
+            hypot(max(area.minX - frame.midX, frame.midX - area.maxX, 0),
+                  max(area.minY - frame.midY, frame.midY - area.maxY, 0))
+        }
+        guard let area = areas.min(by: { distance($0) < distance($1) }) else { return frame }
+        let width = min(area.width, frame.width), height = min(area.height, frame.height)
+        return CGRect(x: min(max(frame.minX, area.minX), area.maxX - width),
+                      y: min(max(frame.minY, area.minY), area.maxY - height), width: width, height: height)
+    }
+
+    static func execute<Key>(_ plan: [Move<Key>], atomic: Bool,
+                             read: (Key) -> CGRect?, write: (Move<Key>) -> Bool) -> (changes: [Move<Key>], missed: Int) {
+        var changes: [Move<Key>] = []
+        var missed = 0
+        if atomic && !plan.allSatisfy({ read($0.target) == $0.before }) { return ([], plan.count) }
+        for move in plan where move.before != move.after {
+            if read(move.target) == move.before {
+                let success = write(move)
+                if let actual = read(move.target) {
+                    if actual != move.before { changes.append(Move(target: move.target, before: move.before, after: actual)) }
+                    if success && close(actual, move.after) { continue }
+                }
+            }
+            missed += 1
+            if atomic {
+                var residual: [Move<Key>] = []
+                for entry in changes.reversed() where read(entry.target) == entry.after {
+                    if !write(entry.reversed()) || read(entry.target) != entry.before {
+                        if let observed = read(entry.target), observed != entry.before {
+                            residual.append(Move(target: entry.target, before: entry.before, after: observed))
+                        }
+                    }
+                }
+                return (residual, plan.count)
+            }
+        }
+        return (changes, missed)
+    }
+}
+
+struct WindowBinding: Codable {
+    let code: UInt32
+    let modifiers: UInt32
+    let label: String
 }
 
 struct WindowHistory<Key: Equatable> {
@@ -169,11 +301,11 @@ struct WindowHistory<Key: Equatable> {
 }
 
 enum Tiling: String, CaseIterable {
-    case split = "Side by side", wide = "Wide left", narrow = "Wide right", columns = "Thirds"
+    case desk = "25 / 50 / 25", split = "Side by side", wide = "Wide left", narrow = "Wide right", columns = "Thirds"
     case rows = "Top and bottom", stack = "Stack right", grid = "Quarters", full = "One window"
 
     var ratio: CGFloat { self == .wide ? 2 / 3 : self == .narrow ? 1 / 3 : 0.5 }
-    var adjustable: Bool { self != .columns && self != .full && self != .rows }
+    var adjustable: Bool { self != .desk && self != .columns && self != .full && self != .rows }
 
     func frames(in area: CGRect, ratio: CGFloat? = nil) -> [CGRect] {
         let x = area.minX + (area.width * (ratio ?? self.ratio)).rounded()
@@ -188,6 +320,7 @@ enum Tiling: String, CaseIterable {
         let left = column(area.minX, x), right = column(x, area.maxX)
         switch self {
         case .split, .wide, .narrow: return [left, right]
+        case .desk: return [WindowLayout.outerLeft, .middleHalf, .outerRight].map { $0.frame(in: area, current: area) }
         case .columns: return [WindowLayout.first, .middle, .last].map { $0.frame(in: area, current: area) }
         case .rows: return halves(area)
         case .stack: return [left] + halves(right)
@@ -233,7 +366,7 @@ struct Arrangement<Item: Equatable> {
 
 private struct PaneApp: Equatable {
     let app: NSRunningApplication
-    var window: AXUIElement?
+    var window: LiveWindow?
     var title: String?
     var name: String { app.localizedName ?? "Application" }
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -241,9 +374,11 @@ private struct PaneApp: Equatable {
     }
 }
 
-private enum WindowAccess {
+enum WindowAccess {
     static func allowed(_ applications: [NSRunningApplication], prompt: Bool = false) -> Bool {
         guard !applications.isEmpty else { return false }
+        let applications = applications.filter { $0.processIdentifier != getpid() }
+        if applications.isEmpty { return true }
         var options: [String: Any] = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt]
         // Older SDKs lack the target key. Never turn a scoped request into an all-apps prompt on a newer Mac.
         if #available(macOS 27.3, *) {
@@ -266,63 +401,156 @@ final class WindowManager: NSObject, ObservableObject {
     @Published private(set) var trusted = false
     @Published private(set) var apps: [NSRunningApplication] = []
     @Published private(set) var selected: NSRunningApplication?
-    @Published private(set) var message = ""
-    @Published private(set) var shortcuts: Set<WindowLayout> = []
-    @Published private(set) var snapping = false
-    private var history = WindowHistory<AXUIElement>()
-    private var target: WindowTarget?
-    private var choices: [AXUIElement] = []
+    @Published var message = ""
+    private var history = WindowHistory<LiveWindow>()
+    var target: WindowTarget?
+    private var choices: [LiveWindow] = []
     @Published private(set) var titles: [String] = []
     var selectedIndex: Int? { target.flatMap { choices.firstIndex(of: $0.window) } }
-    private var hotKeys: [EventHotKeyRef] = []
-    private var handler: EventHandlerRef?
-    private var monitor: Any?
-    private var status: NSStatusItem?
-    private var startingDrag = false
-    private var drag: (target: WindowTarget, initial: CGRect, mouse: CGPoint)?
+    @Published var bindings: [String: WindowBinding] = [:]
+    @Published var recordingKey: WindowLayout?
+    @Published var swap: WindowTarget?
+    private var register: (@convention(c) (UInt32, UInt32, UInt32) -> Bool)?
+    private var lastWork: NSRunningApplication?
+    private var intended: WindowTarget?
+    private var recentCenter: WindowTarget?
+    private var lastSwap: WindowTarget?
     private var preview: NSPanel?
-    private let parent = getppid()
+    private var previousFocus: WindowTarget?
+    private var generation = 0
+    private var selectionGeneration = 0
+    private var screenTask: Task<Void, Never>?
+    private var working = false
+    private var configured = false
     weak var shelf: Shelf?
-    var active: Bool { snapping || !shortcuts.isEmpty }
     var canRestore: Bool { target.map { history.original(for: $0.window) != nil } ?? false }
 
-    override init() {
-        super.init()
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(appQuit(_:)),
-            name: NSWorkspace.didTerminateApplicationNotification, object: nil)
-    }
-
-    @objc private func appQuit(_ note: Notification) {
-        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              app.processIdentifier == parent, active else { return }
-        setShortcuts(false)
-        setSnapping(false)
-        if let shelf, !shelf.visible && shelf.timers.isEmpty { NSApp.terminate(nil) }
-    }
-
-    private func updateStatus() {
-        if active && status == nil {
-            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-            item.button?.image = NSImage(systemSymbolName: "rectangle.split.2x1", accessibilityDescription: "Brainz Windows")
-            item.button?.toolTip = "Brainz Windows · Manage shortcuts and edge snapping"
-            item.button?.target = self
-            item.button?.action = #selector(showWindows)
-            status = item
-        } else if !active, let status {
-            NSStatusBar.system.removeStatusItem(status)
-            self.status = nil
+    func start(_ registrar: @escaping @convention(c) (UInt32, UInt32, UInt32) -> Bool) {
+        guard register == nil else { return }
+        register = registrar
+        lastWork = NSWorkspace.shared.frontmostApplication
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(activation(_:)),
+            name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(documentKey(_:)),
+            name: NSWindow.didBecomeKeyNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(screenChanged),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        if let data = UserDefaults.standard.data(forKey: "BrainzLayoutKeys"),
+           let saved = try? JSONDecoder().decode([String: WindowBinding].self, from: data) {
+            for action in WindowLayout.allCases {
+                if let key = saved[action.rawValue] { bind(action, key, save: false) }
+            }
         }
     }
 
-    @objc private func showWindows() {
-        single = true
-        shelf?.tab = .windows
-        shelf?.show()
+    @objc private func activation(_ note: Notification) {
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        if app.processIdentifier != getpid(), app.activationPolicy == .regular {
+            lastWork = app
+            intended = nil
+        } else if app.processIdentifier == getpid(), let previous = lastWork, previous.processIdentifier != getpid() {
+            intended = WindowTarget(previous)
+        }
+    }
+
+    @objc private func documentKey(_ note: Notification) {
+        guard let window = note.object as? NSWindow, LiveWindow.document(window).bounds != nil else { return }
+        intended = WindowTarget(app: .current, window: .document(window))
+        lastWork = .current
+    }
+
+    @objc private func screenChanged() {
+        generation += 1
+        outline(nil)
+        swap = nil
+        screenTask?.cancel()
+        screenTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(750)) } catch { return }
+            guard let self else { return }
+            self.refresh()
+        }
+    }
+
+    func prepare() {
+        if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() {
+            lastWork = app
+            intended = WindowTarget(app)
+        } else if let current = WindowTarget(NSRunningApplication.current) {
+            intended = current
+            lastWork = .current
+        }
+        if intended?.bounds == nil { intended = nil }
+        selectionGeneration = generation
+    }
+
+    func dismiss() {
+        outline(nil)
+        swap = nil
+        recordingKey = nil
+        choices = []
+        titles = []
+        target = nil
+        selected = nil
+    }
+
+    func bind(_ action: WindowLayout, _ key: WindowBinding?, save: Bool = true) {
+        guard let index = WindowLayout.allCases.firstIndex(of: action),
+              register?(UInt32(index), key?.code ?? UInt32.max, key?.modifiers ?? 0) == true else {
+            message = "Shortcut unavailable. Choose another."
+            return
+        }
+        bindings[action.rawValue] = key
+        if save, let data = try? JSONEncoder().encode(bindings) { UserDefaults.standard.set(data, forKey: "BrainzLayoutKeys") }
+        message = key?.label ?? "Shortcut cleared"
+        recordingKey = nil
+    }
+
+    func shortcut(_ index: Int) {
+        guard WindowLayout.allCases.indices.contains(index) else { return }
+        let action = WindowLayout.allCases[index]
+        guard bindings[action.rawValue] != nil else { return }
+        if action == .undo { undoLayout(); return }
+        let app = NSWorkspace.shared.frontmostApplication
+        guard let focus = WindowTarget(app) else {
+            single = true
+            shelf?.tab = .windows
+            shelf?.show()
+            message = "Choose window"
+            return
+        }
+        target = focus
+        selected = focus.app
+        selectionGeneration = generation
+        arrange(action)
+    }
+
+    var areas: [CGRect] {
+        NSScreen.screens.map { LiveWindow.flip($0.visibleFrame) }.reduce(into: []) { result, area in
+            if !result.contains(area) { result.append(area) }
+        }
+    }
+
+    func outline(_ action: WindowLayout?) {
+        preview?.orderOut(nil)
+        guard let action, let frame = target?.bounds, let screen = WindowLayout.display(for: frame, in: areas) else { return }
+        let rect = action.frame(in: screen, current: frame)
+        if preview == nil {
+            let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.ignoresMouseEvents = true
+            panel.level = .floating
+            panel.sharingType = .none
+            panel.contentView = NSHostingView(rootView: RoundedRectangle(cornerRadius: 9).strokeBorder(Color.accentColor, lineWidth: 2))
+            preview = panel
+        }
+        preview?.setFrame(LiveWindow.flip(rect), display: true)
+        preview?.orderFrontRegardless()
     }
 
     @Published fileprivate var plan = Arrangement<PaneApp>()
     @Published fileprivate var feedback = ""
-    @Published fileprivate var single = false
+    @Published var single = false
     @Published private var accessHint = ""
 
     var instruction: String {
@@ -353,17 +581,23 @@ final class WindowManager: NSObject, ObservableObject {
     }
     @Published fileprivate var display: NSScreen?
     @Published fileprivate var screens: [NSScreen] = []
-    @Published private var undoFrames: [(WindowTarget, CGRect, CGRect)] = []
+    @Published var undoFrames: [Move<WindowTarget>] = []
     var canUndo: Bool { !undoFrames.isEmpty }
 
     func refresh(preferred: NSRunningApplication? = nil) {
         trusted = AXIsProcessTrusted()
-        if !trusted && active { setShortcuts(false); setSnapping(false) }
+
         screens = NSScreen.screens
-        if !screens.contains(where: { $0 == display }) { display = NSScreen.main ?? screens.first }
+        if !screens.contains(where: { $0 == display }) {
+            display = screens.first { $0.visibleFrame.width > 2.6 * $0.visibleFrame.height } ?? NSScreen.main ?? screens.first
+        }
+        if !configured, let display {
+            configured = true
+            if display.visibleFrame.width > 2.6 * display.visibleFrame.height { changeLayout(.desk) }
+        }
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
-        var seen: Set<pid_t> = [getpid()]
+        var seen: Set<pid_t> = []
         apps = windows.compactMap { info in
             guard info[kCGWindowLayer as String] as? Int == 0,
                   let pid = info[kCGWindowOwnerPID as String] as? pid_t, seen.insert(pid).inserted,
@@ -373,12 +607,12 @@ final class WindowManager: NSObject, ObservableObject {
         if apps.isEmpty {
             apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && !$0.isHidden }
         }
-        if single { select(preferred ?? apps.first) }
+        if selected == nil { select(intended?.app ?? lastWork, exact: intended, automatic: true) }
         if feedback.hasPrefix("Allow access") { feedback = "" }
         updateHint()
     }
 
-    private func requestAccess(_ apps: [NSRunningApplication]) -> String? {
+    func requestAccess(_ apps: [NSRunningApplication]) -> String? {
         let missing = apps.filter { !WindowAccess.allowed([$0]) }
         guard !missing.isEmpty else { return nil }
         let names = missing.compactMap(\.localizedName).joined(separator: ", ")
@@ -401,59 +635,76 @@ final class WindowManager: NSObject, ObservableObject {
         }
         if let issue = requestAccess(items.map(\.app)) { feedback = issue; return }
         updateHint()
-        let frames = plan.style.frames(in: Self.flip(display.visibleFrame), ratio: plan.ratio)
-        var moves: [(WindowTarget, CGRect, CGRect)] = []
+        let frames = plan.style.frames(in: LiveWindow.flip(display.visibleFrame), ratio: plan.ratio)
+        var moves: [Change] = []
         for (pane, frame) in zip(plan.panes, frames) {
             guard let pane else { continue }
-            let destination = pane.window.map { WindowTarget(app: pane.app, window: $0) } ?? WindowTarget(pane.app)
-            guard let destination, let original = destination.window.bounds,
-                  destination.window.read(kAXMinimizedAttribute) as? Bool != true else {
+            let candidates = pane.window.map { [$0] } ?? WindowTarget.windows(pane.app)
+            if candidates.count > 1 { feedback = "Click the pane to choose a \(pane.name) window."; return }
+            guard let live = candidates.first, let original = live.bounds else {
                 feedback = "Open a window in \(pane.name) first."
                 return
             }
-            guard !destination.fullScreen else { feedback = "Exit full screen in \(pane.name)."; return }
-            guard !moves.contains(where: { $0.0.window == destination.window }) else {
+            let destination = WindowTarget(app: pane.app, window: live)
+            guard !moves.contains(where: { $0.target == destination }) else {
                 feedback = "Choose different windows in \(pane.name)."
                 return
             }
-            guard destination.window.movable(kAXPositionAttribute),
-                  original.size == frame.size || destination.window.movable(kAXSizeAttribute) else {
-                feedback = "\(pane.name) can’t fit this pane."
-                return
+            moves.append(Change(target: destination, before: original, after: frame))
+        }
+        perform(moves)
+    }
+
+    typealias Change = Move<WindowTarget>
+
+    @discardableResult
+    func perform(_ moves: [Change], atomic: Bool = false, remember: Bool = true, focus: WindowTarget? = nil) -> Int {
+        guard !working, !moves.isEmpty else { return moves.count }
+        working = true
+        defer { working = false }
+        let stamp = generation
+        let screens = areas
+        let result = Placement.execute(moves, atomic: atomic, read: { $0.bounds }, write: { change in
+            guard self.generation == stamp, self.areas == screens, change.target.bounds == change.before else { return false }
+            let window = change.target.window
+            guard window.place(change.after, from: change.before) else { return false }
+            if let actual = change.target.bounds, !Placement.close(actual, change.after) {
+                let retry = Placement.fit(change.after, in: screens)
+                return window.place(retry, from: actual)
             }
-            moves.append((destination, original, frame))
-        }
-        var changes: [(WindowTarget, CGRect, CGRect)] = []
-        var limited: [String] = []
-        for (target, before, frame) in moves where before != frame {
-            let moved = target.window.place(frame, from: before)
-            let actual = target.window.bounds
-            if !moved || actual != frame { limited.append(target.app.localizedName ?? "App") }
-            if let actual, before != actual {
-                changes.append((target, before, actual))
-                history.remember(target.window, from: before, to: actual)
+            return true
+        })
+        if remember && !result.changes.isEmpty {
+            undoFrames = result.changes
+            previousFocus = intended ?? focus
+            lastSwap = nil
+            for change in result.changes {
+                history.remember(change.target.window, from: change.before, to: change.after)
             }
         }
-        for (target, _, _) in moves {
-            AXUIElementPerformAction(target.window, kAXRaiseAction as CFString)
+        if result.missed == 0 {
+            if let focus { focus.activate() }
+            else { for move in moves { move.target.window.raise() } }
         }
-        if !changes.isEmpty { undoFrames = changes }
-        feedback = limited.isEmpty ? "Layout applied" : "Couldn’t fit \(limited.joined(separator: ", ")) exactly."
+        let summary = result.missed == 0 ? "Layout applied" : "Couldn’t fit \(result.missed). Try a wider pane."
+        feedback = summary
+        message = summary
+        return result.missed
     }
 
     func undoLayout() {
-        var remaining: [(WindowTarget, CGRect, CGRect)] = []
-        for (target, before, after) in undoFrames {
-            guard WindowAccess.allowed([target.app]), !target.fullScreen,
-                  target.window.bounds == after else { remaining.append((target, before, after)); continue }
-            if !target.window.place(before, from: after) || target.window.bounds != before {
-                remaining.append((target, before, after))
-            } else {
-                history.forget(target.window)
-            }
+        guard canUndo else { return }
+        let moves = undoFrames.compactMap { change -> Change? in
+            guard change.target.bounds == change.after else { return nil }
+            return Change(target: change.target, before: change.after, after: Placement.fit(change.before, in: areas))
         }
-        undoFrames = remaining
-        feedback = remaining.isEmpty ? "Layout restored" : "Some windows changed or are unavailable."
+        let skipped = undoFrames.count - moves.count + perform(moves, remember: false)
+        for move in moves where move.target.bounds == move.after { history.forget(move.target.window) }
+        if let previousFocus, previousFocus.bounds != nil, !moves.isEmpty { previousFocus.activate() }
+        undoFrames = []
+        lastSwap = nil
+        feedback = skipped == 0 ? "Layout restored" : "Skipped \(skipped) changed or unavailable."
+        message = feedback
     }
 
     fileprivate func assign(_ item: PaneApp?, at index: Int) {
@@ -467,213 +718,133 @@ final class WindowManager: NSObject, ObservableObject {
         assign(PaneApp(app: selected, window: choices[choice], title: titles[choice]), at: index)
     }
 
-    func select(_ app: NSRunningApplication?) {
+    func select(_ app: NSRunningApplication?, exact: WindowTarget? = nil, automatic: Bool = false) {
         selected = app
         target = nil
         choices = []
         titles = []
-        if let app, WindowAccess.allowed([app]) {
-            target = WindowTarget(app)
-            let root = AXUIElementCreateApplication(app.processIdentifier)
-            AXUIElementSetMessagingTimeout(root, 0.25)
-            let windows = root.read(kAXWindowsAttribute) as? [AXUIElement] ?? []
-            for window in windows where window.read(kAXMinimizedAttribute) as? Bool != true && window.movable(kAXPositionAttribute) {
-                choices.append(window)
-                let name = window.read(kAXTitleAttribute) as? String ?? ""
-                titles.append(name.isEmpty ? "Window \(choices.count)" : name)
+        selectionGeneration = generation
+        if let app {
+            choices = WindowTarget.windows(app)
+            titles = choices.enumerated().map { index, window in
+                let name = window.title
+                return name.isEmpty ? "Window \(index + 1)" : name
             }
-            if selectedIndex == nil && !choices.isEmpty { chooseWindow(0); return }
+            if let exact, choices.contains(exact.window) { target = exact }
+            else if !automatic && choices.count == 1 { chooseWindow(0); return }
         }
-        message = target == nil ? "Choose a layout" : selectedIndex.map { titles[$0] } ?? ""
+        message = selectedIndex.map { titles[$0] } ?? "Choose window"
     }
 
     func chooseWindow(_ index: Int) {
         guard let selected, choices.indices.contains(index) else { return }
         target = WindowTarget(app: selected, window: choices[index])
+        selectionGeneration = generation
         message = titles[index]
     }
 
+    func beginSwap() {
+        guard let target, target.bounds != nil else { message = "Choose window"; return }
+        swap = target
+        outline(nil)
+        message = "Choose the second window"
+    }
+
     func arrange(_ layout: WindowLayout) {
-        guard let selected else { return }
+        outline(nil)
+        if layout == .undo { undoLayout(); return }
+        guard let selected else { message = "Choose window"; return }
         if let issue = requestAccess([selected]) { message = issue; return }
-        if target == nil { select(selected) }
-        guard let target else { message = "Open a window first"; return }
-        apply(layout, to: target)
-    }
-
-    private func shortcut(_ layout: WindowLayout) {
-        if NSApp.isActive {
-            if shelf?.visible == true && shelf?.tab == .windows { arrange(layout) }
+        guard let target, let current = target.bounds, selectionGeneration == generation,
+              let screen = WindowLayout.display(for: current, in: areas) else {
+            select(selected, automatic: true)
+            message = "Choose window"
             return
         }
-        guard let front = NSWorkspace.shared.frontmostApplication, WindowAccess.allowed([front]), let focused = WindowTarget(front) else {
-            NSSound.beep()
-            return
-        }
-        apply(layout, to: focused)
-    }
-
-    private func apply(_ layout: WindowLayout, to destination: WindowTarget,
-                       area: CGRect? = nil, beforeDrag: CGRect? = nil) {
-        let window = destination.window
-        if selected != destination.app {
-            choices = []
-            titles = []
-            selected = destination.app
-        }
-        target = destination
-        guard WindowAccess.allowed([destination.app]) else { refresh(); return }
-        guard !destination.fullScreen else { message = "Exit full screen first"; return }
-        let areas = NSScreen.screens.map { Self.flip($0.visibleFrame) }
-        guard let current = window.bounds, let screen = area ?? WindowLayout.display(for: current, in: areas) else {
-            message = "Window unavailable. Choose another app."
+        if let swap {
+            guard swap != target, let other = swap.bounds else { message = "Choose another window"; return }
+            self.swap = nil
+            exchange(swap, other, target, current)
             return
         }
         let next: CGRect
-        if layout == .restore {
-            guard let saved = history.original(for: window) else { message = "No previous layout"; return }
-            next = areas.contains(where: { $0.intersects(saved) }) ? saved : WindowLayout.center.frame(in: screen, current: saved)
+        if layout == .restore || (layout == .fill && Placement.close(current, screen)) {
+            guard let saved = history.original(for: target.window) else { message = "No previous frame"; return }
+            next = Placement.fit(saved, in: areas)
         } else {
             next = layout.frame(in: screen, current: current)
         }
-        guard next != current else {
-            if layout == .restore { history.forget(window) }
-            message = layout.rawValue
-            return
-        }
-        let success = window.place(next, from: current)
-        guard let actual = window.bounds else { message = "Couldn’t read window size"; return }
-        if layout == .restore && success && actual == next {
-            history.forget(window)
-        } else if layout != .restore && actual != current {
-            history.remember(window, from: beforeDrag ?? current, to: actual)
-        }
-        if !success { message = "Can’t move or resize this window" }
-        else if actual != next { message = "App limited the window size" }
-        else { message = layout.rawValue }
-    }
-
-    private static let signature: OSType = 0x427A576E // BzWn
-
-    func setShortcuts(_ enabled: Bool) {
-        for hotKey in hotKeys { UnregisterEventHotKey(hotKey) }
-        hotKeys.removeAll()
-        shortcuts = []
-        message = ""
-        if let handler { RemoveEventHandler(handler); self.handler = nil }
-        defer { updateStatus() }
-        guard enabled, AXIsProcessTrusted() else { return }
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        let result = InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
-            guard let event, let context else { return OSStatus(eventNotHandledErr) }
-            var key = EventHotKeyID()
-            guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
-                                    nil, MemoryLayout<EventHotKeyID>.size, nil, &key) == noErr else {
-                return OSStatus(eventNotHandledErr)
+        if layout == .bring {
+            if Placement.close(current, next) {
+                if lastSwap == target && undoFrames.count == 2 && undoFrames.allSatisfy({ $0.target.bounds == $0.after }) { undoLayout() }
+                return
             }
-            return MainActor.assumeIsolated {
-                guard key.signature == WindowManager.signature, Int(key.id) < WindowLayout.allCases.count else {
-                    return OSStatus(eventNotHandledErr)
-                }
-                let manager = Unmanaged<WindowManager>.fromOpaque(context).takeUnretainedValue()
-                manager.shortcut(WindowLayout.allCases[Int(key.id)])
-                return noErr
-            }
-        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
-        guard result == noErr else { message = "Shortcuts unavailable"; return }
-        for (index, layout) in WindowLayout.allCases.enumerated() {
-            var ref: EventHotKeyRef?
-            let key = EventHotKeyID(signature: Self.signature, id: UInt32(index))
-            if RegisterEventHotKey(UInt32(layout.key.0), UInt32(controlKey | optionKey), key,
-                                   GetApplicationEventTarget(), UInt32(kEventHotKeyExclusive), &ref) == noErr, let ref {
-                hotKeys.append(ref)
-                shortcuts.insert(layout)
+            if let partner = centerOccupant(next, except: target), let other = partner.bounds {
+                exchange(target, current, partner, other)
+                if target.bounds == other { lastSwap = target; recentCenter = target }
+                return
             }
         }
-        let missing = WindowLayout.allCases.count - shortcuts.count
-        message = missing == 0 ? "Shortcuts on" : "\(missing) shortcuts unavailable"
-        if shortcuts.isEmpty { setShortcuts(false) }
+        if perform([Change(target: target, before: current, after: next)], focus: target) == 0 {
+            if layout == .bring || layout == .middleHalf { recentCenter = target }
+            if layout == .restore { history.forget(target.window) }
+        }
     }
 
-    private static func flip(_ frame: CGRect) -> CGRect {
-        WindowLayout.flip(frame, primaryHeight: NSScreen.screens.first?.frame.height ?? 0)
+    private func exchange(_ first: WindowTarget, _ a: CGRect, _ second: WindowTarget, _ b: CGRect) {
+        perform([Change(target: first, before: a, after: b), Change(target: second, before: b, after: a)],
+                atomic: true, focus: first)
     }
 
-    func setSnapping(_ enabled: Bool) {
-        if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
-        drag = nil
-        preview?.orderOut(nil)
-        snapping = false
-        message = ""
-        startingDrag = false
-        defer { updateStatus() }
-        guard enabled, AXIsProcessTrusted() else { return }
-        monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) {
-            [weak self] event in self?.handleMouse(event)
-        }
-        snapping = monitor != nil
-        message = snapping ? "Drag a window to an edge" : "Edge snapping unavailable"
+    private func centerOccupant(_ center: CGRect, except target: WindowTarget) -> WindowTarget? {
+        if let recentCenter, recentCenter != target, let rect = recentCenter.bounds, Placement.close(rect, center) { return recentCenter }
+        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let pids = Set(rows.compactMap { row -> pid_t? in
+            guard row[kCGWindowLayer as String] as? Int == 0, let dict = row[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: dict), Placement.close(frame, center) else { return nil }
+            return row[kCGWindowOwnerPID as String] as? pid_t
+        })
+        guard pids.count == 1, let pid = pids.first, let app = NSRunningApplication(processIdentifier: pid) else { return nil }
+        let matches = WindowTarget.windows(app).filter { $0 != target.window && $0.bounds.map { Placement.close($0, center) } == true }
+        guard matches.count == 1, let window = matches.first else { return nil }
+        return WindowTarget(app: app, window: window)
     }
+}
 
-    private func handleMouse(_ event: NSEvent) {
-        let point = NSEvent.mouseLocation
-        if event.type == .leftMouseDown {
-            startingDrag = true
-            drag = nil
-            preview?.orderOut(nil)
-            return
+struct KeyRecorder: NSViewRepresentable {
+    let record: (WindowBinding?) -> Void
+    class Field: NSView {
+        var record: ((WindowBinding?) -> Void)?
+        override var acceptsFirstResponder: Bool { true }
+        override func keyDown(with event: NSEvent) {
+            if event.keyCode == kVK_Escape { record?(nil); return }
+            let flags = event.modifierFlags
+            var modifiers: UInt32 = 0
+            var label = ""
+            for (flag, value, name) in [(NSEvent.ModifierFlags.control, controlKey, "⌃"), (.option, optionKey, "⌥"),
+                                         (.shift, shiftKey, "⇧"), (.command, cmdKey, "⌘")] where flags.contains(flag) {
+                modifiers |= UInt32(value)
+                label += name
+            }
+            let arrows = [123: "←", 124: "→", 125: "↓", 126: "↑", 36: "↩", 49: "Space"]
+            label += arrows[Int(event.keyCode)] ?? event.charactersIgnoringModifiers?.uppercased() ?? "Key"
+            record?(WindowBinding(code: UInt32(event.keyCode), modifiers: modifiers, label: label))
         }
-        let released = event.type == .leftMouseUp
-        defer {
-            if released { startingDrag = false; drag = nil; preview?.orderOut(nil) }
-        }
-        if startingDrag {
-            startingDrag = false
-            guard !released, let app = NSWorkspace.shared.frontmostApplication, WindowAccess.allowed([app]),
-                  let focused = WindowTarget(app),
-                  !focused.fullScreen, let frame = focused.window.bounds, Self.flip(frame).insetBy(dx: -8, dy: -8).contains(point),
-                  focused.window.movable(kAXSizeAttribute) else { return }
-            drag = (focused, frame, point)
-            return
-        }
-        guard let drag, let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }),
-              let layout = WindowLayout.edge(at: CGPoint(x: point.x, y: screen.frame.maxY - point.y + screen.frame.minY),
-                                              in: screen.frame),
-              let current = drag.target.window.bounds, current.size == drag.initial.size,
-              drag.target.app == NSWorkspace.shared.frontmostApplication,
-              Self.followsPointer(from: drag.initial.origin, to: current.origin, start: drag.mouse, end: point)
-        else { preview?.orderOut(nil); return }
-        let area = Self.flip(screen.visibleFrame)
-        if released {
-            if preview?.isVisible == true { apply(layout, to: drag.target, area: area, beforeDrag: drag.initial) }
-            return
-        }
-        if preview == nil {
-            let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-            panel.isOpaque = false
-            panel.backgroundColor = .clear
-            panel.ignoresMouseEvents = true
-            panel.level = .floating
-            panel.hidesOnDeactivate = false
-            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-            panel.contentView = NSHostingView(rootView: RoundedRectangle(cornerRadius: 12)
-                .fill(Color.accentColor.opacity(0.18)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.accentColor, lineWidth: 2)))
-            preview = panel
-        }
-        preview?.setFrame(Self.flip(layout.frame(in: area, current: current)).insetBy(dx: 3, dy: 3), display: true)
-        preview?.orderFrontRegardless()
     }
-
-    // A text selection, a file drag and a resize must never move the focused window.
-    nonisolated static func followsPointer(from origin: CGPoint, to position: CGPoint, start: CGPoint, end: CGPoint) -> Bool {
-        let dx = position.x - origin.x, dy = position.y - origin.y
-        return max(abs(dx), abs(dy)) > 6 && abs(dx - (end.x - start.x)) < 32 && abs(dy + (end.y - start.y)) < 48
+    func makeNSView(context: Context) -> Field {
+        let field = Field()
+        field.record = record
+        DispatchQueue.main.async { field.window?.makeFirstResponder(field) }
+        return field
     }
+    func updateNSView(_ view: Field, context: Context) { view.record = record }
 }
 
 struct WindowsView: View {
     @ObservedObject var manager: WindowManager
     @Stored private var hovered: WindowLayout?
+    @Stored private var bindingAction = WindowLayout.bring
+    @Stored private var settings = false
 
     @Stored private var dropIndex: Int?
     @Stored private var pickerIndex: Int?
@@ -700,7 +871,7 @@ struct WindowsView: View {
                 }
             }.frame(height: 26)
             if manager.single {
-                singleWindow.onAppear { manager.refresh() }
+                singleWindow.onAppear { manager.refresh() }.onDisappear { manager.outline(nil) }
             } else {
                 presets
                 canvas
@@ -710,10 +881,9 @@ struct WindowsView: View {
             }
         }
         .onAppear { manager.refresh() }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)) { note in
-            guard manager.single, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  app.processIdentifier != getpid(), app.activationPolicy == .regular, manager.shelf?.visible == true else { return }
-            manager.refresh(preferred: app)
+        .onExitCommand {
+            if manager.swap != nil { manager.swap = nil; manager.message = "Swap cancelled" }
+            else { manager.shelf?.hide(); manager.dismiss() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             manager.refresh()
@@ -903,16 +1073,19 @@ struct WindowsView: View {
                 .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if manager.canUndo { Button("Undo") { manager.undoLayout() } }
-            Button("Apply layout") { manager.arrangePlan() }.buttonStyle(.borderedProminent)
-                .disabled(manager.plan.panes.allSatisfy { $0 == nil })
+            if manager.plan.panes.allSatisfy({ $0 == nil }) {
+                Button("Bring to Center") { manager.single = true; manager.arrange(.bring) }
+                    .help(manager.selected?.localizedName ?? "Choose window")
+            }
+            else { Button("Apply layout") { manager.arrangePlan() }.buttonStyle(.borderedProminent) }
         }.frame(height: 34)
     }
 
     private var singleWindow: some View {
-        VStack(spacing: 17) {
+        VStack(spacing: 9) {
             HStack(spacing: 8) {
                 Menu {
-                    if manager.titles.count > 1 {
+                    if !manager.titles.isEmpty {
                         Section(manager.selected?.localizedName ?? "Windows") {
                             ForEach(Array(manager.titles.enumerated()), id: \.offset) { index, title in
                                 Button { manager.chooseWindow(index) } label: {
@@ -932,7 +1105,7 @@ struct WindowsView: View {
                 } label: {
                     HStack(spacing: 5) {
                         if let icon = manager.selected?.icon { Image(nsImage: icon).resizable().frame(width: 16, height: 16) }
-                        Text(manager.selected?.localizedName ?? "Choose app").lineLimit(1)
+                        Text(manager.selected?.localizedName ?? "Choose window").lineLimit(1)
                     }
                 }.frame(width: 132).help("Choose an app or one of its windows")
                 Text(hovered.map { hint($0) } ?? manager.message)
@@ -943,35 +1116,57 @@ struct WindowsView: View {
                 }.controlSize(.small).disabled(!manager.canRestore)
                     .help(hint(.restore)).onHover { hovered = $0 ? .restore : nil }
             }.frame(height: 28)
+            HStack {
+                Button("Bring to Center") { manager.arrange(.bring) }.buttonStyle(.borderedProminent)
+                    .onHover { manager.outline($0 ? .bring : nil) }
+                Button(manager.swap == nil ? "Swap Windows" : "Confirm swap") {
+                    if manager.swap == nil { manager.beginSwap() } else { manager.arrange(.bring) }
+                }
+                Button("Undo Layout") { manager.undoLayout() }.disabled(!manager.canUndo)
+                Spacer()
+                Button { settings.toggle() } label: { Image(systemName: "keyboard") }
+                    .help("Configure shortcuts").popover(isPresented: $settings) { shortcuts }
+            }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 5), spacing: 5) {
-                ForEach(WindowLayout.allCases.dropLast(), id: \.self) { layout in
+                ForEach(WindowLayout.allCases.dropLast(3), id: \.self) { layout in
                     Button { manager.arrange(layout) } label: {
                         glyph(layout)
-                            .frame(maxWidth: .infinity).frame(height: 58)
+                            .frame(maxWidth: .infinity).frame(height: 43)
                             .background(hovered == layout ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.055),
                                         in: RoundedRectangle(cornerRadius: 7))
                             .contentShape(Rectangle())
                     }.buttonStyle(.plain).disabled(manager.selected == nil)
                         .accessibilityLabel(layout.rawValue).help(hint(layout))
-                        .onHover { hovered = $0 ? layout : nil }
+                        .onHover { hovered = $0 ? layout : nil; manager.outline(hovered) }
                 }
             }
-            HStack {
-                Toggle("⌃⌥ Shortcuts", isOn: Binding(get: { !manager.shortcuts.isEmpty }, set: manager.setShortcuts))
-                    .help("Use Control and Option with a layout key in any app. Hover a layout to see its shortcut.")
-                Spacer()
-                Toggle("Drag to snap", isOn: Binding(get: { manager.snapping }, set: manager.setSnapping))
-                    .help("Drag a window to an edge. Release when the preview appears.")
-            }.toggleStyle(.switch).controlSize(.small).disabled(!manager.trusted)
-            if !manager.trusted {
-                Text("Choose an app and a layout to request access.").font(.callout).foregroundStyle(.secondary)
-            }
+            if manager.swap != nil { Text("Choose a different window, then confirm. Escape cancels.").font(.callout) }
+            else if !manager.trusted { Text("Choose an app to request access, then select its window.").font(.callout) }
         }
     }
 
+    private var shortcuts: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("Action", selection: $bindingAction) {
+                ForEach(WindowLayout.allCases, id: \.self) { action in Text(action.rawValue).tag(action) }
+            }
+            HStack {
+                Text(manager.bindings[bindingAction.rawValue]?.label ?? "Unassigned")
+                Spacer()
+                Button("Record") { manager.recordingKey = bindingAction }
+                Button("Clear") { manager.bind(bindingAction, nil) }
+            }
+            if let action = manager.recordingKey {
+                Text("Press a shortcut or Escape").overlay(KeyRecorder { binding in
+                    if let binding { manager.bind(action, binding) } else { manager.recordingKey = nil }
+                })
+            }
+            Text(manager.message).font(.caption)
+        }.padding(14).frame(width: 315).onDisappear { manager.recordingKey = nil }
+    }
+
     private func hint(_ layout: WindowLayout) -> String {
-        guard !manager.shortcuts.isEmpty else { return layout.rawValue }
-        return layout.rawValue + (manager.shortcuts.contains(layout) ? "   ⌃⌥" + layout.key.1 : " · Key unavailable")
+        layout.rawValue + (manager.bindings[layout.rawValue].map { "   " + $0.label } ?? "")
     }
 
     private func glyph(_ layout: WindowLayout) -> some View {

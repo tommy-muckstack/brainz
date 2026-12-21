@@ -142,6 +142,8 @@ codesign --force --timestamp --options runtime --entitlements "$repository/scrip
 codesign --force --timestamp --options runtime --sign "$DEV_ID_IDENTITY" \
     "$APP_DIR/Contents/MacOS/brainz-tools"
 codesign --force --timestamp --options runtime --sign "$DEV_ID_IDENTITY" \
+    "$APP_DIR/Contents/Frameworks/BrainzDesktop.dylib"
+codesign --force --timestamp --options runtime --sign "$DEV_ID_IDENTITY" \
     "$APP_DIR/Contents/MacOS/brainz-speakers"
 codesign --force --timestamp --options runtime --sign "$DEV_ID_IDENTITY" \
     "$APP_DIR/Contents/MacOS/brainz-calendar"

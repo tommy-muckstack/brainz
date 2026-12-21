@@ -5,6 +5,7 @@ requirement='=anchor apple generic and identifier "app.brainz.desktop" and certi
 /usr/bin/codesign --verify --deep --strict -R "$requirement" "$app"
 /usr/sbin/spctl --assess --type execute "$app"
 xcrun stapler validate "$app"
+test -s "$app/Contents/Frameworks/BrainzDesktop.dylib"
 for helper in brainz brainz-capture brainz-tools brainz-calendar brainz-ocr brainz-pdf cli; do
     test -x "$app/Contents/MacOS/$helper"
 done

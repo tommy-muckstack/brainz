@@ -146,6 +146,11 @@ cp "$repository/target/brainz-capture" "$application/Contents/MacOS/brainz-captu
 swiftc -O -parse-as-library -module-cache-path "$repository/target/tools-swift-cache" \
     -o "$repository/target/brainz-tools" script/brainz-tools.swift script/brainz-windows.swift
 cp "$repository/target/brainz-tools" "$application/Contents/MacOS/brainz-tools"
+mkdir -p "$application/Contents/Frameworks"
+swiftc -O -parse-as-library -D BRAINZ_DESKTOP -emit-library -module-name BrainzDesktop \
+    -module-cache-path "$repository/target/tools-swift-cache" \
+    -o "$repository/target/BrainzDesktop.dylib" script/brainz-tools.swift script/brainz-windows.swift script/brainz-desktop.swift
+cp "$repository/target/BrainzDesktop.dylib" "$application/Contents/Frameworks/BrainzDesktop.dylib"
 
 # Speaker separation for meeting transcripts (FluidAudio, on device). A
 # SwiftPM package so the capture helper stays a plain swiftc build.

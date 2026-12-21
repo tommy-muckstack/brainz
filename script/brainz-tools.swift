@@ -161,6 +161,7 @@ final class Shelf: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func show() {
+        windows.prepare()
         if tab == .windows { windows.refresh() }
         if window == nil {
             let panel = NSWindow(contentRect: NSRect(origin: .zero, size: tab.panelSize),
@@ -174,6 +175,7 @@ final class Shelf: NSObject, ObservableObject, NSWindowDelegate {
             panel.level = .floating
             panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
             panel.delegate = self
+            panel.identifier = NSUserInterfaceItemIdentifier("BrainzTools")
             let host = NSHostingView(rootView: ToolsPanel(shelf: self))
             host.sizingOptions = []
             panel.contentView = host
@@ -187,8 +189,13 @@ final class Shelf: NSObject, ObservableObject, NSWindowDelegate {
     @objc func reopen(_ notification: Notification) { show() }
     @objc func showTimers() { tab = .timer; show() }
 
+    func hide() { window?.orderOut(nil) }
+
     func windowWillClose(_ notification: Notification) {
-        if timers.isEmpty && !windows.active { NSApp.terminate(nil) }
+        windows.dismiss()
+        #if !BRAINZ_DESKTOP
+        if timers.isEmpty { NSApp.terminate(nil) }
+        #endif
     }
 
     func start() {
@@ -563,7 +570,7 @@ extension View {
     }
 }
 
-#if !TOOLS_TEST
+#if !TOOLS_TEST && !BRAINZ_DESKTOP
 @main
 struct QuickTools {
     @MainActor static func main() throws {
