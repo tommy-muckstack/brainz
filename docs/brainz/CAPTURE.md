@@ -158,6 +158,12 @@ A job that was interrupted resumes when the next meeting starts. After three
 failed attempts the audio is kept and the marker becomes
 `Transcribe.failed.json`.
 
+**Ask about a meeting.** If Brain notes is set to **Auto-read**, chat can
+use matching notes and the saved transcript to answer your question.
+With **Review**, chat shows which sources your provider would receive
+excerpts from. Choose **Approve once** or **Deny** right there. If Brainz
+closed while you were reviewing, choose **Check sources again**.
+
 **Who said what.** Click a remote name or **Call** in the recorder, the
 brief’s **Speakers** section, the live transcript or an interview quote.
 Choose an invitee or type a name. **This turn** applies until the next

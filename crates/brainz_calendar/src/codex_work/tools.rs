@@ -830,13 +830,15 @@ pub(super) fn review(job: &mut Job, call: Value) -> Result<()> {
         job.work.decision = Some(
             if call["source"].is_null() {
                 "Search Brain notes?"
+            } else if super::meeting::manual(job) {
+                super::meeting_source::CHAT_PROMPT
             } else {
                 "Use these meeting sources?"
             }
             .into(),
         );
         job.work.reason = Some(format!(
-            "Share excerpts from the sources below with {} for this request only.",
+            "Brainz will share excerpts from the sources below with {} for this answer only.",
             job.provider.name()
         ));
     } else if call["server"] == slack::THREADS {

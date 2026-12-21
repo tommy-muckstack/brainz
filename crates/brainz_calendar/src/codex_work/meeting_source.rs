@@ -11,6 +11,7 @@ use serde_json::json;
 use std::path::Path;
 
 pub(super) const SERVER: &str = "brainz:meeting-context";
+pub(super) const CHAT_PROMPT: &str = "Read meeting notes for this answer?";
 
 fn retry_notes(request: &str) -> bool {
     matches!(
@@ -318,9 +319,15 @@ fn supply(
     let call = json!({"server":SERVER,"tool":"read_meeting_context","arguments":arguments,
         "query":query, "source":source.map(|work|(work.id,work.updated_at)),
         "capture":event.and_then(|event|event.capture)});
-    if (access == grants::Access::Review || event.is_some())
-        && job.tools.approved.as_ref() != Some(&call)
-    {
+    // Only a deliberate chat turn can use Auto-read for a meeting. A
+    // background match or a changed one-time grant still needs review.
+    let automatic = access == grants::Access::Research
+        && (event.is_none() || meeting::manual(job) && job.work.meeting.is_some());
+    let needs_review = match &job.tools.approved {
+        Some(approved) => approved != &call,
+        None => !automatic,
+    };
+    if needs_review {
         return Ok(Some(Answer {
             call: Some(call),
             ..Default::default()
@@ -518,6 +525,67 @@ mod tests {
         assert!(query(&job).is_some());
         job.monitor = Some(Uuid::new_v4());
         assert!(query(&job).is_none());
+    }
+
+    #[test]
+    fn chat_uses_permitted_meeting_sources_and_respects_review() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let brain = directory.path().canonicalize()?;
+        std::fs::write(brain.join("pilot.md"), "Pilot target is 20 shops.")?;
+        let work = brief("Pilot", 35).work;
+        let mut job = worker("What did we decide in this meeting?");
+        job.brain = Some(brain);
+        job.work.prep_key = Some("live:question:one".into());
+        job.work.meeting = work.meeting.clone();
+        let topic = query(&job).context("missing chat question")?;
+        let mut review = job.clone();
+        let answer = supply(
+            &mut job,
+            Some(&work),
+            &topic,
+            grants::Access::Research,
+            |_, id| {
+                assert_eq!(
+                    Some(id),
+                    work.meeting.as_ref().and_then(|meeting| meeting.capture)
+                );
+                Some("Transcript decision".into())
+            },
+        )?;
+        assert!(answer.is_none());
+        let evidence = job
+            .tools
+            .meeting_context
+            .as_deref()
+            .context("missing meeting")?;
+        for excerpt in ["20 shops", "Unprocessed brief text", "Transcript decision"] {
+            assert!(evidence.contains(excerpt));
+            assert!(!serde_json::to_string(&job)?.contains(excerpt));
+        }
+        let call = supply(
+            &mut review,
+            Some(&work),
+            &topic,
+            grants::Access::Review,
+            |_, _| unreachable!(),
+        )?
+        .and_then(|answer| answer.call)
+        .context("missing one-time approval")?;
+        assert!(review.tools.meeting_context.is_none());
+        tools::review(&mut review, call)?;
+        review.tools.approve()?;
+        assert!(
+            supply(
+                &mut review,
+                Some(&work),
+                &topic,
+                grants::Access::Review,
+                |_, _| Some("Transcript decision".into())
+            )?
+            .is_none()
+        );
+        assert!(review.tools.approved.is_none() && review.tools.meeting_context.is_some());
+        Ok(())
     }
 
     #[test]
