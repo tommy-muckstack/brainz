@@ -79,7 +79,9 @@ fn hex_colors(text: &str) -> impl Iterator<Item = (Range<usize>, u32)> + '_ {
         }
         let mut value = u32::from_str_radix(&digits[..count], 16).ok()?;
         if count <= 4 {
-            value = (0..count).fold(0, |acc, i| acc | ((value >> (4 * i)) & 15) * 17 << (8 * i));
+            value = (0..count).fold(0, |acc, i| {
+                acc | ((((value >> (4 * i)) & 15) * 17) << (8 * i))
+            });
         }
         if count == 3 || count == 6 {
             value = value << 8 | 255;
