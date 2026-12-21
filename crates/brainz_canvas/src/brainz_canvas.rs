@@ -9,6 +9,7 @@ use std::{
 };
 
 pub mod mcp;
+pub mod paper;
 pub mod requests;
 pub mod state;
 pub mod storage;
@@ -119,7 +120,11 @@ pub fn atomic_json(path: &Path, value: &Value) -> Result<()> {
     let parent = path.parent().context("File has no containing folder")?;
     fs::create_dir_all(parent)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(&mut temporary, value)?;
+    if value["version"] == 3 && value["format"] == "brainz-whiteboard" {
+        serde_json::to_writer_pretty(&mut temporary, value)?;
+    } else {
+        serde_json::to_writer(&mut temporary, value)?;
+    }
     temporary.write_all(b"\n")?;
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;
@@ -191,8 +196,7 @@ pub fn list_boards(root: &Path) -> Result<Vec<Board>> {
 }
 
 /// Makes an empty canvas named after `title` in `folder` (default
-/// `Canvases`), never replacing an existing one. Its data is an empty Yjs
-/// update, so the canvas page opens it like any other board.
+/// `Canvases`), never replacing an existing one. New boards use Paper Canvas.
 pub fn create_board(root: &Path, title: &str, folder: Option<&str>) -> Result<Board> {
     let title = title.trim();
     ensure!(!title.is_empty(), "Give the canvas a title");
@@ -217,10 +221,7 @@ pub fn create_board(root: &Path, title: &str, folder: Option<&str>) -> Result<Bo
             continue;
         }
         let id = format!("board-{}", uuid::Uuid::new_v4().simple());
-        atomic_json(
-            &path,
-            &json!({"format":"brainz-whiteboard","version":1,"id":id,"title":title,"data":"AAA="}),
-        )?;
+        atomic_json(&path, &paper::empty(&id, title)?)?;
         return board(root, &path);
     }
     bail!("Too many canvases with that title")
@@ -497,6 +498,10 @@ pub fn read_context(root: &Path, board: &Board, scope: &str) -> Result<Value> {
 }
 
 fn read_saved_context(root: &Path, board: &Board) -> Result<Value> {
+    let document = read_json(&board.path, MAX_BOARD_BYTES)?;
+    if document["version"] == 3 {
+        return paper::context(&document);
+    }
     let incremental = scoped_path(
         root,
         &PathBuf::from(".brainz/boards")
@@ -504,14 +509,14 @@ fn read_saved_context(root: &Path, board: &Board) -> Result<Value> {
             .join("canvas.json"),
         true,
     )?;
-    if incremental.is_file() && read_json(&board.path, MAX_BOARD_BYTES)?["version"] == 2 {
+    if incremental.is_file() && document["version"] == 2 {
         return read_json(&incremental, MAX_BOARD_BYTES);
     }
     let path = scoped_path(root, &board.path.with_extension("canvas.json"), true)?;
     Ok(if path.exists() {
         read_json(&path, MAX_BOARD_BYTES)?
     } else {
-        read_json(&board.path, MAX_BOARD_BYTES)?
+        document
             .get("scene")
             .cloned()
             .context("Open this canvas in Brainz to generate its readable context")?
@@ -623,7 +628,8 @@ mod tests {
         let document: Value =
             serde_json::from_str(&fs::read_to_string(&first.path).unwrap()).unwrap();
         assert_eq!(document["format"], "brainz-whiteboard");
-        assert_eq!(document["data"], "AAA=");
+        assert_eq!(document["version"], 3);
+        assert_eq!(document["boxes"], json!([]));
         assert_eq!(
             resolve_board(root.path(), Some(&first.id)).unwrap().path,
             first.path

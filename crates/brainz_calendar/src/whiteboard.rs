@@ -19,6 +19,8 @@ use workspace::{Item, Pane, Workspace, item::ProjectItem};
 
 const MAX_DOCUMENT_BYTES: usize = 24 * 1024 * 1024;
 
+#[path = "whiteboard_paper.rs"]
+mod paper;
 #[path = "whiteboard_storage_v2.rs"]
 mod storage_v2;
 use storage_v2::{IncrementalStorage, StorageChange};
@@ -341,6 +343,9 @@ fn read_document(path: &Path, allow_create: bool) -> Result<Value> {
 }
 
 fn validate_document(document: &Value) -> Result<()> {
+    if document["version"] == 3 {
+        return brainz_canvas::paper::validate(document);
+    }
     ensure!(
         document.get("format").and_then(Value::as_str) == Some("brainz-whiteboard"),
         "This is not a Brainz whiteboard"
@@ -482,11 +487,11 @@ impl BoardStorage {
     fn queue_with_base(&self, revision: u64, document: Value, base: Option<String>) -> Result<()> {
         validate_document(&document)?;
         ensure!(
-            document["version"] == 1,
+            document["version"] == 1 || document["version"] == 3,
             "Use incremental saving for this canvas"
         );
         ensure!(
-            serde_json::to_vec(&document)?.len() <= MAX_DOCUMENT_BYTES,
+            serde_json::to_vec_pretty(&document)?.len() < MAX_DOCUMENT_BYTES,
             "The whiteboard has reached its size limit"
         );
         let mut pending = self
@@ -633,7 +638,13 @@ impl BoardStorage {
         if pending.incremental.is_some() {
             Self::write_incremental_recovery(pending, document, &recovery_path)?;
         } else {
-            write_json_atomically(&recovery_path, document)?;
+            if document["version"] == 3 {
+                let mut copy = document.clone();
+                copy["id"] = json!(brainz_canvas::legacy_board_id(&recovery_path));
+                write_json_atomically(&recovery_path, &copy)?;
+            } else {
+                write_json_atomically(&recovery_path, document)?;
+            }
         }
         Ok(recovery_path)
     }
@@ -678,7 +689,7 @@ impl BoardStorage {
             .context("Whiteboard has no containing folder")?;
         std::fs::create_dir_all(parent)?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(&mut temporary, &pending.document)?;
+        serde_json::to_writer_pretty(&mut temporary, &pending.document)?;
         temporary.write_all(b"\n")?;
         temporary.as_file().sync_all()?;
         temporary
@@ -1064,7 +1075,7 @@ impl WhiteboardView {
         let load = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let document = loading_storage.load(allow_create)?;
+                    let document = loading_storage.load_for_editor(allow_create)?;
                     let destination = initial_path
                         .file_stem()
                         .and_then(|name| name.to_str())
@@ -1735,12 +1746,21 @@ pub(crate) mod native {
             let image_storage = storage.clone();
             let brain = self.canvas_workspace(cx);
             let executor = cx.background_executor().clone();
+            let paper = self
+                .document
+                .as_ref()
+                .is_some_and(|d| d.is_null() || d["version"] == 3);
+            let page = if paper {
+                "brainz-board://app/paper.html"
+            } else {
+                "brainz-board://app/index.html"
+            };
             let webview = wry::WebViewBuilder::new()
-                .with_background_color((20, 20, 19, 255))
+                .with_background_color(if paper { (255, 255, 255, 255) } else { (20, 20, 19, 255) })
                 .with_visible(false)
                 .with_back_forward_navigation_gestures(false)
                 .with_custom_protocol("brainz-board".into(), move |_, request| asset_response(&root, brain.as_deref(), &image_storage, request))
-                .with_navigation_handler(|url| url == "brainz-board://app/index.html")
+                .with_navigation_handler(move |url| url == page)
                 .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
                 .with_ipc_handler(move |request| {
                     if request.body().len() > brainz_canvas::storage::MAX_STATE_BYTES * 4 / 3 + 4096 {
@@ -1833,7 +1853,7 @@ pub(crate) mod native {
                         true
                     }
                 })
-                .with_url("brainz-board://app/index.html")
+                .with_url(page)
                 .build_as_child(&*window)?;
             self.webview = Some(Rc::new(webview));
             self.messages = Some(cx.spawn_in(window, async move |this, cx| {

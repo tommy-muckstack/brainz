@@ -66,3 +66,9 @@ crates/docs_preprocessor/actions.json
 /assets/fonts/gellix/
 # Per-machine build settings (signing identity, workspace).
 /script/brainz-local.env
+
+# Paper Canvas documents are tracked. Local locks, agent queues and legacy storage stay private.
+*.brainzboard.lock
+*.brainzboard.legacy
+*.brainzboard*.v1.bak
+.brainz/boards/

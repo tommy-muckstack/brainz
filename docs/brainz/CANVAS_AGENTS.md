@@ -1,4 +1,25 @@
-# Canvas assistant protocol (preview)
+# Paper Canvas assistant
+
+Edit boards only through canvas tools. Use `canvas_get` or `canvas_read`
+to read the open board or the last saved version. Image bytes stay out of
+the response. Use `canvas_screenshot` on an open board for visual context.
+
+| Tool | Inputs |
+| --- | --- |
+| `canvas_add_box` | Text and optional x, y, w, h and color |
+| `canvas_update_box` | Box ID and fields to change |
+| `canvas_connect` | Box IDs a and b, optional arrow flag |
+| `canvas_delete` | Line or box ID. Removing a box removes its lines |
+| `canvas_layout` | Optional box IDs to snap to the 8 px grid |
+
+Pass `board` to select a board by ID, path or unique title. Each edit creates
+a proposal for review in Brainz. Use `canvas_staged_status` with the returned
+batch ID to check its outcome. In a single `canvas_apply` batch, use create,
+update, connect, delete, move, resize and layout operations. Paper Canvas
+uses one version for the board and always requires review. Applying the
+whole proposal takes one undo step.
+
+# Legacy canvas assistant protocol (versions 1 and 2)
 
 This feature is available behind **Settings → Labs → Canvas assistant**. It is
 not included in the 0.1.38 installer. The existing `/` canvas references in chat

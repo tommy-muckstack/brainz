@@ -31,3 +31,5 @@ PYTHON
 cd "$stage"
 patch -s -p2 < "$repository/script/brainz-note.patch"
 npm run build -- --outDir "$frontend/dist" --emptyOutDir
+cp "$repository"/script/paper-canvas/paper.{html,js} "$frontend/dist/"
+cp "$repository/assets/fonts/google-sans/GoogleSans[GRAD,opsz,wght].ttf" "$frontend/dist/paper-font.ttf"
