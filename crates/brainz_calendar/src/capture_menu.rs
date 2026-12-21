@@ -75,7 +75,7 @@ const STICKY_TILE: Size<Pixels> = Size {
     width: px(132.),
     height: px(116.),
 };
-const CALENDAR_REFRESH: Duration = Duration::from_secs(5 * 60);
+const CALENDAR_REFRESH: Duration = Duration::from_secs(60);
 const NOTICE_CHECK: Duration = Duration::from_secs(15);
 const NOTICE_LEAD_MINUTES: i64 = 10;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1310,9 +1310,16 @@ fn open_menu(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) {
     let capture_brain = brain.clone();
     cx.spawn(async move |cx| {
         let captures = cx
-            .background_spawn(async move { native_capture::recent(capture_brain.as_deref()) })
-            .await;
+            .background_spawn(async move { native_capture::recent(capture_brain.as_deref()) });
+        // Read the calendar again on every open, so an event moved since
+        // the last background refresh shows at its new time.
+        let loaded = cx.background_spawn(async { crate::load_events() });
+        let (captures, loaded) = futures::join!(captures, loaded);
         cx.update(|cx| {
+            match loaded {
+                Ok((state, events)) => store_events(state, events, cx),
+                Err(error) => log::warn!("brainz: calendar read on open failed: {error:#}"),
+            }
             let steps = next_steps(cx);
             let state = cx.default_global::<MenuState>();
             state.opening = false;

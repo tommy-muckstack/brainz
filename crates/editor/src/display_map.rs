@@ -172,6 +172,10 @@ pub enum HighlightKey {
     BrainzStickyBold,
     /// Brainz: sticky checkbox glyphs, hidden under drawn checkboxes.
     BrainzStickyBoxes,
+    /// Brainz: italic words in a sticky.
+    BrainzStickyItalic,
+    /// Brainz: struck-through words in a sticky.
+    BrainzStickyStrike,
     /// Brainz: underlined words in a sticky.
     BrainzStickyUnderline,
     BufferSearchHighlights,

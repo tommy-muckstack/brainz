@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.1.140 (2026-12-21)
+
+### Improved
+
+- Sticky notes: Tab and Shift-Tab indent and outdent checkbox, bullet and numbered lines, even before you type; indented checkboxes look and work like the rest.
+- Sticky notes: ⌘U underlines and ⌘I italicises again, and ⌘S strikes through.
+- The avatar's Calendar card reads your calendar each time it opens, so moved events show at their new time.
+
 ## 0.1.139 (2026-12-20)
 
 ### Improved

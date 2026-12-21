@@ -35,6 +35,9 @@ let calendar = Calendar.current
 let start = calendar.startOfDay(for: Date())
 let end = calendar.date(byAdding: .day, value: days, to: start)!
 let store = EKEventStore()
+// Ask macOS to pull fresh changes from Google/Exchange accounts, so an edit
+// made on the web reaches the next read sooner.
+store.refreshSourcesIfNecessary()
 let events = store
     .events(matching: store.predicateForEvents(withStart: start, end: end, calendars: nil))
     .sorted { $0.startDate < $1.startDate }

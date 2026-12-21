@@ -419,26 +419,37 @@ pub fn refresh(cx: &mut App) {
 const BULLET: &str = "• ";
 pub(crate) const BOX: &str = "☐ ";
 pub(crate) const CHECKED: &str = "☑ ";
-/// Bold (⌘B) or underline (⌘U). Kept in the text as Markdown-friendly
-/// markers, `**words**` and `<u>words</u>`, which are hidden on screen.
+/// Bold (⌘B), italic (⌘I), underline (⌘U) or strikethrough (⌘S). Kept in
+/// the text as Markdown-friendly markers, `**words**`, `<i>words</i>`,
+/// `<u>words</u>` and `~~words~~`, which are hidden on screen.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Mark {
     Bold,
+    Italic,
     Underline,
+    Strike,
+}
+
+impl Mark {
+    const ALL: [Mark; 4] = [Mark::Bold, Mark::Italic, Mark::Underline, Mark::Strike];
 }
 
 impl Mark {
     fn open(self) -> &'static str {
         match self {
             Mark::Bold => "**",
+            Mark::Italic => "<i>",
             Mark::Underline => "<u>",
+            Mark::Strike => "~~",
         }
     }
 
     fn close(self) -> &'static str {
         match self {
             Mark::Bold => "**",
+            Mark::Italic => "</i>",
             Mark::Underline => "</u>",
+            Mark::Strike => "~~",
         }
     }
 }
@@ -459,7 +470,7 @@ pub(crate) fn styled_runs(text: &str) -> Vec<Styled> {
     let mut runs = Vec::new();
     let mut line_start = 0;
     for line in text.split('\n') {
-        for mark in [Mark::Bold, Mark::Underline] {
+        for mark in Mark::ALL {
             let mut from = 0;
             while let Some(open) = line[from..].find(mark.open()).map(|at| from + at) {
                 let inner_start = open + mark.open().len();
@@ -570,13 +581,11 @@ pub(crate) fn toggle_mark(
         if from < to {
             let mut part = &text[from..to];
             let mut start = from;
-            if from == line_start {
-                for marker in [BULLET, BOX, CHECKED] {
-                    if let Some(rest) = part.strip_prefix(marker) {
-                        start += marker.len();
-                        part = rest;
-                    }
-                }
+            if from == line_start
+                && let Some((indent, marker)) = list_marker(part)
+            {
+                start += indent + marker;
+                part = &part[indent + marker..];
             }
             let trimmed = part.trim_start();
             start += part.len() - trimmed.len();
@@ -599,6 +608,89 @@ pub(crate) fn toggle_mark(
 /// Lines that carry their marker onto the next line when Enter is pressed,
 /// with the marker the new line starts with.
 const CONTINUED_MARKERS: [(&str, &str); 3] = [(BULLET, BULLET), (BOX, BOX), (CHECKED, BOX)];
+
+/// One step of list indentation, added by Tab and taken off by Shift-Tab.
+const INDENT: &str = "    ";
+
+/// The width of a line's leading spaces and tabs.
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start_matches([' ', '\t']).len()
+}
+
+/// The length of a numbered-list marker such as `12. ` at the start of `rest`.
+fn number_marker(rest: &str) -> Option<usize> {
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    (digits > 0 && digits <= 3 && rest[digits..].starts_with(". ")).then_some(digits + 2)
+}
+
+/// A list line's indent and marker (bullet, box or number), as byte lengths.
+fn list_marker(line: &str) -> Option<(usize, usize)> {
+    let indent = indent_of(line);
+    let rest = &line[indent..];
+    [BULLET, BOX, CHECKED]
+        .into_iter()
+        .find(|marker| rest.starts_with(marker))
+        .map(str::len)
+        .or_else(|| number_marker(rest))
+        .map(|marker| (indent, marker))
+}
+
+/// The marker the line after `marker` starts with when Enter is pressed:
+/// the same bullet, an open box, or the next number.
+fn next_marker(marker: &str) -> String {
+    match CONTINUED_MARKERS.iter().find(|(from, _)| *from == marker) {
+        Some((_, next)) => (*next).to_owned(),
+        None => {
+            let number: u32 = marker.trim_end_matches(". ").parse().unwrap_or(0);
+            format!("{}. ", number + 1)
+        }
+    }
+}
+
+/// Tab or Shift-Tab on list lines: the edits that indent or outdent every
+/// list line the selection touches, or `None` when it touches none, so Tab
+/// keeps its usual meaning in plain text.
+fn list_indent_edits(
+    text: &str,
+    selection: Range<usize>,
+    outdent: bool,
+) -> Option<Vec<(Range<usize>, String)>> {
+    let mut edits = Vec::new();
+    let mut any = false;
+    let mut line_start = 0;
+    for line in text.split('\n') {
+        let line_end = line_start + line.len();
+        if line_start <= selection.end && selection.start <= line_end {
+            if let Some((indent, _)) = list_marker(line) {
+                any = true;
+                if !outdent {
+                    edits.push((line_start..line_start, INDENT.to_owned()));
+                } else if indent > 0 {
+                    let cut = if line.starts_with('\t') {
+                        1
+                    } else {
+                        indent.min(INDENT.len())
+                    };
+                    edits.push((line_start..line_start + cut, String::new()));
+                }
+            }
+        }
+        line_start = line_end + 1;
+    }
+    any.then_some(edits)
+}
+
+/// Where `offset` lands after `edits` (in order, not overlapping) are made.
+fn shifted(offset: usize, edits: &[(Range<usize>, String)]) -> usize {
+    let mut moved = offset as isize;
+    for (range, replacement) in edits {
+        if range.start < offset || (range.is_empty() && range.start == offset) {
+            let removed = range.end.min(offset) - range.start;
+            moved += replacement.len() as isize - removed as isize;
+        }
+    }
+    moved.max(0) as usize
+}
 
 /// The byte offset where `new` gained one newline over `old`, if that is all
 /// that changed. Typing the newline is the only way the text grows that way.
@@ -634,20 +726,27 @@ pub(crate) fn inserted_newline(old: &str, new: &str, cursor: Option<usize>) -> O
 /// in byte offsets of `new`.
 #[cfg(test)]
 fn bullet_edits(old: &str, new: &str) -> Vec<(usize, usize, &'static str)> {
-    bullet_edits_at(old, new, None)
+    leaked(bullet_edits_at(old, new, None))
+}
+
+/// Edits with `&'static str` replacements, so tests can compare them to
+/// literals.
+#[cfg(test)]
+fn leaked(edits: Vec<(usize, usize, String)>) -> Vec<(usize, usize, &'static str)> {
+    edits
+        .into_iter()
+        .map(|(start, end, text)| (start, end, &*Box::leak(text.into_boxed_str())))
+        .collect()
 }
 
 /// [`bullet_edits`], knowing where the caret is after the edit.
-fn bullet_edits_at(
-    old: &str,
-    new: &str,
-    cursor: Option<usize>,
-) -> Vec<(usize, usize, &'static str)> {
-    let mut edits = Vec::new();
+fn bullet_edits_at(old: &str, new: &str, cursor: Option<usize>) -> Vec<(usize, usize, String)> {
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut line_start = 0;
     for line in new.split('\n') {
-        if line.starts_with("- ") || line.starts_with("* ") {
-            edits.push((line_start, line_start + 1, "•"));
+        let indent = indent_of(line);
+        if line[indent..].starts_with("- ") || line[indent..].starts_with("* ") {
+            edits.push((line_start + indent, line_start + indent + 1, "•".to_owned()));
         }
         for (token, replacement) in [
             ("[ ]", BOX),
@@ -661,7 +760,7 @@ fn bullet_edits_at(
                 if line[end..].starts_with(' ') {
                     end += 1;
                 }
-                edits.push((line_start + index, line_start + end, replacement));
+                edits.push((line_start + index, line_start + end, replacement.to_owned()));
                 break;
             }
         }
@@ -674,29 +773,39 @@ fn bullet_edits_at(
             let marker = old_lines.get(index).and_then(|old_line| {
                 [BOX, CHECKED]
                     .into_iter()
-                    .find(|marker| old_line.starts_with(marker))
+                    .find(|marker| old_line.trim_start().starts_with(marker))
             });
             // A line that still starts with a box character, or is being
             // made into a list or box by the edits above, is left alone.
             // Backspace on an empty item deletes its space and would leave a
             // bare box or bullet glyph behind; clear the whole marker.
             let old_line = old_lines.get(index).copied().unwrap_or_default();
-            if [BOX, CHECKED, BULLET]
-                .iter()
-                .any(|marker| old_line == *marker && line == marker.trim_end())
+            // An indented one steps back out a level instead.
+            let indent = indent_of(line);
+            if indent_of(old_line) == indent
+                && let Some(marker) = [BOX, CHECKED, BULLET].into_iter().find(|marker| {
+                    &old_line[indent..] == *marker && &line[indent..] == marker.trim_end()
+                })
             {
-                edits.push((line_start, line_start + line.len(), ""));
+                let replacement = if indent == 0 {
+                    String::new()
+                } else {
+                    let kept = &line[..indent - indent.min(INDENT.len())];
+                    format!("{kept}{marker}")
+                };
+                edits.push((line_start, line_start + line.len(), replacement));
                 line_start += line.len() + 1;
                 continue;
             }
-            let keeps_box = line.starts_with('☐') || line.starts_with('☑');
+            let trimmed = &line[indent..];
+            let keeps_box = trimmed.starts_with('☐') || trimmed.starts_with('☑');
             let is_being_converted =
-                line.contains('[') || line.starts_with("- ") || line.starts_with("* ");
+                line.contains('[') || trimmed.starts_with("- ") || trimmed.starts_with("* ");
             if let Some(marker) = marker
                 && !keeps_box
                 && !is_being_converted
             {
-                edits.push((line_start, line_start, marker));
+                edits.push((line_start + indent, line_start + indent, marker.to_owned()));
             }
             line_start += line.len() + 1;
         }
@@ -704,15 +813,20 @@ fn bullet_edits_at(
     if let Some(newline) = inserted_newline(old, new, cursor) {
         let previous_start = new[..newline].rfind('\n').map_or(0, |index| index + 1);
         let previous = &new[previous_start..newline];
-        match CONTINUED_MARKERS
-            .iter()
-            .find(|(marker, _)| previous.starts_with(marker))
-        {
-            Some((marker, next)) if previous == *marker => {
-                edits.push((previous_start, newline, ""));
+        if let Some((indent, marker)) = list_marker(previous) {
+            if previous.len() == indent + marker && indent > 0 {
+                // Enter on an empty indented item steps it back out a level.
+                let kept = &previous[..indent - indent.min(INDENT.len())];
+                let marker = &previous[indent..];
+                edits.push((previous_start, newline + 1, format!("{kept}{marker}")));
+            } else if previous.len() == indent + marker {
+                // Enter on an empty item ends the list.
+                edits.push((previous_start, newline, String::new()));
+            } else {
+                let next = next_marker(&previous[indent..indent + marker]);
+                let indent = &previous[..indent];
+                edits.push((newline + 1, newline + 1, format!("{indent}{next}")));
             }
-            Some((_, next)) => edits.push((newline + 1, newline + 1, next)),
-            None => {}
         }
     }
     edits
@@ -723,10 +837,11 @@ fn checkboxes(text: &str) -> Vec<(usize, bool)> {
     let mut boxes = Vec::new();
     let mut line_start = 0;
     for line in text.split('\n') {
-        if line.starts_with(BOX) {
-            boxes.push((line_start, false));
-        } else if line.starts_with(CHECKED) {
-            boxes.push((line_start, true));
+        let indent = indent_of(line);
+        if line[indent..].starts_with(BOX) {
+            boxes.push((line_start + indent, false));
+        } else if line[indent..].starts_with(CHECKED) {
+            boxes.push((line_start + indent, true));
         }
         line_start += line.len() + 1;
     }
@@ -738,7 +853,7 @@ fn checked_lines(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut lines = Vec::new();
     let mut line_start = 0;
     for line in text.split('\n') {
-        if line.starts_with(CHECKED) {
+        if line.trim_start().starts_with(CHECKED) {
             lines.push(line_start..line_start + line.len());
         }
         line_start += line.len() + 1;
@@ -753,7 +868,7 @@ pub(crate) fn split_completed(text: &str) -> (String, Vec<String>) {
     let mut open = Vec::new();
     let mut done = Vec::new();
     for line in text.split('\n') {
-        match line.strip_prefix(CHECKED) {
+        match line.trim_start().strip_prefix(CHECKED) {
             Some(words) => done.push(words.trim_start().to_owned()),
             None => open.push(line),
         }
@@ -785,6 +900,7 @@ fn ticked_line_removals(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
         .into_iter()
         .map(|line| {
             let words = text[line.clone()]
+                .trim_start()
                 .strip_prefix(CHECKED)
                 .unwrap_or_default()
                 .to_owned();
@@ -843,7 +959,7 @@ fn minimal_edit(old: &str, new: &str) -> (std::ops::Range<usize>, String) {
 #[cfg(test)]
 mod tests {
     use super::{
-        bullet_edits, bullet_edits_at, checkboxes, checked_lines, join_completed, minimal_edit,
+        bullet_edits, bullet_edits_at, checkboxes, checked_lines, join_completed, leaked, minimal_edit,
         move_line, split_completed, ticked_line_removals,
     };
 
@@ -970,11 +1086,11 @@ mod tests {
     fn enter_above_more_lines_uses_the_caret_to_find_the_new_break() {
         // Typed at the end of "☐ a": the new line gets a box.
         assert_eq!(
-            bullet_edits_at("☐ a\nb", "☐ a\n\nb", Some(6)),
+            leaked(bullet_edits_at("☐ a\nb", "☐ a\n\nb", Some(6))),
             vec![(6, 6, "☐ ")]
         );
         // Typed at the start of "b": the box line is untouched.
-        assert_eq!(bullet_edits_at("☐ a\nb", "☐ a\n\nb", Some(7)), vec![]);
+        assert_eq!(leaked(bullet_edits_at("☐ a\nb", "☐ a\n\nb", Some(7))), vec![]);
     }
 
     #[test]
@@ -1056,6 +1172,52 @@ mod tests {
             left.replace_range(range, "");
         }
         assert_eq!(left, "a\n☐ c");
+    }
+
+    #[test]
+    fn tab_indents_list_lines_even_before_any_text() {
+        use super::list_indent_edits;
+        assert_eq!(
+            list_indent_edits("a\n☐ ", 4..4, false),
+            Some(vec![(2..2, "    ".to_owned())])
+        );
+        assert_eq!(
+            list_indent_edits("• ", 4..4, false),
+            Some(vec![(0..0, "    ".to_owned())])
+        );
+        assert_eq!(
+            list_indent_edits("1. x", 3..3, false),
+            Some(vec![(0..0, "    ".to_owned())])
+        );
+        assert_eq!(
+            list_indent_edits("    ☐ x", 9..9, true),
+            Some(vec![(0..4, String::new())])
+        );
+        assert_eq!(list_indent_edits("plain", 2..2, false), None);
+    }
+
+    #[test]
+    fn indented_items_keep_their_boxes_and_carry_their_indent() {
+        let text = "☐ a\n    ☐ b\n    ☑ c";
+        assert_eq!(checkboxes(text), vec![(0, false), (10, false), (20, true)]);
+        assert_eq!(
+            bullet_edits("    ☐ b", "    ☐ b\n"),
+            vec![(10, 10, "    ☐ ")]
+        );
+        assert_eq!(bullet_edits("    [] ", "    [] x"), vec![(4, 7, "☐ ")]);
+        assert_eq!(bullet_edits("1. a", "1. a\n"), vec![(5, 5, "2. ")]);
+        assert_eq!(bullet_edits("    • ", "    • \n"), vec![(0, 9, "• ")]);
+        let (open, done) = split_completed(text);
+        assert_eq!(open, "☐ a\n    ☐ b");
+        assert_eq!(done, vec!["c".to_owned()]);
+    }
+
+    #[test]
+    fn italic_and_strike_runs_are_found() {
+        let runs = super::styled_runs("<i>a</i> ~~b~~");
+        assert_eq!(runs[0].mark, super::Mark::Italic);
+        assert_eq!(runs[1].mark, super::Mark::Strike);
+        assert_eq!(super::strip_marks("<i>a</i> ~~b~~"), "a b");
     }
 
     #[test]
@@ -1633,7 +1795,8 @@ mod windows {
             .into_iter()
             .map(|range| {
                 // The words only: the box itself is drawn separately.
-                let start = (range.start + super::CHECKED.len()).min(range.end);
+                let indent = super::indent_of(&text[range.clone()]);
+                let start = (range.start + indent + super::CHECKED.len()).min(range.end);
                 buffer.anchor_before(MultiBufferOffset(start))
                     ..buffer.anchor_before(MultiBufferOffset(range.end))
             })
@@ -1665,6 +1828,25 @@ mod windows {
                 super::Mark::Bold,
                 HighlightStyle {
                     font_weight: Some(gpui::FontWeight::BOLD),
+                    ..Default::default()
+                },
+            ),
+            (
+                HighlightKey::BrainzStickyItalic,
+                super::Mark::Italic,
+                HighlightStyle {
+                    font_style: Some(gpui::FontStyle::Italic),
+                    ..Default::default()
+                },
+            ),
+            (
+                HighlightKey::BrainzStickyStrike,
+                super::Mark::Strike,
+                HighlightStyle {
+                    strikethrough: Some(StrikethroughStyle {
+                        thickness: px(1.),
+                        color: Some(ink(id, cx)),
+                    }),
                     ..Default::default()
                 },
             ),
@@ -2002,7 +2184,43 @@ mod windows {
             });
         }
 
-        /// ⌘B or ⌘U: bolds or underlines the selection, or takes it off.
+        /// Tab or Shift-Tab on a bullet, box or numbered line indents or
+        /// outdents it, typed text or not. Returns whether it did.
+        fn indent_list(&mut self, outdent: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+            self.editor.update(cx, |editor, cx| {
+                let text = editor.text(cx);
+                let snapshot = editor.display_snapshot(cx);
+                let selection = editor
+                    .selections
+                    .newest::<MultiBufferOffset>(&snapshot)
+                    .range();
+                let selection = selection.start.0..selection.end.0;
+                let Some(edits) = super::list_indent_edits(&text, selection.clone(), outdent)
+                else {
+                    return false;
+                };
+                let start = super::shifted(selection.start, &edits);
+                let end = super::shifted(selection.end, &edits);
+                editor.transact(window, cx, |editor, window, cx| {
+                    editor.edit(
+                        edits.into_iter().rev().map(|(range, replacement)| {
+                            (
+                                MultiBufferOffset(range.start)..MultiBufferOffset(range.end),
+                                replacement,
+                            )
+                        }),
+                        cx,
+                    );
+                    editor.change_selections(Default::default(), window, cx, |selections| {
+                        selections.select_ranges([MultiBufferOffset(start)..MultiBufferOffset(end)])
+                    });
+                });
+                true
+            })
+        }
+
+        /// ⌘B, ⌘I, ⌘U or ⌘S: bolds, italicises, underlines or strikes
+        /// through the selection, or takes it off.
         fn toggle_mark(&mut self, mark: super::Mark, window: &mut Window, cx: &mut Context<Self>) {
             self.editor.update(cx, |editor, cx| {
                 let text = editor.text(cx);
@@ -2181,7 +2399,10 @@ mod windows {
             let words = text
                 .split('\n')
                 .nth(row.line)
-                .map(|line| line.strip_prefix(super::BOX).unwrap_or(line).to_owned())
+                .map(|line| {
+                    let line = line.trim_start();
+                    line.strip_prefix(super::BOX).unwrap_or(line).to_owned()
+                })
                 .unwrap_or_default();
             let pointer = event.position.y - self.text_origin.get().y;
             self.row_drag = Some(RowDrag {
@@ -2906,7 +3127,39 @@ mod windows {
                             this.toggle_mark(super::Mark::Underline, window, cx);
                             cx.stop_propagation();
                         }
+                        "i" if command_only => {
+                            this.toggle_mark(super::Mark::Italic, window, cx);
+                            cx.stop_propagation();
+                        }
+                        "s" if command_only => {
+                            this.toggle_mark(super::Mark::Strike, window, cx);
+                            cx.stop_propagation();
+                        }
                         _ => {}
+                    }
+                }))
+                // ⌘U and ⌘I are bound to editor actions, which win over the
+                // key handler above, so they are caught as those actions.
+                .capture_action(cx.listener(
+                    |this, _: &editor::actions::UndoSelection, window, cx| {
+                        this.toggle_mark(super::Mark::Underline, window, cx);
+                        cx.stop_propagation();
+                    },
+                ))
+                .capture_action(cx.listener(
+                    |this, _: &editor::actions::ShowSignatureHelp, window, cx| {
+                        this.toggle_mark(super::Mark::Italic, window, cx);
+                        cx.stop_propagation();
+                    },
+                ))
+                .capture_action(cx.listener(|this, _: &editor::actions::Tab, window, cx| {
+                    if this.indent_list(false, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(|this, _: &editor::actions::Backtab, window, cx| {
+                    if this.indent_list(true, window, cx) {
+                        cx.stop_propagation();
                     }
                 }))
                 .size_full()
