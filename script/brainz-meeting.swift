@@ -639,6 +639,33 @@ final class MeetingNoteText: NSTextView {
         return style
     }()
 
+    // Add trailing room for a painted chip without inserting an attachment.
+    private static let hex = try? NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}_/#-])#(?:[a-f\d]{8}|[a-f\d]{6}|[a-f\d]{3,4})(?![\p{L}\p{N}_])"#,
+        options: .caseInsensitive
+    )
+    private var chips: [(NSRange, NSColor)] = []
+
+    override func drawBackground(in rect: NSRect) {
+        super.drawBackground(in: rect)
+        guard !chips.isEmpty, !hasMarkedText(), let manager = layoutManager,
+              let container = textContainer else { return }
+        for (range, color) in chips where NSMaxRange(range) <= (string as NSString).length {
+            let glyphs = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            let box = manager.boundingRect(forGlyphRange: glyphs, in: container)
+                .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+            guard box.intersects(rect), box.height < bodyFont.pointSize * 2 else { continue }
+            NSColor.labelColor.withAlphaComponent(0.09).setFill()
+            NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
+            let dot = NSBezierPath(roundedRect: NSRect(x: box.maxX - 15, y: box.midY - 6,
+                                                      width: 12, height: 12), xRadius: 3, yRadius: 3)
+            color.setFill()
+            dot.fill()
+            NSColor.labelColor.withAlphaComponent(0.22).setStroke()
+            dot.stroke()
+        }
+    }
+
     // Substitute only the marker glyph. The backing text, undo stack, clipboard
     // and saved Markdown all retain the user's original list syntax.
     func formatNotes() {
@@ -684,6 +711,18 @@ final class MeetingNoteText: NSTextView {
                let info = NSGlyphInfo(cgGlyph: bullet, for: bodyFont, baseString: item.marker) {
                 storage.addAttribute(.glyphInfo, value: info, range: marker)
             }
+        }
+        chips = Self.hex?.matches(in: storage.string, range: range).compactMap { match in
+            var digits = String(source.substring(with: match.range).dropFirst())
+            if digits.count <= 4 { digits = digits.map { "\($0)\($0)" }.joined() }
+            if digits.count == 6 { digits += "ff" }
+            guard let value = UInt32(digits, radix: 16) else { return nil }
+            let channel: (Int) -> CGFloat = { CGFloat((value >> $0) & 255) / 255 }
+            let color = NSColor(srgbRed: channel(24), green: channel(16), blue: channel(8), alpha: channel(0))
+            return (match.range, color)
+        } ?? []
+        for (token, _) in chips {
+            storage.addAttribute(.kern, value: 18, range: NSRange(location: NSMaxRange(token) - 1, length: 1))
         }
         storage.endEditing()
         typingAttributes = base

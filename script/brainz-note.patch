@@ -1,8 +1,62 @@
-diff --git a/brainz/src/note/main.ts b/brainz/src/note/main.ts
-index dde46c823..a9ac6a182 100644
 --- a/brainz/src/note/main.ts
 +++ b/brainz/src/note/main.ts
-@@ -305,6 +305,75 @@ async function persistImage(blob: Blob): Promise<string> {
+@@ -11,7 +11,7 @@
+ import type { InlineEditor } from '@blocksuite/inline';
+ import { combinedDarkCssVariables } from '@toeverything/theme';
+ import * as Y from 'yjs';
+-import { css } from 'lit';
++import { css, html } from 'lit';
+ import { assemble, isContent, type Segment, type TopBlock } from './segments';
+ import { splitMarkdown } from './split';
+ import './note.css';
+@@ -58,6 +58,46 @@
+
+ blockEffects();
+ presetEffects();
++
++// Split only the Lit presentation. Each fragment stays a BlockSuite v-text
++// with its original length. There is no extra character or saved color mark.
++const element = customElements.get('v-element')?.prototype as {
++  inlineEditor: InlineEditor;
++  render(): ReturnType<typeof html>;
++} | undefined;
++if (element) {
++  const installed = new WeakSet<InlineEditor>();
++  const render = element.render;
++  element.render = function () {
++    const inline = this.inlineEditor;
++    if (!installed.has(inline)) {
++      installed.add(inline);
++      const original = inline.attributeService.attributeRenderer;
++      inline.setAttributeRenderer(props => {
++        const text = props.delta.insert;
++        if (!text.includes('#') || props.delta.attributes?.link || inline.isEmbed(props.delta)) return original(props);
++        const fragment = (insert: string, offset: number) => original({
++          ...props, delta: { ...props.delta, insert },
++          startOffset: props.startOffset + offset, endOffset: props.startOffset + offset + insert.length,
++        });
++        const matches = text.matchAll(/(?<![\p{L}\p{N}_/#-])#(?:[a-f\d]{8}|[a-f\d]{6}|[a-f\d]{3,4})(?![\p{L}\p{N}_])/giu);
++        const parts = [];
++        let start = 0;
++        for (const match of matches) {
++          const color = match[0];
++          if (match.index > start) parts.push(fragment(text.slice(start, match.index), start));
++          parts.push(html`<span class="brainz-color" style=${'--swatch:' + color}>${fragment(color, match.index)}</span>`);
++          start = match.index + color.length;
++        }
++        if (!parts.length) return original(props);
++        if (start < text.length) parts.push(fragment(text.slice(start), start));
++        return html`<span>${parts}</span>`;
++      });
++    }
++    return render.call(this);
++  };
++}
++
+
+ // Kinds the Markdown adapter cannot be trusted with stay raw: they show as
+ // Markdown code and are written back as typed.
+@@ -305,6 +345,75 @@
    return saved;
  }
 
@@ -78,7 +132,7 @@ index dde46c823..a9ac6a182 100644
  async function importSegment(state: Loaded, segment: Segment): Promise<{ ids: string[]; raw: boolean }> {
    const { doc, noteId } = state;
    const rawBlock = () => [doc.addBlock('affine:code', { text: new Text(segment.text), language: 'markdown' }, noteId)];
-@@ -339,7 +408,10 @@ async function importSegment(state: Loaded, segment: Segment): Promise<{ ids: st
+@@ -339,7 +448,10 @@
      const ids: string[] = [];
      for (const snapshot of snapshots) {
        const model = await job.snapshotToBlock(snapshot, doc, noteId);
@@ -90,7 +144,7 @@ index dde46c823..a9ac6a182 100644
      }
      if (ids.length > 0) {
        const rows = doc.getBlock(ids[0])?.model.flavour === 'affine:database' ? doc.getBlock(ids[0])!.model.children : [];
-@@ -418,7 +490,7 @@ async function serializeRun(state: Loaded, ids: string[]): Promise<string> {
+@@ -418,7 +530,7 @@
      const wanted = new Set(group);
      snapshot.children = snapshot.children.filter(child => wanted.has(child.id));
      const result = await new MarkdownAdapter(job).fromBlockSnapshot({ snapshot, assets: job.assetsManager });
@@ -99,7 +153,7 @@ index dde46c823..a9ac6a182 100644
      if (block?.flavour === 'affine:database') {
        const colors = new Map<number, RowColor>();
        block.children.forEach((row, index) => { const color = state.rowColors.get(row.id); if (color) colors.set(index + 1, color); });
-@@ -561,11 +633,67 @@ async function load(path: string, readOnly: boolean, segments: Segment[]) {
+@@ -561,10 +673,66 @@
    updateRenameButton();
  }
 
@@ -117,6 +171,7 @@ index dde46c823..a9ac6a182 100644
  function focusEditor() {
 -  const first = host.querySelector<HTMLElement>('[contenteditable="true"]');
 -  first?.focus();
+-}
 +  // AppKit sends focus when the web view becomes key, even in the middle of a click.
 +  if (pointing || host.contains(document.activeElement)) return;
 +  const viewport = editor.querySelector('.affine-page-viewport');
@@ -130,8 +185,8 @@ index dde46c823..a9ac6a182 100644
 +    ? lastEditable
 +    : Array.from(host.querySelectorAll<HTMLElement>('[contenteditable="true"]')).find(visible);
 +  target?.focus({ preventScroll: true });
- }
-
++}
++
 +// Keep BlockSuite's text nodes and offsets intact. Only the rendered label is shortened.
 +function decorateLink(anchor: HTMLAnchorElement) {
 +  const href = anchor.getAttribute('href') ?? '';
@@ -165,11 +220,10 @@ index dde46c823..a9ac6a182 100644
 +  }
 +  links.forEach(decorateLink);
 +}).observe(host, { subtree: true, childList: true, characterData: true, attributeFilter: ['href'] });
-+
+
  window.brainzNote = {
    receive(message: Incoming) {
-     if (message.type === 'load') void load(message.path, message.readOnly, message.segments).catch(reportError);
-@@ -597,6 +725,68 @@ window.addEventListener('beforeinput', event => {
+@@ -597,6 +765,68 @@
      event.stopImmediatePropagation();
    }
  }, true);
@@ -238,7 +292,7 @@ index dde46c823..a9ac6a182 100644
  function convertTypedBold() {
    const selection = editor.std.selection.find('text');
    if (!selection || !selection.isCollapsed()) return;
-@@ -670,7 +860,8 @@ document.addEventListener('click', event => {
+@@ -670,7 +900,8 @@
    const href = anchor?.getAttribute('href');
    if (!href) return;
    event.preventDefault(); event.stopPropagation();
@@ -248,11 +302,9 @@ index dde46c823..a9ac6a182 100644
  }, true);
 
  // "Mentioned in" lists the notes that link here. It sits under the note and
-diff --git a/brainz/src/note/note.css b/brainz/src/note/note.css
-index 5379adcf4..8c15dedee 100644
 --- a/brainz/src/note/note.css
 +++ b/brainz/src/note/note.css
-@@ -77,3 +77,22 @@ affine-database .data-view-table-group-add-row { justify-content:center; }
+@@ -77,3 +77,43 @@
  .row-palette button:hover { border-color:#e2c76b; }
  .row-palette button[data-action="delete"] { width:auto; height:auto; padding:3px 8px; border-radius:6px; background:transparent; }
  .row-palette-divider { width:1px; height:16px; background:#3b3b34; }
@@ -275,11 +327,30 @@ index 5379adcf4..8c15dedee 100644
 +.brainz-chooser { border:1px solid #ffffff28; border-radius:14px; background:#242424; max-height:60vh; max-width:80vw; }
 +.brainz-chooser button { display:block; margin-top:8px; width:100%; text-align:left; padding:7px 10px; border:0; background:#ffffff0c; border-radius:6px; cursor:pointer; }
 +.brainz-chooser button:hover { background:#ffffff20; }
-diff --git a/brainz/tests/note.spec.ts b/brainz/tests/note.spec.ts
-index 7374c2bd5..c0fe1d781 100644
++
++span.brainz-color {
++  display: inline-block;
++  padding: 0 .28em;
++  line-height: 1.4;
++  border-radius: .29em;
++  background: color-mix(in srgb, currentColor 9%, transparent);
++  font-family: var(--affine-font-code-family), monospace;
++  font-size: .94em;
++}
++span.brainz-color::before {
++  content: "";
++  display: inline-block;
++  width: .86em;
++  height: .86em;
++  margin-right: .27em;
++  vertical-align: -.065em;
++  background: var(--swatch);
++  border-radius: .25em;
++  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 18%, transparent);
++}
 --- a/brainz/tests/note.spec.ts
 +++ b/brainz/tests/note.spec.ts
-@@ -542,3 +542,83 @@ test('copied tables keep their row tints', async ({ page }) => {
+@@ -542,3 +542,98 @@
    expect(copied.html).toContain('<td style="border:1px solid #d0d0d0;padding:4px 8px;text-align:left;vertical-align:top;background:#d5e3f5">3</td>');
    expect(copied.html).not.toContain('brainz:rows');
  });
@@ -362,4 +433,19 @@ index 7374c2bd5..c0fe1d781 100644
 +  await page.keyboard.type(' [[release-runbook]]');
 +  await expect(page.locator('a[data-brainz]')).toHaveText('release-runbook');
 +  await expect.poll(() => page.evaluate(() => (window.__brainzNote as NoteHarness).render())).toBe('Read [[release-runbook]]\n');
++});
++
++test('hex swatches update while typing and save the exact original tokens', async ({ page }) => {
++  const palette = '#E6BE58 #FCF1D5 #D6E056 #5A83EB #403926';
++  await openWithIpc(page, 'Palette\n');
++  await clickEnd(page, 'Palette');
++  await page.keyboard.type(' ' + palette);
++  const chips = page.locator('span.brainz-color');
++  await expect(chips).toHaveText(palette.split(' '));
++  expect(await chips.first().evaluate(el => getComputedStyle(el, '::before').backgroundColor)).toBe('rgb(230, 190, 88)');
++  await page.keyboard.press('Backspace');
++  await expect(chips).toHaveCount(4);
++  await page.keyboard.type('6 #abc #abCd #00000080 x#bad #abcef #abcdefg');
++  await expect(chips).toHaveCount(8);
++  await expect.poll(() => page.evaluate(() => (window.__brainzNote as NoteHarness).render())).toBe('Palette ' + palette + ' #abc #abCd #00000080 x#bad #abcef #abcdefg\n');
 +});

@@ -282,6 +282,7 @@ impl PlatformTextSystem for DirectWriteTextSystem {
             .layout_line(&self.components, text, font_size, runs)
             .log_err()
             .unwrap_or(LineLayout {
+                swatches: Vec::new(),
                 font_size,
                 ..Default::default()
             })
@@ -520,6 +521,7 @@ impl DirectWriteState {
     ) -> Result<LineLayout> {
         if font_runs.is_empty() {
             return Ok(LineLayout {
+                swatches: Vec::new(),
                 font_size,
                 ..Default::default()
             });
@@ -624,6 +626,7 @@ impl DirectWriteState {
             let width = px(renderer_context.width);
 
             Ok(LineLayout {
+                swatches: Vec::new(),
                 font_size,
                 width,
                 ascent,

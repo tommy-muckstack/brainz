@@ -1323,6 +1323,7 @@ impl PlatformTextSystem for NoopTextSystem {
         }
 
         LineLayout {
+            swatches: Vec::new(),
             font_size,
             width: position,
             ascent: font_size * (metrics.ascent / metrics.units_per_em as f32),

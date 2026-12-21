@@ -98,6 +98,7 @@ pub fn reveal_in_finder(path: &std::path::Path, cx: &mut App) {
 }
 
 pub fn init(cx: &mut App) {
+    gpui::LineLayout::enable_color_swatches();
     mcp::init(cx);
     todo::init(cx);
     themes::init(cx);
