@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 0.1.142 (2026-12-21)
+
+### Added
+
+- Window layouts: arrange Mac windows across apps from Quick Tools, save layouts per workspace and display, and undo moves.
+- Paper Canvas, with local storage, your older boards kept, agent changes you review first, and optional wiki export.
+- Selection actions, plus opt-in Smart Shelf and Watch, and Chrome support for work links you choose.
+- A Pac-Man avatar shape with its own colour setting.
+
+### Improved
+
+- Inline code, link pills, note tabs and hex colour previews in notes; the editor keeps your place when you click back in.
+- Clearer task titles, connector feedback, calendar actions, speaker clip previews and meeting source approvals.
+- Faster video exports.
+
 ## 0.1.141 (2026-12-21)
 
 ### Improved
