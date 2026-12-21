@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Improved
+
+- The avatar only shows finished briefs from the last 7 days.
+
 ## 0.1.142 (2026-12-21)
 
 ### Added

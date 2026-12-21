@@ -10,6 +10,9 @@ enum RunAction {
     DeleteReady(DateTime<chrono::Utc>),
 }
 
+/// How long a finished brief stays as a card in the avatar.
+const READY_CARD_WINDOW: chrono::Duration = chrono::Duration::days(7);
+
 fn action(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
     Button::new(id, label)
         .tab_index(0_isize)
@@ -2484,10 +2487,12 @@ impl MenuView {
                     .child(self.work_actions(work, busy, cx)),
             );
         }
+        // Finished briefs older than a week drop out of the avatar.
+        let recent_cutoff = chrono::Utc::now() - READY_CARD_WINDOW;
         let mut ready: Vec<_> = tasks
             .iter()
             .copied()
-            .filter(|work| work.status == Status::Ready)
+            .filter(|work| work.status == Status::Ready && work.updated_at >= recent_cutoff)
             .collect();
         ready.sort_by_key(|work| {
             (
