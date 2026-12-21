@@ -2124,7 +2124,14 @@ impl MenuView {
                 instruction: instruction.clone(),
             },
             (None, false) => DotCommand::Start {
-                plan: None,
+                // Suggested to-dos use the Crew editor, separate from the main command field.
+                plan: (mode == DotMode::Codex
+                    && self.suggestion_key.is_some()
+                    && self.brain.is_some()
+                    && self.task_meeting.is_none()
+                    && self.task_note.is_none()
+                    && command_center::requests_action(&instruction))
+                .then(|| command_center::Composer::default().plan(&instruction)),
                 worker_slot: self.requested_slot,
                 meeting: self
                     .task_meeting
