@@ -375,6 +375,12 @@ private struct PaneApp: Equatable {
 }
 
 enum WindowAccess {
+    static func settings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     static func allowed(_ applications: [NSRunningApplication], prompt: Bool = false) -> Bool {
         guard !applications.isEmpty else { return false }
         let applications = applications.filter { $0.processIdentifier != getpid() }
@@ -400,6 +406,12 @@ enum WindowAccess {
 final class WindowManager: NSObject, ObservableObject {
     @Published var projectVisible = false
     @Published var presenting = false
+    @Published var presentationVisible = false
+    lazy var presentation: PresentationSession = {
+        let session = PresentationSession()
+        session.manager = self
+        return session
+    }()
     lazy var projects: ProjectSession = {
         let session = ProjectSession()
         session.manager = self
@@ -467,6 +479,7 @@ final class WindowManager: NSObject, ObservableObject {
     }
 
     @objc private func screenChanged() {
+        presentation.cancel()
         generation += 1
         outline(nil)
         swap = nil
@@ -498,6 +511,10 @@ final class WindowManager: NSObject, ObservableObject {
             lastWork = .current
         }
         if intended?.bounds == nil { intended = nil }
+        if !presenting && intended != nil && intended != target {
+            selected = nil
+            target = nil
+        }
         selectionGeneration = generation
     }
 
@@ -528,9 +545,18 @@ final class WindowManager: NSObject, ObservableObject {
         guard WindowLayout.allCases.indices.contains(index) else { return }
         let action = WindowLayout.allCases[index]
         guard bindings[action.rawValue] != nil else { return }
+        if presenting { return }
         if action == .undo { undoLayout(); return }
+        swap = nil
+        outline(nil)
         let app = NSWorkspace.shared.frontmostApplication
         guard let focus = WindowTarget(app) else {
+            target = nil
+            selected = nil
+            intended = nil
+            lastWork = app
+            projectVisible = false
+            presentationVisible = false
             single = true
             shelf?.tab = .windows
             shelf?.show()
@@ -552,7 +578,10 @@ final class WindowManager: NSObject, ObservableObject {
     func outline(_ action: WindowLayout?) {
         preview?.orderOut(nil)
         guard let action, let frame = target?.bounds, let screen = WindowLayout.display(for: frame, in: areas) else { return }
-        let rect = action.frame(in: screen, current: frame)
+        showOutline(action.frame(in: screen, current: frame))
+    }
+
+    func showOutline(_ rect: CGRect) {
         if preview == nil {
             let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             panel.isOpaque = false
@@ -576,6 +605,7 @@ final class WindowManager: NSObject, ObservableObject {
         if !feedback.isEmpty { return feedback }
         if !accessHint.isEmpty { return accessHint }
         if plan.panes.contains(where: { $0 != nil }) { return "Drag panes to swap them." }
+        if let target, let app = target.app.localizedName { return "Drag apps above or center " + app + "." }
         return "Drag apps into the layout above."
     }
 
@@ -862,6 +892,7 @@ struct KeyRecorder: NSViewRepresentable {
 struct WindowsView: View {
     @ObservedObject var manager: WindowManager
     @Stored private var hovered: WindowLayout?
+    @FocusState private var keyboardLayout: WindowLayout?
     @Stored private var bindingAction = WindowLayout.bring
     @Stored private var settings = false
 
@@ -871,7 +902,9 @@ struct WindowsView: View {
     @Stored private var resizing = false
 
     var body: some View {
-        if manager.projectVisible {
+        if manager.presentationVisible || manager.presenting {
+            PresentView(manager: manager, session: manager.presentation)
+        } else if manager.projectVisible {
             ProjectLayoutView(session: manager.projects, manager: manager)
         } else {
             manual
@@ -1099,10 +1132,15 @@ struct WindowsView: View {
             Text(manager.instruction).help(manager.instruction)
                 .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            if manager.feedback.hasPrefix("Allow access") {
+                Button("Settings…") { WindowAccess.settings() }.help("Open Accessibility settings for Brainz")
+            }
             if manager.canUndo { Button("Undo") { manager.undoLayout() } }
             if manager.plan.panes.allSatisfy({ $0 == nil }) {
-                Button("Bring to Center") { manager.single = true; manager.arrange(.bring) }
-                    .help(manager.selected?.localizedName ?? "Choose window")
+                Button(manager.target == nil ? "Choose window…" : "Bring to Center") {
+                    manager.single = true
+                    if manager.target != nil { manager.arrange(.bring) }
+                }.help(manager.selected?.localizedName ?? "Choose window")
             }
             else { Button("Apply layout") { manager.arrangePlan() }.buttonStyle(.borderedProminent) }
         }.frame(height: 34)
@@ -1128,7 +1166,10 @@ struct WindowsView: View {
                         Button(app.localizedName ?? "Application") { manager.select(app) }
                     }
                     Divider()
-                    Button("Refresh windows") { manager.refresh() }
+                    Button("Refresh windows") {
+                        manager.refresh()
+                        manager.select(manager.selected)
+                    }
                 } label: {
                     HStack(spacing: 5) {
                         if let icon = manager.selected?.icon { Image(nsImage: icon).resizable().frame(width: 16, height: 16) }
@@ -1164,11 +1205,21 @@ struct WindowsView: View {
                             .contentShape(Rectangle())
                     }.buttonStyle(.plain).disabled(manager.selected == nil)
                         .accessibilityLabel(layout.rawValue).help(hint(layout))
-                        .onHover { hovered = $0 ? layout : nil; manager.outline(hovered) }
+                        .focused($keyboardLayout, equals: layout)
+                        .onHover { hovered = $0 ? layout : nil; manager.outline(hovered ?? keyboardLayout) }
                 }
-            }
+            }.onChange(of: keyboardLayout) { value in manager.outline(value) }
             if manager.swap != nil { Text("Choose a different window, then confirm. Escape cancels.").font(.callout) }
-            else if !manager.trusted { Text("Choose an app to request access, then select its window.").font(.callout) }
+            else if let app = manager.selected, !WindowAccess.allowed([app]) {
+                HStack {
+                    Text("Allow Brainz to move " + (app.localizedName ?? "these") + " windows.").lineLimit(1)
+                    Button("Settings…") { WindowAccess.settings() }
+                    Button("Try again") {
+                        if let issue = manager.requestAccess([app]) { manager.message = issue }
+                        else { manager.select(app) }
+                    }
+                }.font(.callout)
+            }
         }
     }
 

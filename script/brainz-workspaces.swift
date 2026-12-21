@@ -203,6 +203,7 @@ final class ProjectSession: ObservableObject {
 
     func show() {
         guard let manager else { return }
+        manager.presentationVisible = false
         manager.projectVisible = true
         manager.shelf?.tab = .windows
         manager.shelf?.show()
@@ -347,6 +348,9 @@ struct ProjectLayoutView: View {
             }
             Text(session.message.isEmpty ? "Choose windows to save their current positions." : session.message)
                 .font(.callout).foregroundStyle(.secondary).lineLimit(2)
+            if session.message.hasPrefix("Allow access") {
+                Button("Open Settings…") { WindowAccess.settings() }
+            }
             if !session.damaged {
                 if session.picking {
                     Menu("Add windows from…") {

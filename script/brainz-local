@@ -72,7 +72,7 @@ metadata = {
     'NSHighResolutionCapable': True,
     'NSPrincipalClass': 'NSApplication',
     'NSHumanReadableCopyright': 'Brainz is a personal fork of Zed, licensed under GPL-3.0-or-later.',
-    'NSCalendarsFullAccessUsageDescription': 'Brainz shows your next seven days in the Calendar tab.',
+    'NSCalendarsFullAccessUsageDescription': 'Brainz shows upcoming events and can move an invite after your approval.',
     'NSCameraUsageDescription': 'Brainz includes your camera in screen recordings when you turn on the camera overlay.',
     'NSMicrophoneUsageDescription': 'Brainz uses your microphone for meeting recordings and optional screen recording narration.',
     'NSAudioCaptureUsageDescription': 'Brainz records Mac audio in your meetings and screen recordings.',
@@ -97,7 +97,7 @@ cat > "$helper_plist" <<'PLIST'
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>app.brainz.desktop.calendar</string>
 <key>CFBundleName</key><string>brainz-calendar</string>
-<key>NSCalendarsFullAccessUsageDescription</key><string>Brainz shows your next seven days in the Calendar tab.</string>
+<key>NSCalendarsFullAccessUsageDescription</key><string>Brainz shows upcoming events and can move an invite after your approval.</string>
 </dict></plist>
 PLIST
 if [[ ! -x "$repository/target/brainz-calendar" || "script/brainz-calendar.swift" -nt "$repository/target/brainz-calendar" ]]; then
@@ -118,8 +118,7 @@ capture.update(CFBundleIdentifier='app.brainz.desktop.capture', CFBundleName='Br
 with open(sys.argv[2], 'wb') as file:
     plistlib.dump(capture, file)
 PYTHON
-# The screenshot editor uses SwiftUI macros (@State), which only a full Xcode
-# can expand; the command line tools can't.
+# Prefer Xcode when available. The capture views also support Command Line Tools.
 capture_developer_dir="${DEVELOPER_DIR:-$(xcode-select -p)}"
 if [[ -d /Applications/Xcode.app/Contents/Developer ]]; then
     capture_developer_dir=/Applications/Xcode.app/Contents/Developer
@@ -128,7 +127,7 @@ DEVELOPER_DIR="$capture_developer_dir" \
 SDKROOT="$(DEVELOPER_DIR="$capture_developer_dir" xcrun --sdk macosx --show-sdk-path)" \
 swiftc -O -parse-as-library -module-cache-path "$repository/target/capture-swift-cache" \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$capture_plist" \
-    -o "$repository/target/brainz-capture" script/brainz-capture.swift script/brainz-library.swift script/brainz-selection.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-video-finish.swift script/brainz-video-editor.swift script/brainz-editor.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift
+    -o "$repository/target/brainz-capture" script/brainz-capture.swift script/brainz-library.swift script/brainz-selection.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-presentation.swift script/brainz-video-finish.swift script/brainz-video-editor.swift script/brainz-editor.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift
 # macOS aborts the process before Swift can handle a missing usage string.
 python3 - "$capture_plist" "$repository/target/brainz-capture" <<'PYTHON'
 from pathlib import Path
@@ -144,12 +143,12 @@ PYTHON
 cp "$repository/target/brainz-capture" "$application/Contents/MacOS/brainz-capture"
 
 swiftc -O -parse-as-library -module-cache-path "$repository/target/tools-swift-cache" \
-    -o "$repository/target/brainz-tools" script/brainz-tools.swift script/brainz-windows.swift script/brainz-workspaces.swift
+    -o "$repository/target/brainz-tools" script/brainz-tools.swift script/brainz-windows.swift script/brainz-workspaces.swift script/brainz-present.swift
 cp "$repository/target/brainz-tools" "$application/Contents/MacOS/brainz-tools"
 mkdir -p "$application/Contents/Frameworks"
 swiftc -O -parse-as-library -D BRAINZ_DESKTOP -emit-library -module-name BrainzDesktop \
     -module-cache-path "$repository/target/tools-swift-cache" \
-    -o "$repository/target/BrainzDesktop.dylib" script/brainz-tools.swift script/brainz-windows.swift script/brainz-workspaces.swift script/brainz-desktop.swift
+    -o "$repository/target/BrainzDesktop.dylib" script/brainz-tools.swift script/brainz-windows.swift script/brainz-workspaces.swift script/brainz-present.swift script/brainz-desktop.swift
 cp "$repository/target/BrainzDesktop.dylib" "$application/Contents/Frameworks/BrainzDesktop.dylib"
 
 # Speaker separation for meeting transcripts (FluidAudio, on device). A

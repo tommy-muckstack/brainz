@@ -1155,30 +1155,30 @@ private struct EditorToolbarLayout: Layout {
 
 struct EditorView: View {
     @ObservedObject var model: EditorModel
-    @State private var tool: EditorTool = .box
-    @State private var dragStart: CGPoint?
-    @State private var dragCurrent: CGPoint?
-    @State private var pendingText: (origin: CGPoint, id: UUID)?
-    @State private var textDraft = ""
+    @CaptureState private var tool: EditorTool = .box
+    @CaptureState private var dragStart: CGPoint?
+    @CaptureState private var dragCurrent: CGPoint?
+    @CaptureState private var pendingText: (origin: CGPoint, id: UUID)?
+    @CaptureState private var textDraft = ""
     @FocusState private var textFocused: Bool
 
-    @State private var scanning = false
-    @State private var showTranslate = false
-    @State private var ocrForTranslate = ""
+    @CaptureState private var scanning = false
+    @CaptureState private var showTranslate = false
+    @CaptureState private var ocrForTranslate = ""
     private enum DragMode { case undecided, drawing, moving(UUID, last: CGPoint), resizing(UUID, EditorModel.ResizeHandle) }
-    @State private var dragMode: DragMode = .undecided
-    @State private var selectedAnnotation: UUID?
+    @CaptureState private var dragMode: DragMode = .undecided
+    @CaptureState private var selectedAnnotation: UUID?
 
     /// Toolbar clusters that collapse to a single chip showing the current
     /// choice, and animate open into the full row when clicked. One state
     /// value — opening a group closes whichever other one was open.
     private enum ToolbarGroup { case draw, backdrop, color }
-    @State private var expandedGroup: ToolbarGroup?
-    @State private var showCustomBackdrop = false
+    @CaptureState private var expandedGroup: ToolbarGroup?
+    @CaptureState private var showCustomBackdrop = false
     /// What the collapsed draw chip shows while a non-draw tool is active.
-    @State private var lastDrawTool: EditorTool = .arrow
+    @CaptureState private var lastDrawTool: EditorTool = .arrow
     private static let drawTools: [EditorTool] = [.box, .filledBox, .ellipse, .line, .arrow, .text, .highlight, .counter, .pen]
-    @State private var penPoints: [CGPoint] = []
+    @CaptureState private var penPoints: [CGPoint] = []
 
     var onDone: () -> Void = {}
     var onSaved: (NSImage, URL) -> Void = { _, _ in }
@@ -2191,7 +2191,7 @@ struct EditorView: View {
 /// One-shot scan sweep when Live Text activates — the "it's reading the
 /// image" moment.
 private struct ScanSweep: View {
-    @State private var offset: CGFloat = -0.15
+    @CaptureState private var offset: CGFloat = -0.15
 
     var body: some View {
         GeometryReader { geo in
@@ -2683,13 +2683,13 @@ struct TranslatePanelView: View {
     var onApplyInPlace: (([TranslationPatch]) -> Void)?
     var onDismiss: () -> Void
 
-    @State private var configuration: TranslationSession.Configuration?
-    @State private var targetID = "en"
-    @State private var output = ""
-    @State private var isWorking = false
-    @State private var copied = false
-    @State private var inPlace = false
-    @State private var pendingObservations: [ImageAnalysis.TextObservation] = []
+    @CaptureState private var configuration: TranslationSession.Configuration?
+    @CaptureState private var targetID = "en"
+    @CaptureState private var output = ""
+    @CaptureState private var isWorking = false
+    @CaptureState private var copied = false
+    @CaptureState private var inPlace = false
+    @CaptureState private var pendingObservations: [ImageAnalysis.TextObservation] = []
 
     private static let targets: [(id: String, label: String)] = [
         ("en", "English"), ("es", "Spanish"), ("fr", "French"),

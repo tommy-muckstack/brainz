@@ -513,7 +513,7 @@ Build with `script/brainz-local`. Test the helper without touching a live
 microphone or screen with the following commands on a Mac.
 
 ```sh
-swiftc -parse-as-library -D CAPTURE_TEST script/brainz-capture.swift script/brainz-library.swift script/brainz-selection.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-video-finish.swift script/brainz-video-editor.swift script/brainz-editor.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift script/brainz-capture-test.swift -o target/capture-checks
+swiftc -parse-as-library -D CAPTURE_TEST script/brainz-capture.swift script/brainz-library.swift script/brainz-selection.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-presentation.swift script/brainz-video-finish.swift script/brainz-video-editor.swift script/brainz-editor.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift script/brainz-capture-test.swift -o target/capture-checks
 target/capture-checks
 ```
 
@@ -588,4 +588,25 @@ tools=/Applications/Brainz.app/Contents/MacOS/brainz-tools
 "$tools" palette '#E6BE58'
 ```
 
-Run the local checks with `swiftc -parse-as-library -D TOOLS_TEST script/brainz-tools.swift script/brainz-windows.swift script/brainz-workspaces.swift script/brainz-tools-test.swift -o target/tools-test && target/tools-test`.
+Run the local checks with `swiftc -parse-as-library -D TOOLS_TEST script/brainz-tools.swift script/brainz-windows.swift script/brainz-workspaces.swift script/brainz-present.swift script/brainz-tools-test.swift -o target/tools-test && target/tools-test`.
+
+### Present
+
+Choose the display icon in the avatar. **Present a window** outlines a
+centered 16:9 frame. Pick a window and choose **Fit window for sharing**.
+Share that exact window yourself in the conferencing app. Stop sharing
+there first, then reopen Present and choose **End presentation**. Brainz
+restores the frame if the window is still there and you haven't moved it.
+
+For a live switcher on macOS 14 or later choose **Present multiple
+windows**. Allow Screen Recording for Brainz Capture. Share **Brainz
+Presentation** under Windows in your conferencing app. Select a source,
+inspect the local preview and choose **Show this window**. Selecting
+another source blanks the output until you confirm. Use **Pause** for
+a break and reselect the window to continue. **End presentation** blanks
+the output. Stop sharing in your meeting app.
+
+Tab and content changes inside the window are visible. Use a dedicated
+demo window. Brainz cannot tell which surface you actually share. The
+live path has no microphone, camera, saved recording, transcription,
+OCR, upload or capture library item. See the [walkthrough](WORKSPACES.md).

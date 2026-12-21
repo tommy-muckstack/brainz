@@ -4931,6 +4931,7 @@ mod tests {
             "capture-hover-1",
             "capture-hover-2",
             "capture-hover-3",
+            "capture-hover-4",
         ] {
             let control = cx.debug_bounds(target).expect("capture control");
             cx.simulate_mouse_move(control.center(), None, Default::default());

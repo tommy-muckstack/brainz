@@ -4,6 +4,11 @@ import AppKit
 @main
 struct ToolsChecks {
     @MainActor static func main() throws {
+        precondition(PresentationFit.frame(in: CGRect(x: 0, y: 0, width: 5120, height: 1440)) ==
+            CGRect(x: 1280, y: 0, width: 2560, height: 1440))
+        let usable = CGRect(x: -1550, y: -225, width: 1531, height: 2111)
+        let fitted = PresentationFit.frame(in: usable)
+        precondition(usable.contains(fitted) && abs(fitted.midY - usable.midY) <= 1 && fitted.width == usable.width)
         let now = Date(timeIntervalSince1970: 100)
         precondition(Countdown.seconds("5") == 300)
         precondition(Countdown.seconds("1:09") == 69)

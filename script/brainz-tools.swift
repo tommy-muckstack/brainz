@@ -7,6 +7,14 @@ typealias Stored<Value> = SwiftUI.State<Value>
 enum Tool: String, CaseIterable {
     case timer = "Timer", zones = "Time zones", units = "Convert", palette = "Palette", windows = "Windows"
 
+    static var available: [Tool] {
+        #if BRAINZ_DESKTOP || TOOLS_TEST
+        allCases
+        #else
+        allCases.filter { $0 != .windows }
+        #endif
+    }
+
     var panelSize: CGSize {
         self == .windows ? CGSize(width: 476, height: 512) : CGSize(width: 420, height: 336)
     }
@@ -534,7 +542,7 @@ struct ToolsPanel: View {
     var body: some View {
         VStack(spacing: 14) {
             HStack(spacing: 3) {
-                ForEach(Tool.allCases, id: \.self) { tool in
+                ForEach(Tool.available, id: \.self) { tool in
                     Button { shelf.tab = tool } label: {
                         VStack(spacing: 5) {
                             Image(systemName: tool.icon).font(.system(size: 17, weight: .medium))

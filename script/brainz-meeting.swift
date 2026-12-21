@@ -520,8 +520,8 @@ final class MeetingWidget: NSObject, ObservableObject {
 }
 
 private struct SpeakerPicker: View {
-    @State var name: String
-    @State var entireCall: Bool
+    @CaptureState var name: String
+    @CaptureState var entireCall: Bool
     let time: String
     let guests: [String]
     let finish: ((String?, Bool)?) -> Void

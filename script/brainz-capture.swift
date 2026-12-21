@@ -4,6 +4,10 @@ import CryptoKit
 import ScreenCaptureKit
 import Speech
 import Vision
+import SwiftUI
+
+// Use the property wrapper on Command Line Tools without the State macro.
+typealias CaptureState<Value> = SwiftUI.State<Value>
 
 enum CaptureError: String, Error {
     case invalidCommand, invalidWorkspace, missingCapture, recordingBusy, unsupportedMac
@@ -657,6 +661,7 @@ struct BrainzCapture {
         umask(0o077)
         #if !CAPTURE_TEST
         let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments == ["present"] { runPresentation(); return }
         if arguments == ["jira-settings"] {
             NSApplication.shared.setActivationPolicy(.accessory)
             JiraAccount.configure()

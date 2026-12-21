@@ -540,6 +540,22 @@ struct CaptureChecks {
     }
 
     @MainActor static func main() async throws {
+        var gate = PresentationGate()
+        let firstToken = gate.select()
+        gate.show()
+        precondition(!gate.receive(firstToken))
+        gate.show()
+        precondition(gate.receive(firstToken))
+        for _ in 0..<5 {
+            gate.blank()
+            precondition(!gate.receive(firstToken) && !gate.previewed)
+            let next = gate.select()
+            precondition(!gate.receive(firstToken) && !gate.receive(next))
+            gate.show()
+            precondition(!gate.receive(firstToken) && gate.receive(next))
+        }
+        gate.blank()
+        precondition(!gate.sharing && !gate.active)
         transcriptTextChecks()
         try setupChecks()
         if let folder = ProcessInfo.processInfo.environment["BRAINZ_CHROME_IMAGES"] {

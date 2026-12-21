@@ -8,6 +8,7 @@ pub(crate) const TOOLS: u32 = 1;
 pub(crate) const PROJECT: u32 = 2;
 pub(crate) const RESUME: u32 = 3;
 pub(crate) const UNPIN: u32 = 4;
+pub(crate) const PRESENT: u32 = 5;
 pub(crate) const FIRST_KEY: u32 = 1000;
 
 fn load() -> Option<Dispatch> {
