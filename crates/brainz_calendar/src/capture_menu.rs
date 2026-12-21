@@ -322,9 +322,8 @@ struct MenuState {
     recorder: native_capture::Recorder,
     worker_faces: worker_faces::Faces,
     work_root: Option<PathBuf>,
-    decisions: usize,
-    latest_artifact: Option<uuid::Uuid>,
-    seen_artifact: Option<uuid::Uuid>,
+    attention: codex_work::Attention,
+    viewed: HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>,
     events: Vec<CalendarEvent>,
     needs_permission: bool,
     /// Notices that were dismissed; each later event still gets one.
@@ -388,8 +387,8 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
                 cx.update(|cx| {
                     let state = cx.default_global::<MenuState>();
                     state.work_root = active.clone();
-                    state.decisions = 0;
-                    state.latest_artifact = None;
+                    state.attention = codex_work::Attention::default();
+                    state.viewed.clear();
                     quick_capture::refresh_avatar(cx);
                 });
                 if let Some(root) = previous {
@@ -461,11 +460,11 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
             cx.update(|cx| {
                 let state = cx.default_global::<MenuState>();
                 if let Some(root) = &state.work_root
-                    && let Some((count, latest)) = codex_work::attention(root)
-                    && (state.decisions != count || state.latest_artifact != latest)
+                    && let Some(summary) = codex_work::attention(root)
+                    && summary != state.attention
                 {
-                    state.decisions = count;
-                    state.latest_artifact = latest;
+                    state.viewed.retain(|key| summary.ready.contains(key));
+                    state.attention = summary;
                     quick_capture::refresh_avatar(cx);
                 }
             });
@@ -522,7 +521,7 @@ fn dismissed_steps_file() -> PathBuf {
 }
 
 fn is_step_key(key: &str) -> bool {
-    ["prep:", "loop:", "todo:"]
+    ["prep:", "loop:", "todo:", "meeting:"]
         .iter()
         .any(|prefix| key.starts_with(prefix))
 }
@@ -533,14 +532,73 @@ fn seen_file() -> PathBuf {
 
 /// Whether the menu holds "For you" items the menu has not shown yet.
 pub fn decisions(cx: &mut App) -> usize {
-    cx.default_global::<MenuState>().decisions
+    cx.default_global::<MenuState>().attention.decisions
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct Presence {
+    pub working: [bool; 5],
+    pub ready: usize,
+    latest: Option<uuid::Uuid>,
+}
+
+pub(super) fn presence(cx: &App) -> Presence {
+    let Some(state) = cx.try_global::<MenuState>() else {
+        return Presence::default();
+    };
+    let mut unread = state
+        .attention
+        .ready
+        .iter()
+        .filter(|key| !state.viewed.contains(key));
+    let latest = unread.next().map(|(id, _)| *id);
+    Presence {
+        working: state.attention.working,
+        ready: usize::from(latest.is_some()) + unread.count(),
+        latest,
+    }
+}
+
+pub(super) fn portrait(slot: usize, phase: f32) -> Option<gpui::Div> {
+    worker_faces::FACES
+        .get(slot)
+        .map(|face| face.miniature(phase))
+}
+
+pub(super) fn show_crew(
+    anchor: Bounds<Pixels>,
+    display: Option<DisplayId>,
+    ready: bool,
+    cx: &mut App,
+) {
+    let result = if ready { presence(cx).latest } else { None };
+    if let Some(menu) = cx
+        .windows()
+        .into_iter()
+        .find_map(|window| window.downcast::<MenuView>())
+    {
+        menu.update(cx, |menu, window, cx| {
+            if menu.closing {
+                return;
+            }
+            if let Some(id) = result {
+                menu.open_result(id, window, cx);
+            } else if !menu.composing {
+                menu.dot_expanded = true;
+                menu.background_edit = false;
+                menu.projects.selected = None;
+                menu.panel_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                window.activate_window();
+                cx.notify();
+            }
+        })
+        .log_err();
+    } else {
+        open_menu(anchor, display, result, cx);
+    }
 }
 
 pub fn has_unseen(cx: &mut App) -> bool {
-    let state = cx.default_global::<MenuState>();
-    if state.latest_artifact.is_some() && state.latest_artifact != state.seen_artifact {
-        return true;
-    }
     let steps = next_steps(cx);
     let MenuState { seen, .. } = cx.default_global::<MenuState>();
     let seen = seen.get_or_insert_with(|| {
@@ -559,7 +617,6 @@ fn mark_seen(cx: &mut App) {
         .collect::<HashSet<_>>();
     let state = cx.default_global::<MenuState>();
     let text = keys.iter().cloned().collect::<Vec<_>>().join("\n");
-    state.seen_artifact = state.latest_artifact;
     state.seen = Some(keys);
     std::fs::write(seen_file(), text).log_err();
     quick_capture::refresh_avatar(cx);
@@ -1191,8 +1248,23 @@ pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) 
             .log_err();
         return;
     }
+    open_menu(anchor, display, None, cx);
+}
+
+fn open_menu(
+    anchor: Bounds<Pixels>,
+    display: Option<DisplayId>,
+    result: Option<uuid::Uuid>,
+    cx: &mut App,
+) {
     let brain = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
     let myman = MyMan::detect_for(brain.as_deref());
+    let draft = cx
+        .default_global::<MenuState>()
+        .recorder
+        .draft
+        .take()
+        .filter(|(root, _)| Some(root) == brain.as_ref());
     let capture_brain = brain.clone();
     cx.spawn(async move |cx| {
         let captures = cx
@@ -1229,7 +1301,17 @@ pub fn toggle(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) 
                             cx,
                         )
                     });
+                    view.update(cx, |menu, _| menu.open_on_load = result);
                     focus_input_panel(view.read(cx).focus_handle(cx), window, cx);
+                    if let Some((_, draft)) = draft {
+                        view.update(cx, |menu, cx| {
+                            if menu.same_brain(cx) {
+                                menu.compose(None, window, cx);
+                                menu.dot_editor
+                                    .update(cx, |editor, cx| editor.set_text(draft, window, cx));
+                            }
+                        });
+                    }
                     view
                 })
                 .log_err();
@@ -1263,11 +1345,13 @@ pub struct MenuView {
     _ask_observer: gpui::Subscription,
     projects: crate::avatar_projects::Projects,
     composing: bool,
+    hovered_crew: Option<usize>,
     requested_slot: Option<usize>,
     suggestion_key: Option<String>,
     _task_input: gpui::Subscription,
     task_note: Option<String>,
     steering: Option<uuid::Uuid>,
+    open_on_load: Option<uuid::Uuid>,
     ready_expanded: bool,
     assigning_project: Option<uuid::Uuid>,
     dot_online: bool,
@@ -1277,14 +1361,13 @@ pub struct MenuView {
     background: proactive::Settings,
     background_edit: bool,
     show_research: bool,
-    connectors: Vec<String>,
-    selected_connectors: Vec<String>,
     grants: codex_work::grants::Grants,
     research_sources: Vec<(String, bool)>,
     dot_root: PathBuf,
     dot_inbox: Option<DotInbox>,
     followup_options: Option<uuid::Uuid>,
     delete_task: Option<uuid::Uuid>,
+    delete_ready: Option<(uuid::Uuid, DateTime<chrono::Utc>)>,
     dot_editor: Entity<Editor>,
     dot_expanded: bool,
     dot_error: Option<String>,
@@ -1355,17 +1438,11 @@ impl MenuView {
             editor.set_placeholder_text("Task instructions…", window, cx);
             editor
         });
-        let task_input = cx.subscribe(
-            &dot_editor,
-            |this, editor, event: &editor::EditorEvent, cx| {
-                if matches!(event, editor::EditorEvent::BufferEdited) {
-                    if codex_work::mentions_slack(&editor.read(cx).text(cx)) {
-                        this.selected_connectors.clear();
-                    }
-                    cx.notify();
-                }
-            },
-        );
+        let task_input = cx.subscribe(&dot_editor, |_, _, event: &editor::EditorEvent, cx| {
+            if matches!(event, editor::EditorEvent::BufferEdited) {
+                cx.notify();
+            }
+        });
         let panel_scroll = gpui::ScrollHandle::new();
         let (dot_root, mode) = projects.route(dot_root);
         let refresh_root = dot_root.clone();
@@ -1508,8 +1585,6 @@ impl MenuView {
                 .unwrap_or_default(),
             background_edit: false,
             show_research: false,
-            connectors: Vec::new(),
-            selected_connectors: Vec::new(),
             grants: Default::default(),
             research_sources: Vec::new(),
             brain,
@@ -1518,11 +1593,13 @@ impl MenuView {
             _ask_observer: observer,
             projects,
             composing: false,
+            hovered_crew: None,
             requested_slot: None,
             suggestion_key: None,
             _task_input: task_input,
             task_note: None,
             steering: None,
+            open_on_load: None,
             ready_expanded: true,
             assigning_project: None,
             dot_online: false,
@@ -1533,6 +1610,7 @@ impl MenuView {
             dot_inbox: None,
             followup_options: None,
             delete_task: None,
+            delete_ready: None,
             dot_editor,
             dot_expanded: true,
             dot_error: None,
@@ -1695,7 +1773,6 @@ impl MenuView {
                             worker_slot: self.requested_slot,
                             prep_key: Some(prep_key),
                             series_key,
-                            connectors: Vec::new(),
                             instruction,
                             note: None,
                             project_id,
@@ -1785,8 +1862,12 @@ impl MenuView {
             return;
         }
         let step = self.steps.remove(index);
+        self.dismiss_key(step.key, cx);
+    }
+
+    fn dismiss_key(&mut self, key: String, cx: &mut Context<Self>) {
         let state = cx.default_global::<MenuState>();
-        state.dismissed.insert(step.key);
+        state.dismissed.insert(key);
         // Remembered across restarts, so a stale follow-up stays gone.
         let text = state
             .dismissed
@@ -1826,7 +1907,6 @@ impl MenuView {
                 worker_slot: self.requested_slot,
                 prep_key: None,
                 series_key: None,
-                connectors: self.selected_connectors.clone(),
                 project_id: self.projects.selected.clone().or_else(|| {
                     if mode == DotMode::Codex {
                         self.projects.suggest_project(&instruction, None, &[])
@@ -2128,13 +2208,14 @@ impl MenuView {
         // inside, so it reads as "a sticky could go here".
         let new_tile = div()
             .id("brainz-sticky-new")
+            .aria_label("New sticky")
             .tab_index(0)
             .tab_stop(true)
-            .focus_visible(|style| style.border_2())
+            .focus_visible(|style| style.border_2().border_color(paper).bg(paper.opacity(0.16)))
             .flex()
             .flex_none()
             .rounded_lg()
-            .border_2()
+            .border_1()
             .border_dashed()
             .border_color(paper.opacity(0.7))
             .items_center()
@@ -2155,20 +2236,15 @@ impl MenuView {
                             ),
                     )
                 } else {
-                    this.flex_col()
-                        .justify_center()
-                        .gap_1()
-                        .w(px(84.))
+                    this.justify_center()
+                        .w(px(32.))
                         .h(STICKY_TILE.height)
                         .child(plus)
-                        .child(
-                            Label::new("New")
-                                .size(LabelSize::XSmall)
-                                .color(Color::Custom(paper)),
-                        )
                 }
             });
-        tile_strip("brainz-sticky-tiles")
+        let notes = tile_strip("brainz-sticky-tiles")
+            .flex_1()
+            .min_w_0()
             .children(stickies.into_iter().map(|sticky| {
                 let id = sticky.id;
                 let matched = self
@@ -2291,8 +2367,10 @@ impl MenuView {
                     .child(
                         h_flex()
                             .absolute()
-                            .top_1()
+                            .bottom_1()
+                            .left_1()
                             .right_1()
+                            .justify_between()
                             .rounded_md()
                             .bg(paper)
                             .visible_on_hover(group)
@@ -2389,8 +2467,14 @@ impl MenuView {
                     .when(coloring == Some(id), |this| {
                         this.child(color_picker(id, own_color, paper, ink, cx))
                     })
-            }))
-            .when(!show_archived, |this| this.child(new_tile))
+            }));
+        h_flex()
+            .w_full()
+            .flex_none()
+            .items_start()
+            .gap_2()
+            .when(!show_archived, |row| row.child(new_tile))
+            .when(!empty, |row| row.child(notes))
     }
 
     fn read_screenshot(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -2605,14 +2689,25 @@ impl MenuView {
                     .child(thumb)
                     .when_some(capture.transcript.clone(), |tile, note| {
                         tile.child(
-                            Button::new(("meeting-text", index), "Transcript")
+                            Button::new(("meeting-text", index), "Notes")
                                 .tab_index(0_isize)
                                 .size(ButtonSize::Compact)
                                 .label_size(LabelSize::XSmall)
-                                .on_click(move |_, _, cx| {
+                                .aria_label("Open meeting note and transcript")
+                                .on_click(cx.listener(move |menu, _, _, cx| {
                                     cx.stop_propagation();
-                                    cx.open_with_system(&note);
-                                }),
+                                    if !menu.same_brain(cx) {
+                                        menu.error =
+                                            Some("Brain changed. Reopen the avatar.".into());
+                                        cx.notify();
+                                    } else if note.file_name().is_some_and(|name| name == "Text.md")
+                                    {
+                                        cx.open_with_system(&note);
+                                    } else if let Err(error) = menu.open_meeting_note(&note, cx) {
+                                        menu.error = Some(error.to_string());
+                                        cx.notify();
+                                    }
+                                })),
                         )
                     })
                     .when(capture.kind == CaptureKind::Recording, |tile| {
@@ -3012,6 +3107,20 @@ fn tile_strip(id: &'static str) -> Stateful<Div> {
 impl Render for MenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Local::now();
+        if self.dot_inbox.is_some()
+            && let Some(id) = self.open_on_load.take()
+        {
+            let menu = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                if let Some(menu) = menu.upgrade() {
+                    menu.update(cx, |menu, cx| {
+                        if !menu.closing {
+                            menu.open_result(id, window, cx);
+                        }
+                    });
+                }
+            });
+        }
         let steps = (!self.steps.is_empty() && !self.prep_in_crew())
             .then(|| self.render_steps(cx).into_any_element());
         let sticky_count = crate::sticky::by_recent(false, cx).len();
@@ -3193,9 +3302,16 @@ impl Render for MenuView {
                                                         ))
                                                         .tab_index(0_isize)
                                                         .size(ButtonSize::Compact)
-                                                        .tooltip(ui::Tooltip::text(
-                                                            link.as_str().to_owned(),
-                                                        ))
+                                                        .label_size(LabelSize::XSmall)
+                                                        .color(Color::Accent)
+                                                        .end_icon(
+                                                            Icon::new(IconName::ArrowUpRight)
+                                                                .size(IconSize::XSmall)
+                                                                .color(Color::Accent),
+                                                        )
+                                                        .cursor_style(
+                                                            gpui::CursorStyle::PointingHand,
+                                                        )
                                                         .on_click(move |_, _, cx| {
                                                             cx.stop_propagation();
                                                             cx.open_url(link.as_str());
@@ -3577,9 +3693,16 @@ impl Render for NoticeView {
                         )
                         .child(
                             div().flex_1().child(
-                                Label::new(format!("For your question  ·  {index} of {count}"))
-                                    .size(LabelSize::Small)
-                                    .color(Color::Accent),
+                                Label::new(format!(
+                                    "{}  ·  {index} of {count}",
+                                    if card.draft.is_some() {
+                                        "From this call"
+                                    } else {
+                                        "For your question"
+                                    }
+                                ))
+                                .size(LabelSize::Small)
+                                .color(Color::Accent),
                             ),
                         )
                         .child(
@@ -3612,6 +3735,19 @@ impl Render for NoticeView {
                                     window.remove_window();
                                 }),
                         )
+                        .when(card.draft.is_some(), |row| {
+                            let id = card.id;
+                            row.child(
+                                Button::new("review-call-task", "Review task")
+                                    .tab_index(0_isize)
+                                    .size(ButtonSize::Compact)
+                                    .label_size(LabelSize::Small)
+                                    .aria_label("Review suggested task before starting")
+                                    .on_click(move |_, _, cx| {
+                                        cx.defer(move |cx| native_capture::review(id, cx))
+                                    }),
+                            )
+                        })
                         .when(*count > 1, |row| {
                             row.child(
                                 Button::new("next-call", "Next →")
@@ -3647,7 +3783,7 @@ impl Render for NoticeView {
         let mut buttons = Vec::new();
         match &self.kind {
             NoticeKind::Call(..) => unreachable!(),
-            NoticeKind::Meeting(_) => {
+            NoticeKind::Meeting(event) => {
                 if self.actions.join.is_some() {
                     buttons.push(
                         Button::new("brainz-notice-join", "Join")
@@ -3671,7 +3807,7 @@ impl Render for NoticeView {
                 }
                 buttons.push(native_capture::control(
                     native_capture::Kind::Meeting,
-                    true,
+                    Some(event.title.to_string()),
                     cx,
                 ));
                 if self.actions.prep {

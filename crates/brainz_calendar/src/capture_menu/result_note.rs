@@ -25,7 +25,19 @@ pub(super) struct ResultNote {
 }
 
 impl MenuView {
+    pub(super) fn result_is_open(&self, id: Uuid, cx: &App) -> bool {
+        cx.windows()
+            .into_iter()
+            .filter_map(|handle| handle.downcast::<ResultNote>())
+            .any(|handle| {
+                handle
+                    .read(cx)
+                    .is_ok_and(|note| note.root == self.dot_root && note.id == id)
+            })
+    }
+
     pub(super) fn open_result(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        self.delete_ready = None;
         let Some(inbox) = &self.dot_inbox else { return };
         let Some(work) = inbox
             .items
@@ -67,6 +79,7 @@ impl MenuView {
         } else {
             work.clone()
         };
+        let version = work.updated_at;
         let project = self.project_name(&work);
         let face = cx
             .default_global::<MenuState>()
@@ -122,6 +135,12 @@ impl MenuView {
         if let Err(error) = opened {
             self.error = Some(format!("Could not open result. {error}"));
             cx.notify();
+        } else if local {
+            let state = cx.default_global::<MenuState>();
+            if state.work_root.as_deref() == Some(self.dot_root.as_path()) {
+                state.viewed.insert((id, version));
+                cx.defer(quick_capture::refresh_avatar);
+            }
         }
     }
 }
@@ -454,7 +473,11 @@ mod tests {
 
 pub(super) struct ActivityView {
     root: PathBuf,
-    editor: Entity<Editor>,
+    groups: Vec<crate::activity::Group>,
+    focus: FocusHandle,
+    detail: Option<(usize, Entity<Editor>)>,
+    limit: usize,
+    error: Option<&'static str>,
     confirm: bool,
     _transparent: gpui::Subscription,
 }
@@ -472,8 +495,8 @@ impl MenuView {
             if handle.read(cx).is_ok_and(|view| view.root == root)
                 && handle
                     .update(cx, |view, window, cx| {
-                        view.refresh(false, window, cx);
-                        focus_input_panel(view.editor.focus_handle(cx), window, cx);
+                        view.refresh(false, cx);
+                        focus_input_panel(view.focus.clone(), window, cx);
                     })
                     .is_ok()
             {
@@ -488,16 +511,20 @@ impl MenuView {
                 },
                 move |window, cx| {
                     let view = cx.new(|cx| {
-                        let text = crate::activity::read(&root)
-                            .unwrap_or_else(|_| "Couldn’t load activity.".into());
-                        ActivityView {
+                        let mut view = ActivityView {
                             root,
-                            editor: note_editor(&text, true, window, cx),
+                            groups: Vec::new(),
+                            focus: cx.focus_handle(),
+                            detail: None,
+                            limit: 24,
+                            error: None,
                             confirm: false,
                             _transparent: keep_transparent(window, cx),
-                        }
+                        };
+                        view.refresh(false, cx);
+                        view
                     });
-                    focus_input_panel(view.read(cx).editor.focus_handle(cx), window, cx);
+                    focus_input_panel(view.read(cx).focus.clone(), window, cx);
                     view
                 },
             )
@@ -510,15 +537,174 @@ impl MenuView {
 }
 
 impl ActivityView {
-    fn refresh(&mut self, clear: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let text = if clear && crate::activity::clear(&self.root).is_err() {
-            "Couldn’t clear activity.".into()
-        } else {
-            crate::activity::read(&self.root).unwrap_or_else(|_| "Couldn’t load activity.".into())
-        };
-        self.editor = note_editor(&text, true, window, cx);
+    fn refresh(&mut self, clear: bool, cx: &mut Context<Self>) {
+        self.error = None;
+        self.detail = None;
         self.confirm = false;
+        self.limit = 24;
+        if clear && crate::activity::clear(&self.root).is_err() {
+            self.error = Some("Couldn’t clear activity.");
+        } else {
+            match crate::activity::read(&self.root) {
+                Ok(mut groups) => {
+                    let slots = codex_work::recorded_slots(&self.root);
+                    for group in &mut groups {
+                        if group.worker_slot.is_none() {
+                            group.worker_slot =
+                                group.latest.task.and_then(|id| slots.get(&id).copied());
+                        }
+                    }
+                    self.groups = groups;
+                }
+                Err(_) => self.error = Some("Couldn’t load activity."),
+            }
+        }
         cx.notify();
+    }
+
+    fn rows(&self, cx: &Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let mut list = v_flex()
+            .id("activity-rows")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_2();
+        if let Some(error) = self.error {
+            list = list.child(Label::new(error).color(Color::Error));
+        } else if self.groups.is_empty() {
+            list = list.child(
+                div()
+                    .p_3()
+                    .child(Label::new("No activity yet.").color(Color::Muted)),
+            );
+        }
+        for (index, group) in self.groups.iter().take(self.limit).enumerate() {
+            let event = &group.latest;
+            let face = group
+                .worker_slot
+                .and_then(|slot| worker_faces::FACES.get(slot));
+            let detail = self.detail.as_ref().filter(|(row, _)| *row == index);
+            let open = detail.is_some();
+            let title = event
+                .text
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or(&event.action);
+            let time = event
+                .at
+                .with_timezone(&Local)
+                .format("%b %-d · %-I:%M %p")
+                .to_string();
+            let state = match event.action.as_str() {
+                "Ready" => Color::Success,
+                "Failed" => Color::Error,
+                "Working" | "Needs you" => Color::Accent,
+                _ => Color::Muted,
+            };
+            let portrait = h_flex().w(px(36.)).justify_center().map(|icon| {
+                if let Some(face) = face {
+                    icon.child(face.portrait(None).render(32.))
+                } else {
+                    icon.child(
+                        Icon::new(if event.task.is_some() {
+                            IconName::HistoryRerun
+                        } else {
+                            IconName::Sparkle
+                        })
+                        .color(Color::Muted),
+                    )
+                }
+            });
+            let label = face
+                .map(|face| format!("{} · {}", face.name(), event.action))
+                .unwrap_or_else(|| event.action.clone());
+            list = list.child(
+                v_flex()
+                    .flex_none()
+                    .py_0p5()
+                    .border_b_1()
+                    .border_color(colors.border_variant)
+                    .child(
+                        h_flex()
+                            .id(("activity-group", index))
+                            .tab_index(0)
+                            .tab_stop(true)
+                            .aria_label(format!("{label} · {title} · {time}"))
+                            .gap_2()
+                            .p_2()
+                            .rounded_lg()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(colors.element_hover))
+                            .focus_visible(|style| style.bg(colors.element_selected))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.detail = if open {
+                                    None
+                                } else {
+                                    this.groups.get(index).map(|group| {
+                                        (index, note_editor(&group.detail(), true, window, cx))
+                                    })
+                                };
+                                cx.notify();
+                            }))
+                            .child(portrait)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        Label::new(title.chars().take(140).collect::<String>())
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                Label::new(event.action.clone())
+                                                    .size(LabelSize::Small)
+                                                    .color(state),
+                                            )
+                                            .child(
+                                                Label::new(time)
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Muted),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                Icon::new(if open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
+                            ),
+                    )
+                    .when_some(detail, |view, (_, editor)| {
+                        view.child(
+                            div()
+                                .h(px(184.))
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(colors.element_background)
+                                .child(editor.clone()),
+                        )
+                    }),
+            );
+        }
+        if self.groups.len() > self.limit {
+            list = list.child(
+                Button::new("older", "Show older activity")
+                    .tab_index(0_isize)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.limit += 24;
+                        cx.notify();
+                    })),
+            );
+        }
+        list
     }
 }
 
@@ -527,6 +713,7 @@ impl Render for ActivityView {
         let colors = cx.theme().colors();
         v_flex()
             .id("local-activity")
+            .track_focus(&self.focus)
             .size_full()
             .rounded_xl()
             .overflow_hidden()
@@ -556,9 +743,7 @@ impl Render for ActivityView {
                     .child(
                         Button::new("refresh", if self.confirm { "Cancel" } else { "Refresh" })
                             .tab_index(0_isize)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.refresh(false, window, cx)),
-                            ),
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh(false, cx))),
                     )
                     .child(
                         Button::new(
@@ -570,9 +755,9 @@ impl Render for ActivityView {
                             },
                         )
                         .tab_index(0_isize)
-                        .on_click(cx.listener(|this, _, window, cx| {
+                        .on_click(cx.listener(|this, _, _, cx| {
                             if this.confirm {
-                                this.refresh(true, window, cx)
+                                this.refresh(true, cx)
                             } else {
                                 this.confirm = true;
                                 cx.notify()
@@ -586,10 +771,10 @@ impl Render for ActivityView {
                             .on_click(|_, window, _| window.remove_window()),
                     ),
             )
-            .child(div().flex_1().min_h_0().p_3().child(self.editor.clone()))
+            .child(self.rows(cx))
             .child(
                 h_flex().p_3().child(
-                    Label::new("Latest 500 events · Questions and tasks only · No answers")
+                    Label::new("Last 500 events · Questions and tasks only")
                         .size(LabelSize::Small)
                         .color(Color::Muted),
                 ),

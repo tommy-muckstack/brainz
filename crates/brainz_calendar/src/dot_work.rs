@@ -83,10 +83,19 @@ pub struct Work {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeetingReminder {
+    pub key: String,
+    pub source: PathBuf,
+    pub meeting: String,
+    pub due: String,
+    pub task: String,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Inbox {
     #[serde(skip)]
-    pub highlights: Vec<String>,
+    pub highlights: Vec<MeetingReminder>,
     pub version: u32,
     pub mode: Mode,
     pub items: Vec<Work>,
@@ -133,8 +142,6 @@ pub enum Command {
         prep_key: Option<String>,
         #[serde(skip)]
         series_key: Option<String>,
-        #[serde(skip)]
-        connectors: Vec<String>,
         #[serde(skip)]
         note: Option<String>,
         instruction: String,
@@ -407,7 +414,6 @@ mod tests {
                         worker_slot: None,
                         prep_key: None,
                         series_key: None,
-                        connectors: Vec::new(),
                         instruction: "Sample".into(),
                         note: None,
                         project_id: None

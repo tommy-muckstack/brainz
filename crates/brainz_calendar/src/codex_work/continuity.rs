@@ -1,4 +1,5 @@
 use super::{BrainConfig, DateTime, Local, Path, PathBuf, SystemTime, meeting_note, read};
+use crate::dot_work::MeetingReminder;
 use chrono::NaiveDate;
 
 #[derive(Clone, Default, PartialEq)]
@@ -6,7 +7,8 @@ pub(crate) struct Recap {
     pub title: String,
     pub decisions: Vec<String>,
     pub commitments: Vec<String>,
-    pub urgent: Vec<String>,
+    source: PathBuf,
+    urgent: Vec<(NaiveDate, String, String)>,
 }
 
 fn deadline(line: &str) -> Option<NaiveDate> {
@@ -86,16 +88,36 @@ fn parse(text: &str, filename: &str, owner: &str, today: NaiveDate) -> Recap {
                 || assigned.starts_with("me: ")
                 || (owner != "you" && assigned.starts_with(&format!("{}: ", owner.to_lowercase()))))
         {
-            if let Some(day) = deadline(task) {
-                let remaining = (day - today).num_days();
-                if (-14..=2).contains(&remaining) {
-                    let label = match remaining {
-                        0 => "Due today",
-                        1 => "Due tomorrow",
-                        2 => "Due in two days",
-                        _ => "Overdue",
-                    };
-                    recap.urgent.push(format!("{label} · {task}"));
+            if let Some(day) = deadline(task)
+                && (-14..=2).contains(&(day - today).num_days())
+                && let Some((true, plain, _)) = super::ask(line, owner)
+            {
+                let label = match (day - today).num_days() {
+                    0 => "Due today".to_owned(),
+                    1 => "Due tomorrow".to_owned(),
+                    2 => "Due in two days".to_owned(),
+                    _ => format!("Overdue · {}", day.format("%b %-d")),
+                };
+                let action = if assigned.starts_with("@me ") {
+                    plain.split_once(' ')
+                } else {
+                    plain.split_once(": ")
+                };
+                if let Some((_, action)) = action {
+                    let action = action.trim_end_matches(['.', ' ']);
+                    let lower = action.to_ascii_lowercase();
+                    let text = [
+                        format!(" due: {day}"),
+                        format!(" due {day}"),
+                        format!(" due:{day}"),
+                    ]
+                    .iter()
+                    .find_map(|suffix| lower.strip_suffix(suffix))
+                    .and_then(|prefix| action.get(..prefix.len()))
+                    .unwrap_or(action);
+                    if text.split_whitespace().count() >= 2 {
+                        recap.urgent.push((day, label, text.to_owned()));
+                    }
                 }
             }
             if recap.commitments.len() < 5 {
@@ -130,7 +152,8 @@ pub(super) fn scan(
             continue;
         };
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
-        let recap = parse(&text, &name, &config.owner_label(), now.date_naive());
+        let mut recap = parse(&text, &name, &config.owner_label(), now.date_naive());
+        recap.source = path.clone();
         if series.insert(normalized(&recap.title))
             && (!recap.commitments.is_empty() || !recap.decisions.is_empty())
         {
@@ -156,35 +179,30 @@ pub(super) fn previous(recaps: &[Recap], title: &str) -> Option<String> {
     ))
 }
 
-pub(super) fn highlights(recaps: &[Recap]) -> Vec<String> {
+pub(super) fn highlights(brain: &Path, recaps: &[Recap]) -> Vec<MeetingReminder> {
     let mut items = Vec::new();
     for recap in recaps {
-        for line in &recap.urgent {
-            let item = format!("{} · {}", recap.title, line);
-            if !items.contains(&item) {
-                items.push(item)
+        for (day, due, task) in &recap.urgent {
+            let digest = super::digest(&format!(
+                "{}\0{}\0{day}\0{task}",
+                brain.display(),
+                recap.source.display()
+            ));
+            let key = format!("meeting:{digest}");
+            if !items.iter().any(|item: &MeetingReminder| item.key == key) {
+                items.push(MeetingReminder {
+                    key,
+                    source: recap.source.clone(),
+                    meeting: recap.title.clone(),
+                    due: due.clone(),
+                    task: task.clone(),
+                });
             }
-            if items.len() == 2 {
-                break;
+            if items.len() == 8 {
+                return items;
             }
-        }
-        if items.len() == 2 {
-            break;
         }
     }
-    if let Some(recap) = recaps.first() {
-        if let Some(decision) = recap.decisions.first() {
-            items.push(format!("{} · {decision}", recap.title));
-        }
-        if let Some(task) = recap
-            .commitments
-            .iter()
-            .find(|task| !items.iter().any(|line| line.ends_with(task.as_str())))
-        {
-            items.push(format!("Check progress · {task}"));
-        }
-    }
-    items.truncate(3);
     items
 }
 
@@ -202,14 +220,36 @@ mod tests {
         );
         assert_eq!(recap.decisions, ["Start with 24 teams"]);
         assert_eq!(recap.commitments.len(), 1);
-        assert!(
-            recap
-                .urgent
-                .first()
-                .is_some_and(|line| line.starts_with("Due tomorrow"))
-        );
         let recaps = [recap];
-        assert_eq!(highlights(&recaps).len(), 2);
+        let items = highlights(Path::new("one"), &recaps);
+        assert_eq!(items.len(), 1);
+        let item = items.first().expect("personal reminder");
+        assert_eq!(item.due, "Due tomorrow");
+        assert_eq!(item.task, "draft launch plan");
+        let tomorrow = parse(
+            "# Launch review\n- [ ] Ada: draft launch plan due: 2026-12-16",
+            "fallback",
+            "Ada",
+            day.succ_opt().expect("next day"),
+        );
+        let tomorrow = highlights(Path::new("one"), &[tomorrow]);
+        let next = tomorrow.first().expect("next reminder");
+        assert_eq!(next.due, "Due today");
+        assert_eq!(next.key, item.key);
+        assert_ne!(
+            item.key,
+            highlights(Path::new("two"), &recaps)
+                .first()
+                .expect("other Brain")
+                .key
+        );
+        let other = parse(
+            "# Sync\n## Decisions\n- Keep pricing unchanged\n## Actions\n- Ada: undated\n- [x] Ada: shipped due 2026-12-15\n- Grace: review due 2026-12-15",
+            "fallback",
+            "Ada",
+            day,
+        );
+        assert!(highlights(Path::new("one"), &[other]).is_empty());
         assert!(
             previous(&recaps, "Launch review").is_some_and(|text| text.contains("draft launch"))
         );

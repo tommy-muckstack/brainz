@@ -40,6 +40,7 @@ struct Entry {
 #[derive(Default)]
 pub(super) struct Recorder {
     active: Option<(Kind, Option<PathBuf>)>,
+    pub(super) draft: Option<(PathBuf, String)>,
     saving: bool,
     selecting: bool,
     error: Option<&'static str>,
@@ -134,8 +135,19 @@ pub(super) fn recent(brain: Option<&Path>, myman: Option<&MyMan>) -> Vec<Capture
     {
         for folder in folders.flatten() {
             if folder.file_type().is_ok_and(|kind| kind.is_dir())
-                && let Some(capture) = tile(&folder.path())
+                && let Some(mut capture) = tile(&folder.path())
             {
+                if let Some(brain) = brain
+                    && let Some(name) = read_private(&folder.path().join("BrainNote.txt"), 512)
+                    && name.ends_with(".md")
+                    && !name.contains('/')
+                    && let Ok(path) = crate::avatar_projects::checked_target(
+                        brain,
+                        &Path::new("meetings").join(name),
+                    )
+                {
+                    capture.transcript = Some(path);
+                }
                 captures.push(capture);
             }
         }
@@ -155,7 +167,7 @@ pub(super) fn recent(brain: Option<&Path>, myman: Option<&MyMan>) -> Vec<Capture
 }
 
 #[allow(clippy::disallowed_methods, reason = "runs on the background executor")]
-fn invoke(brain: Option<&Path>, kind: Kind, stop: bool) -> Result<bool> {
+fn invoke(brain: Option<&Path>, kind: Kind, stop: bool, title: Option<String>) -> Result<bool> {
     let executable = std::env::current_exe()?;
     let mut command = Command::new(executable.with_file_name("brainz-capture"));
     if let Some(brain) = brain {
@@ -169,6 +181,9 @@ fn invoke(brain: Option<&Path>, kind: Kind, stop: bool) -> Result<bool> {
         command.arg("stop").arg(active.id.to_string());
     } else {
         command.arg(kind.command()).arg("--managed");
+        if let Some(title) = title {
+            command.env("BRAINZ_MEETING_TITLE", title);
+        }
     }
     let output = command.output()?;
     anyhow::ensure!(output.status.success(), "Capture helper failed");
@@ -177,6 +192,10 @@ fn invoke(brain: Option<&Path>, kind: Kind, stop: bool) -> Result<bool> {
 }
 
 pub(crate) fn trigger(kind: Kind, cx: &mut App) {
+    trigger_named(kind, None, cx)
+}
+
+fn trigger_named(kind: Kind, title: Option<String>, cx: &mut App) {
     let current = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
     let recorder = &mut cx.default_global::<MenuState>().recorder;
     if recorder.selecting || recorder.saving {
@@ -201,7 +220,7 @@ pub(crate) fn trigger(kind: Kind, cx: &mut App) {
         if !stop {
             cx.background_executor().timer(MENU_CLOSE + Duration::from_millis(60)).await;
         }
-        let result = cx.background_spawn(async move { invoke(brain.as_deref(), kind, stop) }).await;
+        let result = cx.background_spawn(async move { invoke(brain.as_deref(), kind, stop, title) }).await;
         cx.update(|cx| {
             let recorder = &mut cx.default_global::<MenuState>().recorder;
             if kind == Kind::Screenshot {
@@ -219,12 +238,17 @@ pub(crate) fn trigger(kind: Kind, cx: &mut App) {
                 }
                 Err(_) => recorder.error = Some("Capture failed. Check Screen Recording and microphone access. Recording needs macOS 15 or later."),
             }
+            if kind == Kind::Meeting && !stop {
+                cx.default_global::<MenuState>().calls.clear_local();
+                cx.defer(sync_notice);
+            }
             cx.refresh_windows();
         });
     }).detach();
 }
 
-pub(super) fn control(kind: Kind, notice: bool, cx: &App) -> Button {
+pub(super) fn control(kind: Kind, title: Option<String>, cx: &App) -> Button {
+    let notice = title.is_some();
     let state = cx.try_global::<MenuState>().map(|state| &state.recorder);
     let active = state.and_then(|recorder| recorder.active.as_ref().map(|(running, _)| *running));
     let stop = active == Some(kind);
@@ -281,8 +305,36 @@ pub(super) fn control(kind: Kind, notice: bool, cx: &App) -> Button {
             if !notice {
                 cx.defer(close_menu);
             }
-            trigger(kind, cx);
+            trigger_named(kind, title.clone(), cx);
         })
+}
+
+fn open_tools(cx: &mut App) {
+    cx.default_global::<MenuState>().recorder.error = None;
+    cx.spawn(async move |cx| {
+        let started = cx
+            .background_spawn(async {
+                let helper = std::env::current_exe()?.with_file_name("brainz-tools");
+                smol::process::Command::new(helper).spawn()
+            })
+            .await;
+        match started {
+            Ok(mut child) => {
+                cx.update(close_menu);
+                let result = child.status().await;
+                if result.is_ok_and(|status| status.success()) {
+                    return;
+                }
+            }
+            Err(error) => log::error!("Cannot launch Quick Tools: {error}"),
+        }
+        cx.update(|cx| {
+            cx.default_global::<MenuState>().recorder.error =
+                Some("Couldn’t open Quick Tools. Check your Brainz installation.");
+            cx.refresh_windows();
+        });
+    })
+    .detach();
 }
 
 pub(super) fn toolbar(cx: &App) -> impl IntoElement {
@@ -302,7 +354,26 @@ pub(super) fn toolbar(cx: &App) -> impl IntoElement {
                 .bg(cx.theme().colors().element_background)
                 .children(
                     [Kind::Screenshot, Kind::Video, Kind::Meeting]
-                        .map(|kind| control(kind, false, cx)),
+                        .map(|kind| control(kind, None, cx)),
+                )
+                .child(
+                    ui::ButtonLike::new("quick-tools")
+                        .cursor_style(gpui::CursorStyle::PointingHand)
+                        .size(ButtonSize::Compact)
+                        .child(v_flex().gap(px(2.)).px_1().children((0..2).map(|_| {
+                            h_flex().gap(px(2.)).children((0..2).map(|_| {
+                                div()
+                                    .size(px(6.))
+                                    .rounded(px(1.5))
+                                    .border_1()
+                                    .border_color(cx.theme().colors().text)
+                            }))
+                        })))
+                        .tab_index(0_isize)
+                        .aria_label(
+                            "Quick Tools · Timer, time zones, unit converter and color palette",
+                        )
+                        .on_click(|_, _, cx| open_tools(cx)),
                 ),
         )
         .when_some(error, |view, error| {
@@ -345,8 +416,70 @@ fn hint(question: &str, notes: &str) -> Option<crate::call_cards::Card> {
     (score >= 2).then(|| crate::call_cards::Card {
         id: Uuid::new_v4(),
         title,
+        draft: None,
         excerpt: line.chars().take(160).collect(),
     })
+}
+
+fn suggestion(text: &str) -> Option<crate::call_cards::Card> {
+    let phrase = text.strip_prefix("Task: ")?.trim();
+    if !(14..=240).contains(&phrase.chars().count()) || phrase.contains(['\n', '\r']) {
+        return None;
+    }
+    Some(crate::call_cards::Card {
+        id: Uuid::new_v4(),
+        title: "Draft a follow-up?".into(),
+        excerpt: phrase.chars().take(160).collect(),
+        draft: Some(format!(
+            "Prepare a private draft for this meeting request. Do not send or post anything.\n\n{phrase}"
+        )),
+    })
+}
+
+pub(super) fn review(id: Uuid, cx: &mut App) {
+    let Some(brain) =
+        crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned())
+    else {
+        return;
+    };
+    let state = cx.default_global::<MenuState>();
+    let Some((card, _, _)) = state.calls.current(Instant::now()) else {
+        return;
+    };
+    let Some(draft) = card.draft else { return };
+    if card.id != id
+        || state.recorder.active.as_ref() != Some(&(Kind::Meeting, Some(brain.clone())))
+    {
+        return;
+    }
+    if cx
+        .windows()
+        .iter()
+        .any(|window| window.downcast::<MenuView>().is_some())
+    {
+        return;
+    }
+    let Some((anchor, display)) = cx
+        .default_global::<MenuState>()
+        .avatar
+        .and_then(|find| find(cx))
+        .and_then(|avatar| {
+            avatar
+                .update(cx, |_, window, cx| {
+                    (
+                        window.bounds(),
+                        window.display(cx).map(|display| display.id()),
+                    )
+                })
+                .ok()
+        })
+    else {
+        return;
+    };
+    let state = cx.default_global::<MenuState>();
+    state.calls.dismiss(id);
+    state.recorder.draft = Some((brain, draft));
+    toggle(anchor, display, cx);
 }
 
 fn question(brain: &Path) -> Option<(Uuid, String)> {
@@ -385,6 +518,9 @@ pub(super) fn listen(cx: &mut App) {
                         let next = question(&brain);
                         let card = next.as_ref().filter(|_| previous != next).and_then(
                             |(session, text)| {
+                                if let Some(card) = suggestion(text) {
+                                    return Some((*session, crate::call_cards::key(&brain)?, card));
+                                }
                                 let notes = proactive::matching_notes(&brain, text).log_err()??;
                                 Some((
                                     *session,
@@ -422,6 +558,16 @@ pub(super) fn listen(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_bounded_local_task_can_prefill_a_review() {
+        assert!(suggestion("What is our deadline?").is_none());
+        assert!(suggestion("Task: draft").is_none());
+        assert!(
+            suggestion("Task: Draft a status update for Monday.")
+                .is_some_and(|card| card.draft.is_some())
+        );
+    }
 
     #[test]
     fn local_hints_require_two_specific_matches() {

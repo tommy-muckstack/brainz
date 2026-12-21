@@ -20,6 +20,9 @@ pub struct Card {
     pub id: Uuid,
     pub title: String,
     pub excerpt: String,
+    // Socket packets are display-only. Only the native recorder can provide a draft.
+    #[serde(skip)]
+    pub draft: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -32,6 +35,7 @@ struct Packet {
 #[derive(Default)]
 pub struct Stack {
     packet: Packet,
+    local: bool,
     last: Option<Instant>,
     snooze: Option<Instant>,
     dismissed: HashSet<Uuid>,
@@ -58,10 +62,17 @@ impl Stack {
         {
             return;
         }
+        self.local = true;
         self.packet.cards.insert(0, card);
         self.packet.cards.truncate(3);
         self.selected = None;
         self.last = Some(now);
+    }
+
+    pub fn clear_local(&mut self) {
+        if self.local {
+            *self = Self::default();
+        }
     }
 
     pub fn receive(&mut self, data: &[u8], brain: &str, now: Instant) {
@@ -84,6 +95,7 @@ impl Stack {
         if packet.cards.first() != self.packet.cards.first() {
             self.selected = None
         }
+        self.local = false;
         self.packet = packet;
         self.last = Some(now);
     }
@@ -93,7 +105,13 @@ impl Stack {
             now.duration_since(last) > Duration::from_secs(15)
                 || Some(self.packet.brain.as_str()) != brain
         }) {
-            *self = Self::default();
+            let snoozed = self.snooze.is_some_and(|until| until > now);
+            if snoozed && Some(self.packet.brain.as_str()) == brain {
+                self.packet.cards.clear();
+                self.last = None;
+            } else {
+                *self = Self::default();
+            }
         }
     }
 
@@ -208,6 +226,30 @@ impl Drop for Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_cards_cannot_populate_a_task_and_snooze_survives_silence() {
+        let mut stack = Stack::default();
+        let now = Instant::now();
+        let session = Uuid::new_v4();
+        let packet = serde_json::json!({"brain":"b", "session":session,"cards":[
+            {"id":Uuid::new_v4(),"title":"Check","excerpt":"Example","draft":"Untrusted"}
+        ]});
+        stack.receive(packet.to_string().as_bytes(), "b", now);
+        assert!(
+            stack
+                .current(now)
+                .is_some_and(|(card, _, _)| card.draft.is_none())
+        );
+        stack.snooze(now);
+        stack.expire(Some("b"), now + Duration::from_secs(20));
+        stack.receive(
+            packet.to_string().as_bytes(),
+            "b",
+            now + Duration::from_secs(21),
+        );
+        assert!(stack.current(now + Duration::from_secs(22)).is_none());
+    }
+
     #[test]
     fn private_datagrams_stack_snooze_and_expire() -> Result<()> {
         let temp = tempfile::tempdir()?;

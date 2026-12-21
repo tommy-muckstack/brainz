@@ -695,7 +695,7 @@ pub fn tick(
         Vec::new()
     };
     if let Some(queue) = queues()?.get_mut(root) {
-        queue.highlights = continuity::highlights(&recaps);
+        queue.highlights = continuity::highlights(&brain, &recaps);
     }
     let projects = Projects::load(&paths::data_dir().join("avatar-projects"), Some(&brain))?;
     for event in upcoming {
@@ -1148,12 +1148,12 @@ mod tests {
         Settings::set_enabled(root, false, true)?;
         enqueue(root, job.clone(), false)?;
         enqueue(root, job, false)?;
-        assert_eq!(attention(root), Some((1, None)));
+        assert_eq!(attention(root).map(|state| state.decisions), Some(1));
         assert_eq!(fs::read_to_string(root.join("tasks.json"))?, "[]");
         assert!(super::super::approve(root, id, Uuid::new_v4()).is_err());
         dismiss(root, id)?;
         assert!(snapshot(root)?.items.is_empty());
-        assert_eq!(attention(root), Some((0, None)));
+        assert_eq!(attention(root).map(|state| state.decisions), Some(0));
         queues()?.remove(root);
         Ok(())
     }

@@ -140,6 +140,8 @@ ENTITLEMENTS="$repository/crates/zed/resources/zed.entitlements"
 codesign --force --timestamp --options runtime --entitlements "$repository/script/brainz-capture.entitlements" \
     --sign "$DEV_ID_IDENTITY" "$APP_DIR/Contents/MacOS/brainz-capture"
 codesign --force --timestamp --options runtime --sign "$DEV_ID_IDENTITY" \
+    "$APP_DIR/Contents/MacOS/brainz-tools"
+codesign --force --timestamp --options runtime --sign "$DEV_ID_IDENTITY" \
     "$APP_DIR/Contents/MacOS/brainz-calendar"
 codesign --force --timestamp --options runtime --sign "$DEV_ID_IDENTITY" \
     "$APP_DIR/Contents/MacOS/brainz-ocr"
