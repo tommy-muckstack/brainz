@@ -66,6 +66,8 @@ struct Job {
     activity: Option<Stage>,
     #[serde(default)]
     wait: Option<actions::Wait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notification: Option<actions::notification::Spec>,
     #[serde(default)]
     receipts: Vec<String>,
     #[serde(default)]
@@ -313,6 +315,7 @@ impl Job {
             activity: None,
             plan: None,
             wait: None,
+            notification: None,
             receipts: Vec::new(),
             resume: false,
             read_version: None,
@@ -416,6 +419,10 @@ impl Job {
         ensure!(
             self.work.status != Status::Stopping,
             "Stop already requested."
+        );
+        ensure!(
+            self.notification.is_none() || instruction.is_none(),
+            "Stop this watch and set a new condition instead."
         );
         self.wait = None;
         self.activity = None;
@@ -1519,6 +1526,7 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
                 None
             } else {
                 if job.wait.is_none()
+                    && job.notification.is_none()
                     && let Err(error) = Usage::reserve(root, job)
                 {
                     job.update(Status::Failed, &error.to_string());
@@ -1574,8 +1582,14 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
                             ..Default::default()
                         }));
                     }
+                    actions::Poll::Result(answer) => return Ok(Some(answer)),
                     actions::Poll::Resume => {}
                 }
+            }
+            if job.notification.is_some() {
+                return actions::notification::baseline(root, &mut job)
+                    .await
+                    .map(Some);
             }
             execute(root, &mut job).await.map(Some)
         });
@@ -1596,6 +1610,7 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
                 return true;
             } else if let Ok(answer) = output {
                 current.wait = job.wait.clone();
+                current.notification = job.notification.clone();
                 current.receipts = job.receipts.clone();
                 let Some(answer) = answer else {
                     actions::park(current);
@@ -1619,8 +1634,13 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
                         current.update(Status::Queued, "Checking the connected source.");
                         return true;
                     }
+                    let fingerprint = current.tools.native_fingerprint.clone();
                     if tools::review(current, call).is_err() {
                         current.update(Status::Failed, "Tool request too large to review.");
+                    } else if current.notification.is_some() {
+                        current.tools.native_fingerprint = fingerprint;
+                        current.work.decision = Some("Start watching?".into());
+                        current.work.reason = Some(answer.reason);
                     }
                     return false;
                 }
@@ -1680,6 +1700,9 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
                         journal::record(root, current).log_err();
                     }
                 }
+            } else if job.notification.is_some() {
+                current.wait = None;
+                current.update(Status::Failed,"Watch stopped. Verify the connection, account and source definition before starting again.");
             } else if job.actions() {
                 current.wait = None;
                 current.update(Status::Failed, "Check tool access, sign-in and usage limits. Verify any external changes before restarting.");

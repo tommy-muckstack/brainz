@@ -1,3 +1,4 @@
+pub(crate) mod notification;
 use super::{Job, Status, Usage, commit, grants::Grants, proactive, queues, tools, with_job};
 use anyhow::{Context as _, Result, ensure};
 use chrono::{DateTime, Duration, Local, Utc};
@@ -37,17 +38,30 @@ impl Condition {
             .pointer(&self.pointer)
             .context("Missing field in watch result")?;
         match self.comparison.as_str() {
-            "equals" => Ok(actual == &self.expected),
-            "above" | "below" => {
+            "equals" => {
+                ensure!(
+                    (actual.is_boolean() && self.expected.is_boolean())
+                        || (actual.is_string() && self.expected.is_string())
+                        || (actual.is_number() && self.expected.is_number()),
+                    "Invalid watch value"
+                );
+                Ok(actual == &self.expected)
+            }
+            "above" | "below" | "at_least" | "at_most" => {
                 let actual = actual.as_f64().context("Expected a numeric result")?;
                 let expected = self
                     .expected
                     .as_f64()
                     .context("Expected a numeric threshold")?;
-                Ok(if self.comparison == "above" {
-                    actual > expected
-                } else {
-                    actual < expected
+                ensure!(
+                    actual.abs() < 9007199254740992. && expected.abs() < 9007199254740992.,
+                    "Unsafe numeric precision"
+                );
+                Ok(match self.comparison.as_str() {
+                    "above" => actual > expected,
+                    "below" => actual < expected,
+                    "at_least" => actual >= expected,
+                    _ => actual <= expected,
                 })
             }
             _ => anyhow::bail!("Unknown comparison"),
@@ -74,7 +88,7 @@ pub(super) fn catalog() -> Vec<Value> {
             input["properties"]["condition"] = json!({"type":"object","required":["call","pointer","comparison","expected","minutes"],"additionalProperties":false,"properties":{
                 "call":{"type":"object","description":"Exact prior {server,tool,arguments} read request"},
                 "pointer":{"type":"string","description":"JSON pointer, for example /merged"},
-                "comparison":{"enum":["equals","above","below"]},"expected":{},"minutes":{"type":"integer","minimum":15,"maximum":1440}}});
+                "comparison":{"enum":["equals","above","below","at_least","at_most"]},"expected":{},"minutes":{"type":"integer","minimum":15,"maximum":1440}}});
         }
         entries
             .push(json!({"server":SCHEDULER,"tool":name,"description":description,"input":input}));
@@ -203,6 +217,17 @@ pub(super) fn approve_wait(job: &mut Job, root: &Path) -> Result<bool> {
             "Connector access changed"
         );
     }
+    if let Some(spec) = &job.notification {
+        ensure!(
+            spec.observed
+                .is_some_and(|at| Utc::now() - at < Duration::minutes(15)),
+            "Baseline expired. Check again first."
+        );
+        ensure!(
+            wait.native == job.tools.native_fingerprint,
+            "Connection changed"
+        );
+    }
     job.wait = Some(wait);
     job.tools.pending = None;
     job.work.decision = None;
@@ -213,11 +238,20 @@ pub(super) fn approve_wait(job: &mut Job, root: &Path) -> Result<bool> {
 
 pub(super) fn park(job: &mut Job) {
     if let Some(wait) = &job.wait {
-        let milestone = format!(
-            "{} · {}",
-            wait.next.with_timezone(&Local).format("%b %-d, %-I:%M %p"),
-            wait.label
-        );
+        let milestone = if let Some(spec) = &job.notification {
+            format!(
+                "{} · Next check {} · Ends {}",
+                if spec.paused { "Paused" } else { "Watching" },
+                wait.next.with_timezone(&Local).format("%b %-d, %-I:%M %p"),
+                wait.until.with_timezone(&Local).format("%b %-d")
+            )
+        } else {
+            format!(
+                "{} · {}",
+                wait.next.with_timezone(&Local).format("%b %-d, %-I:%M %p"),
+                wait.label
+            )
+        };
         job.work.worker_slot = None;
         job.update(Status::Waiting, &milestone);
     }
@@ -238,7 +272,11 @@ pub(crate) fn wake(brain: &Path, root: &Path) -> Result<()> {
         job.actions()
             && job.provider == queue.provider
             && job.work.status == Status::Waiting
-            && job.wait.as_ref().is_some_and(|wait| wait.next <= now)
+            && job.wait.as_ref().is_some_and(|wait| {
+                wait.until <= now
+                    || (wait.next <= now
+                        && !job.notification.as_ref().is_some_and(|spec| spec.paused))
+            })
     }) else {
         return Ok(());
     };
@@ -255,6 +293,7 @@ pub(super) enum Poll {
     Waiting,
     Expired(String),
     Resume,
+    Result(super::Answer),
 }
 
 pub(super) async fn poll(root: &Path, job: &mut Job) -> Result<Poll> {
@@ -266,6 +305,12 @@ pub(super) async fn poll(root: &Path, job: &mut Job) -> Result<Poll> {
         "Brain changed"
     );
     let now = Utc::now();
+    if job.notification.is_some() {
+        if now >= wait.until {
+            return Ok(Poll::Expired(wait.label));
+        }
+        return notification::check(root, job, wait).await;
+    }
     let event = if let Some(condition) = &wait.condition {
         if now >= wait.until {
             return Ok(Poll::Expired(wait.label));

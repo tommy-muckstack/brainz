@@ -134,6 +134,13 @@ fn request(url: &str, login: bool, input: &str) -> Result<Value> {
         bytes.len() <= MAX_RESPONSE as usize + 4 && status.code() != Some(63),
         "Looker result too large. Use a smaller report."
     );
+    if matches!(status.code(), Some(6 | 7 | 28 | 52 | 56)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "Couldn’t reach Looker. Check the network.",
+        )
+        .into());
+    }
     ensure!(
         status.success(),
         "Couldn’t reach Looker. Check the URL and network."
@@ -146,6 +153,11 @@ fn response(bytes: &[u8]) -> Result<Value> {
     match parts.next() {
         Some(b"200") => serde_json::from_slice(parts.next().unwrap_or_default())
             .map_err(|_| anyhow::anyhow!("Expected Looker API JSON. Check the instance URL.")),
+        Some(b"502" | b"503" | b"504") => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "Looker temporarily unavailable",
+        )
+        .into()),
         Some(b"401" | b"403") => {
             bail!("Looker denied access. Check credentials and report permissions.")
         }
@@ -346,4 +358,37 @@ mod tests {
         }
         Ok(())
     }
+}
+
+// A notification is scoped to an immutable saved query. Reject table results,
+// changed filters, and connection changes before returning a single number.
+pub(super) async fn watch_read(
+    account: String,
+    input: &Value,
+    url: String,
+    prior: Option<String>,
+) -> Result<Value> {
+    let path = endpoint("run_look", input)?;
+    let id = input["look_id"].as_str().context("Missing ID")?.to_owned();
+    smol::unblock(move || {
+        let credentials:Credentials=serde_json::from_slice(&get_generic_password(SERVICE,&account)?)?;
+        ensure!(revision().as_ref()==Some(&account)&&url==format!("{}/looks/{id}",credentials.origin),"Different Looker connection");
+        let meta=read(&credentials,&format!("looks/{id}?fields=id,query_id,query(fields,filters,filter_expression,query_timezone,model,view,dynamic_fields)"),request)?;
+        let query=&meta["query"];
+        let qid=meta["query_id"].as_str().context("Missing saved query")?;
+        let fields=query["fields"].as_array().context("No fields")?;
+        ensure!(fields.len()==1 && query["filters"].is_object() && query["query_timezone"].is_string() && query["filter_expression"].as_str().unwrap_or("").is_empty() && query["dynamic_fields"].as_str().unwrap_or("").is_empty(),"Use one stable saved metric");
+        let field=fields[0].as_str().context("Missing metric")?;
+        let binding=format!("{account}/{qid}/{field}");
+        ensure!(prior.as_ref().is_none_or(|a|a==&binding),"Saved query changed");
+        let description=format!("{} · {} · {} · filters {}",credentials.origin,field,query["query_timezone"],query["filters"]);
+        ensure!(description.len()<=480,"Review this complex Look directly");
+        let data=read(&credentials,&path,request)?;
+        ensure!(data.as_array().is_some_and(|v|v.len()==1) && data[0].as_object().is_some_and(|row|row.len()==1) && data[0][field].is_number(),"Expected one numeric aggregate");
+        ensure!(revision().as_ref()==Some(&account),"Connection changed");
+        let after=read(&credentials,&format!("looks/{id}?fields=query_id"),request)?;
+        ensure!(after["query_id"]==qid,"Look changed");
+        Ok(serde_json::json!({"value":data[0][field],"definition":description,"account":binding}))
+    })
+    .await
 }

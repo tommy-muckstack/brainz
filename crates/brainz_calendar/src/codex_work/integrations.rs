@@ -247,7 +247,7 @@ pub(super) fn allowed_remote(entry: &Value) -> bool {
     )
 }
 
-fn catalog(server: &str) -> Vec<Value> {
+pub(super) fn catalog(server: &str) -> Vec<Value> {
     let mut out = Vec::new();
     let mut add = |tool: &str, read: bool, desc: &str, params: &str| {
         let mut properties = serde_json::Map::new();
@@ -1073,7 +1073,13 @@ impl Invocation<'_> {
                 return result;
             }
             check()?;
-            ensure!(started.elapsed().as_secs() < 90, "Connector timed out");
+            if started.elapsed().as_secs() >= 90 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Connector timed out",
+                )
+                .into());
+            }
             smol::Timer::after(std::time::Duration::from_millis(100)).await;
         }
     }
@@ -1242,7 +1248,32 @@ impl Invocation<'_> {
                 if body.is_some() {
                     command.extend(["--input".into(), "-".into()]);
                 }
-                github_result(tool, self.invoke(&command, body).await?)
+                if let Some(spec) = self.job.and_then(|j| j.notification.as_ref()) {
+                    let user = self
+                        .invoke(
+                            &[
+                                "api".into(),
+                                "--hostname".into(),
+                                "github.com".into(),
+                                "user".into(),
+                            ],
+                            None,
+                        )
+                        .await?;
+                    let account = user["id"]
+                        .as_u64()
+                        .context("Missing GitHub user")?
+                        .to_string();
+                    ensure!(
+                        spec.account.as_ref().is_none_or(|a| a == &account),
+                        "Account changed"
+                    );
+                    let mut result = github_result(tool, self.invoke(&command, body).await?)?;
+                    result["account"] = json!(account);
+                    Ok(result)
+                } else {
+                    github_result(tool, self.invoke(&command, body).await?)
+                }
             }
             BROWSER => {
                 validate_browser(args)?;
@@ -1413,7 +1444,12 @@ pub(super) async fn discover(root: &Path, job: &mut Job, entries: &mut Vec<Value
             "Looker connection changed"
         );
         history["connection"] = json!(account);
-        crate::looker::run(account, tool, input).await?
+        if let Some(spec) = &job.notification {
+            crate::looker::watch_read(account, input, spec.url.clone(), spec.account.clone())
+                .await?
+        } else {
+            crate::looker::run(account, tool, input).await?
+        }
     } else if matches!(server, NOTES | DECISIONS) {
         let brain = job.brain.as_deref().context("Brain unavailable")?;
         ensure!(
