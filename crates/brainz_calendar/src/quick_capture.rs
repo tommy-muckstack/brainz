@@ -436,6 +436,7 @@ mod native {
         // Saved by name, so the choice survives the palette being reordered.
         STANDARD_PALETTE.load();
         WRENCH_PALETTE.load();
+        PACMAN_PALETTE.load();
         if let Some(saved) = std::fs::read_to_string(avatar_shape_file())
             .ok()
             .and_then(|saved| {
@@ -661,6 +662,12 @@ mod native {
         selected: AtomicUsize::new(usize::MAX),
     };
 
+    static PACMAN_PALETTE: AvatarPalette = AvatarPalette {
+        file: "avatar-pacman-color",
+        extra: Some(("Yellow", 0xffd72e)),
+        selected: AtomicUsize::new(usize::MAX),
+    };
+
     impl AvatarPalette {
         pub(super) fn swatches(&self) -> impl Iterator<Item = (&'static str, u32)> {
             AVATAR_COLORS.iter().copied().chain(self.extra)
@@ -727,6 +734,12 @@ mod native {
             path: "icons/brainz/avatar-wrench.svg",
             shine: (36., 21.),
             palette: &WRENCH_PALETTE,
+        },
+        Shape {
+            name: "Pac-Man",
+            path: "icons/brainz/avatar-pacman.svg",
+            shine: (46., 23.),
+            palette: &PACMAN_PALETTE,
         },
     ];
 
@@ -796,7 +809,7 @@ mod native {
 
         pub(crate) fn restore(body: &str, color: &str) -> Option<Self> {
             let shape = AVATAR_SHAPES.iter().find(|shape| shape.path == body)?;
-            let (color, _) = AVATAR_COLORS.iter().find(|(name, _)| *name == color)?;
+            let (color, _) = shape.palette.swatches().find(|(name, _)| *name == color)?;
             Some(Self { shape, color })
         }
     }
@@ -1809,7 +1822,8 @@ mod native {
             // and the glint on the left jaw as the head turns.
             let open_jaw = shape.name == "Wrench";
             let wrench = open_jaw;
-            let face_travel = if open_jaw {
+            let pacman = shape.name == "Pac-Man";
+            let face_travel = if open_jaw || pacman {
                 FACE_TRAVEL * 0.5
             } else {
                 FACE_TRAVEL
@@ -1880,6 +1894,8 @@ mod native {
                         } else {
                             (0., -pose.side * face_travel * 0.8)
                         };
+                        // Keep both eyes and brows on the solid side of the bite.
+                        let slide_x = slide_x - if pacman { 6. * turn_x } else { 0. };
                         let (side_x, side_y) = if pose.spin {
                             (-pose.side * SIDE_DEPTH, 0.)
                         } else {
@@ -2236,7 +2252,8 @@ mod native {
                                 div()
                                     .id(("brainz-avatar-shape", index))
                                     .aria_label(shape.name)
-                                    .size(px(17.))
+                                    .w(px(14.))
+                                    .h(px(17.))
                                     .rounded_md()
                                     .flex()
                                     .items_center()
@@ -2248,7 +2265,7 @@ mod native {
                                             this.pick_shape(index, cx)
                                         }),
                                     )
-                                    .child(svg().path(shape.path).w(px(16.)).h(px(13.)).text_color(
+                                    .child(svg().path(shape.path).w(px(14.)).h(px(12.)).text_color(
                                         if chosen { color } else { rgb(0x9a9a92).into() },
                                     ))
                             }),
@@ -2403,7 +2420,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn wrench_keeps_its_own_orange_without_changing_other_shapes() -> Result<()> {
+    fn custom_avatar_colors_are_independent_of_other_shapes() -> Result<()> {
         let palette = |name: &str| {
             native::AVATAR_SHAPES
                 .iter()
@@ -2411,7 +2428,18 @@ mod tests {
                 .map(|shape| shape.palette)
                 .ok_or_else(|| anyhow::anyhow!("missing avatar shape {name}"))
         };
+        let pacman = palette("Pac-Man")?;
+        assert_eq!(
+            pacman.swatches().nth(pacman.index_for("")),
+            Some(("Yellow", 0xffd72e))
+        );
+        assert_eq!(
+            pacman.swatches().nth(pacman.index_for("Sky")),
+            Some(("Sky", 0x7fb3d5))
+        );
         let wrench = palette("Wrench")?;
+        assert_ne!(wrench.file, pacman.file);
+        assert_ne!(palette("Cloud")?.file, pacman.file);
         for saved in ["", "Unknown", "Orange\n"] {
             assert_eq!(
                 wrench.swatches().nth(wrench.index_for(saved)),

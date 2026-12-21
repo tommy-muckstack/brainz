@@ -571,7 +571,9 @@ impl Portrait {
                 .iter()
                 .find(|(name, _)| *name == face.color)
                 .map_or(
-                    if face.color == "Orange" {
+                    if face.color == "Yellow" {
+                        0xffd72e
+                    } else if face.color == "Orange" {
                         0xf0572a
                     } else {
                         0x9aa5b1
