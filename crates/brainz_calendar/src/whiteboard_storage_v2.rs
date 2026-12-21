@@ -648,7 +648,7 @@ mod tests {
             .expect("migrate");
         storage.save().expect("save");
         let future =
-            json!({"format":"brainz-whiteboard","version":3,"id":"future","title":"Future"});
+            json!({"format":"brainz-whiteboard","version":4,"id":"future","title":"Future"});
         write_json_atomically(&path, &future).expect("future");
         storage
             .queue_incremental(StorageChange::Append {

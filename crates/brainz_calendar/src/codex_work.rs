@@ -66,6 +66,8 @@ struct Job {
     activity: Option<Stage>,
     #[serde(default)]
     wait: Option<actions::Wait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notification: Option<actions::notification::Spec>,
     #[serde(default)]
     receipts: Vec<String>,
     #[serde(default)]
@@ -257,6 +259,31 @@ pub(super) fn mentions_slack(text: &str) -> bool {
         .any(|word| word.eq_ignore_ascii_case("slack"))
 }
 
+pub(crate) const TODO_DRAFT: &str = "Draft a first pass for this to-do using relevant Brain context. Keep the result private and leave the original to-do open. Task: ";
+
+fn task_heading(text: &str) -> String {
+    let text = text.strip_prefix(TODO_DRAFT).unwrap_or(text).trim();
+    let first = text.lines().next().unwrap_or_default();
+    if first.chars().count() > 56
+        && let Some((goal, _)) = first.split_once(" as a ")
+        && goal.starts_with("Move ")
+        && goal.contains(" to ")
+        && goal.chars().count() <= 56
+    {
+        return goal.to_owned();
+    }
+    if first.chars().count() <= 56 {
+        return first.to_owned();
+    }
+    let prefix: String = first.chars().take(55).collect();
+    let title = prefix
+        .rsplit_once(char::is_whitespace)
+        .map(|(part, _)| part)
+        .filter(|part| part.chars().count() >= 28)
+        .unwrap_or(&prefix);
+    format!("{}…", title.trim_end())
+}
+
 impl Job {
     fn actions(&self) -> bool {
         self.plan.is_some_and(|plan| plan.actions)
@@ -276,13 +303,7 @@ impl Job {
 
     fn new(instruction: String, note: Option<String>, project_id: Option<String>) -> Self {
         let id = Uuid::new_v4();
-        let title = instruction
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .take(90)
-            .collect();
+        let title = task_heading(&instruction);
         let provider = AvatarProvider::current();
         Self {
             provider,
@@ -294,6 +315,7 @@ impl Job {
             activity: None,
             plan: None,
             wait: None,
+            notification: None,
             receipts: Vec::new(),
             resume: false,
             read_version: None,
@@ -344,11 +366,17 @@ impl Job {
 
     fn display_work(&self) -> Work {
         let mut work = self.work.clone();
+        if let Some(prompt) = self.instructions.first()
+            && prompt.starts_with(TODO_DRAFT)
+            && prompt.starts_with(&work.title)
+        {
+            work.title = task_heading(prompt);
+        }
         // Older meeting jobs saved a truncated prompt as their title. Only
         // recognize the generated template, never rewrite a user's task.
         if work.title.starts_with("Prepare for ")
             && let Some(prompt) = self.instructions.first()
-            && prompt.starts_with(&work.title)
+            && prompt.starts_with(work.title.trim_end_matches('…'))
             && let Some((quoted, rest)) = prompt
                 .strip_prefix("Prepare for ")
                 .and_then(|text| text.rsplit_once(" at "))
@@ -391,6 +419,10 @@ impl Job {
         ensure!(
             self.work.status != Status::Stopping,
             "Stop already requested."
+        );
+        ensure!(
+            self.notification.is_none() || instruction.is_none(),
+            "Stop this watch and set a new condition instead."
         );
         self.wait = None;
         self.activity = None;
@@ -1353,6 +1385,13 @@ fn stage(root: &Path, job: &Job, step: &'static str, server: Option<&str>) -> Re
             "Granola",
             "Drive",
             "Calendar",
+            "Gmail",
+            "Salesforce",
+            "Atlassian",
+            "Slides",
+            "Sheets",
+            "Figma",
+            "Linear",
             "Notes",
             "Greenhouse",
             "BrightHire",
@@ -1487,6 +1526,7 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
                 None
             } else {
                 if job.wait.is_none()
+                    && job.notification.is_none()
                     && let Err(error) = Usage::reserve(root, job)
                 {
                     job.update(Status::Failed, &error.to_string());
@@ -1542,8 +1582,14 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
                             ..Default::default()
                         }));
                     }
+                    actions::Poll::Result(answer) => return Ok(Some(answer)),
                     actions::Poll::Resume => {}
                 }
+            }
+            if job.notification.is_some() {
+                return actions::notification::baseline(root, &mut job)
+                    .await
+                    .map(Some);
             }
             execute(root, &mut job).await.map(Some)
         });
@@ -1564,6 +1610,7 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
                 return true;
             } else if let Ok(answer) = output {
                 current.wait = job.wait.clone();
+                current.notification = job.notification.clone();
                 current.receipts = job.receipts.clone();
                 let Some(answer) = answer else {
                     actions::park(current);
@@ -1587,8 +1634,13 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
                         current.update(Status::Queued, "Checking the connected source.");
                         return true;
                     }
+                    let fingerprint = current.tools.native_fingerprint.clone();
                     if tools::review(current, call).is_err() {
                         current.update(Status::Failed, "Tool request too large to review.");
+                    } else if current.notification.is_some() {
+                        current.tools.native_fingerprint = fingerprint;
+                        current.work.decision = Some("Start watching?".into());
+                        current.work.reason = Some(answer.reason);
                     }
                     return false;
                 }
@@ -1648,6 +1700,9 @@ fn run(root: &Path, id: Uuid) -> Result<()> {
                         journal::record(root, current).log_err();
                     }
                 }
+            } else if job.notification.is_some() {
+                current.wait = None;
+                current.update(Status::Failed,"Watch stopped. Verify the connection, account and source definition before starting again.");
             } else if job.actions() {
                 current.wait = None;
                 current.update(Status::Failed, "Check tool access, sign-in and usage limits. Verify any external changes before restarting.");
@@ -2595,6 +2650,25 @@ mod tests {
         }
         assert!(child.status()?.success());
         Ok(())
+    }
+
+    #[test]
+    fn suggested_titles_keep_the_task_and_preserve_custom_names() {
+        let mut job = Job::new(
+            format!("{TODO_DRAFT}Move growth sync to Friday"),
+            None,
+            None,
+        );
+        assert_eq!(job.work.title, "Move growth sync to Friday");
+        assert_eq!(
+            task_heading("Move the Studio meeting to Jan 11 as a welcome-back and metrics kickoff"),
+            "Move the Studio meeting to Jan 11"
+        );
+        job.work.title = job.instructions[0].chars().take(90).collect();
+        assert_eq!(job.display_work().title, "Move growth sync to Friday");
+        job.work.title = "My custom title".into();
+        assert_eq!(job.display_work().title, "My custom title");
+        assert_eq!(task_heading(&"📆".repeat(80)).chars().count(), 56);
     }
 
     #[test]

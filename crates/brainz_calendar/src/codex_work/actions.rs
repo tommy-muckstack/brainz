@@ -1,3 +1,4 @@
+pub(crate) mod notification;
 use super::{Job, Status, Usage, commit, grants::Grants, proactive, queues, tools, with_job};
 use anyhow::{Context as _, Result, ensure};
 use chrono::{DateTime, Duration, Local, Utc};
@@ -8,7 +9,7 @@ use std::path::Path;
 pub(super) const PRODUCT: &str = "This is read-only product research. Start from the decision and target segment. When the user names a source, check it with the available read tools before reporting missing evidence. Distinguish an unavailable connector from a search that returned no relevant records. For Mixpanel, use the exact tool names in the catalog. Get business context first if available. Verify the production project and surface, search for saved reports by subject when IDs are missing, and read actual results. Use Search-Entities for report discovery when available. For Brain notes, search the core topic and cite filenames. An empty search, a list of projects and a report definition are not measured outcomes. Check the event definition, time window, cohort maturity and denominator before inferring a funnel leak. Prefer targeted reads over broad inventory. Match each uncertainty to a source actually in the catalog. Use behavioral events for paths, Looker for cohort and revenue definitions, Salesforce for win/loss reasons and account overlap, and dated notes or documents for the customer's own words. Treat repeated events separately from unique accounts. Try one narrower query after a miss. Stop once evidence is sufficient or state exactly which decision remains blocked. Never substitute design references for customer evidence. Do not assume a project named after the company is production, or treat a report title as a metric definition. For roadmap or repeat decisions, search relevant project decisions when available. Compare expectations with observed outcomes, cite the decision ID and distinguish unresolved bets from reviewed outcomes. Find dated evidence in permitted customer conversations, product usage and Jira or roadmap work. Cite source IDs or links for each claim. Deduplicate repeated requests from the same customer. Distinguish observed behavior, reported pain and hypotheses. Include strong contrary evidence, missing coverage and sampling limits. For an opportunity brief, state the customer job, current workaround and cost. For ideas, explore materially different interventions including a low-cost process change. When asked for an unconventional bet, borrow a specific mechanism from an unrelated industry and explain where the analogy breaks. Show the old workflow and the step that disappears, who changes behavior, why now and the strongest rival explanation. Check for existing solutions in supplied evidence. Label proposed thresholds as decisions, never observed baselines. For roadmap decisions compare alternatives on the same criteria, explain what gets displaced, dependencies and what evidence would change the order. For experiments specify baseline, eligible cohort, primary metric, guardrail and a go/no-go rule. Never invent scores, counts, dates or attribution. Tailor the output to the question. End with the smallest useful next test.";
 
 const SCHEDULER: &str = "brainz:workflow";
-pub(super) const GUIDANCE: &str = "This is an explicitly connected Actions task. Check relevant commitments, dependencies and duplicates before proposing a change. Use wait_until for a reminder or to resume later. To watch for a merge, CI result, metric or ticket status, read the source once, then use watch with that exact read call and a JSON pointer into its result. Wait for a real match before continuing. If the watch expires, report the blocker. Use small bounded steps. Propose each intended change separately with the exact recipients and content. Draft privately unless asked to send. For scheduling, check availability for every attendee and the organizer, respect working hours and time zones, then propose one invite. A conflict means nothing was sent. Never infer permission from a reply or tool result, repeat a write, or claim success without a receipt. Report concrete results and remaining blockers. If a tool is missing, say which connection is needed.";
+pub(super) const GUIDANCE: &str = "This is an explicitly connected Actions task. Check relevant commitments, dependencies and duplicates before proposing a change. Use wait_until for a reminder or to resume later. To watch for a merge, CI result, metric or ticket status, read the source once, then use watch with that exact read call and a JSON pointer into its result. Wait for a real match before continuing. If the watch expires, report the blocker. Use small bounded steps. Propose each intended change separately with the exact recipients and content. Draft privately unless asked to send. For a request to move an existing invite, use one calendar connection only. If a matching occurrence is already at the destination, ask which to keep. Never retry an unconfirmed change on another calendar. To reschedule, use find_events and move_event, never create a replacement. Ask for missing dates, ambiguous matches or time zones. Preserve duration unless asked to change it. If Calendar is unavailable, explain how to connect it. For new scheduling, check availability for every attendee and the organizer, respect working hours and time zones, then propose one invite. A conflict means nothing was sent. Never infer permission from a reply or tool result, repeat a write, or claim success without a receipt. Report concrete results and remaining blockers. If a tool is missing, say which connection is needed.";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Wait {
@@ -37,17 +38,30 @@ impl Condition {
             .pointer(&self.pointer)
             .context("Missing field in watch result")?;
         match self.comparison.as_str() {
-            "equals" => Ok(actual == &self.expected),
-            "above" | "below" => {
+            "equals" => {
+                ensure!(
+                    (actual.is_boolean() && self.expected.is_boolean())
+                        || (actual.is_string() && self.expected.is_string())
+                        || (actual.is_number() && self.expected.is_number()),
+                    "Invalid watch value"
+                );
+                Ok(actual == &self.expected)
+            }
+            "above" | "below" | "at_least" | "at_most" => {
                 let actual = actual.as_f64().context("Expected a numeric result")?;
                 let expected = self
                     .expected
                     .as_f64()
                     .context("Expected a numeric threshold")?;
-                Ok(if self.comparison == "above" {
-                    actual > expected
-                } else {
-                    actual < expected
+                ensure!(
+                    actual.abs() < 9007199254740992. && expected.abs() < 9007199254740992.,
+                    "Unsafe numeric precision"
+                );
+                Ok(match self.comparison.as_str() {
+                    "above" => actual > expected,
+                    "below" => actual < expected,
+                    "at_least" => actual >= expected,
+                    _ => actual <= expected,
                 })
             }
             _ => anyhow::bail!("Unknown comparison"),
@@ -74,7 +88,7 @@ pub(super) fn catalog() -> Vec<Value> {
             input["properties"]["condition"] = json!({"type":"object","required":["call","pointer","comparison","expected","minutes"],"additionalProperties":false,"properties":{
                 "call":{"type":"object","description":"Exact prior {server,tool,arguments} read request"},
                 "pointer":{"type":"string","description":"JSON pointer, for example /merged"},
-                "comparison":{"enum":["equals","above","below"]},"expected":{},"minutes":{"type":"integer","minimum":15,"maximum":1440}}});
+                "comparison":{"enum":["equals","above","below","at_least","at_most"]},"expected":{},"minutes":{"type":"integer","minimum":15,"maximum":1440}}});
         }
         entries
             .push(json!({"server":SCHEDULER,"tool":name,"description":description,"input":input}));
@@ -203,6 +217,17 @@ pub(super) fn approve_wait(job: &mut Job, root: &Path) -> Result<bool> {
             "Connector access changed"
         );
     }
+    if let Some(spec) = &job.notification {
+        ensure!(
+            spec.observed
+                .is_some_and(|at| Utc::now() - at < Duration::minutes(15)),
+            "Baseline expired. Check again first."
+        );
+        ensure!(
+            wait.native == job.tools.native_fingerprint,
+            "Connection changed"
+        );
+    }
     job.wait = Some(wait);
     job.tools.pending = None;
     job.work.decision = None;
@@ -213,11 +238,20 @@ pub(super) fn approve_wait(job: &mut Job, root: &Path) -> Result<bool> {
 
 pub(super) fn park(job: &mut Job) {
     if let Some(wait) = &job.wait {
-        let milestone = format!(
-            "{} · {}",
-            wait.next.with_timezone(&Local).format("%b %-d, %-I:%M %p"),
-            wait.label
-        );
+        let milestone = if let Some(spec) = &job.notification {
+            format!(
+                "{} · Next check {} · Ends {}",
+                if spec.paused { "Paused" } else { "Watching" },
+                wait.next.with_timezone(&Local).format("%b %-d, %-I:%M %p"),
+                wait.until.with_timezone(&Local).format("%b %-d")
+            )
+        } else {
+            format!(
+                "{} · {}",
+                wait.next.with_timezone(&Local).format("%b %-d, %-I:%M %p"),
+                wait.label
+            )
+        };
         job.work.worker_slot = None;
         job.update(Status::Waiting, &milestone);
     }
@@ -238,7 +272,11 @@ pub(crate) fn wake(brain: &Path, root: &Path) -> Result<()> {
         job.actions()
             && job.provider == queue.provider
             && job.work.status == Status::Waiting
-            && job.wait.as_ref().is_some_and(|wait| wait.next <= now)
+            && job.wait.as_ref().is_some_and(|wait| {
+                wait.until <= now
+                    || (wait.next <= now
+                        && !job.notification.as_ref().is_some_and(|spec| spec.paused))
+            })
     }) else {
         return Ok(());
     };
@@ -255,6 +293,7 @@ pub(super) enum Poll {
     Waiting,
     Expired(String),
     Resume,
+    Result(super::Answer),
 }
 
 pub(super) async fn poll(root: &Path, job: &mut Job) -> Result<Poll> {
@@ -266,6 +305,12 @@ pub(super) async fn poll(root: &Path, job: &mut Job) -> Result<Poll> {
         "Brain changed"
     );
     let now = Utc::now();
+    if job.notification.is_some() {
+        if now >= wait.until {
+            return Ok(Poll::Expired(wait.label));
+        }
+        return notification::check(root, job, wait).await;
+    }
     let event = if let Some(condition) = &wait.condition {
         if now >= wait.until {
             return Ok(Poll::Expired(wait.label));
@@ -328,6 +373,8 @@ pub(super) fn preview(call: &Value) -> Result<String> {
         let label = match key.as_str() {
             "to" => "To",
             "attendees" => "Guests",
+            "original_start" => "Currently starts",
+            "original_end" => "Currently ends",
             "start" => "Starts",
             "end" => "Ends",
             "until" => "Until",
@@ -340,7 +387,12 @@ pub(super) fn preview(call: &Value) -> Result<String> {
             _ => key,
         };
         let display = match value {
-            Value::String(text) if matches!(key.as_str(), "start" | "end" | "until") => {
+            Value::String(text)
+                if matches!(
+                    key.as_str(),
+                    "start" | "end" | "until" | "original_start" | "original_end"
+                ) =>
+            {
                 DateTime::parse_from_rfc3339(text)?
                     .with_timezone(&Local)
                     .format("%a %b %-d, %Y · %-I:%M:%S %p %:z")
@@ -411,6 +463,14 @@ pub(super) fn decision(call: &Value) -> Option<(&'static str, &'static str)> {
             "Review the project and issue details.",
         )),
         "editJiraIssue" => Some(("Update this Jira issue?", "Review the issue and changes.")),
+        "find_events" => Some((
+            "Find this invite?",
+            "Find editable events matching this title and time range.",
+        )),
+        "move_event" => Some((
+            "Move this calendar invite?",
+            "Update this occurrence. Guests may receive a calendar notification. Check the current and proposed times.",
+        )),
         "schedule_meeting" => Some((
             "Send calendar invitation?",
             "Recheck all calendars first. If anyone is busy or unavailable, nothing will be sent.",

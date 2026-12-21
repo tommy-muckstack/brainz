@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "Brainz Work Tabs",
+  "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArVhtRxX+UZJONfKcK+xNZA0qv04aYBpFFrgimdubCvFcHU5+pfW9VzDo47sUEk4cxsxMcVQ212iNF5b0qL7u+gA3qxpFi6qpBUhadElJhNa8E5eDHo9hgTl+kOX6DNsR1qqr3i8B6qrBJk4oVqREqhEJLBDvUCgteaAQSc+n23kQgdCCdTrpeIoobm/r2ZkR+qeXXUKcbE9olR6ITKmw2dnoEwVmzYeAYM68H1u4WWzixHzEmFPKS99XuchWu4+7b+1uUrzM47ohC/nC0sKsDqMZfkYrxUXKLRT1qLKXIwQF0WiiZcnp5jytlz7n31HXTlrhFwmAEsTT698UqYgTtwIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "storage",
+    "idle",
+    "alarms"
+  ],
+  "optional_host_permissions": [
+    "https://github.com/*",
+    "https://docs.google.com/*",
+    "https://www.figma.com/*",
+    "https://*.looker.com/*"
+  ],
+  "incognito": "not_allowed",
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "background": {
+    "service_worker": "worker.js",
+    "type": "module"
+  }
+}

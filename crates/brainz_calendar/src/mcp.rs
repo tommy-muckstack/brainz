@@ -1047,7 +1047,19 @@ impl Connector {
 
 pub(crate) fn logo_for(name: &str) -> Option<&'static str> {
     let lower = name.to_lowercase();
-    if lower.contains("greenhouse") {
+    if lower == "calendar" || lower == "brainz:calendar" {
+        Some("icons/brainz/calendar.svg")
+    } else if lower == "github" {
+        Some("icons/github.svg")
+    } else if lower == "notes" {
+        Some("icons/brainz/brief.svg")
+    } else if matches!(lower.as_str(), "drive" | "gmail" | "slides" | "sheets") {
+        Some("icons/ai_google.svg")
+    } else if lower == "looker" {
+        Some("icons/brainz/logos/looker.png")
+    } else if lower == "salesforce" {
+        Some("icons/brainz/logos/salesforce.svg")
+    } else if lower.contains("greenhouse") {
         Some("icons/brainz/brief.svg")
     } else if lower.contains("brighthire") {
         Some("icons/brainz/meeting.svg")

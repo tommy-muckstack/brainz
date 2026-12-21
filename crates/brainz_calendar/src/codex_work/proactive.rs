@@ -877,6 +877,58 @@ pub(crate) fn search_picker(brain: &Path, query: &str) -> Result<Vec<String>> {
     Ok(results)
 }
 
+pub(crate) fn shelf_note(brain: &Path, relative: &Path) -> Option<String> {
+    let name = relative.to_str()?;
+    if !name.ends_with(".md")
+        || [
+            "people",
+            "private",
+            "confidential",
+            "personal",
+            "interview",
+            "secret",
+        ]
+        .iter()
+        .any(|term| name.to_lowercase().contains(term))
+    {
+        return None;
+    }
+    let root = brain.canonicalize().ok()?;
+    let config = preferences_for(&root).ok()?;
+    if relative.components().count() > 12
+        || config
+            .exclude_prefixes
+            .iter()
+            .any(|prefix| relative.starts_with(prefix.trim_end_matches('/')))
+    {
+        return None;
+    }
+    let mut dir = root.clone();
+    for component in relative.components() {
+        let std::path::Component::Normal(part) = component else {
+            return None;
+        };
+        let part = part.to_str()?;
+        if part.starts_with('.')
+            || part.eq_ignore_ascii_case(super::prompts::LEGACY_DIRECTORY)
+            || part.eq_ignore_ascii_case(super::journal::FOLDER)
+            || matches!(
+                part,
+                "node_modules" | "target" | "vendor" | "CLAUDE.md" | "AGENTS.md"
+            )
+        {
+            return None;
+        }
+        dir.push(part);
+        if dir.is_symlink() || dir.join(".git").exists() {
+            return None;
+        }
+    }
+    let mut text = read(&root.join(relative))?;
+    text.truncate(text.floor_char_boundary(1900));
+    Some(text)
+}
+
 pub(crate) fn recent(brain: &Path) -> Result<Vec<String>> {
     ensure!(brain.is_dir(), "Brain unavailable");
     let mut files = notes(brain, &preferences_for(brain)?);

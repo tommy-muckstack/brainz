@@ -1,0 +1,451 @@
+--- a/brainz/src/note/main.ts
++++ b/brainz/src/note/main.ts
+@@ -11,7 +11,7 @@
+ import type { InlineEditor } from '@blocksuite/inline';
+ import { combinedDarkCssVariables } from '@toeverything/theme';
+ import * as Y from 'yjs';
+-import { css } from 'lit';
++import { css, html } from 'lit';
+ import { assemble, isContent, type Segment, type TopBlock } from './segments';
+ import { splitMarkdown } from './split';
+ import './note.css';
+@@ -58,6 +58,46 @@
+
+ blockEffects();
+ presetEffects();
++
++// Split only the Lit presentation. Each fragment stays a BlockSuite v-text
++// with its original length. There is no extra character or saved color mark.
++const element = customElements.get('v-element')?.prototype as {
++  inlineEditor: InlineEditor;
++  render(): ReturnType<typeof html>;
++} | undefined;
++if (element) {
++  const installed = new WeakSet<InlineEditor>();
++  const render = element.render;
++  element.render = function () {
++    const inline = this.inlineEditor;
++    if (!installed.has(inline)) {
++      installed.add(inline);
++      const original = inline.attributeService.attributeRenderer;
++      inline.setAttributeRenderer(props => {
++        const text = props.delta.insert;
++        if (!text.includes('#') || props.delta.attributes?.link || inline.isEmbed(props.delta)) return original(props);
++        const fragment = (insert: string, offset: number) => original({
++          ...props, delta: { ...props.delta, insert },
++          startOffset: props.startOffset + offset, endOffset: props.startOffset + offset + insert.length,
++        });
++        const matches = text.matchAll(/(?<![\p{L}\p{N}_/#-])#(?:[a-f\d]{8}|[a-f\d]{6}|[a-f\d]{3,4})(?![\p{L}\p{N}_])/giu);
++        const parts = [];
++        let start = 0;
++        for (const match of matches) {
++          const color = match[0];
++          if (match.index > start) parts.push(fragment(text.slice(start, match.index), start));
++          parts.push(html`<span class="brainz-color" style=${'--swatch:' + color}>${fragment(color, match.index)}</span>`);
++          start = match.index + color.length;
++        }
++        if (!parts.length) return original(props);
++        if (start < text.length) parts.push(fragment(text.slice(start), start));
++        return html`<span>${parts}</span>`;
++      });
++    }
++    return render.call(this);
++  };
++}
++
+
+ // Kinds the Markdown adapter cannot be trusted with stay raw: they show as
+ // Markdown code and are written back as typed.
+@@ -305,6 +345,75 @@
+   return saved;
+ }
+
++function wikiLink(raw: string) {
++  const [path, alias] = raw.split('|');
++  const label = alias?.trim() || path.split('/').pop()!.replace(/\.md$/i, '');
++  return { label, href: 'brainz-wiki:' + encodeURIComponent(raw).replace(/[()]/g, c => c === '(' ? '%28' : '%29') };
++}
++
++// Add marks to parsed prose only. Code spans, existing links and fenced blocks stay literal.
++function markWikiLinks(block: BlockModel) {
++  if (!['affine:paragraph', 'affine:list'].includes(block.flavour) || !('text' in block) || !block.text) return;
++  const text = block.text as Text;
++  let offset = 0;
++  const replacements: { index: number; length: number; raw: string }[] = [];
++  for (const delta of text.toDelta()) {
++    if (typeof delta.insert !== 'string') { offset++; continue; }
++    if (!delta.attributes?.code && !delta.attributes?.link) {
++      for (const match of delta.insert.matchAll(/\[\[([^\[\]\n]+)\]\]/g)) {
++        if (match[1].trim()) replacements.push({ index: offset + match.index!, length: match[0].length, raw: match[1] });
++      }
++    }
++    offset += delta.insert.length;
++  }
++  for (const { index, length, raw } of replacements.reverse()) {
++    const { label, href } = wikiLink(raw);
++    if (!label) continue;
++    text.delete(index, length);
++    text.insert(label, index, { link: href });
++  }
++}
++
++function restoreWikiLinks(markdown: string): string {
++  return markdown.replace(/\[([^\]\n]+)\]\(brainz-wiki:([^)\s]+)\)/g, (whole, label, encoded) => {
++    try {
++      const raw = decodeURIComponent(encoded);
++      if (/[\r\n\[\]]/.test(raw)) return whole;
++      return '[[' + (wikiLink(raw).label === label ? raw : raw.split('|')[0] + '|' + label) + ']]';
++    } catch { return whole; }
++  });
++}
++
++function openWikiLink(href: string) {
++  let name: string;
++  try { name = decodeURIComponent(href.slice('brainz-wiki:'.length)).split(/[|#]/)[0].trim(); }
++  catch { return; }
++  const normalize = (value: string) => value.normalize('NFC').toLowerCase().replace(/\.md$/, '');
++  const key = normalize(name);
++  const matches = notes.filter(note => {
++    const path = normalize(note.path);
++    return path === key || (!key.includes('/') && (path.split('/').pop() === key || normalize(note.title) === key));
++  });
++  const open = (note: NoteEntry) => post({ type: 'openNote', path: note.path });
++  if (matches.length === 1) { open(matches[0]); return; }
++  const chooser = document.createElement('dialog');
++  chooser.className = 'brainz-chooser';
++  chooser.textContent = matches.length ? 'Choose a Brainz note' : 'No matching note in this Brain';
++  for (const note of matches) {
++    const button = document.createElement('button');
++    button.textContent = note.path;
++    button.onclick = () => { chooser.close(); open(note); };
++    chooser.append(button);
++  }
++  const close = document.createElement('button');
++  close.textContent = 'Cancel';
++  close.onclick = () => chooser.close();
++  chooser.append(close);
++  chooser.onclose = () => chooser.remove();
++  document.body.append(chooser);
++  chooser.showModal();
++}
++
+ async function importSegment(state: Loaded, segment: Segment): Promise<{ ids: string[]; raw: boolean }> {
+   const { doc, noteId } = state;
+   const rawBlock = () => [doc.addBlock('affine:code', { text: new Text(segment.text), language: 'markdown' }, noteId)];
+@@ -339,7 +448,10 @@
+     const ids: string[] = [];
+     for (const snapshot of snapshots) {
+       const model = await job.snapshotToBlock(snapshot, doc, noteId);
+-      if (model) ids.push(model.id);
++      if (model) {
++        if (source.includes('[[')) descendants(model).forEach(markWikiLinks);
++        ids.push(model.id);
++      }
+     }
+     if (ids.length > 0) {
+       const rows = doc.getBlock(ids[0])?.model.flavour === 'affine:database' ? doc.getBlock(ids[0])!.model.children : [];
+@@ -418,7 +530,7 @@
+     const wanted = new Set(group);
+     snapshot.children = snapshot.children.filter(child => wanted.has(child.id));
+     const result = await new MarkdownAdapter(job).fromBlockSnapshot({ snapshot, assets: job.assetsManager });
+-    let markdown = withBullet(result.file.replace(/\n+$/, ''), bulletFor(state, group[0]));
++    let markdown = withBullet(restoreWikiLinks(result.file).replace(/\n+$/, ''), bulletFor(state, group[0]));
+     if (block?.flavour === 'affine:database') {
+       const colors = new Map<number, RowColor>();
+       block.children.forEach((row, index) => { const color = state.rowColors.get(row.id); if (color) colors.set(index + 1, color); });
+@@ -561,10 +673,66 @@
+   updateRenameButton();
+ }
+
++let pointing = false;
++let lastEditable: HTMLElement | undefined;
++host.addEventListener('pointerdown', () => { pointing = true; }, true);
++for (const event of ['pointerup', 'pointercancel', 'blur']) {
++  window.addEventListener(event, () => { pointing = false; }, true);
++}
++host.addEventListener('focusin', event => {
++  const target = event.target;
++  if (target instanceof HTMLElement && target.isContentEditable) lastEditable = target;
++});
++
+ function focusEditor() {
+-  const first = host.querySelector<HTMLElement>('[contenteditable="true"]');
+-  first?.focus();
+-}
++  // AppKit sends focus when the web view becomes key, even in the middle of a click.
++  if (pointing || host.contains(document.activeElement)) return;
++  const viewport = editor.querySelector('.affine-page-viewport');
++  if (!viewport) return;
++  const visible = (element: HTMLElement) => {
++    const rect = element.getBoundingClientRect();
++    const bounds = viewport.getBoundingClientRect();
++    return rect.bottom > bounds.top && rect.top < bounds.bottom;
++  };
++  const target = lastEditable?.isConnected && visible(lastEditable)
++    ? lastEditable
++    : Array.from(host.querySelectorAll<HTMLElement>('[contenteditable="true"]')).find(visible);
++  target?.focus({ preventScroll: true });
++}
++
++// Keep BlockSuite's text nodes and offsets intact. Only the rendered label is shortened.
++function decorateLink(anchor: HTMLAnchorElement) {
++  const href = anchor.getAttribute('href') ?? '';
++  const label = anchor.textContent?.trim() ?? '';
++  if (anchor.dataset.pill) anchor.removeAttribute('aria-label');
++  delete anchor.dataset.pill;
++  const wiki = href.startsWith('brainz-wiki:');
++  const internal = wiki || (!/^[a-z]+:/i.test(href) && /\.md(?:[#?]|$)/i.test(href));
++  anchor.toggleAttribute('data-brainz', internal);
++  anchor.title = internal ? 'Open ' + label + ' in a Brainz tab' : href;
++  if (!/^https?:\/\//i.test(href) || !/^https?:\/\//i.test(label)) return;
++  try {
++    const url = new URL(href);
++    const site = url.hostname.replace(/^www\./, '');
++    const name = site === 'claude.ai' ? (url.pathname.startsWith('/artifact') ? 'Claude artifact' : 'Claude') : site;
++    anchor.dataset.pill = name;
++    anchor.setAttribute('aria-label', name + ' · ' + url.hostname);
++  } catch { /* Retain the original label for an incomplete URL. */ }
++}
++new MutationObserver(records => {
++  const links = new Set<HTMLAnchorElement>();
++  for (const record of records) {
++    const element = record.target instanceof Element ? record.target : record.target.parentElement;
++    const parent = element?.closest<HTMLAnchorElement>('affine-link a');
++    if (parent) links.add(parent);
++    for (const node of record.addedNodes) {
++      if (!(node instanceof Element)) continue;
++      if (node instanceof HTMLAnchorElement && node.closest('affine-link')) links.add(node);
++      node.querySelectorAll<HTMLAnchorElement>('affine-link a').forEach(anchor => links.add(anchor));
++    }
++  }
++  links.forEach(decorateLink);
++}).observe(host, { subtree: true, childList: true, characterData: true, attributeFilter: ['href'] });
+
+ window.brainzNote = {
+   receive(message: Incoming) {
+@@ -597,6 +765,68 @@
+     event.stopImmediatePropagation();
+   }
+ }, true);
++// Intercept only local text insertion. Preserve paste, IME composition, source blocks and fences.
++let pair: { block: string; index: number } | undefined;
++window.addEventListener('beforeinput', event => {
++  if (event.inputType !== 'insertText' || event.isComposing || !event.data || !event.cancelable ||
++      (!pair && event.data !== '`' && event.data !== ']') || !host.contains(event.target as Node)) return;
++  const selection = editor.std.selection.find('text');
++  if (!selection || !selection.isCollapsed() || editor.doc.readonly) return;
++  const model = editor.doc.getBlock(selection.from.blockId)?.model;
++  if (!model || !['affine:paragraph', 'affine:list'].includes(model.flavour) || !('text' in model) || !model.text) return;
++  const inline = getInlineEditorByModel(editor.std.host, model);
++  const range = inline?.getInlineRange();
++  if (!inline || !range || range.length || inline.isReadonly) return;
++  const index = range.index;
++  const text = model.text.toString();
++  const inside = pair?.block === model.id && pair.index === index && text.slice(index - 1, index + 1) === '``';
++  pair = undefined;
++  const consume = () => { event.preventDefault(); event.stopImmediatePropagation(); };
++  if (inside) {
++    consume();
++    if (event.data === '`') {
++      inline.insertText({ index: index + 1, length: 0 }, '`');
++      inline.setInlineRange({ index: index + 2, length: 0 });
++    } else {
++      inline.insertText({ index: index - 1, length: 2 }, event.data, { code: true });
++      inline.setInlineRange({ index: index - 1 + event.data.length, length: 0 });
++      inline.setMarks({ code: true });
++    }
++    return;
++  }
++  if (event.data === ']') {
++    const raw = /\[\[([^\[\]\n]+)\]$/.exec(text.slice(0, index))?.[1];
++    if (!raw || !raw.trim() || inline.marks?.code) return;
++    const { label, href } = wikiLink(raw);
++    if (!label) return;
++    consume();
++    const start = index - raw.length - 3;
++    inline.insertText({ index: start, length: raw.length + 3 }, label, { link: href });
++    inline.setInlineRange({ index: start + label.length, length: 0 });
++    return;
++  }
++  if (event.data !== '`') return;
++  if (inline.marks?.code) {
++    consume();
++    inline.resetMarks();
++    return;
++  }
++  const match = /(?:^|[^\\`])`([^`\n]*)$/.exec(text.slice(0, index));
++  if (!match || text[index] === '`') return;
++  const content = match[1];
++  consume();
++  if (!content) {
++    inline.insertText(range, '`');
++    inline.setInlineRange({ index, length: 0 });
++    pair = { block: model.id, index };
++    return;
++  }
++  const start = index - content.length - 1;
++  inline.insertText({ index: start, length: content.length + 1 }, content, { code: true });
++  inline.resetMarks();
++  inline.setInlineRange({ index: index - 1, length: 0 });
++}, true);
++
+ function convertTypedBold() {
+   const selection = editor.std.selection.find('text');
+   if (!selection || !selection.isCollapsed()) return;
+@@ -670,7 +900,8 @@
+   const href = anchor?.getAttribute('href');
+   if (!href) return;
+   event.preventDefault(); event.stopPropagation();
+-  post({ type: 'open', href });
++  if (href.startsWith('brainz-wiki:')) openWikiLink(href);
++  else post({ type: 'open', href });
+ }, true);
+
+ // "Mentioned in" lists the notes that link here. It sits under the note and
+--- a/brainz/src/note/note.css
++++ b/brainz/src/note/note.css
+@@ -77,3 +77,43 @@
+ .row-palette button:hover { border-color:#e2c76b; }
+ .row-palette button[data-action="delete"] { width:auto; height:auto; padding:3px 8px; border-radius:6px; background:transparent; }
+ .row-palette-divider { width:1px; height:16px; background:#3b3b34; }
++
++#note affine-link a {
++  display:inline-block; max-width:min(100%, 32ch); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
++  vertical-align:middle; line-height:1.4; padding:0.08em 0.56em; border-radius:999px;
++  color:#e9d38b!important; background:#e2c76b15; box-shadow:inset 0 0 0 1px #e2c76b38;
++  text-decoration:none!important; font-size:0.91em;
++}
++#note affine-link a::before { content:'↗'; margin-right:0.32em; }
++#note affine-link a[data-pill]::after { content:attr(data-pill); }
++#note affine-link a[data-pill] v-text { display:inline-block; width:0; overflow:hidden; height:0; }
++#note affine-link a:hover, #note affine-link a:focus-visible { background:#e2c76b2e; }
++#note affine-link a[data-brainz] {
++  color:#a8cdfc!important; background:#6fb1ff1c; box-shadow:inset 0 0 0 1px #80bcff44;
++}
++#note affine-link a[data-brainz]::before { content:'Brainz  ›'; font-weight:600; }
++#note affine-link a[data-brainz]:hover { background:#6fb1ff35; }
++.brainz-chooser { border:1px solid #ffffff28; border-radius:14px; background:#242424; max-height:60vh; max-width:80vw; }
++.brainz-chooser button { display:block; margin-top:8px; width:100%; text-align:left; padding:7px 10px; border:0; background:#ffffff0c; border-radius:6px; cursor:pointer; }
++.brainz-chooser button:hover { background:#ffffff20; }
++
++span.brainz-color {
++  display: inline-block;
++  padding: 0 .28em;
++  line-height: 1.4;
++  border-radius: .29em;
++  background: color-mix(in srgb, currentColor 9%, transparent);
++  font-family: var(--affine-font-code-family), monospace;
++  font-size: .94em;
++}
++span.brainz-color::before {
++  content: "";
++  display: inline-block;
++  width: .86em;
++  height: .86em;
++  margin-right: .27em;
++  vertical-align: -.065em;
++  background: var(--swatch);
++  border-radius: .25em;
++  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 18%, transparent);
++}
+--- a/brainz/tests/note.spec.ts
++++ b/brainz/tests/note.spec.ts
+@@ -542,3 +542,98 @@
+   expect(copied.html).toContain('<td style="border:1px solid #d0d0d0;padding:4px 8px;text-align:left;vertical-align:top;background:#d5e3f5">3</td>');
+   expect(copied.html).not.toContain('brainz:rows');
+ });
++
++test('a closing backtick immediately renders inline code and leaves following punctuation plain', async ({ page }) => {
++  await open(page);
++  await roundTrip(page, 'Check\n');
++  await clickEnd(page, 'Check');
++  await page.keyboard.type(' `mixpanel-flag-testing`');
++  await expect(page.getByText('mixpanel-flag-testing', { exact: true })).toBeVisible();
++  await page.keyboard.type(' today.');
++  await expect.poll(() => page.evaluate(() => (window as unknown as { __brainzNote: NoteHarness }).__brainzNote.render()))
++    .toBe('Check `mixpanel-flag-testing` today.\n');
++});
++
++test('two adjacent backticks put the caret inside and a third still allows fences', async ({ page }) => {
++  await open(page);
++  await roundTrip(page, 'Run\n');
++  await clickEnd(page, 'Run');
++  await page.keyboard.type(' ``work` now');
++  await expect.poll(() => page.evaluate(() => (window as unknown as { __brainzNote: NoteHarness }).__brainzNote.render()))
++    .toBe('Run `work` now\n');
++  await roundTrip(page, 'Fence\n');
++  await clickEnd(page, 'Fence');
++  await page.keyboard.type(' ```');
++  await expect(page.locator('affine-paragraph').first()).toContainText('Fence ```');
++});
++
++test('URL pills keep the original destination, source bytes and authored labels', async ({ page }) => {
++  const url = 'https://claude.ai/artifact/example?key=test#section';
++  const source = 'See ' + url + ' and [the guide](https://example.org/guide).\n';
++  await openWithIpc(page, source);
++  const pills = page.locator('affine-link a');
++  await expect(pills).toHaveCount(2);
++  await expect(pills.first()).toHaveAttribute('data-pill', 'Claude artifact');
++  await expect(pills.last()).toHaveText('the guide');
++  await expect(pills.last()).toHaveCSS('border-radius', '999px');
++  await pills.first().click();
++  await expect.poll(async () => (await sent(page)).find(event => event.type === 'open')?.href).toBe(url);
++  expect(await page.evaluate(() => (window.__brainzNote as NoteHarness).render())).toBe(source);
++});
++
++test('native focus preserves the clicked paragraph and scroll position in a long note', async ({ page }) => {
++  await page.setViewportSize({ width: 1100, height: 400 });
++  await openWithIpc(page, Array.from({ length: 60 }, (_, i) => 'Paragraph ' + i).join('\n\n') + '\n');
++  await clickEnd(page, 'Paragraph 49');
++  const scroll = () => page.locator('.affine-page-viewport').first().evaluate(el => el.scrollTop);
++  const before = await scroll();
++  expect(before).toBeGreaterThan(400);
++  await page.evaluate(() => window.brainzNote!.receive({ type: 'focus' }));
++  await page.keyboard.type(' here');
++  await expect(page.getByText('Paragraph 49 here', { exact: true })).toBeVisible();
++  expect(Math.abs((await scroll()) - before)).toBeLessThan(3);
++});
++
++test('a Brainz wiki pill opens the indexed note and retains wiki syntax after editing', async ({ page }) => {
++  await openWithIpc(page, 'Read [[release-runbook]] and `[[literal]]` today.\n');
++  await page.evaluate(() => window.brainzNote!.receive({ type: 'notes', current: 'home.md', notes: [{ path: 'team/release-runbook.md', title: 'Launch' }] }));
++  const pill = page.locator('a[data-brainz]');
++  await expect(pill).toHaveCount(1);
++  await expect(pill).toHaveText('release-runbook');
++  await pill.click();
++  await expect.poll(() => sent(page)).toContainEqual({ type: 'openNote', path: 'team/release-runbook.md' });
++  await clickEnd(page, ' today.');
++  await page.keyboard.type(' More.');
++  await expect.poll(() => page.evaluate(() => (window.__brainzNote as NoteHarness).render())).toBe('Read [[release-runbook]] and `[[literal]]` today. More.\n');
++});
++
++test('duplicate wiki targets need an explicit selection', async ({ page }) => {
++  await openWithIpc(page, 'Plans\n\n- See [[Plan|the plan]].\n');
++  await page.evaluate(() => window.brainzNote!.receive({ type: 'notes', current: 'home.md', notes: [{ path: 'a/Plan.md', title: 'Plan' }, { path: 'b/Plan.md', title: 'Plan' }] }));
++  await page.getByText('the plan', { exact: true }).click();
++  await page.getByRole('button', { name: 'b/Plan.md' }).click();
++  await expect.poll(() => sent(page)).toContainEqual({ type: 'openNote', path: 'b/Plan.md' });
++});
++
++test('typing a wiki reference makes a Brainz pill without changing saved syntax', async ({ page }) => {
++  await openWithIpc(page, 'Read\n');
++  await clickEnd(page, 'Read');
++  await page.keyboard.type(' [[release-runbook]]');
++  await expect(page.locator('a[data-brainz]')).toHaveText('release-runbook');
++  await expect.poll(() => page.evaluate(() => (window.__brainzNote as NoteHarness).render())).toBe('Read [[release-runbook]]\n');
++});
++
++test('hex swatches update while typing and save the exact original tokens', async ({ page }) => {
++  const palette = '#E6BE58 #FCF1D5 #D6E056 #5A83EB #403926';
++  await openWithIpc(page, 'Palette\n');
++  await clickEnd(page, 'Palette');
++  await page.keyboard.type(' ' + palette);
++  const chips = page.locator('span.brainz-color');
++  await expect(chips).toHaveText(palette.split(' '));
++  expect(await chips.first().evaluate(el => getComputedStyle(el, '::before').backgroundColor)).toBe('rgb(230, 190, 88)');
++  await page.keyboard.press('Backspace');
++  await expect(chips).toHaveCount(4);
++  await page.keyboard.type('6 #abc #abCd #00000080 x#bad #abcef #abcdefg');
++  await expect(chips).toHaveCount(8);
++  await expect.poll(() => page.evaluate(() => (window.__brainzNote as NoteHarness).render())).toBe('Palette ' + palette + ' #abc #abCd #00000080 x#bad #abcef #abcdefg\n');
++});

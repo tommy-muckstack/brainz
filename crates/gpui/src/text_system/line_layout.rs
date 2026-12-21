@@ -17,6 +17,8 @@ use super::LineWrapper;
 /// A laid out and styled line of text
 #[derive(Default, Debug)]
 pub struct LineLayout {
+    /// Original UTF-8 ranges and RGBA values for inline color previews.
+    pub swatches: Vec<(Range<usize>, u32)>,
     /// The font size for this line
     pub font_size: Pixels,
     /// The width of the line
@@ -56,7 +58,84 @@ pub struct ShapedGlyph {
     pub is_emoji: bool,
 }
 
+static COLOR_SWATCHES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn hex_colors(text: &str) -> impl Iterator<Item = (Range<usize>, u32)> + '_ {
+    text.match_indices('#').filter_map(move |(start, _)| {
+        let before = &text[..start];
+        if before.ends_with(|c: char| c.is_alphanumeric() || "_/#-".contains(c)) {
+            return None;
+        }
+        let digits = &text[start + 1..];
+        let count = digits
+            .bytes()
+            .take(9)
+            .take_while(u8::is_ascii_hexdigit)
+            .count();
+        if !matches!(count, 3 | 4 | 6 | 8)
+            || digits[count..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        {
+            return None;
+        }
+        let mut value = u32::from_str_radix(&digits[..count], 16).ok()?;
+        if count <= 4 {
+            value = (0..count).fold(0, |acc, i| {
+                acc | ((((value >> (4 * i)) & 15) * 17) << (8 * i))
+            });
+        }
+        if count == 3 || count == 6 {
+            value = value << 8 | 255;
+        }
+        Some((start..start + count + 1, value))
+    })
+}
+
 impl LineLayout {
+    /// Enable inline previews at application startup before shaping any text.
+    pub fn enable_color_swatches() {
+        COLOR_SWATCHES.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn swatches_in(&self, range: Range<usize>) -> Vec<(Range<usize>, u32)> {
+        self.swatches
+            .iter()
+            .filter(|(token, _)| range.contains(&token.start))
+            .map(|(token, color)| {
+                (
+                    token.start - range.start..token.end.min(range.end) - range.start,
+                    *color,
+                )
+            })
+            .collect()
+    }
+
+    // Reserve the extra advance on '#' itself. Every glyph keeps its real byte
+    // index, so hit testing, accessible text, undo and the pasteboard agree.
+    fn add_color_swatches(&mut self, text: &str) {
+        if !COLOR_SWATCHES.load(Ordering::Relaxed) || !text.contains('#') {
+            return;
+        }
+        let mut colors = hex_colors(text).peekable();
+        if colors.peek().is_none() {
+            return;
+        }
+        let mut offset = px(0.);
+        for glyph in self.runs.iter_mut().flat_map(|run| &mut run.glyphs) {
+            glyph.position.x += offset;
+            while colors
+                .peek()
+                .is_some_and(|(range, _)| range.start < glyph.index)
+            {
+                colors.next();
+            }
+            if let Some(token) = colors.next_if(|(range, _)| range.start == glyph.index) {
+                self.swatches.push(token);
+                offset += self.font_size * 1.24;
+            }
+        }
+        self.width += offset;
+    }
+
     /// The index for the character at the given x coordinate
     pub fn index_for_x(&self, x: Pixels) -> Option<usize> {
         if x >= self.width {
@@ -170,6 +249,7 @@ impl LineLayout {
         }
 
         let left = LineLayout {
+            swatches: self.swatches_in(0..byte_index),
             font_size: self.font_size,
             width: x_offset,
             ascent: self.ascent,
@@ -179,6 +259,7 @@ impl LineLayout {
         };
 
         let right = LineLayout {
+            swatches: self.swatches_in(byte_index..self.len),
             font_size: self.font_size,
             width: self.width - x_offset,
             ascent: self.ascent,
@@ -703,6 +784,8 @@ impl LineLayoutCache {
 
             if let Some(force_width) = force_width {
                 apply_force_width_to_layout(&mut layout, force_width);
+            } else {
+                layout.add_color_swatches(&text);
             }
 
             let key = Arc::new(CacheKey {
@@ -854,6 +937,8 @@ impl LineLayoutCache {
 
         if let Some(force_width) = force_width {
             apply_force_width_to_layout(&mut layout, force_width);
+        } else {
+            layout.add_color_swatches(&text);
         }
 
         let key = Arc::new(HashedCacheKey {
@@ -1085,6 +1170,7 @@ mod tests {
 
     fn make_layout(glyphs: Vec<ShapedGlyph>) -> LineLayout {
         LineLayout {
+            swatches: Vec::new(),
             font_size: px(16.),
             width: px(100.),
             ascent: px(12.),
@@ -1187,4 +1273,22 @@ mod tests {
         let positions = glyph_x_positions(&layout);
         assert_eq!(positions, vec![0.5, 0.5]);
     }
+}
+
+#[test]
+fn brainz_hex_tokens_keep_original_indices() {
+    let text = "🎨 #E6BE58 #FCF1D5 #D6E056 #5A83EB #403926 #abc #abCd (#Fff00080)";
+    let tokens = hex_colors(text).collect::<Vec<_>>();
+    assert_eq!(
+        tokens.iter().map(|(_, color)| *color).collect::<Vec<_>>(),
+        [
+            0xe6be58ff, 0xfcf1d5ff, 0xd6e056ff, 0x5a83ebff, 0x403926ff, 0xaabbccff, 0xaabbccdd,
+            0xfff00080
+        ]
+    );
+    assert_eq!(&text[tokens[3].0.clone()], "#5A83EB");
+    assert_eq!(
+        hex_colors("# #fa #faced #1234567 #123456789 #abcG x#abc /#abc #abc_name").count(),
+        0
+    );
 }

@@ -20,6 +20,7 @@ use std::{
 #[path = "people.rs"]
 pub(crate) mod people;
 
+const MAC_CALENDAR: &str = "brainz:mac-calendar";
 const CALENDAR: &str = "brainz:calendar";
 const MAIL: &str = "brainz:gmail";
 pub(crate) const DRIVE: &str = "brainz:drive";
@@ -34,8 +35,19 @@ const NOTES: &str = "brainz:notes";
 const DECISIONS: &str = "brainz:decisions";
 pub(super) const LOOKER: &str = "brainz:looker";
 use super::tools::slack::THREADS;
-const SERVICES: [&str; 12] = [
-    THREADS, DECISIONS, NOTES, CALENDAR, MAIL, DRIVE, SLIDES, SHEETS, SALESFORCE, GITHUB, BROWSER,
+const SERVICES: [&str; 13] = [
+    MAC_CALENDAR,
+    THREADS,
+    DECISIONS,
+    NOTES,
+    CALENDAR,
+    MAIL,
+    DRIVE,
+    SLIDES,
+    SHEETS,
+    SALESFORCE,
+    GITHUB,
+    BROWSER,
     LOOKER,
 ];
 
@@ -50,6 +62,7 @@ pub(crate) fn label(server: &str) -> &str {
         THREADS => "Slack threads",
         NOTES => "Brain notes",
         DECISIONS => "Decision history",
+        MAC_CALENDAR => "Mac Calendar",
         CALENDAR => "Google Calendar",
         DRIVE => "Drive & Docs",
         SLIDES => "Google Slides",
@@ -68,6 +81,12 @@ fn playwright() -> PathBuf {
 }
 
 pub(crate) fn executable(server: &str) -> Option<PathBuf> {
+    if server == MAC_CALENDAR {
+        let helper = std::env::current_exe()
+            .ok()?
+            .with_file_name("brainz-calendar");
+        return helper.is_file().then_some(helper);
+    }
     if matches!(server, CALENDAR | MAIL | DRIVE | SLIDES | SHEETS) {
         let local = paths::home_dir()
             .join(".config/brainz/actions/node_modules/@googleworkspace/cli/bin/gws");
@@ -228,7 +247,7 @@ pub(super) fn allowed_remote(entry: &Value) -> bool {
     )
 }
 
-fn catalog(server: &str) -> Vec<Value> {
+pub(super) fn catalog(server: &str) -> Vec<Value> {
     let mut out = Vec::new();
     let mut add = |tool: &str, read: bool, desc: &str, params: &str| {
         let mut properties = serde_json::Map::new();
@@ -302,7 +321,33 @@ fn catalog(server: &str) -> Vec<Value> {
             "Find up to three relevant note excerpts from the paired Brain. Sends excerpts only to the selected model.",
             "query",
         ),
+        MAC_CALENDAR => {
+            add(
+                "find_events",
+                true,
+                "Find timed events by title in writable Mac calendars. RFC3339 start and end with offsets (31 days max).",
+                "query start end",
+            );
+            add(
+                "move_event",
+                false,
+                "Move one occurrence in Mac Calendar. Copy matching fields from find_events exactly and supply new start and end in RFC3339 to whole seconds. Check status for failure.",
+                "id title calendar version original_start original_end start end",
+            );
+        }
         CALENDAR => {
+            add(
+                "find_events",
+                true,
+                "Find timed occurrences you organize on your primary calendar. Search by title and RFC3339 range with offsets.",
+                "query start end",
+            );
+            add(
+                "move_event",
+                false,
+                "Move one existing invite and notify guests. Copy exact fields from find_events and add new RFC3339 start and end with offsets.",
+                "id title version original_start original_end start end",
+            );
             add(
                 "check_availability",
                 true,
@@ -945,6 +990,9 @@ fn links_only_the_requested_occurrence() {
     assert!(match_invite(&json!({"items":[event,event]}), "abc", time).is_none());
 }
 
+#[path = "integrations_calendar.rs"]
+mod calendar;
+
 struct Invocation<'a> {
     root: &'a Path,
     job: Option<&'a Job>,
@@ -1025,7 +1073,13 @@ impl Invocation<'_> {
                 return result;
             }
             check()?;
-            ensure!(started.elapsed().as_secs() < 90, "Connector timed out");
+            if started.elapsed().as_secs() >= 90 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Connector timed out",
+                )
+                .into());
+            }
             smol::Timer::after(std::time::Duration::from_millis(100)).await;
         }
     }
@@ -1159,7 +1213,25 @@ impl Invocation<'_> {
 
     async fn run(&self, tool: &str, args: &Value) -> Result<Value> {
         match self.server {
-            CALENDAR => self.calendar(args, tool == "schedule_meeting").await,
+            MAC_CALENDAR => {
+                ensure!(
+                    matches!(tool, "find_events" | "move_event"),
+                    "Unknown calendar action"
+                );
+                self.invoke(
+                    &["--reviewed-action".into(), tool.into()],
+                    Some(args.clone()),
+                )
+                .await
+            }
+            CALENDAR => match tool {
+                "find_events" => self.find_events(args).await,
+                "move_event" => self.move_event(args).await,
+                "check_availability" | "schedule_meeting" => {
+                    self.calendar(args, tool == "schedule_meeting").await
+                }
+                _ => anyhow::bail!("Unknown calendar action"),
+            },
             MAIL => self.mail(tool, args).await,
             DRIVE => self.docs(tool, args).await,
             SLIDES | SHEETS | SALESFORCE => self.product_tool(tool, args).await,
@@ -1176,7 +1248,32 @@ impl Invocation<'_> {
                 if body.is_some() {
                     command.extend(["--input".into(), "-".into()]);
                 }
-                github_result(tool, self.invoke(&command, body).await?)
+                if let Some(spec) = self.job.and_then(|j| j.notification.as_ref()) {
+                    let user = self
+                        .invoke(
+                            &[
+                                "api".into(),
+                                "--hostname".into(),
+                                "github.com".into(),
+                                "user".into(),
+                            ],
+                            None,
+                        )
+                        .await?;
+                    let account = user["id"]
+                        .as_u64()
+                        .context("Missing GitHub user")?
+                        .to_string();
+                    ensure!(
+                        spec.account.as_ref().is_none_or(|a| a == &account),
+                        "Account changed"
+                    );
+                    let mut result = github_result(tool, self.invoke(&command, body).await?)?;
+                    result["account"] = json!(account);
+                    Ok(result)
+                } else {
+                    github_result(tool, self.invoke(&command, body).await?)
+                }
             }
             BROWSER => {
                 validate_browser(args)?;
@@ -1347,7 +1444,12 @@ pub(super) async fn discover(root: &Path, job: &mut Job, entries: &mut Vec<Value
             "Looker connection changed"
         );
         history["connection"] = json!(account);
-        crate::looker::run(account, tool, input).await?
+        if let Some(spec) = &job.notification {
+            crate::looker::watch_read(account, input, spec.url.clone(), spec.account.clone())
+                .await?
+        } else {
+            crate::looker::run(account, tool, input).await?
+        }
     } else if matches!(server, NOTES | DECISIONS) {
         let brain = job.brain.as_deref().context("Brain unavailable")?;
         ensure!(
@@ -1383,7 +1485,7 @@ pub(super) async fn discover(root: &Path, job: &mut Job, entries: &mut Vec<Value
         .run(tool, input)
         .await?
     };
-    super::stage(root, job, "Reading result", None)?;
+    super::stage(root, job, "Reading result", Some(server))?;
     ensure!(response.to_string().len() <= 64000, "Result too large");
     history["response"] = response;
     job.tools.history.push(history);

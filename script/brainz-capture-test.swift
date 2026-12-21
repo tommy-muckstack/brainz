@@ -298,6 +298,14 @@ struct CaptureChecks {
         try await VideoFinish.shareReady(movie, narration: nil, to: silent)
         let silentTracks = try await AVURLAsset(url: silent).loadTracks(withMediaType: .audio)
         precondition(silentTracks.isEmpty)
+        let noEvents = VideoStyle(backdrop: .none, custom: .white, zoom: true, pointer: VideoPointer(moves: [], height: 0.04))
+        let unchanged = root.appendingPathComponent("Unchanged.mp4")
+        try await VideoFinish.render(silent, style: noEvents, clicks: [], trim: nil, to: unchanged)
+        precondition(files.contentsEqual(atPath: silent.path, andPath: unchanged.path), "No events should preserve the original bitstream")
+        let click = VideoClick(time: 0.5, x: 0.5, y: 0.5)
+        precondition(noEvents.needsRendering(clicks: [click]))
+        let pointer = VideoPointer(moves: [click], height: 0.04)
+        precondition(VideoStyle(backdrop: .none, custom: .white, zoom: false, pointer: pointer).needsRendering(clicks: []))
         let spoken = root.appendingPathComponent("Narration.aiff"), narration = root.appendingPathComponent("Microphone.caf")
         for (tool, arguments) in [("/usr/bin/say", ["-o", spoken.path, "Checkout"]),
                                   ("/usr/bin/afconvert", ["-f", "caff", "-d", "LEF32@48000", "-c", "1", spoken.path, narration.path])] {
@@ -305,14 +313,15 @@ struct CaptureChecks {
             process.waitUntilExit()
         }
         for style in [VideoStyle(backdrop: .none, custom: .white, zoom: false),
+                      VideoStyle(backdrop: .honey, custom: .white, zoom: false, pointer: pointer),
                       VideoStyle(backdrop: .ocean, custom: .white, zoom: true),
                       VideoStyle(backdrop: .custom, custom: .green, zoom: false)] {
             let output = root.appendingPathComponent("Screen-\(style.backdrop.rawValue).mp4")
             try await VideoFinish.finish(capture: movie, narration: VideoNarration(url: narration, offset: 0.2, gain: 2,
                                                                                     mutes: [VideoSpan(start: 1, end: 1.4)]),
-                                         style: style, clicks: [VideoClick(time: 0.5, x: 0.5, y: 0.5)], to: output)
+                                         style: style, clicks: [click], to: output)
             // A styled video keeps its clean master beside it for the editor.
-            precondition(regular(root.appendingPathComponent(VideoEdit.master)) == style.restyles, "\(style.backdrop): master")
+            precondition(regular(root.appendingPathComponent(VideoEdit.master)) == (style.backdrop != .none), "\(style.backdrop): master")
             let asset = AVURLAsset(url: output)
             let videoTracks = try await asset.loadTracks(withMediaType: .video)
             let audioTracks = try await asset.loadTracks(withMediaType: .audio)
@@ -337,6 +346,16 @@ struct CaptureChecks {
                 }
             }
             if style.backdrop == .ocean { precondition(pixels.blueComponent > 0.6) }
+            if style.backdrop == .honey {
+                let bitmap = NSBitmapImageRep(cgImage: image)
+                guard let opposite = bitmap.colorAt(x: bitmap.pixelsWide - 3, y: bitmap.pixelsHigh - 3),
+                      let shadow = bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh - 21),
+                      let margin = bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh - 3) else {
+                    throw CaptureError.recordingFailed
+                }
+                precondition(pixels.greenComponent > opposite.greenComponent + 0.12, "Honey gradient orientation")
+                precondition(shadow.redComponent < margin.redComponent - 0.03, "Shadow under the card")
+            }
             VideoFinish.poster(for: output, to: root.appendingPathComponent("Poster.png"))
             precondition(regular(root.appendingPathComponent("Poster.png")))
         }
@@ -540,6 +559,22 @@ struct CaptureChecks {
     }
 
     @MainActor static func main() async throws {
+        var gate = PresentationGate()
+        let firstToken = gate.select()
+        gate.show()
+        precondition(!gate.receive(firstToken))
+        gate.show()
+        precondition(gate.receive(firstToken))
+        for _ in 0..<5 {
+            gate.blank()
+            precondition(!gate.receive(firstToken) && !gate.previewed)
+            let next = gate.select()
+            precondition(!gate.receive(firstToken) && !gate.receive(next))
+            gate.show()
+            precondition(!gate.receive(firstToken) && gate.receive(next))
+        }
+        gate.blank()
+        precondition(!gate.sharing && !gate.active)
         transcriptTextChecks()
         try setupChecks()
         if let folder = ProcessInfo.processInfo.environment["BRAINZ_CHROME_IMAGES"] {
@@ -791,6 +826,18 @@ struct CaptureChecks {
         precondition(unknown.labels == ["Speaker 2", "Speaker 3", "Speaker 2", "Call"] && unknown.learned.isEmpty)
         precondition(unknown.questions.map(\.label) == ["Speaker 2", "Speaker 3"]
                      && unknown.questions[0].candidates == ["Ada", "Grace", "Lin"])
+        let shifted = Speakers.resolve(phrases, three, guests: ["Ada", "Grace"], library: [], mixOffset: 0.5)
+        precondition(shifted.questions[0].clips == [.init(start: 0.5, duration: 4.5), .init(start: 9.7, duration: 12 - 9.2)])
+        precondition(shifted.questions[1].clips?.count == 1)
+        let overlap = voices + [Speakers.Segment(speaker: "3", start: 2, end: 3),
+                                Speakers.Segment(speaker: "7", start: 20, end: 45)]
+        let clips = Speakers.clips(for: "7", segments: overlap, offset: 0)
+        precondition(clips.count == 2 && clips.first == .init(start: 20, duration: 5) && clips.last?.start == 9.2)
+        let clean = Speakers.clips(for: "7", segments: voices, offset: 0.5, excluding: [0..<3, 9..<15])
+        precondition(clean == [.init(start: 3, duration: 2)])
+        let legacy = Data(#"{"label":"Speaker 2","embedding":[],"quote":"hi","candidates":["Ada"]}"#.utf8)
+        let oldQuestion = try JSONDecoder().decode(Speakers.Question.self, from: legacy)
+        precondition(oldQuestion.clips == nil)
         // One-to-one: the one voice is the one guest, learned for next time.
         let solo = Speakers.Analysis(segments: [Speakers.Segment(speaker: "1", start: 0, end: 40)], voices: ["1": unit(4)])
         let pair = Speakers.resolve(phrases, solo, guests: ["Ada"], library: [])
@@ -876,6 +923,13 @@ struct CaptureChecks {
             let mixed = try AVAudioFile(forReading: output)
             let duration = Double(mixed.length) / mixed.processingFormat.sampleRate
             precondition((1.45...1.55).contains(duration))
+            let preview = try VoicePreview.read(output, start: 0.5, duration: 0.25)
+            precondition(preview.frameLength == AVAudioFrameCount(preview.format.sampleRate / 4))
+            let tail = try VoicePreview.read(output, start: 1, duration: 5)
+            precondition(Double(tail.frameLength) / tail.format.sampleRate < 0.6)
+            for (start, length) in [(-1.0, 1.0), (0, 6), (0, 0), (10, 1), (Double.nan, 1)] {
+                precondition((try? VoicePreview.read(output, start: start, duration: length)) == nil)
+            }
             precondition(tracks.allSatisfy { !files.fileExists(atPath: $0.url.path) })
             print("PASS offset microphone and system audio mixed to M4A")
         }

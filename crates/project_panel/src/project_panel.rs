@@ -7660,6 +7660,7 @@ fn brainz_is_config_file(path: &RelPath) -> bool {
     path.file_name().is_some_and(|name| {
         name == "brainz.toml"
             || name.ends_with(".brainzboard.lock")
+            || name.ends_with(".brainzboard.legacy")
             || name.ends_with(".canvas.json")
             || (name.contains(".brainzboard") && name.ends_with(".v1.bak"))
     })

@@ -2,10 +2,22 @@ import AppKit
 import SwiftUI
 
 // Use the property wrapper on Command Line Tools installations without SwiftUIMacros.
-private typealias Stored<Value> = SwiftUI.State<Value>
+typealias Stored<Value> = SwiftUI.State<Value>
 
 enum Tool: String, CaseIterable {
-    case timer = "Timer", zones = "Time zones", units = "Convert", palette = "Palette"
+    case timer = "Timer", zones = "Time zones", units = "Convert", palette = "Palette", windows = "Windows"
+
+    static var available: [Tool] {
+        #if BRAINZ_DESKTOP || TOOLS_TEST
+        allCases
+        #else
+        allCases.filter { $0 != .windows }
+        #endif
+    }
+
+    var panelSize: CGSize {
+        self == .windows ? CGSize(width: 476, height: 512) : CGSize(width: 420, height: 336)
+    }
 
     var icon: String {
         switch self {
@@ -13,6 +25,7 @@ enum Tool: String, CaseIterable {
         case .zones: return "globe"
         case .units: return "arrow.left.arrow.right"
         case .palette: return "swatchpalette"
+        case .windows: return "rectangle.split.2x1"
         }
     }
 }
@@ -130,27 +143,50 @@ enum Palette {
 
 @MainActor
 final class Shelf: NSObject, ObservableObject, NSWindowDelegate {
-    @Published var tab = Tool.timer
+    @Published var tab = Tool.timer {
+        didSet {
+            guard let window, oldValue.panelSize != tab.panelSize else { return }
+            window.isMovableByWindowBackground = tab != .windows
+            var rect = window.frame
+            rect.origin.y += rect.height - tab.panelSize.height
+            rect.origin.x += (rect.width - tab.panelSize.width) / 2
+            rect.size = tab.panelSize
+            window.setFrame(window.constrainFrameRect(rect, to: window.screen), display: true)
+        }
+    }
     @Published var timers = [Countdown]()
     @Published var duration = "10"
     private var ticker: Timer?
     private var status: NSStatusItem?
     private var window: NSWindow?
 
+    let windows = WindowManager()
+    var visible: Bool { window?.isVisible == true }
+
+    override init() {
+        super.init()
+        windows.shelf = self
+    }
+
     func show() {
+        windows.prepare()
+        if tab == .windows { windows.refresh() }
         if window == nil {
-            let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 336),
+            let panel = NSWindow(contentRect: NSRect(origin: .zero, size: tab.panelSize),
                                  styleMask: [.titled, .closable, .fullSizeContentView],
                                  backing: .buffered, defer: false)
             panel.title = "Brainz Quick Tools"
             panel.titleVisibility = .hidden
             panel.titlebarAppearsTransparent = true
             panel.isReleasedWhenClosed = false
-            panel.isMovableByWindowBackground = true
+            panel.isMovableByWindowBackground = tab != .windows
             panel.level = .floating
             panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
             panel.delegate = self
-            panel.contentView = NSHostingView(rootView: ToolsPanel(shelf: self))
+            panel.identifier = NSUserInterfaceItemIdentifier("BrainzTools")
+            let host = NSHostingView(rootView: ToolsPanel(shelf: self))
+            host.sizingOptions = []
+            panel.contentView = host
             panel.center()
             window = panel
         }
@@ -161,8 +197,13 @@ final class Shelf: NSObject, ObservableObject, NSWindowDelegate {
     @objc func reopen(_ notification: Notification) { show() }
     @objc func showTimers() { tab = .timer; show() }
 
+    func hide() { window?.orderOut(nil) }
+
     func windowWillClose(_ notification: Notification) {
+        windows.dismiss()
+        #if !BRAINZ_DESKTOP
         if timers.isEmpty { NSApp.terminate(nil) }
+        #endif
     }
 
     func start() {
@@ -501,7 +542,7 @@ struct ToolsPanel: View {
     var body: some View {
         VStack(spacing: 14) {
             HStack(spacing: 3) {
-                ForEach(Tool.allCases, id: \.self) { tool in
+                ForEach(Tool.available, id: \.self) { tool in
                     Button { shelf.tab = tool } label: {
                         VStack(spacing: 5) {
                             Image(systemName: tool.icon).font(.system(size: 17, weight: .medium))
@@ -519,10 +560,11 @@ struct ToolsPanel: View {
                 ZoneView(copy: copy).visible(shelf.tab == .zones)
                 UnitView(copy: copy).visible(shelf.tab == .units)
                 PaletteView(copy: copy).visible(shelf.tab == .palette)
+                if shelf.tab == .windows { WindowsView(manager: shelf.windows) }
             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .padding(.horizontal, 18).padding(.top, 31).padding(.bottom, 16)
-        .frame(width: 420, height: 336)
+        .frame(width: shelf.tab.panelSize.width, height: shelf.tab.panelSize.height)
         .overlay(alignment: .topTrailing) {
             if copied { Label("Copied", systemImage: "checkmark").foregroundStyle(.secondary).padding(.trailing, 20).padding(.top, 7) }
         }
@@ -536,7 +578,7 @@ extension View {
     }
 }
 
-#if !TOOLS_TEST
+#if !TOOLS_TEST && !BRAINZ_DESKTOP
 @main
 struct QuickTools {
     @MainActor static func main() throws {

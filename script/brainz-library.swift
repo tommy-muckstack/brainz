@@ -117,7 +117,7 @@ struct LibraryCapture: Identifiable {
 
 private struct LibraryThumbnail: View {
     let item: LibraryCapture
-    @State private var thumbnail: CGImage?
+    @CaptureState private var thumbnail: CGImage?
 
     var body: some View {
         ZStack {
@@ -138,13 +138,13 @@ private struct LibraryThumbnail: View {
 
 struct CaptureLibrary: View {
     let root: URL
-    @State private var query = ""
-    @State private var kind: Kind?
-    @State private var results: [LibraryCapture] = []
-    @State private var selection: UUID?
-    @State private var revision = 0
-    @State private var loading = true
-    @State private var failure = false
+    @CaptureState private var query = ""
+    @CaptureState private var kind: Kind?
+    @CaptureState private var results: [LibraryCapture] = []
+    @CaptureState private var selection: UUID?
+    @CaptureState private var revision = 0
+    @CaptureState private var loading = true
+    @CaptureState private var failure = false
     @FocusState private var searching: Bool
 
     private struct Request: Equatable {
@@ -260,13 +260,13 @@ struct CaptureLibrary: View {
 private struct CaptureDetail: View {
     let item: LibraryCapture
     let revision: Int
-    @State private var player: AVPlayer?
-    @State private var image: CGImage?
-    @State private var fullSize = false
-    @State private var hasText = false
-    @State private var status = ""
-    @State private var loading = true
-    @State private var busy = false
+    @CaptureState private var player: AVPlayer?
+    @CaptureState private var image: CGImage?
+    @CaptureState private var fullSize = false
+    @CaptureState private var hasText = false
+    @CaptureState private var status = ""
+    @CaptureState private var loading = true
+    @CaptureState private var busy = false
     @Environment(\.displayScale) private var scale
 
     var body: some View {

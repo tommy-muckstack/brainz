@@ -2,6 +2,7 @@
 // Calendar tab can render them. Plain EventKit reading:
 // a fresh EKEventStore per read (cached stores go stale), timed and all-day
 // events, every account macOS Calendar knows about.
+import AppKit
 import EventKit
 import Foundation
 
@@ -38,12 +39,71 @@ let store = EKEventStore()
 // Ask macOS to pull fresh changes from Google/Exchange accounts, so an edit
 // made on the web reaches the next read sooner.
 store.refreshSourcesIfNecessary()
+let iso = ISO8601DateFormatter()
+iso.formatOptions = [.withInternetDateTime]
+
+// Only the paired Brainz process invokes this path, after connector review.
+// Match occurrence, calendar, title, old times and revision again before saving.
+func calendarAction(_ operation: String) -> Never {
+    guard let parent = NSRunningApplication(processIdentifier: getppid())?.executableURL,
+          let binary = Bundle.main.executableURL,
+          parent.resolvingSymlinksInPath() == binary.deletingLastPathComponent().appendingPathComponent("brainz").resolvingSymlinksInPath(),
+          let data = try? FileHandle.standardInput.read(upToCount: 16385), data.count <= 16384,
+          let input = try? JSONDecoder().decode([String:String].self, from: data),
+          let start = iso.date(from: input["start"] ?? ""), let end = iso.date(from: input["end"] ?? ""),
+          start < end, end.timeIntervalSince(start) <= 31 * 86400 else { exit(1) }
+    func find(_ begin: Date, _ finish: Date) -> [EKEvent] {
+        store.events(matching: store.predicateForEvents(withStart: begin, end: finish, calendars: nil))
+    }
+    func details(_ item: EKEvent) -> [String:String]? {
+        guard let id = item.eventIdentifier, let title = item.title, let version = item.lastModifiedDate,
+              !item.isAllDay, item.status != .canceled, item.calendar.allowsContentModifications,
+              item.organizer?.isCurrentUser == true || (item.organizer == nil && !item.hasAttendees)
+        else { return nil }
+        return ["id":id, "title":title, "calendar":item.calendar.title,
+                "original_start":iso.string(from: item.startDate), "original_end":iso.string(from: item.endDate),
+                "version":String(version.timeIntervalSince1970)]
+    }
+    if operation == "find_events" {
+        guard let query = input["query"]?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty else { exit(1) }
+        let found = find(start, end).compactMap(details).filter { $0["title"]?.localizedCaseInsensitiveContains(query) == true }
+        emit(found.count > 20 ? "partial" : "ok", Array(found.prefix(20)))
+    }
+    guard operation == "move_event", start > Date(), end.timeIntervalSince(start) <= 86400,
+          let old = iso.date(from: input["original_start"] ?? ""), old != start else { exit(1) }
+    let matches = find(old, old.addingTimeInterval(1)).filter { item in
+        guard let fields = details(item) else { return false }
+        return fields.allSatisfy { input[$0.key] == $0.value }
+    }
+    guard matches.count == 1, let item = matches.first else { emit("Invite changed. Look it up again.", []) }
+    let calendarID = item.calendar.calendarIdentifier
+    if find(start, end).contains(where: { other in
+        other.calendar.calendarIdentifier == calendarID && other.status != .canceled && other.availability != .free &&
+            (other.eventIdentifier != item.eventIdentifier || other.startDate != old)
+    }) { emit("This time overlaps another event on the calendar. Nothing moved.", []) }
+    item.startDate = start
+    item.endDate = end
+    do { try store.save(item, span: .thisEvent, commit: true) }
+    catch { emit("Calendar did not confirm this move. Check the invite before retrying.", []) }
+    let savedID = item.eventIdentifier
+    store.reset()
+    let verified = find(start,end).filter { event in
+        event.eventIdentifier == savedID && event.calendar.calendarIdentifier == calendarID &&
+        event.startDate == start && event.endDate == end && event.title == input["title"]
+    }
+    guard verified.count == 1, let saved = verified.first, let fields = details(saved) else {
+        emit("Move unconfirmed. Check Calendar before retrying.", [])
+    }
+    emit("Moved in Mac Calendar. Server sync and guest delivery are not verified.", [fields])
+}
+
+if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--reviewed-action" {
+    calendarAction(CommandLine.arguments[2])
+}
+
 let events = store
     .events(matching: store.predicateForEvents(withStart: start, end: end, calendars: nil))
     .sorted { $0.startDate < $1.startDate }
-
-let iso = ISO8601DateFormatter()
-iso.formatOptions = [.withInternetDateTime]
 
 func hex(_ color: CGColor?) -> String? {
     guard let color,

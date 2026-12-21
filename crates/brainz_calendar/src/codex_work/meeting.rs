@@ -767,14 +767,65 @@ pub(crate) fn edit(root: &Path, id: Uuid, key: &str, change: Change) -> Result<S
 }
 
 #[derive(Clone, PartialEq)]
+pub(crate) struct ChatApproval {
+    pub token: Uuid,
+    pub reason: String,
+    pub preview: String,
+}
+
+#[derive(Clone, PartialEq)]
 pub(crate) struct Related {
     pub prior_turns: Vec<(String, Option<String>)>,
     pub id: Uuid,
-    pub approval: bool,
+    pub approval: Option<ChatApproval>,
+    pub expired_sources: bool,
     pub key: String,
     pub title: String,
     pub status: Status,
     pub detail: String,
+}
+
+// Tool arguments and approval tokens deliberately don't survive a restart.
+// Only re-run the user's read request, never restore an old authorization.
+fn expired_sources(job: &Job) -> bool {
+    manual(job)
+        && job.work.status == Status::NeedsYou
+        && job.work.approval.is_none()
+        && job.tools.pending.is_none()
+        && !job.connector_task
+        && !job.actions()
+        && job.work.milestone == "Waiting for approval."
+        && matches!(
+            job.work.decision.as_deref(),
+            Some(
+                super::meeting_source::CHAT_PROMPT
+                    | "Use these meeting sources?"
+                    | "Search Brain notes?"
+            )
+        )
+}
+
+pub(crate) fn recheck_sources(root: &Path, id: Uuid, brain: std::path::PathBuf) -> Result<()> {
+    ensure!(
+        proactive::route(&brain)?.as_deref() == Some(root),
+        "Switch back to this request’s Brain."
+    );
+    let mut queues = queues()?;
+    let queue = queues.get_mut(root).context("Missing task queue")?;
+    ensure!(
+        queue.authenticated,
+        "Sign in to the selected provider in Brainz first."
+    );
+    let mut jobs = queue.jobs.clone();
+    let job = jobs
+        .iter_mut()
+        .find(|job| job.work.id == id && !job.dismissed && expired_sources(job))
+        .context("This request has changed.")?;
+    job.brain = Some(brain);
+    job.work.decision = None;
+    job.work.reason = None;
+    job.update(Status::Queued, "Checking available sources.");
+    commit(root, queue, jobs, id, true)
 }
 
 pub(crate) fn related(root: &Path, meeting: &MeetingRef) -> Option<Vec<Related>> {
@@ -796,7 +847,20 @@ pub(crate) fn related(root: &Path, meeting: &MeetingRef) -> Option<Vec<Related>>
             .map(|job| Related {
                 prior_turns: job.prior_turns.clone(),
                 id: job.work.id,
-                approval: job.work.approval.is_some(),
+                expired_sources: expired_sources(job),
+                approval: job
+                    .work
+                    .approval
+                    .as_ref()
+                    .map(|(token, arguments)| ChatApproval {
+                        token: *token,
+                        reason: job.work.reason.clone().unwrap_or_default(),
+                        preview: if arguments.is_empty() {
+                            job.note.clone().unwrap_or_else(|| job.work.title.clone())
+                        } else {
+                            arguments.clone()
+                        },
+                    }),
                 key: job
                     .work
                     .prep_key
@@ -1031,6 +1095,27 @@ pub(crate) fn mark_read(root: &Path, id: Uuid, version: chrono::DateTime<Utc>) -
 
 #[cfg(test)]
 pub(crate) mod tests {
+    pub(crate) fn install_chat_approval(root: &Path, work: Work) -> Result<Uuid> {
+        let mut parent = Job::new(work.title.clone(), None, None);
+        parent.work = work;
+        let mut child = Job::new("What did we decide in this meeting?".into(), None, None);
+        child.work.meeting = Some(task_ref(&parent.work));
+        child.work.prep_key = Some(format!("live:question:{}", child.work.id));
+        super::super::tools::review(
+            &mut child,
+            serde_json::json!({
+                "server":super::super::meeting_source::SERVER, "tool":"read_meeting_context",
+                "source":"fixture","arguments":{"Meeting":"Product review", "Sources":"Brief notes and saved transcript"}
+            }),
+        )?;
+        assert!(!expired_sources(&child));
+        let restored: Job = serde_json::from_str(&serde_json::to_string(&child)?)?;
+        assert!(expired_sources(&restored));
+        let id = child.work.id;
+        install(root, vec![parent, child])?;
+        Ok(id)
+    }
+
     pub(crate) fn install_artifact(root: &Path, work: Work) -> Result<()> {
         let mut task = Job::new(work.title.clone(), None, None);
         task.work = work;

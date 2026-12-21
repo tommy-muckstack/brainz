@@ -1161,6 +1161,10 @@ pub(super) fn open_library(brain: Option<PathBuf>, cx: &mut App) {
 }
 
 fn open_tools(cx: &mut App) {
+    if crate::desktop::dispatch(crate::desktop::TOOLS, &[]) {
+        close_menu(cx);
+        return;
+    }
     launch_panel(
         "brainz-tools",
         None,
@@ -1254,11 +1258,12 @@ fn control_hint(kind: Kind, cx: &App) -> String {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum ToolbarItem {
     Capture(Kind),
+    Present,
     Tools,
 }
 
 pub(super) fn toolbar(hovered: Option<ToolbarItem>, cx: &Context<MenuView>) -> impl IntoElement {
-    use ToolbarItem::{Capture, Tools};
+    use ToolbarItem::{Capture, Present, Tools};
     let error = cx
         .try_global::<MenuState>()
         .and_then(|state| state.recorder.error);
@@ -1267,6 +1272,7 @@ pub(super) fn toolbar(hovered: Option<ToolbarItem>, cx: &Context<MenuView>) -> i
         Capture(Kind::Video),
         Capture(Kind::Meeting),
         Tools,
+        Present,
     ];
     v_flex()
         .w_full()
@@ -1292,12 +1298,26 @@ pub(super) fn toolbar(hovered: Option<ToolbarItem>, cx: &Context<MenuView>) -> i
                         }))
                         .child(match item {
                             Capture(kind) => control(kind, None, cx).into_any_element(),
+                            Present => ui::ButtonLike::new("present-windows")
+                                .cursor_style(gpui::CursorStyle::PointingHand)
+                                .size(ButtonSize::Compact)
+                                .child(Icon::new(IconName::Screen).size(IconSize::Small))
+                                .tab_index(0_isize)
+                                .aria_label("Present · Choose windows or end presentation")
+                                .on_click(|_, _, cx| {
+                                    if crate::desktop::dispatch(crate::desktop::PRESENT, &[]) {
+                                        close_menu(cx);
+                                    } else {
+                                        cx.default_global::<MenuState>().recorder.error = Some("Check the Brainz installation to open Present.");
+                                    }
+                                })
+                                .into_any_element(),
                             Tools => ui::ButtonLike::new("quick-tools")
                                 .cursor_style(gpui::CursorStyle::PointingHand)
                                 .size(ButtonSize::Compact)
                                 .child(Icon::new(IconName::BrainzQuickTools).size(IconSize::Small))
                                 .tab_index(0_isize)
-                                .aria_label("Quick Tools · Timer, time zones, unit converter and color palette")
+                                .aria_label("Quick Tools · Timer, time zones, unit converter, color palette and window layouts")
                                 .on_click(|_, _, cx| open_tools(cx))
                                 .into_any_element(),
                         })
@@ -1306,13 +1326,15 @@ pub(super) fn toolbar(hovered: Option<ToolbarItem>, cx: &Context<MenuView>) -> i
         .child(h_flex().h(gpui::rems(1.25)).w_full().px_1().when_some(hovered, |row, item| {
             let hint = match item {
                 Capture(kind) => control_hint(kind, cx),
+                Present => "Present".to_owned(),
                 Tools => "Quick tools".to_owned(),
             };
             row.map(|row| match item {
                 Capture(Kind::Screenshot) => row,
-                Capture(Kind::Video) => row.pr(gpui::relative(0.3)).justify_center(),
-                Capture(Kind::Meeting) => row.pl(gpui::relative(0.3)).justify_center(),
-                Tools => row.justify_end(),
+                Capture(Kind::Video) => row.pr(gpui::relative(0.46)).justify_center(),
+                Capture(Kind::Meeting) => row.justify_center(),
+                Tools => row.pl(gpui::relative(0.46)).justify_center(),
+                Present => row.justify_end(),
             }).child(div().debug_selector(|| "capture-hint".into()).child(
                 Label::new(hint).size(LabelSize::Small).color(Color::Muted)
             ))

@@ -399,7 +399,7 @@ impl AgentArtifact {
             .iter()
             .find(|job| {
                 job.key == *key
-                    && !job.approval
+                    && job.approval.is_none()
                     && (job.status == Status::NeedsYou
                         || (self.task() && matches!(job.status, Status::Working | Status::Queued)))
             })
@@ -752,6 +752,16 @@ impl ResultNote {
             cx.notify();
         }
         if brief.related != related {
+            if let Some(key) = &brief.waiting
+                && let Some(next) = related.iter().find(|job| &job.key == key)
+                && next.approval.is_some()
+                && !brief
+                    .related
+                    .iter()
+                    .any(|old| &old.key == key && old.approval == next.approval)
+            {
+                brief.chat_scroll.scroll_to_bottom();
+            }
             brief.related = related;
             cx.notify();
         }
@@ -1102,7 +1112,8 @@ impl ResultNote {
                                 .child(brief.meeting.title.clone()),
                         )
                         .when(work.status == Status::Working, |body| {
-                            body.child(self.face.building(cx.reduce_motion()))
+                            let source = work.milestone.split_once(" · ").map(|(_, name)| name);
+                            body.child(self.face.building(cx.reduce_motion(), source))
                         })
                         .when(
                             !detail.trim().is_empty() && !detail.eq_ignore_ascii_case(status),
@@ -2436,19 +2447,105 @@ impl ResultNote {
                         h_flex()
                             .gap_1p5()
                             .child(self.face.portrait(None).render(20.))
+                            .child(div().flex_1().min_w_0().text_color(rgb(MUTED)).child(
+                                if job.expired_sources {
+                                    "This source request expired when Brainz closed.".to_owned()
+                                } else {
+                                    job.detail.clone()
+                                },
+                            )),
+                    );
+                if job.expired_sources {
+                    let id = job.id;
+                    thread = thread.child(
+                        Button::new("chat-recheck", "Check sources again")
+                            .color(ink(0x3959ad))
+                            .tab_index(0_isize)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let result = this
+                                    .request_brain(cx)
+                                    .and_then(|brain| brain.context("Open the paired Brain first."))
+                                    .and_then(|brain| {
+                                        meeting::recheck_sources(&this.root, id, brain)
+                                    });
+                                if let Some(brief) = &mut this.brief {
+                                    brief.message = result.err().map(|error| error.to_string());
+                                }
+                                this.refresh_brief(window, cx);
+                                cx.notify();
+                            })),
+                    );
+                } else if let Some(approval) = &job.approval {
+                    let id = job.id;
+                    let token = approval.token;
+                    let preview = selectable(
+                        &format!("approval-{token}"),
+                        &approval.preview,
+                        false,
+                        window,
+                        cx,
+                    );
+                    thread = thread.child(
+                        v_flex()
+                            .flex_none()
+                            .min_w_0()
+                            .w_full()
+                            .gap_2()
+                            .p_3()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(0xdbe1e9))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .text_size(px(13.))
                                     .text_color(rgb(MUTED))
-                                    .child(job.detail.clone()),
+                                    .child(approval.reason.clone()),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .w_full()
+                                    .debug_selector(|| "chat-approval-preview".into())
+                                    .child(preview),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        div().debug_selector(|| "chat-deny".into()).child(
+                                            Button::new("chat-deny", "Deny")
+                                                .color(ink(MUTED))
+                                                .tab_index(0_isize)
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.decide_in_chat(
+                                                            id, token, false, window, cx,
+                                                        )
+                                                    },
+                                                )),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .rounded_lg()
+                                            .bg(rgb(0x3959ad))
+                                            .debug_selector(|| "chat-approve".into())
+                                            .child(
+                                                Button::new("chat-approve", "Approve once")
+                                                    .color(ink(0xffffff))
+                                                    .tab_index(0_isize)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.decide_in_chat(
+                                                                id, token, true, window, cx,
+                                                            )
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
                             ),
-                    );
-                if job.approval {
-                    thread = thread.child(
-                        div()
-                            .text_color(rgb(0x3959ad))
-                            .child("Review this request in the avatar under Needs you."),
                     );
                 }
             } else {
@@ -3376,39 +3473,81 @@ impl ResultNote {
 }
 
 impl ResultNote {
+    fn request_brain(&self, cx: &App) -> Result<Option<PathBuf>> {
+        let brain = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
+        let route = match &brain {
+            Some(path) => proactive::route(path)?,
+            None => Some(
+                crate::avatar_projects::Projects::default()
+                    .route(dot_work::root())
+                    .0,
+            ),
+        };
+        anyhow::ensure!(
+            route.as_ref() == Some(&self.root),
+            "Switch back to this request’s Brain."
+        );
+        Ok(brain)
+    }
+
+    fn decide_in_chat(
+        &mut self,
+        id: Uuid,
+        token: Uuid,
+        approve: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(brief) = &self.brief else { return };
+        if !brief.related.iter().any(|job| {
+            job.id == id
+                && brief.waiting.as_ref() == Some(&job.key)
+                && job
+                    .approval
+                    .as_ref()
+                    .is_some_and(|approval| approval.token == token)
+        }) {
+            return;
+        }
+        let result = if approve {
+            self.request_brain(cx)
+                .and_then(|_| codex_work::approve(&self.root, id, token))
+        } else {
+            codex_work::deny(&self.root, id, token)
+        };
+        if let Some(brief) = &mut self.brief {
+            brief.message = result.err().map(|error| error.to_string());
+            if brief.message.is_none() && !approve {
+                brief.waiting = None;
+                brief.edit_target = None;
+                brief.review_slack = None;
+            }
+        }
+        self.refresh_brief(window, cx);
+        cx.notify();
+    }
+
     fn review_request(
         &mut self,
         accept: Option<bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(token), Some(brief)) = (self.approval, &mut self.brief) else {
+        let (Some(token), Some(brief)) = (self.approval, &self.brief) else {
             return;
         };
         let result = (|| -> Result<()> {
             if accept == Some(false) {
                 return codex_work::deny(&self.root, self.id, token);
             }
-            let brain =
-                crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
-            let route = match &brain {
-                Some(path) => proactive::route(path)?,
-                None => Some(
-                    crate::avatar_projects::Projects::default()
-                        .route(dot_work::root())
-                        .0,
-                ),
-            };
-            anyhow::ensure!(
-                route.as_ref() == Some(&self.root),
-                "Switch back to this request’s Brain."
-            );
+            let brain = self.request_brain(cx)?;
             if accept == Some(true) {
                 return codex_work::approve(&self.root, self.id, token);
             }
             let text = brief.input.read(cx).text(cx);
             codex_work::revise(&self.root, self.id, token, text.trim().to_owned(), brain)
         })();
+        let Some(brief) = &mut self.brief else { return };
         match result {
             Ok(()) if accept == Some(false) => window.remove_window(),
             Ok(()) => {

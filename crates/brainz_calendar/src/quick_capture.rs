@@ -177,7 +177,7 @@ pub fn toggle_avatar(cx: &mut gpui::App) {
 pub fn toggle_avatar(_: &mut gpui::App) {}
 
 #[cfg(target_os = "macos")]
-pub(crate) use native::{AvatarLook, current_look};
+pub(crate) use native::{AvatarLook, current_look, register_layout_key};
 
 #[cfg(target_os = "macos")]
 mod native {
@@ -234,6 +234,7 @@ mod native {
             used: *mut u32,
             value: *mut c_void,
         ) -> OsStatus;
+        fn UnregisterEventHotKey(key: *mut c_void) -> OsStatus;
         fn RegisterEventHotKey(
             key_code: u32,
             modifiers: u32,
@@ -294,7 +295,89 @@ mod native {
         }
     }
 
+    thread_local! {
+        static LAYOUT_KEYS: std::cell::RefCell<std::collections::BTreeMap<u32, (*mut c_void, u32, u32)>> =
+            const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    }
+
+    fn reserved(key: u32, modifiers: u32) -> bool {
+        SHORTCUTS
+            .iter()
+            .any(|&(code, flags, _)| (key, modifiers) == (code, flags))
+            || (key == 0x06 && modifiers == COMMAND_KEY)
+    }
+
+    pub(crate) extern "C" fn register_layout_key(id: u32, key: u32, modifiers: u32) -> bool {
+        let Some(id) = crate::desktop::FIRST_KEY.checked_add(id) else {
+            return false;
+        };
+        if key != u32::MAX
+            && (key > 127
+                || reserved(key, modifiers)
+                || modifiers & (COMMAND_KEY | CONTROL_KEY | OPTION_KEY) == 0)
+        {
+            return false;
+        }
+        LAYOUT_KEYS.with_borrow_mut(|keys| {
+            let mut replacement = std::ptr::null_mut();
+            if key != u32::MAX {
+                if let Some((&owner, _)) = keys
+                    .iter()
+                    .find(|(_, (_, code, flags))| *code == key && *flags == modifiers)
+                {
+                    return owner == id;
+                }
+                // SAFETY: register on Carbon's main thread using the same owner as capture.
+                if unsafe {
+                    RegisterEventHotKey(
+                        key,
+                        modifiers,
+                        EventHotKeyId {
+                            signature: SIGNATURE,
+                            id,
+                        },
+                        GetApplicationEventTarget(),
+                        1,
+                        &mut replacement,
+                    )
+                } != 0
+                {
+                    return false;
+                }
+            }
+            if let Some(&(old, _, _)) = keys.get(&id) {
+                // SAFETY: these handles come from successful calls above and are removed once.
+                if unsafe { UnregisterEventHotKey(old) } != 0 {
+                    if !replacement.is_null() && unsafe { UnregisterEventHotKey(replacement) } != 0
+                    {
+                        log::error!("Failed to release replacement window shortcut");
+                    }
+                    return false;
+                }
+            }
+            keys.remove(&id);
+            if !replacement.is_null() {
+                keys.insert(id, (replacement, key, modifiers));
+            }
+            true
+        })
+    }
+
+    #[test]
+    fn window_keys_leave_existing_commands_alone() {
+        for (key, flags, _) in SHORTCUTS {
+            assert!(reserved(key, flags));
+        }
+        assert!(reserved(0x06, COMMAND_KEY));
+        assert!(!reserved(0x7b, OPTION_KEY | CONTROL_KEY));
+    }
+
     fn toggle_flyout(cx: &mut App) {
+        let (anchor, display) = flyout_anchor(cx);
+        crate::capture_menu::toggle(anchor, display, cx);
+    }
+
+    fn flyout_anchor(cx: &mut App) -> (Bounds<Pixels>, Option<gpui::DisplayId>) {
         let placement = avatar_window(cx).and_then(|avatar| {
             avatar
                 .update(cx, |_, window, cx| {
@@ -315,7 +398,7 @@ mod native {
                 None,
             )
         });
-        crate::capture_menu::toggle(anchor, display, cx);
+        (anchor, display)
     }
 
     extern "C" fn on_hot_key(_: *mut c_void, event: EventRef, _: *mut c_void) -> OsStatus {
@@ -353,6 +436,7 @@ mod native {
         // Saved by name, so the choice survives the palette being reordered.
         STANDARD_PALETTE.load();
         WRENCH_PALETTE.load();
+        PACMAN_PALETTE.load();
         if let Some(saved) = std::fs::read_to_string(avatar_shape_file())
             .ok()
             .and_then(|saved| {
@@ -381,6 +465,8 @@ mod native {
         })
         .detach();
         crate::capture_menu::init(avatar_window, cx);
+        crate::capture_menu::quick_actions::install(flyout_anchor, cx);
+        crate::desktop::dispatch(crate::desktop::INIT, &[]);
         let (sender, receiver) = smol::channel::bounded(1);
         if PRESSED.set(sender).is_err() {
             return;
@@ -436,6 +522,9 @@ mod native {
                     Some((_, _, Shortcut::Capture(kind))) => native_capture::trigger(*kind, cx),
                     Some((_, _, Shortcut::Inbox)) => open(cx),
                     Some((_, _, Shortcut::Flyout)) => toggle_flyout(cx),
+                    None if index >= crate::desktop::FIRST_KEY => {
+                        crate::desktop::dispatch(index, &[]);
+                    }
                     None => {}
                 });
             }
@@ -573,6 +662,12 @@ mod native {
         selected: AtomicUsize::new(usize::MAX),
     };
 
+    static PACMAN_PALETTE: AvatarPalette = AvatarPalette {
+        file: "avatar-pacman-color",
+        extra: Some(("Yellow", 0xffd72e)),
+        selected: AtomicUsize::new(usize::MAX),
+    };
+
     impl AvatarPalette {
         pub(super) fn swatches(&self) -> impl Iterator<Item = (&'static str, u32)> {
             AVATAR_COLORS.iter().copied().chain(self.extra)
@@ -639,6 +734,12 @@ mod native {
             path: "icons/brainz/avatar-wrench.svg",
             shine: (36., 21.),
             palette: &WRENCH_PALETTE,
+        },
+        Shape {
+            name: "Pac-Man",
+            path: "icons/brainz/avatar-pacman.svg",
+            shine: (46., 23.),
+            palette: &PACMAN_PALETTE,
         },
     ];
 
@@ -708,7 +809,7 @@ mod native {
 
         pub(crate) fn restore(body: &str, color: &str) -> Option<Self> {
             let shape = AVATAR_SHAPES.iter().find(|shape| shape.path == body)?;
-            let (color, _) = AVATAR_COLORS.iter().find(|(name, _)| *name == color)?;
+            let (color, _) = shape.palette.swatches().find(|(name, _)| *name == color)?;
             Some(Self { shape, color })
         }
     }
@@ -1721,7 +1822,8 @@ mod native {
             // and the glint on the left jaw as the head turns.
             let open_jaw = shape.name == "Wrench";
             let wrench = open_jaw;
-            let face_travel = if open_jaw {
+            let pacman = shape.name == "Pac-Man";
+            let face_travel = if open_jaw || pacman {
                 FACE_TRAVEL * 0.5
             } else {
                 FACE_TRAVEL
@@ -1792,6 +1894,8 @@ mod native {
                         } else {
                             (0., -pose.side * face_travel * 0.8)
                         };
+                        // Keep both eyes and brows on the solid side of the bite.
+                        let slide_x = slide_x - if pacman { 6. * turn_x } else { 0. };
                         let (side_x, side_y) = if pose.spin {
                             (-pose.side * SIDE_DEPTH, 0.)
                         } else {
@@ -2148,7 +2252,8 @@ mod native {
                                 div()
                                     .id(("brainz-avatar-shape", index))
                                     .aria_label(shape.name)
-                                    .size(px(17.))
+                                    .w(px(14.))
+                                    .h(px(17.))
                                     .rounded_md()
                                     .flex()
                                     .items_center()
@@ -2160,7 +2265,7 @@ mod native {
                                             this.pick_shape(index, cx)
                                         }),
                                     )
-                                    .child(svg().path(shape.path).w(px(16.)).h(px(13.)).text_color(
+                                    .child(svg().path(shape.path).w(px(14.)).h(px(12.)).text_color(
                                         if chosen { color } else { rgb(0x9a9a92).into() },
                                     ))
                             }),
@@ -2315,7 +2420,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn wrench_keeps_its_own_orange_without_changing_other_shapes() -> Result<()> {
+    fn custom_avatar_colors_are_independent_of_other_shapes() -> Result<()> {
         let palette = |name: &str| {
             native::AVATAR_SHAPES
                 .iter()
@@ -2323,7 +2428,18 @@ mod tests {
                 .map(|shape| shape.palette)
                 .ok_or_else(|| anyhow::anyhow!("missing avatar shape {name}"))
         };
+        let pacman = palette("Pac-Man")?;
+        assert_eq!(
+            pacman.swatches().nth(pacman.index_for("")),
+            Some(("Yellow", 0xffd72e))
+        );
+        assert_eq!(
+            pacman.swatches().nth(pacman.index_for("Sky")),
+            Some(("Sky", 0x7fb3d5))
+        );
         let wrench = palette("Wrench")?;
+        assert_ne!(wrench.file, pacman.file);
+        assert_ne!(palette("Cloud")?.file, pacman.file);
         for saved in ["", "Unknown", "Orange\n"] {
             assert_eq!(
                 wrench.swatches().nth(wrench.index_for(saved)),

@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Brainz Work Tabs</title>
+<style>
+:root{color-scheme:light dark}body{width:310px;margin:18px;font:14px/1.45 system-ui}h2{margin:0}
+button,input{padding:8px;border:1px solid #8886;border-radius:8px;margin:3px 0;font:inherit}
+button{cursor:pointer}input{box-sizing:border-box;width:100%}button.primary{background:#add99e;color:#162815}
+p{overflow-wrap:anywhere}small{display:block;margin:10px 0}#error{color:#d66}
+</style>
+<h2>Brainz Work Tabs</h2><p id="state"></p><p id="error" role="alert"></p>
+<section id="setup" hidden><input type="password" placeholder="Pairing code from Recent settings" id="code"><button class="primary" id="pair">Pair this profile</button></section>
+<section id="paired" hidden>
+<small>Allow a work link to share its ID, custom label and active time with Brainz. Chrome grants site access. Only links you add qualify.</small>
+<input id="link" placeholder="Paste an exact work link"><input id="label" placeholder="Optional label, e.g. Onboarding flow" maxlength="80">
+<button class="primary" id="add">Allow this resource</button>
+<div id="sites"></div>
+<button id="pause">Pause</button> <button id="clear">Clear recent activity</button>
+<button id="disconnect">Disconnect this profile</button>
+</section>
+<script type="module" src="popup.js"></script>

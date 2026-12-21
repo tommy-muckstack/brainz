@@ -158,6 +158,12 @@ A job that was interrupted resumes when the next meeting starts. After three
 failed attempts the audio is kept and the marker becomes
 `Transcribe.failed.json`.
 
+**Ask about a meeting.** If Brain notes is set to **Auto-read**, chat can
+use matching notes and the saved transcript to answer your question.
+With **Review**, chat shows which sources your provider would receive
+excerpts from. Choose **Approve once** or **Deny** right there. If Brainz
+closed while you were reviewing, choose **Check sources again**.
+
 **Who said what.** Click a remote name or **Call** in the recorder, the
 brief’s **Speakers** section, the live transcript or an interview quote.
 Choose an invitee or type a name. **This turn** applies until the next
@@ -176,7 +182,11 @@ several people, so the job separates its voices on this Mac with
 2. If exactly one voice and one invitee are left, that is who it is. On a
    one-to-one call that's every call, and Brainz learns the voice.
 3. Anyone else is Speaker 2, Speaker 3… and the avatar asks "Who was Speaker
-   2?" with the remaining invitees as choices. Your answer teaches Brainz the
+   2?" with the remaining invitees as choices. Click **Play clip 1** or
+   **Play clip 2** when available to hear up to five seconds from the saved
+   meeting. Older meetings use approximate transcript times. Hover over a
+   shortened name to see the full address. Choose **Not sure** to skip.
+   Picking a name teaches Brainz the
    voice, settles the last voice by elimination, and renames the speaker in
    `Text.md` and the Brain transcript. Open questions are kept in `Voices.json`
    beside the meeting's audio for a week.
@@ -513,7 +523,7 @@ Build with `script/brainz-local`. Test the helper without touching a live
 microphone or screen with the following commands on a Mac.
 
 ```sh
-swiftc -parse-as-library -D CAPTURE_TEST script/brainz-capture.swift script/brainz-library.swift script/brainz-selection.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-video-finish.swift script/brainz-video-editor.swift script/brainz-editor.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift script/brainz-capture-test.swift -o target/capture-checks
+swiftc -parse-as-library -D CAPTURE_TEST script/brainz-capture.swift script/brainz-library.swift script/brainz-selection.swift script/brainz-meeting.swift script/brainz-video.swift script/brainz-presentation.swift script/brainz-video-finish.swift script/brainz-video-editor.swift script/brainz-editor.swift script/brainz-evidence.swift script/brainz-delivery.swift script/brainz-demo.swift script/brainz-demo-github.swift script/brainz-capture-test.swift -o target/capture-checks
 target/capture-checks
 ```
 
@@ -535,6 +545,48 @@ Tools runs locally. It does not start a recording or send questions to a provide
 - **Convert** supports length, weight, temperature, volume, area, speed and time.
 - **Palette** accepts a hex color or an eyedropper selection. Choose one
   swatch to copy it, or copy all five colors.
+- **Windows** lets you arrange several apps on one display or move a
+  single window. It’s built into Brainz Quick Tools.
+
+### Arrange windows
+
+1. Choose a display and a layout. Drag an app icon onto each pane you want
+   to fill, or click a pane and choose an app. Leave other panes empty.
+2. Drag panes to swap them. Drag the vertical divider to adjust the split.
+   Click a filled pane to choose a specific window once that app allows
+   access. Otherwise Brainz uses its focused window.
+3. Click **Apply layout**. On macOS 27.3 and later, Brainz asks for control
+   of just the apps in the layout that still need access. Approve the apps
+   you want to move, then click **Apply layout** again. Older versions of
+   macOS use the system Accessibility permission.
+4. Use **Undo** to restore windows from the last layout. Brainz skips
+   windows that moved again after you applied it.
+
+Planning and editing a layout do not move windows. The draft lasts for the
+Quick Tools session. Exit full screen before arranging a window. Some apps
+enforce a minimum size.
+
+### Single window
+
+Choose **Single window**, select an app, then click a layout to move its
+window immediately. **Restore** returns it to its position before the first
+consecutive layout change. Brainz remembers up to 32 windows per session.
+
+**Bring to Center** uses the middle half. It swaps with a known occupant
+or one unambiguous matching frame. Repeat with the same unchanged pair to
+reverse it. For **Swap Windows**, choose the first window, click Swap,
+choose the second and confirm. Escape cancels. **Undo Layout** skips
+windows that have moved since the change. These actions and shortcuts live
+in Brainz, so dismissing Quick Tools keeps the last undo available.
+
+Use the keyboard button in **Single window** to record or clear a global
+shortcut. New actions start unassigned. The existing capture, Inbox and
+flyout shortcuts and Command-Z are reserved. Layout diagrams distinguish
+the four full-height columns from corner quarters. The wide-screen preset
+uses 25%, 50% and 25% of usable display width. Dragging an app within
+the preview does not intercept drags elsewhere on the desktop.
+
+### Quick Tools commands
 
 Agents can open the panel with the bundled helper. Starting a timer is a
 user action. The following read-only commands return JSON without opening a panel.
@@ -546,4 +598,25 @@ tools=/Applications/Brainz.app/Contents/MacOS/brainz-tools
 "$tools" palette '#E6BE58'
 ```
 
-Run the local checks with `swiftc -parse-as-library -D TOOLS_TEST script/brainz-tools.swift script/brainz-tools-test.swift -o target/tools-test && target/tools-test`.
+Run the local checks with `swiftc -parse-as-library -D TOOLS_TEST script/brainz-tools.swift script/brainz-windows.swift script/brainz-workspaces.swift script/brainz-present.swift script/brainz-tools-test.swift -o target/tools-test && target/tools-test`.
+
+### Present
+
+Choose the display icon in the avatar. **Present a window** outlines a
+centered 16:9 frame. Pick a window and choose **Fit window for sharing**.
+Share that exact window yourself in the conferencing app. Stop sharing
+there first, then reopen Present and choose **End presentation**. Brainz
+restores the frame if the window is still there and you haven't moved it.
+
+For a live switcher on macOS 14 or later choose **Present multiple
+windows**. Allow Screen Recording for Brainz Capture. Share **Brainz
+Presentation** under Windows in your conferencing app. Select a source,
+inspect the local preview and choose **Show this window**. Selecting
+another source blanks the output until you confirm. Use **Pause** for
+a break and reselect the window to continue. **End presentation** blanks
+the output. Stop sharing in your meeting app.
+
+Tab and content changes inside the window are visible. Use a dedicated
+demo window. Brainz cannot tell which surface you actually share. The
+live path has no microphone, camera, saved recording, transcription,
+OCR, upload or capture library item. See the [walkthrough](WORKSPACES.md).

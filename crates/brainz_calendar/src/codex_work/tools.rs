@@ -692,7 +692,7 @@ async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
         );
         super::stage(root, job, "Using tool", call["server"].as_str())?;
         let result=server.request(root,job,"mcpServer/tool/call",json!({"threadId":id,"server":call["server"],"tool":call["tool"],"arguments":call["arguments"]})).await?;
-        super::stage(root, job, "Reading result", None)?;
+        super::stage(root, job, "Reading result", call["server"].as_str())?;
         ensure!(result["isError"] != true, "Connector returned an error");
         job.record(root, "MCP response");
         let text = result["content"]
@@ -830,13 +830,15 @@ pub(super) fn review(job: &mut Job, call: Value) -> Result<()> {
         job.work.decision = Some(
             if call["source"].is_null() {
                 "Search Brain notes?"
+            } else if super::meeting::manual(job) {
+                super::meeting_source::CHAT_PROMPT
             } else {
                 "Use these meeting sources?"
             }
             .into(),
         );
         job.work.reason = Some(format!(
-            "Share excerpts from the sources below with {} for this request only.",
+            "Brainz will share excerpts from the sources below with {} for this answer only.",
             job.provider.name()
         ));
     } else if call["server"] == slack::THREADS {

@@ -154,6 +154,7 @@ pub(super) fn recognized_read(call: &Value, catalog: &[Value]) -> bool {
                 | "search_notes"
                 | "search_decisions"
                 | "check_availability"
+                | "find_events"
                 | "get_pull_request"
                 | "pull_request_read"
                 | "get_issue"

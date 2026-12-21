@@ -520,8 +520,8 @@ final class MeetingWidget: NSObject, ObservableObject {
 }
 
 private struct SpeakerPicker: View {
-    @State var name: String
-    @State var entireCall: Bool
+    @CaptureState var name: String
+    @CaptureState var entireCall: Bool
     let time: String
     let guests: [String]
     let finish: ((String?, Bool)?) -> Void
@@ -639,6 +639,33 @@ final class MeetingNoteText: NSTextView {
         return style
     }()
 
+    // Add trailing room for a painted chip without inserting an attachment.
+    private static let hex = try? NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}_/#-])#(?:[a-f\d]{8}|[a-f\d]{6}|[a-f\d]{3,4})(?![\p{L}\p{N}_])"#,
+        options: .caseInsensitive
+    )
+    private var chips: [(NSRange, NSColor)] = []
+
+    override func drawBackground(in rect: NSRect) {
+        super.drawBackground(in: rect)
+        guard !chips.isEmpty, !hasMarkedText(), let manager = layoutManager,
+              let container = textContainer else { return }
+        for (range, color) in chips where NSMaxRange(range) <= (string as NSString).length {
+            let glyphs = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            let box = manager.boundingRect(forGlyphRange: glyphs, in: container)
+                .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+            guard box.intersects(rect), box.height < bodyFont.pointSize * 2 else { continue }
+            NSColor.labelColor.withAlphaComponent(0.09).setFill()
+            NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
+            let dot = NSBezierPath(roundedRect: NSRect(x: box.maxX - 15, y: box.midY - 6,
+                                                      width: 12, height: 12), xRadius: 3, yRadius: 3)
+            color.setFill()
+            dot.fill()
+            NSColor.labelColor.withAlphaComponent(0.22).setStroke()
+            dot.stroke()
+        }
+    }
+
     // Substitute only the marker glyph. The backing text, undo stack, clipboard
     // and saved Markdown all retain the user's original list syntax.
     func formatNotes() {
@@ -684,6 +711,18 @@ final class MeetingNoteText: NSTextView {
                let info = NSGlyphInfo(cgGlyph: bullet, for: bodyFont, baseString: item.marker) {
                 storage.addAttribute(.glyphInfo, value: info, range: marker)
             }
+        }
+        chips = Self.hex?.matches(in: storage.string, range: range).compactMap { match in
+            var digits = String(source.substring(with: match.range).dropFirst())
+            if digits.count <= 4 { digits = digits.map { "\($0)\($0)" }.joined() }
+            if digits.count == 6 { digits += "ff" }
+            guard let value = UInt32(digits, radix: 16) else { return nil }
+            let channel: (Int) -> CGFloat = { CGFloat((value >> $0) & 255) / 255 }
+            let color = NSColor(srgbRed: channel(24), green: channel(16), blue: channel(8), alpha: channel(0))
+            return (match.range, color)
+        } ?? []
+        for (token, _) in chips {
+            storage.addAttribute(.kern, value: 18, range: NSRange(location: NSMaxRange(token) - 1, length: 1))
         }
         storage.endEditing()
         typingAttributes = base
@@ -1397,6 +1436,46 @@ enum Speakers {
         let embedding: [Float]
         let quote: String
         var candidates: [String]
+        var clips: [Clip]? = nil
+    }
+
+    struct Clip: Codable, Equatable {
+        let start: Double
+        let duration: Double
+    }
+
+    // The mix starts with whichever track began first. The speaker analysis
+    // starts at the first sample of the call track, which can be later.
+    static func clips(for voice: String, segments: [Segment], offset: Double,
+                      excluding microphone: [Range<Double>] = []) -> [Clip] {
+        let others = segments.compactMap { segment -> Range<Double>? in
+            guard segment.speaker != voice, segment.end > segment.start else { return nil }
+            return (segment.start + offset)..<(segment.end + offset)
+        }
+        let blocked = (others + microphone).sorted { $0.lowerBound < $1.lowerBound }
+        var choices = [Clip]()
+        func offer(_ start: Double, _ end: Double) {
+            if end - start >= 1 { choices.append(Clip(start: start, duration: min(5, end - start))) }
+        }
+        var index = 0
+        for segment in segments.filter({ $0.speaker == voice }).sorted(by: { $0.start < $1.start }) {
+            var start = max(0, segment.start) + offset
+            let end = segment.end + offset
+            while index < blocked.count && blocked[index].upperBound <= start { index += 1 }
+            for overlap in blocked[index...] {
+                if overlap.lowerBound >= end { break }
+                offer(start, overlap.lowerBound)
+                start = max(start, overlap.upperBound)
+                if start >= end { break }
+            }
+            offer(start, end)
+        }
+        choices.sort { $0.duration == $1.duration ? $0.start < $1.start : $0.duration > $1.duration }
+        guard let first = choices.first else { return [] }
+        guard let second = choices.first(where: {
+            $0.start >= first.start + first.duration || first.start >= $0.start + $0.duration
+        }) else { return [first] }
+        return [first, second]
     }
 
     struct Resolution: Equatable {
@@ -1412,7 +1491,8 @@ enum Speakers {
     /// who it is, and Brainz learns them. Everyone else is Speaker 2, 3… and
     /// gets a question with the invitees still unaccounted for.
     static func resolve(_ phrases: [(Double, Double, String)], _ analysis: Analysis?, guests: [String],
-                        library: [VoiceLibrary.Profile]) -> Resolution {
+                        library: [VoiceLibrary.Profile], mixOffset: Double = 0,
+                        microphone: [Range<Double>] = []) -> Resolution {
         guard let analysis else { return Resolution(labels: nil) }
         let owners = phrases.map { start, end, _ -> String? in
             var best: (String, Double)?
@@ -1475,7 +1555,9 @@ enum Speakers {
                 let said = zip(owners, phrases).filter { $0.0 == voice }.map { $0.1.2 }
                 let quote = said.first { $0.split(separator: " ").count >= 5 } ?? said.first ?? ""
                 questions.append(Question(label: label, embedding: print, quote: String(quote.prefix(160)),
-                                          candidates: Array(open.prefix(4))))
+                                          candidates: Array(open.prefix(4)),
+                                          clips: clips(for: voice, segments: analysis.segments, offset: mixOffset,
+                                                       excluding: microphone)))
             }
         }
         return Resolution(labels: labels, learned: learned, questions: questions)
@@ -1700,7 +1782,9 @@ enum CallTranscript {
         guard #available(macOS 26.0, *) else { return [] }
         var lines = [(Double, MeetingLine)]()
         var resolution: Speakers.Resolution?
-        for source in sources {
+        let first = sources.map(\.offset).min() ?? 0
+        var microphone = [Range<Double>]()
+        for source in sources.sorted(by: { $0.speaker == "Me" && $1.speaker != "Me" }) {
             let url = folder.appendingPathComponent(source.file)
             guard !source.file.contains("/"), regular(url) else { throw CaptureError.badAudio }
             do {
@@ -1708,9 +1792,14 @@ enum CallTranscript {
                 // The call side can hold several people on one track: name
                 // each voice when the separation helper tells them apart.
                 var labels: [String]?
-                if source.speaker == "Call" && speakers.all == nil {
+                let mixOffset = source.offset - first
+                if source.speaker == "Me" {
+                    for (start, end, _) in phrases where end > start {
+                        microphone.append((mixOffset + start)..<(mixOffset + end))
+                    }
+                } else if source.speaker == "Call" && speakers.all == nil {
                     let resolved = Speakers.resolve(phrases, Speakers.analyze(url), guests: guests,
-                                                    library: voices?.profiles ?? [])
+                                                    library: voices?.profiles ?? [], mixOffset: mixOffset, microphone: microphone)
                     labels = resolved.labels
                     resolution = resolved
                 }

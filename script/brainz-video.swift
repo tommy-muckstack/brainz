@@ -1269,7 +1269,7 @@ private struct RecordingBarView: View {
 }
 
 private struct PulsingDot: View {
-    @State private var glow = false
+    @CaptureState private var glow = false
 
     var body: some View {
         Circle().fill(Color.red).frame(width: 9, height: 9)

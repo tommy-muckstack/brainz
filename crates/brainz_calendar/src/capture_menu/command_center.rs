@@ -21,6 +21,7 @@ pub(super) struct Composer {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AddPage {
+    Recent,
     Menu,
     Meetings,
     Brain,
@@ -65,7 +66,8 @@ pub(super) struct Sources {
     pending: Option<(AddPage, gpui::Task<()>)>,
     page: Option<AddPage>,
     auto: bool,
-    selected: Vec<String>,
+    pub(super) selected: Vec<String>,
+    pub(super) scopes: Vec<super::quick_actions::Scope>,
     matches: Vec<String>,
     search: Option<gpui::Task<()>>,
     message: Option<&'static str>,
@@ -87,7 +89,7 @@ impl Sources {
             .unwrap_or_default()
     }
 
-    fn selection_index(&self, text: &str) -> Option<usize> {
+    pub(super) fn selection_index(&self, text: &str) -> Option<usize> {
         // A search hit and a recent note can show different excerpts of one file.
         let header = text.lines().next();
         self.selected.iter().position(|source| {
@@ -97,16 +99,24 @@ impl Sources {
         })
     }
 
-    fn toggle(&mut self, text: &str) {
+    pub(super) fn toggle(&mut self, text: &str) {
         self.auto = false;
         if let Some(index) = self.selection_index(text) {
-            self.selected.remove(index);
+            let removed = self.selected.remove(index);
+            self.scopes.retain(|scope| scope.excerpt != removed);
         } else if self.selected.len() < 3 {
             self.selected.push(text.to_owned());
         }
     }
 
     fn label(&self) -> Option<&'static str> {
+        if !self.scopes.is_empty() {
+            return Some(match self.selected.len() {
+                1 => "1 source",
+                2 => "2 sources",
+                _ => "3 sources",
+            });
+        }
         match self.selected.len() {
             0 => self.auto.then_some("Auto search"),
             1 => Some("1 note"),
@@ -312,7 +322,7 @@ fn requests_research(text: &str) -> bool {
     })
 }
 
-fn requests_action(text: &str) -> bool {
+pub(super) fn requests_action(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
     if [
         "slack",
@@ -338,6 +348,18 @@ fn requests_action(text: &str) -> bool {
         .or_else(|| lower.strip_prefix("could you "))
         .unwrap_or(&lower);
     let request = request.strip_prefix("please ").unwrap_or(request);
+    let words: Vec<_> = request.split(|ch: char| !ch.is_alphanumeric()).collect();
+    if matches!(
+        words.first(),
+        Some(&("move" | "reschedule" | "shift" | "push"))
+    ) && words.iter().any(|word| {
+        matches!(
+            *word,
+            "meeting" | "invite" | "event" | "sync" | "appointment" | "standup" | "call"
+        )
+    }) {
+        return true;
+    }
     [
         "create a jira ticket",
         "file a jira issue",
@@ -355,6 +377,9 @@ fn requests_action(text: &str) -> bool {
 }
 
 impl Composer {
+    pub(super) fn connected(&self) -> bool {
+        self.actions
+    }
     pub(super) fn plan(&self, text: &str) -> Plan {
         self.route(text, true)
     }
@@ -469,6 +494,9 @@ impl MenuView {
     }
 
     pub(super) fn send_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sources_current(cx) {
+            return;
+        }
         if self.dismiss_add_menu(window, cx) {
             return;
         }
@@ -536,7 +564,7 @@ impl MenuView {
         let open = self.brain.is_some()
             && matches!(
                 self.command.sources.page,
-                Some(AddPage::Menu | AddPage::Meetings | AddPage::Brain)
+                Some(AddPage::Menu | AddPage::Recent | AddPage::Meetings | AddPage::Brain)
             );
         if open == self.picker_space.is_some() {
             return;
@@ -581,6 +609,12 @@ impl MenuView {
 
     fn open_sources(&mut self, target: AddPage, window: &mut Window, cx: &mut Context<Self>) {
         self.command.sources.pending = None;
+        if target == AddPage::Recent {
+            self.command.sources.page = Some(target);
+            self.command.sources.filter = None;
+            cx.notify();
+            return;
+        }
         if self.command.sources.page == Some(target) {
             return;
         }
@@ -877,6 +911,40 @@ impl MenuView {
                     .child(div().flex_1().child(Label::new(title)))
             };
             menu = menu.child(
+                item("use-selection", IconName::Copy, "Use selected text").on_click(cx.listener(
+                    |this, _, window, cx| {
+                        let text = this.editor.update(cx, |editor, cx| {
+                            let range = editor
+                                .selections
+                                .newest::<editor::MultiBufferOffset>(&editor.display_snapshot(cx))
+                                .range();
+                            editor
+                                .text(cx)
+                                .get(range.start.0..range.end.0)
+                                .unwrap_or_default()
+                                .to_owned()
+                        });
+                        this.dismiss_add_menu(window, cx);
+                        this.preview_selection(text, false, window, cx);
+                    },
+                )),
+            );
+            menu = menu.child(
+                item(
+                    "paste-selection",
+                    IconName::Copy,
+                    "Paste into Quick Actions",
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.dismiss_add_menu(window, cx);
+                    let text = cx
+                        .read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .unwrap_or_default();
+                    this.preview_selection(text, false, window, cx);
+                })),
+            );
+            menu = menu.child(
                 item("ask-upload", IconName::Image, "Add images…")
                     .tooltip(Tooltip::text("Opens Quick chat · Paste ⌘V or drop images"))
                     .when(!self.images.can_add(), |row| row.opacity(0.5))
@@ -887,6 +955,12 @@ impl MenuView {
             );
             if self.brain.is_some() {
                 for (id, icon, title, target) in [
+                    (
+                        "add-recent",
+                        IconName::HistoryRerun,
+                        "Recent",
+                        AddPage::Recent,
+                    ),
                     (
                         "add-meeting",
                         IconName::BrainzCalendar,
@@ -941,7 +1015,7 @@ impl MenuView {
         } else {
             menu = menu.child(self.source_picker(page, quick, cx));
         }
-        let picking = matches!(page, AddPage::Meetings | AddPage::Brain);
+        let picking = matches!(page, AddPage::Recent | AddPage::Meetings | AddPage::Brain);
         let menus = h_flex()
             .items_start()
             .gap(PICKER_GAP)
@@ -988,6 +1062,11 @@ impl MenuView {
         let sources = &self.command.sources;
         let query = sources.query(cx);
         let (title, choices) = match page {
+            AddPage::Recent => {
+                return self
+                    .recent_panel(true, cx)
+                    .unwrap_or_else(|| div().into_any_element());
+            }
             AddPage::Meetings => (
                 "Meeting notes",
                 self.dot_inbox
@@ -1003,7 +1082,7 @@ impl MenuView {
                     .collect::<Vec<_>>(),
             ),
             AddPage::Brain => ("Brain notes", sources.matches.clone()),
-            AddPage::Selected => ("Attached notes", sources.selected.clone()),
+            AddPage::Selected => ("Attached sources", sources.selected.clone()),
             AddPage::Menu => return div().into_any_element(),
         };
         let mut panel = v_flex().gap_1().child(
@@ -1131,6 +1210,13 @@ impl MenuView {
                             }),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if page == AddPage::Brain
+                            && !selected
+                            && !disabled
+                            && let Some(header) = text.lines().next()
+                        {
+                            this.note_activity(Path::new(header), true, cx);
+                        }
                         this.command.sources.toggle(&text);
                         cx.notify();
                     })),
@@ -1727,6 +1813,24 @@ mod tests {
         let mut attached = Composer::default();
         attached.sources.toggle("Private notes");
         assert!(!attached.plan("How can we improve conversion?").actions);
+    }
+
+    #[test]
+    fn calendar_moves_use_actions_only_on_direct_requests() {
+        for text in [
+            "Move my calendar invite to Friday",
+            "Please reschedule our team sync",
+        ] {
+            assert!(Composer::default().route(text, true).actions);
+            assert!(!Composer::default().route(text, false).actions);
+        }
+        for text in [
+            "Draft a message to move my meeting",
+            "Don't move the meeting",
+            "Move this file",
+        ] {
+            assert!(!requests_action(text));
+        }
     }
 
     #[test]

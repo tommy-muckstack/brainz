@@ -1,5 +1,7 @@
 # Work from the Brainz avatar
 
+See [Quick Actions, Recent and Watch](QUICK_ACTIONS.md) for the macOS selection Service, opt-in work tabs, source review, privacy controls and notification-only Actions.
+
 ## Start locally
 
 Open the avatar to capture a screenshot, record a meeting, or create a sticky.
@@ -242,7 +244,19 @@ to pair it with an open Markdown note or canvas in this Brain. **Edit**
 lets you pin the current file as another project, cycle tab colors, move
 a pin first or unpin it. Unpinning leaves files in place.
 
-**Resume workspace** opens only the saved file. **Next** offers a linked
+Choose a project in the Work gear, then **Edit → Window layout…**.
+Choose **Add windows from…**, check individual windows and save. Each
+project has a separate layout per display setup on this Mac. Use **Update
+layout**, **Restore layout** or **Forget layout** for the current setup.
+Select **Always restore when this setup reconnects** only if you want
+automatic placement. Otherwise a matching setup offers a restore.
+
+**Resume workspace** opens the saved file and then restores its layout
+if **Restore with Resume workspace** was checked. Missing or ambiguous
+windows require a choice. **Undo** moves unchanged windows back and keeps
+the note open. Project layouts live under `desktop-layouts/<key>.json`
+in local app data. They store display identifiers, app identifiers and
+relative bounds, without window titles or document paths. **Next** offers a linked
 review, result or tagged meeting document separately. This prepares visible
 context for a live session with you. Brainz does not launch or monitor
 Skydive. A project filters the crew, decisions and results together.
@@ -683,3 +697,25 @@ Brainz draws up to six concepts per reply using seven local layouts. Labels come
 
 ![A trial modal with the sales link annotated](images/concept-modal.png)
 ![The same assistant docked and floating](images/concept-assistants.png)
+
+### Suggested tasks and calendar moves
+
+Suggested tasks show a short heading derived from the original to-do. The
+full request stays in the task. The working animation shows a connector
+icon during supported tool stages. Reduce Motion keeps it still.
+
+In the paired Brain, select a suggestion like “Move our Studio meeting
+to Friday at 11 AM” or enter that request in the avatar. Review the
+request and send it. Brainz uses Actions for direct scheduling requests
+and leaves drafts private. A calendar search identifies an editable timed
+occurrence. Review the current time, proposed time and guest notification
+before approving the move. A conflicting event blocks the move. Resolve
+overlaps manually before trying again.
+
+Mac Calendar requires Calendar access and an editable, organized event.
+It saves only this occurrence and verifies the local copy. Account sync and
+guest delivery depend on the server. Google Calendar uses the connected
+Workspace CLI, checks the primary calendar and organizer, changes the
+start and end of the existing invite, requests guest updates and reads it
+back. A missing connection, ambiguity or failed verification requires
+attention. Check the calendar before retrying an uncertain operation.

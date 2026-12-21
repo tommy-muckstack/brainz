@@ -1,4 +1,44 @@
-# Incremental canvas storage (preview)
+# Paper Canvas storage
+
+Brainz creates a version 3 `.brainzboard` in the selected folder. The JSON
+contains a stable board ID, title, last update time, pan and zoom, boxes in
+drawing order, and lines connecting box IDs. Pasted images are embedded.
+The editor saves after 200 ms of inactivity and waits for a drag to end.
+A board can be up to 24 MiB. Undo history and clipboard contents stay in memory.
+
+Opening a supported legacy scene converts it once. Brainz keeps the original
+bytes beside the board with a `.brainzboard.legacy` suffix and retains the
+version 2 data folder. Keep both for restoration. If a snapshot is missing,
+outdated, or has unsupported objects or dangling lines, the old editor opens.
+A missing color becomes white. Hex fills map to the nearest palette entry.
+To restore a backup, close the tab, move the new board aside, then remove
+the `.legacy` suffix from the backup. Keep the version 2 data folder in place.
+
+## Backup and wiki export
+
+Track the visible version 3 file. Keep lock files, legacy backups and
+`.brainz/boards/` private. Review titles, text and embedded screenshots
+before sharing. From the root of a brain, run the following with the path
+to your Brainz checkout.
+
+```sh
+python3 -I /path/to/brainz/scripts/export_canvases.py "Canvases/Launch flow.brainzboard"
+```
+
+This writes `wiki/canvases/launch-flow.md` with a Mermaid diagram, boxes and
+connections. Add `--track` to stage just the named version 3 boards, even if
+the brain ignores the Canvases directory. Git will track subsequent edits
+to those files. The command leaves the brain's ignore rules and unrelated
+files alone. Run the brain's share boundary check before publishing.
+
+## Developer checks
+
+Run `script/brainz-whiteboard-build`, then `node script/paper-canvas/test.cjs`
+with Chromium installed for Playwright. Set `BRAINZ_TEST_BROWSER` to use a
+local Chromium executable. Run `python3 -I scripts/test_export_canvases.py`
+to exercise export and tracking in a temporary repository.
+
+# Legacy incremental canvas storage (version 2)
 
 Enable **Settings → Labs → Incremental canvas storage** and reopen a canvas to
 try this preview. This work is not included in the 0.1.38 installer. It does not

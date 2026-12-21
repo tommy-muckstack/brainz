@@ -760,6 +760,7 @@ impl CosmicTextSystemState {
 
         let Some(layout) = layout_lines.first() else {
             return LineLayout {
+                swatches: Vec::new(),
                 font_size,
                 width: Pixels::ZERO,
                 ascent: Pixels::ZERO,
@@ -832,6 +833,7 @@ impl CosmicTextSystemState {
         }
 
         LineLayout {
+            swatches: Vec::new(),
             font_size,
             width: layout.w.into(),
             ascent: layout.max_ascent.into(),

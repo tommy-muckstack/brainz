@@ -166,7 +166,10 @@ struct VideoStyle {
     var zoom: Bool
     /// Draws the recorded pointer; the master has none of its own.
     var pointer: VideoPointer? = nil
-    var restyles: Bool { backdrop != .none || zoom || pointer != nil }
+
+    func needsRendering(clicks: [VideoClick]) -> Bool {
+        backdrop != .none || (zoom && !clicks.isEmpty) || pointer?.moves.isEmpty == false
+    }
 }
 
 enum VideoBackdrop: String, CaseIterable, Identifiable {
@@ -344,9 +347,10 @@ enum VideoFinish {
     static func finish(capture: URL, narration: VideoNarration?, pauses: [VideoSpan] = [], style: VideoStyle,
                        clicks: [VideoClick], to output: URL) async throws {
         let folder = output.deletingLastPathComponent()
-        let master = style.restyles ? folder.appendingPathComponent(VideoEdit.master) : output
+        let renderEffects = style.needsRendering(clicks: clicks)
+        let master = renderEffects ? folder.appendingPathComponent(VideoEdit.master) : output
         try await shareReady(capture, narration: narration, pauses: pauses, to: master)
-        if style.restyles { try await render(master, style: style, clicks: clicks, trim: nil, to: output) }
+        if renderEffects { try await render(master, style: style, clicks: clicks, trim: nil, to: output) }
     }
 
     static func shareReady(_ movieURL: URL, narration: VideoNarration?, pauses: [VideoSpan] = [], to output: URL) async throws {
@@ -472,7 +476,7 @@ enum VideoFinish {
     /// The styled frames for a master: background, rounded corners, shadow
     /// and click zooms. Used for export and for the editor's live preview.
     static func composition(for asset: AVAsset, style: VideoStyle, clicks: [VideoClick]) async throws -> AVVideoComposition? {
-        guard style.restyles, let track = try await asset.loadTracks(withMediaType: .video).first else { return nil }
+        guard style.needsRendering(clicks: clicks), let track = try await asset.loadTracks(withMediaType: .video).first else { return nil }
         let natural = try await track.load(.naturalSize)
         let styler = VideoStyler(size: natural, style: style, clicks: clicks)
         let composition = try await AVMutableVideoComposition.videoComposition(with: asset) { request in
@@ -520,7 +524,7 @@ enum VideoFinish {
         let (asset, style, clicks) = try await cut(AVURLAsset(url: source), style: style, clicks: clicks, removing: cuts)
         let staging = output.deletingLastPathComponent().appendingPathComponent(".render-\(UUID().uuidString).mp4")
         defer { try? files.removeItem(at: staging) }
-        if !style.restyles && trim == nil && cuts.isEmpty {
+        if !style.needsRendering(clicks: clicks) && trim == nil && cuts.isEmpty {
             try files.copyItem(at: source, to: staging)
         } else {
             guard let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality) else {
@@ -580,10 +584,10 @@ enum VideoZoom {
     static func zoom(at time: Double, _ windows: [Window], scale: Double = 1.7, ease: Double = 0.4,
                      glide: Double = 2.2) -> (Double, Double, Double) {
         func smooth(_ value: Double) -> Double { let clamped = min(1, max(0, value)); return clamped * clamped * (3 - 2 * clamped) }
-        let sorted = windows.sorted { $0.start < $1.start }
-        for (index, window) in sorted.enumerated() {
-            let previous = index > 0 ? sorted[index - 1] : nil
-            let next = index + 1 < sorted.count ? sorted[index + 1] : nil
+        // windows(_:) already builds these in chronological order.
+        for (index, window) in windows.enumerated() {
+            let previous = index > 0 ? windows[index - 1] : nil
+            let next = index + 1 < windows.count ? windows[index + 1] : nil
             let joinedBefore = previous.map { window.start - $0.end < glide } ?? false
             let joinedAfter = next.map { $0.start - window.end < glide } ?? false
             if let next, joinedAfter, time > window.end, time < next.start {
@@ -609,7 +613,6 @@ final class VideoStyler: @unchecked Sendable {
     private let hotSpot: CGPoint
     private let backdrop: CIImage?
     private let mask: CIImage?
-    private let shadow: CIImage?
     private let card: CGRect
 
     init(size: CGSize, style: VideoStyle, clicks: [VideoClick]) {
@@ -637,7 +640,7 @@ final class VideoStyler: @unchecked Sendable {
         }
         guard style.backdrop != .none else {
             canvasSize = size
-            backdrop = nil; mask = nil; shadow = nil; card = CGRect(origin: .zero, size: size)
+            backdrop = nil; mask = nil; card = CGRect(origin: .zero, size: size)
             return
         }
         // Give the margin its own pixels so fine text stays on the source
@@ -650,25 +653,38 @@ final class VideoStyler: @unchecked Sendable {
         card = CGRect(x: pad, y: pad, width: max(2, width), height: max(2, height))
         canvasSize = CGSize(width: card.width + 2 * pad, height: card.height + 2 * pad)
         let canvas = CGRect(origin: .zero, size: canvasSize)
+        let background: CIImage?
         if let colors = style.backdrop.colors {
             let gradient = CIFilter.linearGradient()
             gradient.color0 = CIColor(color: colors[0]) ?? .white
             gradient.color1 = CIColor(color: colors[1]) ?? .black
             gradient.point0 = CGPoint(x: 0, y: canvas.height)
             gradient.point1 = CGPoint(x: canvas.width, y: 0)
-            backdrop = gradient.outputImage?.cropped(to: canvas)
+            background = gradient.outputImage?.cropped(to: canvas)
         } else {
-            backdrop = CIImage(color: CIColor(color: style.custom.usingColorSpace(.sRGB) ?? style.custom) ?? .white).cropped(to: canvas)
+            background = CIImage(color: CIColor(color: style.custom.usingColorSpace(.sRGB) ?? style.custom) ?? .white).cropped(to: canvas)
         }
         let radius = max(10, min(size.width, size.height) * 0.018)
         mask = Self.rounded(card, radius: radius, canvas: canvas)
-        shadow = Self.rounded(card.offsetBy(dx: 0, dy: -size.height * 0.006), radius: radius, canvas: canvas)
+        let shadow = Self.rounded(card.offsetBy(dx: 0, dy: -size.height * 0.006), radius: radius, canvas: canvas)
             .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: max(12, size.width * 0.008)])
             .applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": CIVector(x: 0, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: 0, z: 0, w: 0),
                 "inputBVector": CIVector(x: 0, y: 0, z: 0, w: 0), "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0.4),
             ])
             .cropped(to: canvas)
+        backdrop = background.map { Self.flatten(shadow.composited(over: $0), in: canvas) }
+    }
+
+    // CIImage is lazy. Materialize the static layers once so the blur doesn't
+    // run on every frame. Keep linear half-float precision through compositing.
+    private static let backdropContext = CIContext(options: [.cacheIntermediates: false])
+
+    private static func flatten(_ image: CIImage, in canvas: CGRect) -> CIImage {
+        guard let linear = CGColorSpace(name: CGColorSpace.extendedLinearSRGB),
+              let bitmap = backdropContext.createCGImage(image, from: canvas, format: .RGBAh,
+                                                          colorSpace: linear, deferred: false) else { return image }
+        return CIImage(cgImage: bitmap)
     }
 
     func render(_ image: CIImage, at time: Double) -> CIImage {
@@ -697,7 +713,7 @@ final class VideoStyler: @unchecked Sendable {
                 .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
                 .cropped(to: bounds)
         }
-        guard let backdrop, let mask, let shadow else { return frame }
+        guard let backdrop, let mask else { return frame }
         if card.size != size {
             let scale = card.height / size.height
             frame = frame.applyingFilter("CILanczosScaleTransform", parameters: [
@@ -707,7 +723,7 @@ final class VideoStyler: @unchecked Sendable {
         let placed = frame
             .transformed(by: CGAffineTransform(translationX: card.minX, y: card.minY))
             .applyingFilter("CIBlendWithAlphaMask", parameters: [kCIInputBackgroundImageKey: CIImage.empty(), kCIInputMaskImageKey: mask])
-        return placed.composited(over: shadow.composited(over: backdrop)).cropped(to: CGRect(origin: .zero, size: canvasSize))
+        return placed.composited(over: backdrop).cropped(to: CGRect(origin: .zero, size: canvasSize))
     }
 
     private static func rounded(_ rect: CGRect, radius: CGFloat, canvas: CGRect) -> CIImage {

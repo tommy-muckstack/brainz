@@ -94,6 +94,7 @@ impl ShapedLine {
     pub fn with_len(mut self, len: usize) -> Self {
         let layout = self.layout.as_ref();
         self.layout = Arc::new(LineLayout {
+            swatches: layout.swatches.clone(),
             font_size: layout.font_size,
             width: layout.width,
             ascent: layout.ascent,
@@ -361,6 +362,7 @@ impl<'a> ShapedLineCursor<'a> {
         self.x_offset = next_x;
         ShapedLine {
             layout: Arc::new(LineLayout {
+                swatches: self.line.layout.swatches_in(previous_index..byte_index),
                 font_size: self.line.layout.font_size,
                 width: next_x - previous_x,
                 ascent: self.line.layout.ascent,
@@ -566,6 +568,7 @@ fn paint_line(
             ),
             origin.y,
         );
+        let mut swatches = layout.swatches.iter().peekable();
         let mut prev_glyph_position = Point::default();
         let mut max_glyph_size = size(px(0.), px(0.));
         let mut first_glyph_x = origin.x;
@@ -723,6 +726,47 @@ fn paint_line(
                     );
                 }
 
+                let mut inset = px(0.);
+                if let Some((range, rgba)) =
+                    swatches.next_if(|(range, _)| range.start == glyph.index)
+                {
+                    let em = layout.font_size;
+                    inset = em * 1.24;
+                    let mut end = layout.x_for_index(range.end);
+                    if let Some(boundary) = wraps.peek() {
+                        end = end.min(
+                            layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix]
+                                .position
+                                .x,
+                        );
+                    }
+                    let center = glyph_origin.y + line_height * 0.5;
+                    let height = (em * 1.32).min(line_height);
+                    let width = end - glyph.position.x;
+                    let side = (em * 0.86).min(height);
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                point(glyph_origin.x, center - height * 0.5),
+                                size(width, height),
+                            ),
+                            color.opacity(0.09),
+                        )
+                        .corner_radii(em * 0.26),
+                    );
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                point(glyph_origin.x + em * 0.18, center - side * 0.5),
+                                size(side, side),
+                            ),
+                            crate::rgba(*rgba),
+                        )
+                        .corner_radii(side * 0.26)
+                        .border_color(color.opacity(0.22))
+                        .border_widths(px(1.)),
+                    );
+                }
                 let max_glyph_bounds = Bounds {
                     origin: glyph_origin,
                     size: max_glyph_size,
@@ -730,7 +774,7 @@ fn paint_line(
 
                 let content_mask = window.content_mask();
                 if max_glyph_bounds.intersects(&content_mask.bounds) {
-                    let vertical_offset = point(px(0.0), glyph.position.y);
+                    let vertical_offset = point(inset, glyph.position.y);
                     if glyph.is_emoji {
                         window.paint_emoji(
                             glyph_origin + baseline_offset + vertical_offset,
@@ -1035,6 +1079,7 @@ mod tests {
 
         ShapedLine {
             layout: Arc::new(LineLayout {
+                swatches: Vec::new(),
                 font_size: px(16.0),
                 width: px(width),
                 ascent: px(12.0),
@@ -1481,6 +1526,7 @@ mod tests {
         // Successive splits simulate the incremental splitting done during wrap.
         let line = ShapedLine {
             layout: Arc::new(LineLayout {
+                swatches: Vec::new(),
                 font_size: px(16.0),
                 width: px(60.0),
                 ascent: px(12.0),
@@ -1700,6 +1746,7 @@ mod tests {
             width += advance;
         }
         line.layout = Arc::new(LineLayout {
+            swatches: Vec::new(),
             font_size: layout.font_size,
             width,
             ascent: layout.ascent,
@@ -1727,6 +1774,7 @@ mod tests {
     fn test_cursor_preserves_shaping_metadata_across_runs() {
         let line = ShapedLine {
             layout: Arc::new(LineLayout {
+                swatches: Vec::new(),
                 font_size: px(16.0),
                 width: px(50.0),
                 ascent: px(12.0),

@@ -219,11 +219,19 @@ impl MenuView {
     }
 
     fn edit_projects(&mut self, change: Change, cx: &mut Context<Self>) {
+        let unpin = matches!(&change, Change::Remove)
+            .then(|| self.projects.layout_context())
+            .flatten();
         self.error = self
             .projects
             .edit(change)
             .err()
             .map(|error| error.to_string());
+        if self.error.is_none()
+            && let Some(context) = unpin
+        {
+            crate::desktop::dispatch(crate::desktop::UNPIN, &context);
+        }
         self.composing = false;
         self.command.sources = Default::default();
         self.task_note = None;
@@ -267,10 +275,25 @@ impl MenuView {
             .selected_pin()
             .and_then(|pin| pin.target.as_deref())
             .context("Save a note or canvas first.")?;
-        self.open_brain_file(target, cx)
+        self.open_project_file(target, self.projects.layout_context(), cx)?;
+        self.note_activity(target, false, cx);
+        Ok(())
     }
 
-    fn open_brain_file(&self, target: &std::path::Path, cx: &mut Context<Self>) -> Result<()> {
+    pub(super) fn open_brain_file(
+        &self,
+        target: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.open_project_file(target, None, cx)
+    }
+
+    fn open_project_file(
+        &self,
+        target: &std::path::Path,
+        layout: Option<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         let root = self.brain.as_deref().context("Open this Brain first.")?;
         let path = checked_target(root, target)?;
         let (window, workspace) =
@@ -278,9 +301,19 @@ impl MenuView {
         window.update(cx, |_, window, cx| {
             window.activate_window();
             workspace.update(cx, |workspace, cx| {
-                workspace
-                    .open_abs_path(path, workspace::OpenOptions::default(), window, cx)
-                    .detach_and_log_err(cx);
+                let opened =
+                    workspace.open_abs_path(path, workspace::OpenOptions::default(), window, cx);
+                if let Some(layout) = layout {
+                    cx.spawn(async move |_, _| match opened.await {
+                        Ok(_) => {
+                            crate::desktop::dispatch(crate::desktop::RESUME, &layout);
+                        }
+                        Err(error) => log::error!("Failed to resume the project file: {error}"),
+                    })
+                    .detach();
+                } else {
+                    opened.detach_and_log_err(cx);
+                }
             });
         })?;
         Ok(())
@@ -368,6 +401,24 @@ impl MenuView {
             );
         }
         if let Some(pin) = self.projects.selected_pin() {
+            if self.projects.editing {
+                panel = panel.child(
+                    action("window-layout", "Window layout…")
+                        .aria_label("Save, update, restore or forget this project’s window layout")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.projects.layout_context().is_some_and(|payload| {
+                                crate::desktop::dispatch(crate::desktop::PROJECT, &payload)
+                            }) {
+                                close_menu(cx);
+                            } else {
+                                this.error = Some(
+                                    "Window layouts unavailable. Check your Brainz build.".into(),
+                                );
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
             let next = self
                 .dot_inbox
                 .as_ref()
@@ -476,9 +527,8 @@ impl MenuView {
             let key = step.key.clone();
             let instruction = match &step.action {
                 StepAction::Claude { prompt } => prompt.clone(),
-                _ => format!(
-                    "Draft a first pass for this to-do using relevant Brain context. Keep the result private and leave the original to-do open. Task: {title}"
-                ),
+                _ if super::command_center::requests_action(&title) => title.clone(),
+                _ => format!("{}{title}", codex_work::TODO_DRAFT),
             };
             row = row.child(
                 h_flex()
@@ -1691,6 +1741,9 @@ impl MenuView {
             panel = panel.child(small(error.clone()).color(Color::Error));
         }
         let Some(inbox) = &self.dot_inbox else {
+            if let Some(recent) = self.recent_panel(false, cx) {
+                panel = panel.child(recent);
+            }
             return panel.child(small("Checking work connection…"));
         };
         let busy = self.dot_submitting || self.dot_error.is_some() || !self.dot_online;
@@ -1726,6 +1779,9 @@ impl MenuView {
         };
         if let Some(work) = current {
             panel = panel.child(self.decision_card(work, &decisions, position, busy, cx));
+        }
+        if let Some(recent) = self.recent_panel(false, cx) {
+            panel = panel.child(recent);
         }
         let running = self.running_workers(cx);
         const CARD_WIDTH: Pixels = px(163.);
@@ -2410,6 +2466,19 @@ impl MenuView {
                                 "{status} · {}",
                                 age(work.updated_at.with_timezone(&Local), Local::now())
                             )))
+                        },
+                    )
+                    .when(
+                        work.status == Status::Waiting
+                            && (work.milestone.starts_with("Watching ·")
+                                || work.milestone.starts_with("Paused ·")),
+                        |card| {
+                            card.child(self.watch_controls(
+                                id,
+                                card_index,
+                                work.milestone.starts_with("Paused"),
+                                cx,
+                            ))
                         },
                     )
                     .child(self.work_actions(work, busy, cx)),
