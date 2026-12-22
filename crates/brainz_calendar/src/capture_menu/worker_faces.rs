@@ -507,7 +507,9 @@ impl Face {
             div()
                 .with_animation(
                     "building-task",
-                    Animation::new(Duration::from_millis(4400)).repeat(),
+                    Animation::new(Duration::from_millis(4400))
+                        .repeat()
+                        .with_max_fps(crate::power::idle_fps()),
                     scene,
                 )
                 .into_any_element()

@@ -607,6 +607,10 @@ mod native {
     /// with glances around the room, brow lifts, a wink and a happy squint
     /// in between.
     const AVATAR_LOOP: Duration = Duration::from_secs(32);
+    const CURSOR_ACTIVE_POLL: Duration = Duration::from_millis(50);
+    const CURSOR_IDLE_POLL: Duration = Duration::from_millis(400);
+    /// How long after the pointer stops before the avatar checks less often.
+    const CURSOR_SETTLE: Duration = Duration::from_secs(2);
     /// How far the eyes travel at a full glance, in points.
     const LOOK_X: f32 = 6.;
     const LOOK_Y: f32 = 3.5;
@@ -1088,11 +1092,22 @@ mod native {
         cx.spawn(async move |this, cx| {
             let mut last_offset: Option<(f32, f32)> = None;
             let mut last_jiggle: Option<Instant> = None;
+            let mut last_moved = Instant::now();
             loop {
+                // Track closely while the pointer moves; once it has been
+                // still for a moment, check far less often.
+                let pace = if last_moved.elapsed() < CURSOR_SETTLE {
+                    CURSOR_ACTIVE_POLL
+                } else {
+                    CURSOR_IDLE_POLL
+                };
                 cx.background_executor()
-                    .timer(Duration::from_millis(50))
+                    .timer(crate::power::interval(pace))
                     .await;
                 let offset = cx.update(|cx| crate::capture_menu::cursor_offset(window, cx));
+                if offset != last_offset {
+                    last_moved = Instant::now();
+                }
                 // A sudden burst of pointer movement shakes him up.
                 let flicked = last_offset
                     .zip(offset)
@@ -1841,7 +1856,11 @@ mod native {
                 .h(px(74. + AVATAR_HOP))
                 .with_animation(
                     "brainz-avatar-idle",
-                    Animation::new(AVATAR_LOOP).repeat(),
+                    // Idle motion is slow; redrawing at the display's full
+                    // refresh rate kept the Mac awake ~100 times a second.
+                    Animation::new(AVATAR_LOOP)
+                        .repeat()
+                        .with_max_fps(crate::power::idle_fps()),
                     move |this, delta| {
                         let time = delta * AVATAR_LOOP.as_secs_f32();
                         let mut pose = trick_for(born.elapsed().as_secs_f32(), wrench);

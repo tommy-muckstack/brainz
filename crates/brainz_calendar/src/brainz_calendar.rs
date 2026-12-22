@@ -40,6 +40,7 @@ pub mod open_loops;
 pub mod palette;
 pub mod pdf;
 pub mod permissions;
+pub mod power;
 pub mod prep;
 mod quick_capture;
 pub mod rich_note;
@@ -99,6 +100,7 @@ pub fn reveal_in_finder(path: &std::path::Path, cx: &mut App) {
 
 pub fn init(cx: &mut App) {
     gpui::LineLayout::enable_color_swatches();
+    power::init(cx);
     #[cfg(target_os = "macos")]
     capture_menu::work_tabs::resume();
     mcp::init(cx);
@@ -260,9 +262,33 @@ fn parse_hex(hex: &str) -> Option<Hsla> {
 }
 
 /// Blocking on purpose: the helper only ever runs on the background executor.
+///
+/// The avatar, meeting prep and new notes all ask for events; a read from the
+/// last few seconds is shared rather than starting the helper again.
 pub fn load_events() -> Result<(LoadState, Vec<CalendarEvent>)> {
-    load_events_with_request(false)
+    load_events_within(SHARED_READ_AGE)
 }
+
+/// Like [`load_events`], but only reuses a read younger than `max_age`.
+pub fn load_events_within(max_age: Duration) -> Result<(LoadState, Vec<CalendarEvent>)> {
+    static LAST_READ: std::sync::Mutex<
+        Option<(std::time::Instant, LoadState, Vec<CalendarEvent>)>,
+    > = std::sync::Mutex::new(None);
+    let mut last = LAST_READ
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((at, state, events)) = last.as_ref()
+        && at.elapsed() < max_age
+    {
+        return Ok((state.clone(), events.clone()));
+    }
+    let (state, events) = load_events_with_request(false)?;
+    *last = Some((std::time::Instant::now(), state.clone(), events.clone()));
+    Ok((state, events))
+}
+
+/// How long one calendar read is shared between callers.
+const SHARED_READ_AGE: Duration = Duration::from_secs(30);
 
 /// Like [`load_events`], but lets macOS ask for calendar access first.
 pub(crate) fn request_events() -> Result<(LoadState, Vec<CalendarEvent>)> {

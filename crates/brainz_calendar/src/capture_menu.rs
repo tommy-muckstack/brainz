@@ -331,7 +331,10 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
                 }
             });
             let mut fresh = None;
-            if prefs.prep || last_read.is_none_or(|time| time.elapsed() >= CALENDAR_REFRESH) {
+            if prefs.prep
+                || last_read
+                    .is_none_or(|time| time.elapsed() >= crate::power::interval(CALENDAR_REFRESH))
+            {
                 let loaded = cx.background_spawn(async { crate::load_events() }).await;
                 last_read = Some(Instant::now());
                 match loaded {
@@ -354,7 +357,7 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
                 .log_err();
             }
             cx.background_executor()
-                .timer(Duration::from_secs(20))
+                .timer(crate::power::interval(Duration::from_secs(20)))
                 .await;
         }
     })
@@ -1333,7 +1336,7 @@ fn open_menu(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) {
             cx.background_spawn(async move { native_capture::recent(capture_brain.as_deref()) });
         // Read the calendar again on every open, so an event moved since
         // the last background refresh shows at its new time.
-        let loaded = cx.background_spawn(async move { (!selection_open).then(crate::load_events) });
+        let loaded = cx.background_spawn(async move { (!selection_open).then(|| crate::load_events_within(Duration::from_secs(5))) });
         let (captures, loaded) = futures::join!(captures, loaded);
         cx.update(|cx| {
             if let Some(loaded) = loaded {
@@ -3376,7 +3379,9 @@ fn tile_title(
                 .child(label)
                 .with_animation(
                     ("brainz-menu-event-title", index),
-                    Animation::new(Duration::from_secs_f32(cycle)).repeat(),
+                    Animation::new(Duration::from_secs_f32(cycle))
+                        .repeat()
+                        .with_max_fps(crate::power::idle_fps()),
                     move |this, delta| this.left(px(-travel * title_scroll(delta * cycle, glide))),
                 ),
         )
@@ -4930,6 +4935,7 @@ impl Render for NoticeView {
                         ("brainz-event-notice-pulse", urgency as usize),
                         Animation::new(Duration::from_millis(2400))
                             .repeat()
+                            .with_max_fps(crate::power::idle_fps())
                             .with_easing(pulsating_between(0.0, 1.0)),
                         move |notice, delta| {
                             notice

@@ -313,7 +313,9 @@ impl ThemesView {
         });
         let disk_poll = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(DISK_POLL).await;
+                cx.background_executor()
+                    .timer(crate::power::interval(DISK_POLL))
+                    .await;
                 let Ok(state) = this.read_with(cx, |view, _| {
                     view.has_repo.then(|| {
                         (

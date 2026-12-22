@@ -295,7 +295,7 @@ impl PrepState {
                     quick_retries += 1;
                     UNREADABLE_RETRY
                 } else {
-                    POLL_INTERVAL
+                    crate::power::interval(POLL_INTERVAL)
                 };
                 cx.background_executor().timer(wait).await;
             }
