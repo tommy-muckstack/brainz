@@ -2664,6 +2664,37 @@ fn permission_helper(arguments: &[&str]) -> Result<Vec<(Permission, Access)>> {
     parse_permissions(&output.stdout)
 }
 
+/// One macOS privacy permission as the Permissions page shows it.
+pub(crate) struct MacAccess {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub why: &'static str,
+    pub settings_url: &'static str,
+    pub on: bool,
+    /// Never decided, so asking shows the system prompt.
+    pub can_ask: bool,
+}
+
+/// What macOS allows Brainz to use. Blocking: run on the background executor.
+pub(crate) fn mac_access() -> Result<Vec<MacAccess>> {
+    Ok(permission_helper(&["permissions"])?
+        .into_iter()
+        .map(|(permission, access)| MacAccess {
+            key: permission.key(),
+            title: permission.title(),
+            why: permission.why(),
+            settings_url: permission.settings_url(),
+            on: access == Access::On,
+            can_ask: access == Access::Ask,
+        })
+        .collect())
+}
+
+/// Shows the system prompt for `key`. Blocking: run on the background executor.
+pub(crate) fn request_mac_access(key: &str) -> Result<()> {
+    permission_helper(&["request", key]).map(|_| ())
+}
+
 /// Permissions that were missing before and are on now.
 fn newly_on(before: &[(Permission, Access)], after: &[(Permission, Access)]) -> Vec<Permission> {
     after

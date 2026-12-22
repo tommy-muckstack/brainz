@@ -56,6 +56,13 @@ pub(super) const ITEMS: &[NavItem] = &[
         action: || Box::new(crate::mcp::OpenMcp),
         is_active: |item, _| item.downcast::<crate::mcp::McpView>().is_some(),
     },
+    NavItem {
+        key: "permissions",
+        label: "Permissions",
+        icon: IconName::Lock,
+        action: || Box::new(crate::access::OpenPermissions),
+        is_active: |item, _| item.downcast::<crate::access::PermissionsView>().is_some(),
+    },
 ];
 
 /// Bumped on every fold or unfold, so the animations replay each time and

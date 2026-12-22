@@ -2,6 +2,7 @@
 //! bundled `brainz-calendar` helper (a small EventKit program).
 
 #[cfg(target_os = "macos")]
+pub mod access;
 mod activity;
 mod avatar_help;
 #[cfg(target_os = "macos")]
@@ -101,6 +102,7 @@ pub fn reveal_in_finder(path: &std::path::Path, cx: &mut App) {
 pub fn init(cx: &mut App) {
     gpui::LineLayout::enable_color_swatches();
     power::init(cx);
+    access::init(cx);
     #[cfg(target_os = "macos")]
     capture_menu::work_tabs::resume();
     mcp::init(cx);

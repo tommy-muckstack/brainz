@@ -24,7 +24,7 @@ const CAP: usize = 32768;
 fn folder() -> PathBuf {
     paths::data_dir().join("work-tabs")
 }
-fn manifest() -> PathBuf {
+pub(crate) fn manifest() -> PathBuf {
     paths::home_dir().join(
         "Library/Application Support/Google/Chrome/NativeMessagingHosts/app.brainz.shelf.json",
     )
