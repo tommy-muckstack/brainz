@@ -2527,6 +2527,7 @@ dependencies = [
  "toml 0.8.23",
  "ui",
  "url",
+ "unicode-segmentation",
  "util",
  "uuid",
  "workspace",

@@ -30,6 +30,7 @@ mod insights;
 pub mod launcher;
 #[cfg(target_os = "macos")]
 mod looker;
+mod marked_text;
 pub mod mcp;
 pub mod memory_share;
 pub mod myman;

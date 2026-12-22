@@ -47,15 +47,7 @@ impl Mark {
     }
 }
 
-/// A styled run: the markers on either side and the words between them, as
-/// byte ranges of the whole text.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub(super) struct Styled {
-    pub mark: Mark,
-    pub open: Range<usize>,
-    pub inner: Range<usize>,
-    pub close: Range<usize>,
-}
+pub(super) type Styled = crate::marked_text::Styled<Mark>;
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric()
@@ -121,20 +113,20 @@ pub(super) fn styled_runs(text: &str) -> Vec<Styled> {
     let mut runs = Vec::new();
     let mut line_start = 0;
     for line in text.split('\n') {
-        for mark in [Mark::Bold, Mark::Underline]
+        for (mark, opening, closing) in [Mark::Bold, Mark::Underline]
             .into_iter()
             .chain((0..INKS.len()).map(|i| Mark::Color(Some(i))))
+            .map(|mark| (mark, mark.open(), mark.close()))
+            .chain([(Mark::Italic, "<i>", "</i>")])
         {
             let mut from = 0;
-            while let Some(open) = line[from..].find(mark.open()).map(|at| from + at) {
-                let inner_start = open + mark.open().len();
-                let Some(close) = line[inner_start..]
-                    .find(mark.close())
-                    .map(|at| inner_start + at)
+            while let Some(open) = line[from..].find(opening).map(|at| from + at) {
+                let inner_start = open + opening.len();
+                let Some(close) = line[inner_start..].find(closing).map(|at| inner_start + at)
                 else {
                     break;
                 };
-                let close_end = close + mark.close().len();
+                let close_end = close + closing.len();
                 runs.push(Styled {
                     mark,
                     open: line_start + open..line_start + inner_start,
@@ -259,6 +251,10 @@ pub(super) fn toggle_mark(
             .map_or(text.len(), |(index, _)| at + index);
         let caret = at + open.len();
         if start == end {
+            // Two adjacent underscores are not an italic run in Markdown.
+            if mark == Mark::Italic {
+                return (vec![(at..at, "<i></i>".into())], at + 3..at + 3);
+            }
             return (vec![(at..at, format!("{open}{close}"))], caret..caret);
         }
         return (
@@ -377,6 +373,39 @@ fn next_marker(line: &str, prefix: Prefix) -> String {
         }
         List::Numbered => format!("{}{}. ", &line[..prefix.indent], prefix.number + 1),
     }
+}
+
+pub(super) fn edit_styled_text(
+    text: &str,
+    selection: Range<usize>,
+    key: crate::marked_text::MarkEdit,
+) -> Option<(String, usize)> {
+    use crate::marked_text::MarkEdit;
+
+    let runs = styled_runs(text);
+    // A folded checkbox or heading is one unit even beside nested styles.
+    if selection.is_empty() && key == MarkEdit::Backspace {
+        let mut at = selection.start;
+        for run in runs.iter().rev() {
+            if run.open.end == at {
+                at = run.open.start;
+            }
+        }
+        let before = text.get(..at)?.rsplit('\n').next()?;
+        let prefix = list_prefix(before)
+            .map(|prefix| prefix.len)
+            .or_else(|| heading(before).map(|(len, _)| len));
+        if prefix == Some(before.len()) {
+            let start = at - before.len();
+            let mut result = text.to_owned();
+            result.replace_range(start..at, "");
+            return Some((result, start));
+        }
+    }
+    crate::marked_text::edit(text, selection, key, &runs, |previous| {
+        let prefix = list_prefix(previous)?;
+        (!previous[prefix.len..].trim().is_empty()).then(|| next_marker(previous, prefix))
+    })
 }
 
 /// Edits after Enter is pressed at the end of `old`'s list item, turning it
@@ -892,6 +921,46 @@ mod tests {
             text.replace_range(range.clone(), replacement);
         }
         text
+    }
+
+    #[test]
+    fn line_edits_preserve_inline_styles_and_markdown_lists() {
+        use crate::marked_text::MarkEdit::*;
+        let edit = |text: &str, at, key| edit_styled_text(text, at..at, key).unwrap();
+        for (open, close) in [
+            ("**", "**"),
+            ("_", "_"),
+            ("*", "*"),
+            ("<u>", "</u>"),
+            (INKS[4].1, "</span>"),
+            ("**<u>", "</u>**"),
+        ] {
+            let text = format!("{open}ab{close}");
+            let first = format!("{open}a{close}");
+            assert_eq!(
+                edit(&text, open.len() + 1, Enter).0,
+                format!("{first}\n{open}b{close}")
+            );
+            assert_eq!(edit(&text, text.len(), Backspace).0, first);
+            assert_eq!(edit(&first, 0, Delete), (String::new(), 0));
+        }
+        let italic = edit("_Christmas Week_", 10, Enter).0;
+        assert_eq!(plain(&italic), "Christmas\n Week");
+        assert_eq!(styled_runs(&italic).len(), 2);
+        assert_eq!(edit("## **Title**", 5, Backspace), ("**Title**".into(), 0));
+        assert_eq!(edit("- [x] **done**", 8, Backspace), ("**done**".into(), 0));
+        assert_eq!(edit("9. **nine**", 9, Enter).0, "9. **nine**\n10. ");
+        assert_eq!(
+            edit("**Week 👩🏽‍💻**", "**Week 👩🏽‍💻**".len(), Backspace).0,
+            "**Week **"
+        );
+        assert_eq!(
+            edit_styled_text("**abc** hi <u>def</u>", 4..15, Delete)
+                .unwrap()
+                .0,
+            "**ab**<u>ef</u>"
+        );
+        assert!(edit_styled_text("snake_case **open", 12..12, Delete).is_none());
     }
 
     #[test]

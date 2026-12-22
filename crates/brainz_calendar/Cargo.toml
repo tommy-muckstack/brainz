@@ -48,6 +48,7 @@ sha2.workspace = true
 tempfile.workspace = true
 schemars.workspace = true
 util.workspace = true
+unicode-segmentation.workspace = true
 uuid.workspace = true
 url.workspace = true
 terminal_view.workspace = true
