@@ -1,8 +1,8 @@
 //! Brainz: a Calendar tab that shows the next seven days, read through the
 //! bundled `brainz-calendar` helper (a small EventKit program).
 
-#[cfg(target_os = "macos")]
 pub mod access;
+#[cfg(target_os = "macos")]
 mod activity;
 mod avatar_help;
 #[cfg(target_os = "macos")]
@@ -39,6 +39,7 @@ pub mod note_history;
 pub mod ocr;
 pub mod open_loops;
 pub mod palette;
+pub mod people_view;
 pub mod pdf;
 pub mod permissions;
 pub mod power;
@@ -103,6 +104,7 @@ pub fn init(cx: &mut App) {
     gpui::LineLayout::enable_color_swatches();
     power::init(cx);
     access::init(cx);
+    people_view::init(cx);
     #[cfg(target_os = "macos")]
     capture_menu::work_tabs::resume();
     mcp::init(cx);
@@ -297,14 +299,32 @@ pub(crate) fn request_events() -> Result<(LoadState, Vec<CalendarEvent>)> {
     load_events_with_request(true)
 }
 
-#[allow(clippy::disallowed_methods)]
+/// Events from `past_days` ago through `ahead_days` from today, read fresh.
+/// Blocking; for views built from meeting history.
+pub(crate) fn load_events_span(
+    past_days: u32,
+    ahead_days: u32,
+) -> Result<(LoadState, Vec<CalendarEvent>)> {
+    run_helper(&[
+        ahead_days.to_string(),
+        "--past".to_owned(),
+        past_days.to_string(),
+    ])
+}
+
 fn load_events_with_request(request_access: bool) -> Result<(LoadState, Vec<CalendarEvent>)> {
+    let mut arguments = vec![DAYS.to_string()];
+    if request_access {
+        arguments.push("--request-access".to_owned());
+    }
+    run_helper(&arguments)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn run_helper(arguments: &[String]) -> Result<(LoadState, Vec<CalendarEvent>)> {
     let helper = helper_path()?;
     let mut command = std::process::Command::new(&helper);
-    command.arg(DAYS.to_string());
-    if request_access {
-        command.arg("--request-access");
-    }
+    command.args(arguments);
     let output = command
         .output()
         .with_context(|| format!("running {}", helper.display()))?;

@@ -66,7 +66,7 @@ fn contains_words(haystack: &str, words: &[String]) -> bool {
     words.iter().all(|word| haystack.contains(word.as_str()))
 }
 
-fn search_files(root: &Path) -> Vec<(std::time::SystemTime, PathBuf)> {
+pub(crate) fn search_files(root: &Path) -> Vec<(std::time::SystemTime, PathBuf)> {
     let mut stack = vec![root.to_owned()];
     let mut files = Vec::new();
     while let Some(directory) = stack.pop() {

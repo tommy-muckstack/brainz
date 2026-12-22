@@ -57,6 +57,13 @@ pub(super) const ITEMS: &[NavItem] = &[
         is_active: |item, _| item.downcast::<crate::mcp::McpView>().is_some(),
     },
     NavItem {
+        key: "people",
+        label: "People",
+        icon: IconName::UserGroup,
+        action: || Box::new(crate::people_view::OpenPeople),
+        is_active: |item, _| item.downcast::<crate::people_view::PeopleView>().is_some(),
+    },
+    NavItem {
         key: "permissions",
         label: "Permissions",
         icon: IconName::Lock,

@@ -33,8 +33,13 @@ case .notDetermined: emit("not-determined", [])
 }
 
 let calendar = Calendar.current
-let start = calendar.startOfDay(for: Date())
-let end = calendar.date(byAdding: .day, value: days, to: start)!
+// `--past N` also reads the last N days, for views built from past meetings.
+let past = CommandLine.arguments.firstIndex(of: "--past")
+    .flatMap { CommandLine.arguments.indices.contains($0 + 1) ? Int(CommandLine.arguments[$0 + 1]) : nil }
+    .map { min(max($0, 0), 400) } ?? 0
+let today = calendar.startOfDay(for: Date())
+let start = calendar.date(byAdding: .day, value: -past, to: today)!
+let end = calendar.date(byAdding: .day, value: days, to: today)!
 let store = EKEventStore()
 // Ask macOS to pull fresh changes from Google/Exchange accounts, so an edit
 // made on the web reaches the next read sooner.
