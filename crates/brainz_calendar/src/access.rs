@@ -28,6 +28,8 @@ actions!(
 const GUARD_NAME: &str = "brainz-guard.sh";
 const ACTIVITY_NAME: &str = "agent-activity.jsonl";
 const ACTIVITY_SHOWN: usize = 40;
+const CHANGES_NAME: &str = "agent-changes.jsonl";
+const CHANGES_SHOWN: usize = 30;
 
 /// Tool-name words that mean an action leaves the brain: something is sent,
 /// changed or removed somewhere else.
@@ -50,6 +52,14 @@ fn guard_path() -> PathBuf {
 
 fn activity_path() -> PathBuf {
     paths::config_dir().join(ACTIVITY_NAME)
+}
+
+fn changes_path() -> PathBuf {
+    paths::config_dir().join(CHANGES_NAME)
+}
+
+fn undo_dir() -> PathBuf {
+    paths::config_dir().join("agent-undo")
 }
 
 fn policy_path() -> PathBuf {
@@ -108,12 +118,29 @@ fn guard_script() -> String {
     format!(
         r#"#!/bin/sh
 # Brainz agent guard, written by Brainz (Permissions tab). Runs before every
-# agent tool call: anything that reaches outside the brain asks first and is
-# logged. Edits here are replaced when Brainz starts.
+# agent tool call: file edits are backed up so they can be undone, and
+# anything that reaches outside the brain asks first and is logged. Edits
+# here are replaced when Brainz starts.
 input=$(cat)
 tool=$(printf '%s' "$input" | sed -n 's/.*"tool_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
 detail=""
 case "$tool" in
+  Edit|Write|MultiEdit|NotebookEdit)
+    file=$(printf '%s' "$input" | sed -nE 's/.*"(file_path|notebook_path)"[[:space:]]*:[[:space:]]*"([^"\\]*)".*/\2/p' | head -n 1)
+    [ -n "$file" ] || exit 0
+    undo='{undo}'
+    mkdir -p "$undo" && chmod 700 "$undo"
+    find "$undo" -type f -mtime +14 -delete 2>/dev/null
+    id="$(date +%s)-$$"
+    existed=false
+    if [ -f "$file" ]; then
+      [ "$(stat -f%z "$file" 2>/dev/null || echo 0)" -le 5242880 ] || exit 0
+      cp -p "$file" "$undo/$id" || exit 0
+      existed=true
+    fi
+    printf '{{"at":"%s","id":"%s","path":"%s","existed":%s}}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$id" "$file" "$existed" >> '{changes}'
+    exit 0
+    ;;
   mcp__*)
     name=$(printf '%s' "$tool" | sed 's/^mcp__.*__//')
     printf '%s' "$name" | grep -Eiq '(^|[_.-])({words})' || exit 0
@@ -133,6 +160,8 @@ exit 0
         words = OUTWARD_TOOL_WORDS,
         shell = OUTWARD_SHELL.replace('\'', r"'\''"),
         activity = activity.display(),
+        undo = undo_dir().display(),
+        changes = changes_path().display(),
     )
 }
 
@@ -182,7 +211,7 @@ fn set_guard_hook(settings: &mut serde_json::Value, guard: &Path, on: bool) {
     });
     if on {
         entries.push(serde_json::json!({
-            "matcher": "Bash|mcp__.*",
+            "matcher": "Bash|mcp__.*|Edit|Write|MultiEdit|NotebookEdit",
             "hooks": [{ "type": "command", "command": command }],
         }));
     }
@@ -323,6 +352,67 @@ struct Activity {
     detail: String,
 }
 
+/// A file an agent was about to change, with a copy of what it held before.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct Change {
+    at: String,
+    id: String,
+    path: PathBuf,
+    existed: bool,
+}
+
+fn read_changes(log: &Path) -> Vec<Change> {
+    let Ok(text) = std::fs::read_to_string(log) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// Puts the file back the way it was before this change, which also takes
+/// back any later agent changes to it, and drops those entries.
+fn undo_change(log: &Path, backups: &Path, id: &str) -> Result<()> {
+    anyhow::ensure!(
+        !id.is_empty() && id.chars().all(|ch| ch.is_ascii_digit() || ch == '-'),
+        "Unknown change"
+    );
+    let changes = read_changes(log);
+    let position = changes
+        .iter()
+        .position(|change| change.id == id)
+        .context("That change is no longer available to undo")?;
+    let change = &changes[position];
+    if change.existed {
+        let backup = backups.join(&change.id);
+        std::fs::copy(&backup, &change.path).with_context(|| {
+            format!("Couldn't restore {}", change.path.display())
+        })?;
+    } else if change.path.exists() {
+        std::fs::remove_file(&change.path)
+            .with_context(|| format!("Couldn't remove {}", change.path.display()))?;
+    }
+    let target = change.path.clone();
+    let mut kept = String::new();
+    for (index, each) in changes.iter().enumerate() {
+        if index >= position && each.path == target {
+            let backup = backups.join(&each.id);
+            if backup.exists() {
+                std::fs::remove_file(&backup).log_err();
+            }
+            continue;
+        }
+        kept.push_str(&serde_json::to_string(&serde_json::json!({
+            "at": each.at,
+            "id": each.id,
+            "path": each.path,
+            "existed": each.existed,
+        }))?);
+        kept.push('\n');
+    }
+    std::fs::write(log, kept).with_context(|| format!("writing {}", log.display()))
+}
+
 fn read_activity() -> Vec<Activity> {
     let Ok(text) = std::fs::read_to_string(activity_path()) else {
         return Vec::new();
@@ -347,6 +437,7 @@ struct Snapshot {
     rules_set_up: bool,
     chrome_connected: bool,
     activity: Vec<Activity>,
+    changes: Vec<Change>,
 }
 
 fn read_snapshot(brain: Option<PathBuf>) -> Snapshot {
@@ -377,6 +468,12 @@ fn read_snapshot(brain: Option<PathBuf>) -> Snapshot {
         rules_set_up: settings.get("permissions").is_some(),
         chrome_connected: crate::capture_menu::work_tabs::manifest().exists(),
         activity: read_activity(),
+        changes: {
+            let mut changes = read_changes(&changes_path());
+            changes.reverse();
+            changes.truncate(CHANGES_SHOWN);
+            changes
+        },
     }
 }
 
@@ -479,6 +576,10 @@ impl PermissionsView {
             move || crate::capture_menu::native_capture::request_mac_access(key),
             cx,
         );
+    }
+
+    fn undo(&mut self, id: String, cx: &mut Context<Self>) {
+        self.change(move || undo_change(&changes_path(), &undo_dir(), &id), cx);
     }
 
     fn disconnect_chrome(&mut self, cx: &mut Context<Self>) {
@@ -699,6 +800,47 @@ impl Render for PermissionsView {
             ));
         page = page.child(chrome);
 
+        let mut changes = Self::section(
+            "Files agents changed",
+            "Undo puts a file back the way it was before that change. Kept for 14 days.",
+        );
+        if snapshot.changes.is_empty() {
+            changes = changes.child(
+                Label::new("Nothing yet.")
+                    .color(Color::Muted)
+                    .size(LabelSize::Small),
+            );
+        }
+        let home = util::paths::home_dir();
+        for (index, change) in snapshot.changes.iter().enumerate() {
+            let shown = change
+                .path
+                .strip_prefix(home)
+                .map(|relative| format!("~/{}", relative.display()))
+                .unwrap_or_else(|_| change.path.display().to_string());
+            let when = chrono::DateTime::parse_from_rfc3339(&change.at)
+                .map(|at| {
+                    at.with_timezone(&chrono::Local)
+                        .format("%b %-d, %-I:%M %p")
+                        .to_string()
+                })
+                .unwrap_or_else(|_| change.at.clone());
+            let detail = if change.existed {
+                format!("Edited {when}")
+            } else {
+                format!("Created {when}")
+            };
+            let id = change.id.clone();
+            changes = changes.child(Self::row(
+                shown,
+                detail,
+                Button::new(("brainz-undo", index), "Undo")
+                    .on_click(cx.listener(move |this, _, _, cx| this.undo(id.clone(), cx)))
+                    .into_any_element(),
+            ));
+        }
+        page = page.child(changes);
+
         let mut activity = Self::section(
             "Recent agent actions",
             "Actions that reached outside your brain and were sent to you to approve.",
@@ -766,13 +908,51 @@ mod tests {
         assert_eq!(allowed_rules(&settings), vec!["Bash(git:*)"]);
     }
 
+    #[test]
+    fn undo_restores_edits_and_removes_created_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let log = dir.path().join("changes.jsonl");
+        let backups = dir.path().join("undo");
+        std::fs::create_dir(&backups)?;
+        let note = dir.path().join("note.md");
+        let fresh = dir.path().join("fresh.md");
+        std::fs::write(&backups.join("1-1"), "original")?;
+        std::fs::write(&backups.join("2-1"), "first edit")?;
+        std::fs::write(&note, "second edit")?;
+        std::fs::write(&fresh, "made by agent")?;
+        let line = |id: &str, path: &Path, existed: bool| {
+            format!(
+                "{{\"at\":\"2026-12-21T15:00:00Z\",\"id\":\"{id}\",\"path\":\"{}\",\"existed\":{existed}}}\n",
+                path.display()
+            )
+        };
+        std::fs::write(
+            &log,
+            [line("1-1", &note, true), line("2-1", &note, true), line("3-1", &fresh, false)].concat(),
+        )?;
+        undo_change(&log, &backups, "1-1")?;
+        assert_eq!(std::fs::read_to_string(&note)?, "original");
+        assert_eq!(read_changes(&log).len(), 1);
+        assert!(!backups.join("2-1").exists());
+        undo_change(&log, &backups, "3-1")?;
+        assert!(!fresh.exists());
+        assert!(read_changes(&log).is_empty());
+        assert!(undo_change(&log, &backups, "../x").is_err());
+        Ok(())
+    }
+
     /// Runs the real guard script against sample tool calls.
     #[test]
     fn guard_asks_for_outward_actions_only() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("guard.sh");
         let log = dir.path().join("activity.jsonl");
-        let text = guard_script().replace(&activity_path().display().to_string(), &log.display().to_string());
+        let changes = dir.path().join("changes.jsonl");
+        let undo = dir.path().join("undo");
+        let text = guard_script()
+            .replace(&activity_path().display().to_string(), &log.display().to_string())
+            .replace(&changes_path().display().to_string(), &changes.display().to_string())
+            .replace(&undo_dir().display().to_string(), &undo.display().to_string());
         std::fs::write(&script, text).unwrap();
         let run = |input: &str| {
             use std::io::Write as _;
@@ -796,6 +976,17 @@ mod tests {
         assert!(run(r#"{"tool_name":"Bash","tool_input":{"command":"rm notes.md"}}"#));
         assert!(!run(r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#));
         assert!(!run(r#"{"tool_name":"Bash","tool_input":{"command":"grep -r term ."}}"#));
+        let note = dir.path().join("note.md");
+        std::fs::write(&note, "before").unwrap();
+        let edit = format!(
+            r#"{{"tool_name":"Edit","tool_input":{{"file_path":"{}","old_string":"a"}}}}"#,
+            note.display()
+        );
+        assert!(!run(&edit));
+        let recorded = read_changes(&changes);
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].existed);
+        assert_eq!(std::fs::read_to_string(undo.join(&recorded[0].id)).unwrap(), "before");
         let logged = std::fs::read_to_string(&log).unwrap();
         assert_eq!(logged.lines().count(), 6);
         assert!(logged.contains("send_message"));
