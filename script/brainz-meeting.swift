@@ -404,7 +404,7 @@ final class MeetingWidget: NSObject, ObservableObject {
     }
 
     func show() {
-        let panel = NSWindow(contentRect: NSRect(origin: .zero, size: Self.compactSize),
+        let panel = NSWindow(contentRect: NSRect(origin: .zero, size: compactSize),
                              styleMask: [.titled, .fullSizeContentView, .resizable], backing: .buffered, defer: false)
         panel.titleVisibility = .hidden
         panel.title = "Brainz Meeting"
@@ -417,10 +417,13 @@ final class MeetingWidget: NSObject, ObservableObject {
         panel.isReleasedWhenClosed = false
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.contentView = NSHostingView(rootView: MeetingPanel(model: self))
-        panel.minSize = Self.compactSize
+        let host = NSHostingView(rootView: MeetingPanel(model: self))
+        // AppKit would otherwise keep the expanded transcript's minimum size on collapse.
+        host.sizingOptions = []
+        panel.contentView = host
+        panel.minSize = compactSize
         if let area = NSScreen.main?.visibleFrame {
-            panel.setFrameTopLeftPoint(NSPoint(x: area.maxX - 24 - Self.compactSize.width, y: area.maxY - 26))
+            panel.setFrameTopLeftPoint(NSPoint(x: area.maxX - 24 - compactSize.width, y: area.maxY - 26))
         }
         let edit = NSMenu(title: "Edit")
         edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
@@ -439,7 +442,16 @@ final class MeetingWidget: NSObject, ObservableObject {
     }
 
     private var expandedSize = NSSize(width: 386, height: 338)
-    private static let compactSize = NSSize(width: 320, height: 82)
+    var compactSize: NSSize {
+        if autoStop != nil { return NSSize(width: 316, height: 66) }
+        if check != nil || notice != nil { return NSSize(width: 300, height: 76) }
+        return NSSize(width: micOnly ? 250 : 196, height: 40)
+    }
+
+    func fitCompactPanel() {
+        guard compact, let panel, panel.frame.size != compactSize else { return }
+        resize(panel, to: compactSize, animated: false)
+    }
 
     func hover(_ inside: Bool) {
         hovering = inside
@@ -459,15 +471,22 @@ final class MeetingWidget: NSObject, ObservableObject {
     /// Grows from and shrinks back into its top-right corner, the way MyMan's pill does.
     func setExpanded(_ expanded: Bool) {
         guard let panel, compact == expanded else { return }
-        let old = panel.frame
-        if !compact { expandedSize = old.size }
+        if !compact { expandedSize = panel.frame.size }
         compact = !expanded
-        panel.minSize = compact ? Self.compactSize : NSSize(width: 362, height: 260)
-        let size = compact ? Self.compactSize : expandedSize
+        resize(panel, to: compact ? compactSize : expandedSize, animated: true)
+    }
+
+    private func resize(_ panel: NSWindow, to size: NSSize, animated: Bool) {
+        let old = panel.frame
+        panel.minSize = compact ? size : NSSize(width: 362, height: 260)
         var frame = NSRect(x: old.maxX - size.width, y: old.maxY - size.height, width: size.width, height: size.height)
         frame = panel.constrainFrameRect(frame, to: panel.screen)
+        guard animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            panel.setFrame(frame, display: true)
+            return
+        }
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.30
+            context.duration = 0.22
             context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             panel.animator().setFrame(frame, display: true)
         }
@@ -963,20 +982,6 @@ struct MeetingPanel: View {
         }
     }
 
-    /// The newest words under the timer, so the call is readable without opening the window.
-    private var ticker: some View {
-        HStack(spacing: 6) {
-            if let latest {
-                speakerButton(latest).font(BrainzFont.font(11.5, .semibold))
-                Text(latest.text).lineLimit(1).truncationMode(.head)
-                    .foregroundStyle(model.snapshot.partials.isEmpty ? .secondary : .primary)
-            } else {
-                Text(model.status.isEmpty ? "Listening…" : model.status).foregroundStyle(.secondary).lineLimit(1)
-            }
-        }
-        .font(BrainzFont.font(12)).frame(maxWidth: .infinity, alignment: .leading)
-    }
-
     private var liveStatus: String? {
         if !model.status.isEmpty { return model.status }
         if model.snapshot.lines.isEmpty && model.snapshot.partials.isEmpty { return "Listening" }
@@ -984,14 +989,19 @@ struct MeetingPanel: View {
     }
 
     var body: some View {
-        let compactNotice = model.compact && model.notice != nil
-        VStack(spacing: compactNotice ? 6 : 12) {
-            HStack(spacing: 10) {
+        let compact = model.compact
+        let showTip = compact ? model.check == nil && model.autoStop == nil : model.page != .suggestions
+        VStack(spacing: compact ? 5 : 12) {
+            HStack(spacing: compact ? 4 : 10) {
                 recordingDot
                 Text(model.paused ? "Paused" : model.elapsed)
                     .font(BrainzFont.font(13, .medium).monospacedDigit())
                     .foregroundStyle(model.paused ? .secondary : .primary)
-                if model.compact, let notice = model.notice {
+                    .fixedSize()
+                if compact && model.micOnly {
+                    Text("Mic only").font(BrainzFont.font(11, .medium)).foregroundStyle(.orange).fixedSize()
+                }
+                if compact, showTip, let notice = model.notice {
                     statusLabel(notice)
                         .font(BrainzFont.font(12, .semibold)).lineLimit(1)
                         .foregroundStyle(Color.accentColor)
@@ -1021,13 +1031,13 @@ struct MeetingPanel: View {
                     
                     .accessibilityIdentifier("meeting-brief")
                 }
+                if !compact { iconButton("star", label: "Flag this moment") { model.flag() } }
                 meters
                 iconButton(model.paused ? "play.fill" : "pause.fill",
                            label: model.paused ? "Resume recording" : "Pause recording") { model.togglePause() }
-                iconButton("star", label: "Flag this moment") { model.flag() }
                 Button { model.requestStop() } label: {
                     Label(model.saving ? "Saving…" : "Stop", systemImage: "stop.fill")
-                }.disabled(model.saving).accessibilityLabel("Stop and save meeting")
+                }.fixedSize().disabled(model.saving).accessibilityLabel("Stop and save meeting")
             }
             if let stop = model.autoStop {
                 HStack(spacing: 8) {
@@ -1039,18 +1049,20 @@ struct MeetingPanel: View {
             } else if let check = model.check {
                 Label(check, systemImage: "exclamationmark.triangle.fill")
                     .font(BrainzFont.font(12)).lineLimit(2).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: compact)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if let notice = model.notice, model.compact || model.page != .suggestions {
+            if showTip, let notice = model.notice {
                 VStack(alignment: .leading, spacing: 3) {
                     if !model.compact {
                         statusLabel(notice)
                             .font(BrainzFont.font(12, .semibold)).foregroundStyle(Color.accentColor).lineLimit(1)
                     }
                     Text(notice.excerpt).font(BrainzFont.font(12))
-                        .lineLimit(model.compact ? 2 : 3).textSelection(.enabled)
+                        .lineLimit(compact ? 2 : 3).fixedSize(horizontal: false, vertical: compact)
+                        .textSelection(.enabled)
                 }.frame(maxWidth: .infinity, alignment: .leading)
-            } else if model.compact && model.autoStop == nil && model.check == nil { ticker }
+            }
             if !model.compact {
                 Picker("Recording details", selection: $model.page) {
                     ForEach(MeetingPage.allCases, id: \.self) { page in
@@ -1155,11 +1167,12 @@ struct MeetingPanel: View {
             }
         }
         .font(BrainzFont.font(13))
-        .onHover { model.hover($0) }
         .onChange(of: focused) { _, editing in model.editingTitle = editing }
-        .padding(.horizontal, 14).padding(.vertical, compactNotice ? 9 : 14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .onChange(of: model.compactSize) { _, _ in model.fitCompactPanel() }
+        .padding(.horizontal, compact ? 9 : 14).padding(.vertical, compact ? 5 : 14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: compact ? .center : .top)
         .background(Color(nsColor: .windowBackgroundColor)).ignoresSafeArea()
+        .onHover { model.hover($0) }
     }
 
     /// Breathes while recording, holds still when paused or with Reduce Motion.

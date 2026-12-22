@@ -805,6 +805,20 @@ struct CaptureChecks {
         meetingNoteChecks()
         let widget = MeetingWidget(folder: meeting, started: now, status: "", stop: {})
         precondition(!widget.publishMeeting)
+        let small = widget.compactSize
+        precondition(small.width <= 200 && small.height <= 40)
+        widget.snapshot = MeetingSnapshot(lines: [.init(speaker: "Me", time: "00:01", text: "Testing")])
+        precondition(widget.compactSize == small)
+        widget.micOnly = true
+        precondition(widget.compactSize.width > small.width && widget.compactSize.height == small.height)
+        widget.micOnly = false
+        widget.check = "Your mic is muted"
+        precondition(widget.compactSize.height > small.height)
+        widget.autoStop = (15, "Call ended")
+        precondition(widget.compactSize.width >= 300 && widget.compactSize.height > small.height)
+        widget.check = nil
+        widget.autoStop = nil
+        precondition(widget.compactSize == small)
         let paired = MeetingWidget(folder: meeting, started: now, status: "", brainName: "Example", stop: {})
         paired.shots = [meeting.appendingPathComponent("sample.png")]
         precondition(paired.shareMeeting && paired.publishMeeting && paired.sharedShots.isEmpty)
@@ -828,13 +842,14 @@ struct CaptureChecks {
         try pipe.fileHandleForWriting.write(contentsOf: Data("\(answer)\n\(unrelated)\n".utf8))
         for _ in 0..<100 where widget.notice == nil { try await Task.sleep(for: .milliseconds(10)) }
         precondition(widget.notice?.excerpt == "Private answer" && widget.brief == .open)
+        precondition(widget.compactSize.height > small.height)
         let create = #"{"session":"\#(session)","brief":"create","notice":null}"#
         try pipe.fileHandleForWriting.write(contentsOf: Data("\(create)\n".utf8))
         for _ in 0..<100 where widget.brief != .create { try await Task.sleep(for: .milliseconds(10)) }
         precondition(widget.brief == .create && widget.notice == nil)
         try pipe.fileHandleForWriting.write(contentsOf: Data("{\"session\":\"\(session)\",\"notice\":null}\n".utf8))
         for _ in 0..<100 where widget.brief != nil { try await Task.sleep(for: .milliseconds(10)) }
-        precondition(widget.brief == nil && widget.notice == nil)
+        precondition(widget.brief == nil && widget.notice == nil && widget.compactSize == small)
         try pipe.fileHandleForWriting.close()
         await reader.value
         precondition(widget.suggestions.count == 1)
