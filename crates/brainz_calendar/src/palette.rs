@@ -53,6 +53,137 @@ enum Target {
     SaveAsTemplate,
     Template(String),
     Navigate(usize),
+    Open(PathBuf),
+}
+
+const SEARCH_FILE_LIMIT: usize = 8000;
+const SEARCH_FILE_BYTES: u64 = 512 * 1024;
+const SEARCH_RESULTS: usize = 40;
+
+/// Every word must appear, in any order: the way people type half-remembered
+/// phrases into a search box.
+fn contains_words(haystack: &str, words: &[String]) -> bool {
+    words.iter().all(|word| haystack.contains(word.as_str()))
+}
+
+fn search_files(root: &Path) -> Vec<(std::time::SystemTime, PathBuf)> {
+    let mut stack = vec![root.to_owned()];
+    let mut files = Vec::new();
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if files.len() >= SEARCH_FILE_LIMIT {
+                return files;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || matches!(name.as_ref(), "node_modules" | "target" | "vendor")
+            {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                stack.push(path);
+            } else if file_type.is_file()
+                && path.extension().is_some_and(|extension| extension == "md")
+                && let Ok(metadata) = entry.metadata()
+                && metadata.len() <= SEARCH_FILE_BYTES
+            {
+                files.push((metadata.modified().unwrap_or(std::time::UNIX_EPOCH), path));
+            }
+        }
+    }
+    files
+}
+
+/// Notes, open tasks and meetings whose name or text holds every word of
+/// the query, names first, then newest first.
+fn search_notes(root: &Path, query: &str) -> Vec<Row> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if words.is_empty() || query.trim().chars().count() < 2 {
+        return Vec::new();
+    }
+    let mut files = search_files(root);
+    files.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+    let mut by_name = Vec::new();
+    let mut by_text = Vec::new();
+    for (_, path) in files {
+        if by_name.len() + by_text.len() >= SEARCH_RESULTS * 3 {
+            break;
+        }
+        let relative = path.strip_prefix(root).unwrap_or(&path).to_owned();
+        let relative_text = relative.to_string_lossy().into_owned();
+        let name_hit = contains_words(&relative_text.to_lowercase(), &words);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let line = text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && contains_words(&line.to_lowercase(), &words));
+        if !name_hit && line.is_none() {
+            continue;
+        }
+        let title = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("# "))
+            .map(str::to_owned)
+            .or_else(|| {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| relative_text.clone());
+        let task = line.and_then(|line| {
+            line.strip_prefix("- [ ] ")
+                .or_else(|| line.strip_prefix("* [ ] "))
+                .or_else(|| line.strip_prefix("☐ "))
+        });
+        let group = if task.is_some() {
+            "Open tasks"
+        } else if relative.starts_with("meetings") {
+            "Meetings"
+        } else {
+            "Notes"
+        };
+        let snippet: String = line
+            .unwrap_or(relative_text.as_str())
+            .chars()
+            .take(140)
+            .collect();
+        let row = Row {
+            name: task.map(str::to_owned).unwrap_or(title.clone()),
+            description: if task.is_some() {
+                title
+            } else {
+                snippet
+            },
+            search: String::new(),
+            group,
+            icon: if task.is_some() {
+                IconName::BrainzCheckboxChecked
+            } else if group == "Meetings" {
+                IconName::BrainzCalendar
+            } else {
+                IconName::File
+            },
+            target: Target::Open(path.clone()),
+        };
+        if name_hit { by_name.push(row) } else { by_text.push(row) }
+    }
+    by_name.extend(by_text);
+    // Grouped so each heading shows once.
+    by_name.sort_by_key(|row| match row.group {
+        "Open tasks" => 0,
+        "Meetings" => 1,
+        _ => 2,
+    });
+    by_name.truncate(SEARCH_RESULTS);
+    by_name
 }
 
 #[derive(Clone)]
@@ -347,7 +478,7 @@ impl PickerDelegate for Delegate {
         self.selected = index;
     }
     fn placeholder_text(&self, _: &mut Window, _: &mut App) -> Arc<str> {
-        "Find a template, open a tool, or ask Claude…".into()
+        "Search notes and tasks, open a tool, or ask Claude…".into()
     }
     fn update_matches(
         &mut self,
@@ -359,6 +490,13 @@ impl PickerDelegate for Delegate {
         let root = self.root.clone();
         let use_recents = self.use_recents;
         cx.spawn_in(window, async move |picker, cx| {
+            let search_root = root.clone();
+            let search_query = query.clone();
+            let notes = cx.background_spawn(async move {
+                search_root
+                    .map(|root| search_notes(&root, &search_query))
+                    .unwrap_or_default()
+            });
             let (rows, directory, error) = cx
                 .background_spawn(async move { rows(root.as_deref(), use_recents) })
                 .await;
@@ -384,6 +522,11 @@ impl PickerDelegate for Delegate {
                 .map(|matched| matched.candidate_id)
                 .collect()
             };
+            let mut rows = rows;
+            let mut visible: Vec<usize> = visible;
+            let notes = notes.await;
+            visible.extend(rows.len()..rows.len() + notes.len());
+            rows.extend(notes);
             picker
                 .update(cx, |picker, cx| {
                     picker.delegate.rows = rows;
@@ -430,6 +573,11 @@ impl PickerDelegate for Delegate {
                         }
                         Target::SaveAsTemplate => {
                             super::new_note::save_as_template(workspace, window, cx)
+                        }
+                        Target::Open(path) => {
+                            workspace
+                                .open_abs_path(path, workspace::OpenOptions::default(), window, cx)
+                                .detach_and_log_err(cx);
                         }
                         Target::Navigate(index) => {
                             if let Some(item) = super::nav::ITEMS.get(index) {
@@ -664,6 +812,34 @@ mod tests {
         editor.read_with(cx, |editor, cx| {
             assert_eq!(editor.text(cx), "Keep my draft")
         });
+    }
+
+    #[test]
+    fn note_search_finds_names_text_and_open_tasks() -> anyhow::Result<()> {
+        let brain = tempfile::tempdir()?;
+        std::fs::create_dir_all(brain.path().join("meetings"))?;
+        std::fs::create_dir_all(brain.path().join(".git"))?;
+        std::fs::write(brain.path().join("Pricing plan.md"), "# Pricing plan\nTiers")?;
+        std::fs::write(
+            brain.path().join("meetings/acme.md"),
+            "# Acme sync\n- [ ] me: send pricing deck due 2026-12-22\n",
+        )?;
+        std::fs::write(brain.path().join("other.md"), "# Other\nNo match")?;
+        std::fs::write(brain.path().join(".git/pricing.md"), "pricing")?;
+        let rows = search_notes(brain.path(), "pricing");
+        let names: Vec<_> = rows.iter().map(|row| (row.group, row.name.as_str())).collect();
+        assert_eq!(
+            names,
+            [
+                ("Open tasks", "me: send pricing deck due 2026-12-22"),
+                ("Notes", "Pricing plan")
+            ]
+        );
+        assert_eq!(rows[0].description, "Acme sync");
+        assert!(search_notes(brain.path(), "deck acme").is_empty());
+        assert_eq!(search_notes(brain.path(), "send deck").len(), 1);
+        assert!(search_notes(brain.path(), "p").is_empty());
+        Ok(())
     }
 
     #[test]
