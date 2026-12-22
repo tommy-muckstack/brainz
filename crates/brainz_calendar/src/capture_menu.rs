@@ -1336,7 +1336,9 @@ fn open_menu(anchor: Bounds<Pixels>, display: Option<DisplayId>, cx: &mut App) {
             cx.background_spawn(async move { native_capture::recent(capture_brain.as_deref()) });
         // Read the calendar again on every open, so an event moved since
         // the last background refresh shows at its new time.
-        let loaded = cx.background_spawn(async move { (!selection_open).then(|| crate::load_events_within(Duration::from_secs(5))) });
+        let loaded = cx.background_spawn(async move {
+            (!selection_open).then(|| crate::load_events_within(Duration::from_secs(5)))
+        });
         let (captures, loaded) = futures::join!(captures, loaded);
         cx.update(|cx| {
             if let Some(loaded) = loaded {

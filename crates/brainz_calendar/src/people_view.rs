@@ -79,20 +79,28 @@ fn person_name(name: &str) -> Option<&str> {
     let lower = name.to_lowercase();
     (!name.is_empty()
         && !name.contains('@')
-        && !["room", "conference", "zoom", "meet", "calendar", "team", "all hands"]
-            .iter()
-            .any(|word| lower.split_whitespace().any(|part| part == *word)))
+        && ![
+            "room",
+            "conference",
+            "zoom",
+            "meet",
+            "calendar",
+            "team",
+            "all hands",
+        ]
+        .iter()
+        .any(|word| lower.split_whitespace().any(|part| part == *word)))
     .then_some(name)
 }
 
-fn people_from(
-    events: &[CalendarEvent],
-    tasks: &[OpenTask],
-    now: DateTime<Local>,
-) -> Vec<Person> {
+fn people_from(events: &[CalendarEvent], tasks: &[OpenTask], now: DateTime<Local>) -> Vec<Person> {
     let mut people: HashMap<String, Person> = HashMap::new();
     for event in events.iter().filter(|event| !event.all_day) {
-        for name in event.guest_names.iter().filter_map(|name| person_name(name)) {
+        for name in event
+            .guest_names
+            .iter()
+            .filter_map(|name| person_name(name))
+        {
             let person = people.entry(name.to_lowercase()).or_insert_with(|| Person {
                 name: name.to_owned(),
                 met: 0,
@@ -106,17 +114,29 @@ fn people_from(
             };
             if event.start <= now {
                 person.met += 1;
-                if person.last.as_ref().is_none_or(|last| last.start < event.start) {
+                if person
+                    .last
+                    .as_ref()
+                    .is_none_or(|last| last.start < event.start)
+                {
                     person.last = Some(meeting);
                 }
-            } else if person.next.as_ref().is_none_or(|next| next.start > event.start) {
+            } else if person
+                .next
+                .as_ref()
+                .is_none_or(|next| next.start > event.start)
+            {
                 person.next = Some(meeting);
             }
         }
     }
     for person in people.values_mut() {
         let full = person.name.to_lowercase();
-        let first = full.split_whitespace().next().unwrap_or_default().to_owned();
+        let first = full
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
         person.tasks = tasks
             .iter()
             .filter(|task| {
@@ -237,7 +257,13 @@ impl PeopleView {
         }));
     }
 
-    fn render_person(&self, index: usize, person: &Person, now: DateTime<Local>, cx: &mut Context<Self>) -> Div {
+    fn render_person(
+        &self,
+        index: usize,
+        person: &Person,
+        now: DateTime<Local>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut detail = Vec::new();
         if let Some(last) = &person.last {
             detail.push(format!(
@@ -250,10 +276,13 @@ impl PeopleView {
             detail.push(format!("{} meetings", person.met));
         }
         let badge = if let Some(next) = &person.next {
-            Label::new(format!("Next {}", next.start.format("%a %b %-d, %-I:%M %p")))
-                .size(LabelSize::Small)
-                .color(Color::Accent)
-                .into_any_element()
+            Label::new(format!(
+                "Next {}",
+                next.start.format("%a %b %-d, %-I:%M %p")
+            ))
+            .size(LabelSize::Small)
+            .color(Color::Accent)
+            .into_any_element()
         } else if person.quiet(now) {
             Label::new("Been a while")
                 .size(LabelSize::Small)
@@ -304,7 +333,12 @@ impl PeopleView {
                         if let Some(workspace) = window.root::<Workspace>().flatten() {
                             workspace.update(cx, |workspace, cx| {
                                 workspace
-                                    .open_abs_path(path, workspace::OpenOptions::default(), window, cx)
+                                    .open_abs_path(
+                                        path,
+                                        workspace::OpenOptions::default(),
+                                        window,
+                                        cx,
+                                    )
                                     .detach_and_log_err(cx);
                             });
                         }
@@ -367,16 +401,17 @@ impl Render for PeopleView {
                     .color(Color::Muted),
             );
         let people = match &self.state {
-            State::Loading => return page.child(Label::new("Reading your calendar…").color(Color::Muted)),
+            State::Loading => {
+                return page.child(Label::new("Reading your calendar…").color(Color::Muted));
+            }
             State::Unavailable(message) => {
                 return page.child(Label::new(message.clone()).color(Color::Muted));
             }
             State::Ready(people) => people.clone(),
         };
         if people.is_empty() {
-            return page.child(
-                Label::new("No meetings with other people yet.").color(Color::Muted),
-            );
+            return page
+                .child(Label::new("No meetings with other people yet.").color(Color::Muted));
         }
         let now = Local::now();
         let mut page = page;
@@ -458,7 +493,10 @@ mod tests {
         let names: Vec<_> = people.iter().map(|person| person.name.as_str()).collect();
         assert_eq!(names, ["Ada Lovelace", "Grace Hopper", "Linus"]);
         assert_eq!(people[0].met, 1);
-        assert_eq!(people[0].next.as_ref().map(|next| next.start), Some(days(2)));
+        assert_eq!(
+            people[0].next.as_ref().map(|next| next.start),
+            Some(days(2))
+        );
         assert!(people[1].quiet(now));
         assert_eq!(people[1].met, 3);
         assert_eq!(people[1].tasks.len(), 1);

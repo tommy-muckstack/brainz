@@ -264,7 +264,10 @@ fn grants(brain: Option<&Path>, servers: &[String]) -> Vec<Grant> {
         grants.push(Grant {
             title: "Edit your brain".into(),
             detail: "Write and change notes inside the brain folder".into(),
-            rules: vec![format!("Edit(//{brain}/**)"), format!("Write(//{brain}/**)")],
+            rules: vec![
+                format!("Edit(//{brain}/**)"),
+                format!("Write(//{brain}/**)"),
+            ],
         });
     }
     grants.extend([
@@ -299,8 +302,9 @@ fn grants(brain: Option<&Path>, servers: &[String]) -> Vec<Grant> {
     for server in servers {
         grants.push(Grant {
             title: format!("Use {server}").into(),
-            detail: "Reading is allowed; sending or changing things still asks while the guard is on"
-                .into(),
+            detail:
+                "Reading is allowed; sending or changing things still asks while the guard is on"
+                    .into(),
             rules: vec![format!("mcp__{server}")],
         });
     }
@@ -385,9 +389,8 @@ fn undo_change(log: &Path, backups: &Path, id: &str) -> Result<()> {
     let change = &changes[position];
     if change.existed {
         let backup = backups.join(&change.id);
-        std::fs::copy(&backup, &change.path).with_context(|| {
-            format!("Couldn't restore {}", change.path.display())
-        })?;
+        std::fs::copy(&backup, &change.path)
+            .with_context(|| format!("Couldn't restore {}", change.path.display()))?;
     } else if change.path.exists() {
         std::fs::remove_file(&change.path)
             .with_context(|| format!("Couldn't remove {}", change.path.display()))?;
@@ -524,7 +527,11 @@ impl PermissionsView {
     }
 
     /// Runs a blocking change off the main thread, then reloads the page.
-    fn change(&mut self, change: impl FnOnce() -> Result<()> + Send + 'static, cx: &mut Context<Self>) {
+    fn change(
+        &mut self,
+        change: impl FnOnce() -> Result<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move { change() }).await;
             this.update(cx, |this, cx| {
@@ -600,7 +607,11 @@ impl PermissionsView {
             .child(Label::new(note).color(Color::Muted).size(LabelSize::Small))
     }
 
-    fn row(title: impl Into<SharedString>, detail: impl Into<SharedString>, control: AnyElement) -> Div {
+    fn row(
+        title: impl Into<SharedString>,
+        detail: impl Into<SharedString>,
+        control: AnyElement,
+    ) -> Div {
         h_flex()
             .w_full()
             .gap_3()
@@ -731,7 +742,11 @@ impl Render for PermissionsView {
 
         let mut mac = Self::section("Mac access", "What macOS lets Brainz use.");
         if let Some(error) = &snapshot.mac_error {
-            mac = mac.child(Label::new(error.clone()).color(Color::Error).size(LabelSize::Small));
+            mac = mac.child(
+                Label::new(error.clone())
+                    .color(Color::Error)
+                    .size(LabelSize::Small),
+            );
         }
         let calendar_on = matches!(snapshot.calendar, Some(crate::LoadState::Ready));
         mac = mac.child(Self::row(
@@ -778,26 +793,29 @@ impl Render for PermissionsView {
         ));
         page = page.child(mac);
 
-        let chrome = Self::section("Browser", "Brainz only sees work links you choose to share.")
-            .child(Self::row(
-                "Chrome companion",
-                "Lets Brainz see the work tabs you link, like pull requests and docs",
-                if snapshot.chrome_connected {
-                    Button::new("brainz-chrome-disconnect", "Disconnect")
-                        .on_click(cx.listener(|this, _, _, cx| this.disconnect_chrome(cx)))
-                        .into_any_element()
-                } else {
-                    Self::status(false, "Connected", "Not connected")
-                },
-            ))
-            .child(Self::row(
-                "Recent and Watch",
-                "Turned on per project from the avatar's Recent settings",
-                Label::new("Per project")
-                    .color(Color::Muted)
-                    .size(LabelSize::Small)
-                    .into_any_element(),
-            ));
+        let chrome = Self::section(
+            "Browser",
+            "Brainz only sees work links you choose to share.",
+        )
+        .child(Self::row(
+            "Chrome companion",
+            "Lets Brainz see the work tabs you link, like pull requests and docs",
+            if snapshot.chrome_connected {
+                Button::new("brainz-chrome-disconnect", "Disconnect")
+                    .on_click(cx.listener(|this, _, _, cx| this.disconnect_chrome(cx)))
+                    .into_any_element()
+            } else {
+                Self::status(false, "Connected", "Not connected")
+            },
+        ))
+        .child(Self::row(
+            "Recent and Watch",
+            "Turned on per project from the avatar's Recent settings",
+            Label::new("Per project")
+                .color(Color::Muted)
+                .size(LabelSize::Small)
+                .into_any_element(),
+        ));
         page = page.child(chrome);
 
         let mut changes = Self::section(
@@ -887,10 +905,19 @@ mod tests {
         });
         set_guard_hook(&mut settings, guard, true);
         set_guard_hook(&mut settings, guard, true);
-        assert_eq!(settings["hooks"]["PreToolUse"].as_array().map(Vec::len), Some(2));
+        assert_eq!(
+            settings["hooks"]["PreToolUse"].as_array().map(Vec::len),
+            Some(2)
+        );
         set_guard_hook(&mut settings, guard, false);
-        assert_eq!(settings["hooks"]["PreToolUse"].as_array().map(Vec::len), Some(1));
-        assert_eq!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "/other");
+        assert_eq!(
+            settings["hooks"]["PreToolUse"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(
+            settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "/other"
+        );
         assert_eq!(settings["model"], "x");
     }
 
@@ -903,7 +930,10 @@ mod tests {
         };
         let mut settings = serde_json::json!({ "permissions": { "allow": ["Bash(git:*)"] } });
         set_grant(&mut settings, &grant, true).unwrap();
-        assert_eq!(allowed_rules(&settings), vec!["Bash(git:*)", "Bash(python3:*)"]);
+        assert_eq!(
+            allowed_rules(&settings),
+            vec!["Bash(git:*)", "Bash(python3:*)"]
+        );
         set_grant(&mut settings, &grant, false).unwrap();
         assert_eq!(allowed_rules(&settings), vec!["Bash(git:*)"]);
     }
@@ -928,7 +958,12 @@ mod tests {
         };
         std::fs::write(
             &log,
-            [line("1-1", &note, true), line("2-1", &note, true), line("3-1", &fresh, false)].concat(),
+            [
+                line("1-1", &note, true),
+                line("2-1", &note, true),
+                line("3-1", &fresh, false),
+            ]
+            .concat(),
         )?;
         undo_change(&log, &backups, "1-1")?;
         assert_eq!(std::fs::read_to_string(&note)?, "original");
@@ -943,6 +978,7 @@ mod tests {
 
     /// Runs the real guard script against sample tool calls.
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn guard_asks_for_outward_actions_only() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("guard.sh");
@@ -950,9 +986,18 @@ mod tests {
         let changes = dir.path().join("changes.jsonl");
         let undo = dir.path().join("undo");
         let text = guard_script()
-            .replace(&activity_path().display().to_string(), &log.display().to_string())
-            .replace(&changes_path().display().to_string(), &changes.display().to_string())
-            .replace(&undo_dir().display().to_string(), &undo.display().to_string());
+            .replace(
+                &activity_path().display().to_string(),
+                &log.display().to_string(),
+            )
+            .replace(
+                &changes_path().display().to_string(),
+                &changes.display().to_string(),
+            )
+            .replace(
+                &undo_dir().display().to_string(),
+                &undo.display().to_string(),
+            );
         std::fs::write(&script, text).unwrap();
         let run = |input: &str| {
             use std::io::Write as _;
@@ -962,20 +1007,45 @@ mod tests {
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
             let output = child.wait_with_output().unwrap();
             String::from_utf8_lossy(&output.stdout).contains("\"ask\"")
         };
-        assert!(run(r#"{"tool_name":"mcp__claude_ai_Gmail__send_message","tool_input":{}}"#));
-        assert!(run(r#"{"tool_name":"mcp__vapi-mcp__create_call","tool_input":{}}"#));
-        assert!(run(r#"{"tool_name":"mcp__Linear__createIssue","tool_input":{}}"#));
-        assert!(!run(r#"{"tool_name":"mcp__granola__get_meetings","tool_input":{}}"#));
-        assert!(!run(r#"{"tool_name":"mcp__claude_ai_Gmail__search_threads","tool_input":{}}"#));
-        assert!(run(r#"{"tool_name":"Bash","tool_input":{"command":"git push origin main"}}"#));
-        assert!(run(r#"{"tool_name":"Bash","tool_input":{"command":"curl -X POST https://x"}}"#));
-        assert!(run(r#"{"tool_name":"Bash","tool_input":{"command":"rm notes.md"}}"#));
-        assert!(!run(r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#));
-        assert!(!run(r#"{"tool_name":"Bash","tool_input":{"command":"grep -r term ."}}"#));
+        assert!(run(
+            r#"{"tool_name":"mcp__claude_ai_Gmail__send_message","tool_input":{}}"#
+        ));
+        assert!(run(
+            r#"{"tool_name":"mcp__vapi-mcp__create_call","tool_input":{}}"#
+        ));
+        assert!(run(
+            r#"{"tool_name":"mcp__Linear__createIssue","tool_input":{}}"#
+        ));
+        assert!(!run(
+            r#"{"tool_name":"mcp__granola__get_meetings","tool_input":{}}"#
+        ));
+        assert!(!run(
+            r#"{"tool_name":"mcp__claude_ai_Gmail__search_threads","tool_input":{}}"#
+        ));
+        assert!(run(
+            r#"{"tool_name":"Bash","tool_input":{"command":"git push origin main"}}"#
+        ));
+        assert!(run(
+            r#"{"tool_name":"Bash","tool_input":{"command":"curl -X POST https://x"}}"#
+        ));
+        assert!(run(
+            r#"{"tool_name":"Bash","tool_input":{"command":"rm notes.md"}}"#
+        ));
+        assert!(!run(
+            r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#
+        ));
+        assert!(!run(
+            r#"{"tool_name":"Bash","tool_input":{"command":"grep -r term ."}}"#
+        ));
         let note = dir.path().join("note.md");
         std::fs::write(&note, "before").unwrap();
         let edit = format!(
@@ -986,7 +1056,10 @@ mod tests {
         let recorded = read_changes(&changes);
         assert_eq!(recorded.len(), 1);
         assert!(recorded[0].existed);
-        assert_eq!(std::fs::read_to_string(undo.join(&recorded[0].id)).unwrap(), "before");
+        assert_eq!(
+            std::fs::read_to_string(undo.join(&recorded[0].id)).unwrap(),
+            "before"
+        );
         let logged = std::fs::read_to_string(&log).unwrap();
         assert_eq!(logged.lines().count(), 6);
         assert!(logged.contains("send_message"));

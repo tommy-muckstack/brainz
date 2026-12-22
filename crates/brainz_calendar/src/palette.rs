@@ -79,7 +79,8 @@ pub(crate) fn search_files(root: &Path) -> Vec<(std::time::SystemTime, PathBuf)>
             }
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with('.') || matches!(name.as_ref(), "node_modules" | "target" | "vendor")
+            if name.starts_with('.')
+                || matches!(name.as_ref(), "node_modules" | "target" | "vendor")
             {
                 continue;
             }
@@ -157,11 +158,7 @@ fn search_notes(root: &Path, query: &str) -> Vec<Row> {
             .collect();
         let row = Row {
             name: task.map(str::to_owned).unwrap_or(title.clone()),
-            description: if task.is_some() {
-                title
-            } else {
-                snippet
-            },
+            description: if task.is_some() { title } else { snippet },
             search: String::new(),
             group,
             icon: if task.is_some() {
@@ -173,7 +170,11 @@ fn search_notes(root: &Path, query: &str) -> Vec<Row> {
             },
             target: Target::Open(path.clone()),
         };
-        if name_hit { by_name.push(row) } else { by_text.push(row) }
+        if name_hit {
+            by_name.push(row)
+        } else {
+            by_text.push(row)
+        }
     }
     by_name.extend(by_text);
     // Grouped so each heading shows once.
@@ -819,7 +820,10 @@ mod tests {
         let brain = tempfile::tempdir()?;
         std::fs::create_dir_all(brain.path().join("meetings"))?;
         std::fs::create_dir_all(brain.path().join(".git"))?;
-        std::fs::write(brain.path().join("Pricing plan.md"), "# Pricing plan\nTiers")?;
+        std::fs::write(
+            brain.path().join("Pricing plan.md"),
+            "# Pricing plan\nTiers",
+        )?;
         std::fs::write(
             brain.path().join("meetings/acme.md"),
             "# Acme sync\n- [ ] me: send pricing deck due 2026-12-22\n",
@@ -827,7 +831,10 @@ mod tests {
         std::fs::write(brain.path().join("other.md"), "# Other\nNo match")?;
         std::fs::write(brain.path().join(".git/pricing.md"), "pricing")?;
         let rows = search_notes(brain.path(), "pricing");
-        let names: Vec<_> = rows.iter().map(|row| (row.group, row.name.as_str())).collect();
+        let names: Vec<_> = rows
+            .iter()
+            .map(|row| (row.group, row.name.as_str()))
+            .collect();
         assert_eq!(
             names,
             [

@@ -7,6 +7,9 @@
 - Permissions page: macOS access, what agents may do without asking, each connector, the Chrome companion and recent agent actions in one place.
 - Agents now ask before anything that leaves your brain, like sending, posting, deleting, scheduling, calls, git push and merges, across every connector.
 - New briefs you can turn on: Promises, Waiting on, Keep in touch, Week ahead and Friday review.
+- ⌘K now searches your notes, open tasks and meetings.
+- Undo for agents: every file an agent changes is backed up first, and the Permissions page can put it back.
+- People: who you meet, when you last met and about what, who's coming up, who you haven't seen in a while, and open tasks that name them.
 - Meeting recaps list your action items with due dates so Brainz can remind you, plus a recap email draft for you to send.
 
 ### Improved

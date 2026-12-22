@@ -2997,16 +2997,19 @@ mod tests {
     #[gpui::test]
     fn command_i_formats_selected_brief_text_before_signature_help(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
-            cx.bind_keys([gpui::KeyBinding::new(
-                "cmd-i",
-                editor::actions::ShowSignatureHelp,
-                Some("Editor"),
-            )]);
             let settings = settings::SettingsStore::test(cx);
             cx.set_global(settings);
             cx.set_global(db::AppDatabase::test_new());
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             editor::init(cx);
+            // The real macOS keymap, so an editor binding for ⌘I can't
+            // silently win over the brief's formatting.
+            let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                "keymaps/default-macos.json",
+                cx,
+            )
+            .expect("keymap");
+            cx.bind_keys(bindings);
         });
         let work = serde_json::from_value(serde_json::json!({
             "id":Uuid::new_v4(),"title":"Weekly","status":"ready","result":"Ship it Friday",

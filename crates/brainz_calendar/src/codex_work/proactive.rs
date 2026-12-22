@@ -1137,7 +1137,11 @@ fn calendar_context(events: &[CalendarEvent], now: DateTime<Local>) -> String {
                     event.end.format("%-I:%M%P")
                 )
             };
-            let guests = if event.has_guests() { " (with others)" } else { "" };
+            let guests = if event.has_guests() {
+                " (with others)"
+            } else {
+                ""
+            };
             format!("- {when}: {}{guests}", event.title.trim())
         })
         .collect();

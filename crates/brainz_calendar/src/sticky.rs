@@ -959,8 +959,8 @@ fn minimal_edit(old: &str, new: &str) -> (std::ops::Range<usize>, String) {
 #[cfg(test)]
 mod tests {
     use super::{
-        bullet_edits, bullet_edits_at, checkboxes, checked_lines, join_completed, leaked, minimal_edit,
-        move_line, split_completed, ticked_line_removals,
+        bullet_edits, bullet_edits_at, checkboxes, checked_lines, join_completed, leaked,
+        minimal_edit, move_line, split_completed, ticked_line_removals,
     };
 
     #[test]
@@ -1090,7 +1090,10 @@ mod tests {
             vec![(6, 6, "☐ ")]
         );
         // Typed at the start of "b": the box line is untouched.
-        assert_eq!(leaked(bullet_edits_at("☐ a\nb", "☐ a\n\nb", Some(7))), vec![]);
+        assert_eq!(
+            leaked(bullet_edits_at("☐ a\nb", "☐ a\n\nb", Some(7))),
+            vec![]
+        );
     }
 
     #[test]
@@ -2242,7 +2245,12 @@ mod windows {
 
         /// Tab or Shift-Tab on a bullet, box or numbered line indents or
         /// outdents it, typed text or not. Returns whether it did.
-        fn indent_list(&mut self, outdent: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        fn indent_list(
+            &mut self,
+            outdent: bool,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> bool {
             self.editor.update(cx, |editor, cx| {
                 let text = editor.text(cx);
                 let snapshot = editor.display_snapshot(cx);
@@ -3213,11 +3221,13 @@ mod windows {
                         cx.stop_propagation();
                     }
                 }))
-                .capture_action(cx.listener(|this, _: &editor::actions::Backtab, window, cx| {
-                    if this.indent_list(true, window, cx) {
-                        cx.stop_propagation();
-                    }
-                }))
+                .capture_action(
+                    cx.listener(|this, _: &editor::actions::Backtab, window, cx| {
+                        if this.indent_list(true, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
                 .size_full()
                 .relative()
                 .bg(color)

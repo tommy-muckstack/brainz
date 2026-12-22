@@ -38,7 +38,11 @@ pub fn saving() -> bool {
 
 /// `interval`, stretched while the Mac is saving power.
 pub fn interval(interval: Duration) -> Duration {
-    if saving() { interval * SLOWDOWN } else { interval }
+    if saving() {
+        interval * SLOWDOWN
+    } else {
+        interval
+    }
 }
 
 /// The frame rate for an idle, decorative animation: smooth enough to look

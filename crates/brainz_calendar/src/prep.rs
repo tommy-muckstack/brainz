@@ -289,14 +289,13 @@ impl PrepState {
                 if !keep_going {
                     break;
                 }
-                let wait = if unreadable.load(std::sync::atomic::Ordering::Relaxed)
-                    && quick_retries < 6
-                {
-                    quick_retries += 1;
-                    UNREADABLE_RETRY
-                } else {
-                    crate::power::interval(POLL_INTERVAL)
-                };
+                let wait =
+                    if unreadable.load(std::sync::atomic::Ordering::Relaxed) && quick_retries < 6 {
+                        quick_retries += 1;
+                        UNREADABLE_RETRY
+                    } else {
+                        crate::power::interval(POLL_INTERVAL)
+                    };
                 cx.background_executor().timer(wait).await;
             }
         }));

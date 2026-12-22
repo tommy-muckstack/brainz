@@ -696,9 +696,9 @@ fn sidecar_rejects_newer_state_and_keeps_survive_clear() -> Result<()> {
         state.keep(Source::parse("Draft only"), None, now)
     })?;
     assert!(!state.enabled && !state.tabs);
-    let alias=temp.path().canonicalize()?.join("alias");
+    let alias = temp.path().canonicalize()?.join("alias");
     std::os::unix::fs::symlink(path.parent().context("folder")?, &alias)?;
-    assert!(read(&alias.join("state.json"),now).is_err());
+    assert!(read(&alias.join("state.json"), now).is_err());
     assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o077, 0);
     let state = update(&path, |state| {
         state.clear(now);

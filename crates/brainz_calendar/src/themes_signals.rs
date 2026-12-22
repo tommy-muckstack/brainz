@@ -2230,7 +2230,10 @@ pub fn load_signals_even_if_stale(repo: &Path, config: &BrainConfig) -> Result<(
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let signals: Signals =
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    anyhow::ensure!(signals.schema == SCHEMA, "Themes were saved by another Brainz version.");
+    anyhow::ensure!(
+        signals.schema == SCHEMA,
+        "Themes were saved by another Brainz version."
+    );
     let current = signals.source_fingerprint == source_fingerprint(repo, config)?;
     Ok((signals, current))
 }
