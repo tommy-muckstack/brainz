@@ -195,6 +195,70 @@ struct CaptureChecks {
         print("PASS Jira consent, site isolation, scoped upload, exact PNG and no retry after uncertain transfer")
     }
 
+    static func clipNamingChecks(_ root: URL) throws {
+        let folder = root.appendingPathComponent(UUID().uuidString)
+        let repo = folder.appendingPathComponent("brain")
+        try privateFolder(folder)
+        try privateFolder(repo)
+        guard let destination = BrainDestination(repo) else { throw CaptureError.invalidWorkspace }
+        let label = "Speaker 2"
+        let lines = [
+            MeetingLine(speaker: label, time: "00:04", text: "First person", voiceClip: 1),
+            MeetingLine(speaker: label, time: "00:09", text: "Second person", voiceClip: 0),
+            MeetingLine(speaker: label, time: "00:14", text: "Unreviewed"),
+            MeetingLine(speaker: "Speaker 20", time: "00:20", text: "Another person")
+        ]
+        let turns = TranscriptText.paragraphs(lines, oneGuest: false)
+        precondition(turns == lines)
+        let entry = Entry(id: UUID(), kind: .meeting, captured: formatter.string(from: Date()))
+        guard let note = try destination.save(entry: entry, title: "Review", notes: "", lines: lines) else {
+            throw CaptureError.invalidWorkspace
+        }
+        try Data(note.utf8).write(to: folder.appendingPathComponent("BrainNote.txt"))
+        let local = folder.appendingPathComponent("Text.md")
+        let library = folder.appendingPathComponent("Test-library.json")
+        let clips = [Speakers.Clip(start: 7.5, duration: 3, turns: ["00:09"]),
+                     Speakers.Clip(start: 2, duration: 2, turns: ["00:04"])]
+        func prepare(_ clips: [Speakers.Clip]?) throws {
+            try CallTranscript.write(turns, to: local)
+            try VoiceQuestions(title: "Review", questions: [
+                .init(label: label, embedding: Array(repeating: 0.1, count: 64), quote: "", candidates: [], clips: clips),
+                .init(label: "Speaker 3", embedding: [0, 1], quote: "", candidates: ["Invitee"])
+            ]).store(in: folder)
+        }
+        try prepare(clips)
+        let json = #"{"clips":[{"start":7.5,"duration":3},{"start":2,"duration":2}],"names":[" Morgan ","José"]}"#
+        let answer = try JSONDecoder().decode(VoiceNaming.Answer.self, from: Data(json.utf8))
+        try VoiceNaming.answer(folder, label: label, answer: answer, workspace: repo, library: library)
+        let text = try String(contentsOf: local, encoding: .utf8)
+        let shared = try String(contentsOf: repo.appendingPathComponent("meetings/transcripts/\(note)"), encoding: .utf8)
+        precondition(text.contains("**José · 00:04**") && text.contains("**Morgan · 00:09**"))
+        precondition(shared.contains("**00:04 · José**") && shared.contains("**00:09 · Morgan**"))
+        precondition(text.contains("**Speaker 2 · 00:14**") && shared.contains("**00:20 · Speaker 20**"))
+        precondition(!regular(library) && VoiceQuestions.load(folder)?.questions.map(\.label) == ["Speaker 3"])
+
+        try prepare(nil)
+        let legacy = [Speakers.Clip(start: 4, duration: 3), Speakers.Clip(start: 9.1, duration: 2)]
+        try VoiceNaming.answer(folder, label: label, answer: .init(clips: legacy, names: ["", "Lin"]),
+                               workspace: nil, library: library)
+        let partial = try String(contentsOf: local, encoding: .utf8)
+        precondition(partial.contains("**Speaker 2 · 00:04**") && partial.contains("**Lin · 00:09**") && !regular(library))
+        try prepare(nil)
+        let merged = [Speakers.Clip(start: 4, duration: 2), Speakers.Clip(start: 6, duration: 2)]
+        try VoiceNaming.answer(folder, label: label, answer: .init(clips: merged, names: ["Lin", "Mo"]),
+                               workspace: nil, library: library)
+        let ambiguous = try String(contentsOf: local, encoding: .utf8)
+        precondition(ambiguous.contains("**Speaker 2 · 00:04**") && ambiguous.contains("Clip 1 · 00:04 · Lin")
+                     && ambiguous.contains("Clip 2 · 00:06 · Mo") && !regular(library))
+        try prepare(clips)
+        let same = VoiceNaming.Answer(clips: clips, names: ["Lin", "Lin"])
+        try VoiceNaming.answer(folder, label: label, answer: same, workspace: nil, library: library)
+        let confirmed = try String(contentsOf: local, encoding: .utf8)
+        precondition(confirmed.contains("**Lin · 00:14**") && VoiceLibrary.load(library).profiles.map(\.name) == ["Lin"])
+        precondition(VoiceQuestions.load(folder)?.questions.map(\.label) == ["Speaker 3"])
+        print("PASS per-clip speaker names, split transcript turns, partial answers and voice learning")
+    }
+
     /// Spoken audio in the format screen capture saves comes back as
     /// timed lines with the right speaker.
     static func transcriptChecks(_ root: URL) async throws {
@@ -648,6 +712,7 @@ struct CaptureChecks {
         try privateFolder(root)
         defer { try? files.removeItem(at: root) }
 
+        try clipNamingChecks(root)
         try await libraryChecks(root)
         try await evidenceChecks(root)
         try await transcriptChecks(root)

@@ -112,6 +112,7 @@ struct MeetingLine: Equatable, Codable {
     let speaker: String
     let time: String
     let text: String
+    var voiceClip: Int? = nil
 }
 
 // Only remote speech can be named. A turn ends when the mic takes over.
@@ -1325,9 +1326,8 @@ final class BrainDestination {
         return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
     }
 
-    /// Replaces an existing file atomically: the old version stays until the new one is complete.
     /// Puts names in place of "Speaker N" in a meeting's Brain transcript.
-    func renameSpeakers(note name: String, _ renamed: [(String, String)]) throws {
+    func renameSpeakers(note name: String, transform: (String) -> String) throws {
         guard !name.contains("/"), name.hasSuffix(".md") else { return }
         try verify()
         let meetings = try subfolder("meetings", parent: directory)
@@ -1335,8 +1335,7 @@ final class BrainDestination {
         let transcripts = try subfolder("transcripts", parent: meetings)
         defer { close(transcripts) }
         guard let text = read(name, in: transcripts) else { return }
-        var next = text
-        for (from, to) in renamed { next = next.replacingOccurrences(of: " · \(from)**", with: " · \(to)**") }
+        let next = transform(text)
         if next != text { try replace(next, in: transcripts, name: name) }
     }
 
@@ -1529,6 +1528,8 @@ enum Speakers {
     struct Clip: Codable, Equatable {
         let start: Double
         let duration: Double
+        // Transcript timestamps include the recorder startup delay. Audio starts at zero.
+        var turns: [String]? = nil
     }
 
     // The mix starts with whichever track began first. The speaker analysis
@@ -1636,16 +1637,14 @@ enum Speakers {
         for voice in order where named[voice] == nil { numbers[voice] = "Speaker \(numbers.count + 2)" }
         let labels = owners.map { voice in voice.flatMap { named[$0] ?? numbers[$0] } ?? "Call" }
         var questions = [Question]()
-        if !open.isEmpty {
-            for voice in voices where named[voice] == nil {
-                guard let label = numbers[voice], let print = analysis.voices[voice] else { continue }
-                let said = zip(owners, phrases).filter { $0.0 == voice }.map { $0.1.2 }
-                let quote = said.first { $0.split(separator: " ").count >= 5 } ?? said.first ?? ""
-                questions.append(Question(label: label, embedding: print, quote: String(quote.prefix(160)),
-                                          candidates: Array(open.prefix(4)),
-                                          clips: clips(for: voice, segments: analysis.segments, offset: mixOffset,
-                                                       excluding: microphone)))
-            }
+        for voice in voices where named[voice] == nil {
+            guard let label = numbers[voice], let print = analysis.voices[voice] else { continue }
+            let said = zip(owners, phrases).filter { $0.0 == voice }.map { $0.1.2 }
+            let quote = said.first { $0.split(separator: " ").count >= 5 } ?? said.first ?? ""
+            questions.append(Question(label: label, embedding: print, quote: String(quote.prefix(160)),
+                                      candidates: Array(open.prefix(4)),
+                                      clips: clips(for: voice, segments: analysis.segments, offset: mixOffset,
+                                                   excluding: microphone)))
         }
         return Resolution(labels: labels, learned: learned, questions: questions)
     }
@@ -1732,7 +1731,7 @@ struct VoiceQuestions: Codable {
     func store(in folder: URL) throws {
         let url = folder.appendingPathComponent(Self.file)
         if questions.isEmpty {
-            try? FileManager.default.removeItem(at: url)
+            if regular(url) { try FileManager.default.removeItem(at: url) }
             return
         }
         try JSONEncoder().encode(self).write(to: url, options: .atomic)
@@ -1758,12 +1757,11 @@ struct VoiceQuestions: Codable {
         for position in questions.indices {
             questions[position].candidates.removeAll { $0.lowercased() == name.lowercased() }
         }
-        if questions.count == 1, questions[0].candidates.count == 1 {
+        if question.candidates.contains(name), questions.count == 1, questions[0].candidates.count == 1 {
             let last = questions.removeFirst()
             library.learn(.init(name: last.candidates[0], embedding: last.embedding, confirmed: false))
             renamed.append((last.label, last.candidates[0]))
         }
-        questions.removeAll { $0.candidates.isEmpty }
         return renamed
     }
 }
@@ -1815,7 +1813,7 @@ enum TranscriptText {
         for line in lines {
             let time = seconds(line.time)
             defer { previous = time }
-            guard let last = turns.last, last.speaker == line.speaker,
+            guard let last = turns.last, last.speaker == line.speaker, last.voiceClip == line.voiceClip,
                   oneGuest || line.speaker != "Call",
                   let time, let previous, let start = seconds(last.time),
                   (0...8).contains(time - previous), time - start <= 24,
@@ -1824,7 +1822,7 @@ enum TranscriptText {
                 continue
             }
             turns[turns.count - 1] = MeetingLine(speaker: last.speaker, time: last.time,
-                                                text: last.text + " " + line.text)
+                                                text: last.text + " " + line.text, voiceClip: line.voiceClip)
         }
         return turns
     }
@@ -1890,25 +1888,44 @@ enum CallTranscript {
                     labels = resolved.labels
                     resolution = resolved
                 }
-                for (index, (offset, _, text)) in phrases.enumerated() {
+                for (index, (offset, end, text)) in phrases.enumerated() {
                     let at = source.offset + offset
                     let override = source.speaker == "Call" ? speakers.name(at: clock(at)) : nil
                     let speaker = override ?? labels?[index] ?? source.speaker
+                    let clips = resolution?.questions.first { $0.label == speaker }?.clips ?? []
+                    let matches = clips.indices.filter { index in
+                        let clip = clips[index]
+                        return clip.start < end + mixOffset && clip.start + clip.duration > offset + mixOffset
+                    }
                     lines.append((at, MeetingLine(speaker: speaker, time: clock(at),
-                                                  text: TranscriptText.normalized(text, corrections))))
+                                                  text: TranscriptText.normalized(text, corrections),
+                                                  voiceClip: matches.count == 1 ? matches.first : nil)))
                 }
             } catch {
                 FileHandle.standardError.write(Data("Transcription failed for \(source.speaker).\n".utf8))
                 throw error
             }
         }
+        let sorted = lines.sorted { $0.0 < $1.0 }.map(\.1)
         if var library = voices, let resolution {
             for learned in resolution.learned { library.learn(learned) }
             if !resolution.learned.isEmpty { try? library.save() }
-            let remaining = Set(lines.map { $0.1.speaker })
-            try? VoiceQuestions(title: title, questions: resolution.questions.filter { remaining.contains($0.label) }).store(in: folder)
+            let turns = TranscriptText.paragraphs(sorted, oneGuest: guests.count == 1)
+            let questions = resolution.questions.compactMap { original -> Speakers.Question? in
+                var question = original
+                let spoken = turns.filter { $0.speaker == original.label }
+                guard !spoken.isEmpty else { return nil }
+                if var clips = question.clips {
+                    for index in clips.indices {
+                        clips[index].turns = spoken.filter { $0.voiceClip == index }.map(\.time)
+                    }
+                    question.clips = clips
+                }
+                return question
+            }
+            try? VoiceQuestions(title: title, questions: questions).store(in: folder)
         }
-        return lines.sorted { $0.0 < $1.0 }.map(\.1)
+        return sorted
     }
 
     static func clock(_ seconds: Double) -> String {
