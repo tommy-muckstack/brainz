@@ -49,10 +49,41 @@ struct ToolsChecks {
         precondition(Palette.colors("#fff").map(Palette.hex).first == "#FFFFFF")
         precondition(Palette.colors("#DE5278").map(Palette.hex).first == "#DE5278")
         precondition(Palette.colors("123456").count == 5)
+        try checkZones()
         checkAwake()
         checkWindows()
         try checkWorkspaces()
         print("Passed timer, conversion, time zone, palette, layout, pane assignment, split sizing, swap, rollback and restore checks")
+    }
+
+    static func checkZones() throws {
+        let local = TimeZone(identifier: "America/New_York")!
+        let dates = ISO8601DateFormatter()
+        let winter = dates.date(from: "2026-12-22T11:00:00Z")!
+        func convert(_ query: String, _ now: Date = winter) throws -> ZoneConversion {
+            try ZoneConversion.parse(query, now: now, local: local)
+        }
+        for input in ["Boston to Iceland, 9 am", "9am Boston to Iceland", "Boston 9 a.m. in Iceland", "9:00 ET → Reykjavík", "9am in Iceland"] {
+            let answer = try convert(input)
+            precondition(answer.from.zone == local && answer.to.zone.identifier == "Atlantic/Reykjavik")
+            precondition(answer.date == dates.date(from: "2026-12-22T14:00:00Z")!)
+            precondition(answer.difference == "5h ahead")
+        }
+        let summer = try convert("Boston to Iceland, 9 am", dates.date(from: "2026-07-01T12:00:00Z")!)
+        precondition(summer.summary.contains("Boston") && summer.summary.contains("Iceland") && summer.difference == "4h ahead")
+        let live = try convert("what time is it in Tokyo?")
+        precondition(live.date == winter && live.to.zone.identifier == "Asia/Tokyo")
+        let offset = try convert("14:30 UTC+05:30 to UTC")
+        precondition(offset.difference == "5h 30m behind")
+        let future = try convert("11:30pm in Houston, TX to Tokyo tomorrow")
+        precondition(stamp(future.date, in: future.to.zone, format: "yyyy-MM-dd HH:mm") == "2026-12-24 14:30")
+        let reverse = try convert("Iceland to Boston, midnight Friday")
+        precondition(stamp(reverse.date, in: local, format: "EEE HH:mm") == "Thu 19:00")
+        for invalid in ["Boston to Atlantis", "25:00 London", "9:60 am Tokyo", "0pm Boston", "Boston to", ""] {
+            precondition((try? convert(invalid)) == nil)
+        }
+        precondition((try? convert("Boston to UTC, 2:30am", dates.date(from: "2026-03-08T12:00:00Z")!)) == nil)
+        precondition((try? convert("Boston to UTC, 1:30am", dates.date(from: "2026-11-01T12:00:00Z")!)) == nil)
     }
 
     static func checkAwake() {

@@ -603,8 +603,202 @@ struct CountdownView: View {
     }
 }
 
+// Adapted from My Man's QuickTimeZone.swift (Apache-2.0, see third_party/myman).
+// Accept time-first and city-first queries, resolving the day in the source city.
+struct ZonePlace: Equatable {
+    let zone: TimeZone
+    let name: String
+
+    init(_ zone: TimeZone, name: String? = nil) {
+        self.zone = zone
+        self.name = name ?? zone.identifier.split(separator: "/").last.map(String.init)?
+            .replacingOccurrences(of: "_", with: " ") ?? zone.identifier
+    }
+
+    static func resolve(_ input: String, local: TimeZone) -> Self? {
+        let key = cityKey(input.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX")))
+        if ["here", "local", "my time"].contains(key) { return Self(local, name: "Your time") }
+        if let city = cityAliases[key], let zone = TimeZone(identifier: city.zone) {
+            return Self(zone, name: city.name)
+        }
+        if let id = aliases[key], let zone = TimeZone(identifier: id) {
+            let label = key.count <= 3 ? key.uppercased() : key.capitalized
+            return Self(zone, name: label)
+        }
+        let offsets = ["utc": 0, "gmt": 0, "est": -5, "edt": -4, "cst": -6, "cdt": -5,
+                       "mst": -7, "mdt": -6, "pst": -8, "pdt": -7]
+        if let hours = offsets[key], let zone = TimeZone(secondsFromGMT: hours * 3600) {
+            return Self(zone, name: key.uppercased())
+        }
+        if let offset = groups(#"^(?:utc|gmt)([+-])(\d{1,2})(?::(\d{2}))?$"#, key),
+           let hours = Int(offset[2]), let minutes = Int(offset[3].isEmpty ? "0" : offset[3]),
+           hours <= 14, minutes < 60, hours < 14 || minutes == 0,
+           let zone = TimeZone(secondsFromGMT: (offset[1] == "-" ? -1 : 1) * (hours * 3600 + minutes * 60)) {
+            return Self(zone, name: key.uppercased())
+        }
+        guard let id = identifiers[key], let zone = TimeZone(identifier: id) else { return nil }
+        return Self(zone)
+    }
+
+    private static let identifiers: [String: String] = {
+        var names = [String: [String]]()
+        for id in TimeZone.knownTimeZoneIdentifiers {
+            names[id.lowercased(), default: []].append(id)
+            if id.contains("/"), let city = id.split(separator: "/").last {
+                names[city.replacingOccurrences(of: "_", with: " ").lowercased(), default: []].append(id)
+            }
+        }
+        return names.compactMapValues { $0.count == 1 ? $0.first : nil }
+    }()
+
+    private static let aliases = [
+        "iceland": "Atlantic/Reykjavik", "reykjavik": "Atlantic/Reykjavik",
+        "new york": "America/New_York", "nyc": "America/New_York", "et": "America/New_York", "eastern": "America/New_York",
+        "los angeles": "America/Los_Angeles", "la": "America/Los_Angeles", "pt": "America/Los_Angeles", "pacific": "America/Los_Angeles",
+        "san francisco": "America/Los_Angeles", "chicago": "America/Chicago", "ct": "America/Chicago",
+        "denver": "America/Denver", "mt": "America/Denver", "london": "Europe/London", "uk": "Europe/London",
+        "paris": "Europe/Paris", "france": "Europe/Paris", "berlin": "Europe/Berlin", "germany": "Europe/Berlin",
+        "india": "Asia/Kolkata", "ist": "Asia/Kolkata", "delhi": "Asia/Kolkata", "mumbai": "Asia/Kolkata",
+        "tokyo": "Asia/Tokyo", "japan": "Asia/Tokyo", "china": "Asia/Shanghai", "beijing": "Asia/Shanghai",
+        "dubai": "Asia/Dubai", "singapore": "Asia/Singapore", "sydney": "Australia/Sydney",
+        "auckland": "Pacific/Auckland", "new zealand": "Pacific/Auckland"
+    ]
+
+    /// IANA uses representative cities: Houston and DC don't have their own
+    /// identifiers. Resolve common destinations to regional rules, not fixed
+    /// offsets, and keep the requested city's name on the answer.
+    private static let cityAliases: [String: (zone: String, name: String)] = [
+        "houston": ("America/Chicago", "Houston"),
+        "houston tx": ("America/Chicago", "Houston"),
+        "houston texas": ("America/Chicago", "Houston"),
+        "dallas": ("America/Chicago", "Dallas"),
+        "austin": ("America/Chicago", "Austin"),
+        "san antonio": ("America/Chicago", "San Antonio"),
+        "fort worth": ("America/Chicago", "Fort Worth"),
+        "dc": ("America/New_York", "Washington, DC"),
+        "washington dc": ("America/New_York", "Washington, DC"),
+        "washington d c": ("America/New_York", "Washington, DC"),
+        "district of columbia": ("America/New_York", "Washington, DC"),
+        "boston": ("America/New_York", "Boston"),
+        "philadelphia": ("America/New_York", "Philadelphia"),
+        "philly": ("America/New_York", "Philadelphia"),
+        "baltimore": ("America/New_York", "Baltimore"),
+        "atlanta": ("America/New_York", "Atlanta"),
+        "miami": ("America/New_York", "Miami"),
+        "orlando": ("America/New_York", "Orlando"),
+        "tampa": ("America/New_York", "Tampa"),
+        "charlotte": ("America/New_York", "Charlotte"),
+        "raleigh": ("America/New_York", "Raleigh"),
+        "pittsburgh": ("America/New_York", "Pittsburgh"),
+        "new york city": ("America/New_York", "New York"),
+        "nashville": ("America/Chicago", "Nashville"),
+        "memphis": ("America/Chicago", "Memphis"),
+        "new orleans": ("America/Chicago", "New Orleans"),
+        "minneapolis": ("America/Chicago", "Minneapolis"),
+        "st louis": ("America/Chicago", "St. Louis"),
+        "saint louis": ("America/Chicago", "St. Louis"),
+        "kansas city": ("America/Chicago", "Kansas City"),
+        "milwaukee": ("America/Chicago", "Milwaukee"),
+        "oklahoma city": ("America/Chicago", "Oklahoma City"),
+        "salt lake city": ("America/Denver", "Salt Lake City"),
+        "slc": ("America/Denver", "Salt Lake City"),
+        "seattle": ("America/Los_Angeles", "Seattle"),
+        "portland": ("America/Los_Angeles", "Portland"),
+        "portland oregon": ("America/Los_Angeles", "Portland"),
+        "portland maine": ("America/New_York", "Portland, Maine"),
+        "las vegas": ("America/Los_Angeles", "Las Vegas"),
+        "san diego": ("America/Los_Angeles", "San Diego"),
+        "san jose": ("America/Los_Angeles", "San Jose"),
+        "sacramento": ("America/Los_Angeles", "Sacramento"),
+        "oakland": ("America/Los_Angeles", "Oakland"),
+        "sf": ("America/Los_Angeles", "San Francisco"),
+        "ottawa": ("America/Toronto", "Ottawa"),
+        "calgary": ("America/Edmonton", "Calgary"),
+        "manchester": ("Europe/London", "Manchester"),
+        "edinburgh": ("Europe/London", "Edinburgh")
+    ]
+
+    private static func cityKey(_ text: String) -> String {
+        text.replacingOccurrences(of: ".", with: "")
+            .replacingOccurrences(of: ",", with: " ")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    fileprivate static func groups(_ pattern: String, _ text: String) -> [String]? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
+        return (0..<match.numberOfRanges).map { Range(match.range(at: $0), in: text).map { String(text[$0]) } ?? "" }
+    }
+}
+
+struct ZoneConversion {
+    var from: ZonePlace
+    var to: ZonePlace
+    var date: Date
+
+    struct Problem: Error { let hint: String }
+
+    static func parse(_ input: String, now: Date = Date(), local: TimeZone = .current) throws -> Self {
+        let example = Problem(hint: "Try “Boston to Iceland, 9 am” or “14:30 London to Tokyo”.")
+        guard input.utf8.count <= 200 else { throw example }
+        var text = input.lowercased().replacingOccurrences(of: "→", with: " to ")
+            .replacingOccurrences(of: "->", with: " to ")
+            .replacingOccurrences(of: #"[.,?]"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\b([ap])\s+m\b"#, with: "$1m", options: .regularExpression)
+            .replacingOccurrences(of: #"\b(?:what time is it|current time|time in|convert|from|at|now)\b"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\bnoon\b"#, with: "12pm", options: .regularExpression)
+            .replacingOccurrences(of: #"\bmidnight\b"#, with: "12am", options: .regularExpression)
+        let days = ["sunday","monday","tuesday","wednesday","thursday","friday","saturday"]
+        let day = ZonePlace.groups(#"\b(today|tomorrow|yesterday|"# + days.joined(separator: "|") + #")\b"#, text)?[1]
+        if let day { text = text.replacingOccurrences(of: day, with: " ") }
+        let clock = ZonePlace.groups(#"(?:^|\s)(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?=\s|$)"#, text)
+        if let clock, let match = text.range(of: clock[0]) { text.replaceSubrange(match, with: " ") }
+        text = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if text.hasPrefix("in ") || text.hasPrefix("to ") { text.removeFirst(3) }
+        let pair = ZonePlace.groups(#"^(.+?) (?:to|in) (.+)$"#, text)
+        guard let from = ZonePlace.resolve(pair?[1] ?? "here", local: local),
+              let to = ZonePlace.resolve(pair?[2] ?? text, local: local) else { throw example }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = from.zone
+        let shift: Int
+        if let day, let weekday = days.firstIndex(of: day) {
+            shift = (weekday + 1 - calendar.component(.weekday, from: now) + 7) % 7
+        } else { shift = day == "tomorrow" ? 1 : day == "yesterday" ? -1 : 0 }
+        guard let base = calendar.date(byAdding: .day, value: shift, to: now) else { throw example }
+        guard let clock else { return Self(from: from, to: to, date: base) }
+        guard var hour = Int(clock[1]), let minute = Int(clock[2].isEmpty ? "0" : clock[2]), minute < 60,
+              clock[3].isEmpty ? (0...23).contains(hour) : (1...12).contains(hour) else {
+            throw Problem(hint: "Use a valid time such as 9 am or 14:30.")
+        }
+        if !clock[3].isEmpty { hour = hour % 12 + (clock[3] == "pm" ? 12 : 0) }
+        func instant(_ policy: Calendar.RepeatedTimePolicy) -> Date? {
+            calendar.date(bySettingHour: hour, minute: minute, second: 0, of: base,
+                          matchingPolicy: .strict, repeatedTimePolicy: policy)
+        }
+        guard let date = instant(.first), calendar.isDate(date, inSameDayAs: base) else {
+            throw Problem(hint: "The clocks skip that time in \(from.name). Try another time.")
+        }
+        guard date == instant(.last) else {
+            throw Problem(hint: "That time occurs twice in \(from.name). Use a UTC offset.")
+        }
+        return Self(from: from, to: to, date: date)
+    }
+
+    var difference: String {
+        let minutes = (to.zone.secondsFromGMT(for: date) - from.zone.secondsFromGMT(for: date)) / 60
+        guard minutes != 0 else { return "Same time" }
+        let duration = [abs(minutes) >= 60 ? "\(abs(minutes) / 60)h" : "",
+                        minutes % 60 != 0 ? "\(abs(minutes) % 60)m" : ""].filter { !$0.isEmpty }.joined(separator: " ")
+        return duration + (minutes > 0 ? " ahead" : " behind")
+    }
+
+    var summary: String {
+        [from, to].map { "\($0.name) · \(stamp(date, in: $0.zone))" }.joined(separator: " → ")
+    }
+}
+
 struct ZoneChooser: View {
-    @Binding var zone: TimeZone
+    @Binding var place: ZonePlace
     @Stored private var search = ""
     @Stored private var choosing = false
     let date: Date
@@ -626,12 +820,12 @@ struct ZoneChooser: View {
             choosing = true
         } label: {
             HStack {
-                Text(zone.identifier.split(separator: "/").last.map(String.init)?.replacingOccurrences(of: "_", with: " ") ?? zone.identifier)
+                Text(place.name)
                     .lineLimit(1).truncationMode(.tail)
                 Image(systemName: "chevron.down").font(.caption)
             }
         }
-        .accessibilityLabel("\(label) time zone, \(zone.identifier)")
+        .accessibilityLabel("\(label) time zone, \(place.zone.identifier)")
         .popover(isPresented: $choosing) {
             VStack {
                 TextField("Find a city or region", text: $search)
@@ -641,7 +835,7 @@ struct ZoneChooser: View {
                         ForEach(choices, id: \.self) { id in
                             if let choice = TimeZone(identifier: id) {
                                 Button {
-                                    zone = choice
+                                    place = ZonePlace(choice)
                                     choosing = false
                                 } label: {
                                     HStack {
@@ -660,39 +854,85 @@ struct ZoneChooser: View {
 }
 
 struct ZoneView: View {
-    @Stored private var date = Date()
-    @Stored private var from = TimeZone.current
-    @Stored private var to = TimeZone(identifier: TimeZone.current.identifier == "Europe/London" ? "America/New_York" : "Europe/London") ?? .gmt
+    @FocusState private var typing: Bool
+    var active: Bool
+    @Stored private var query = ""
+    @Stored private var result = ZoneConversion(from: ZonePlace(.current),
+        to: ZonePlace(TimeZone(identifier: TimeZone.current.identifier == "Europe/London" ? "America/New_York" : "Europe/London") ?? .gmt),
+        date: Date())
+    @Stored private var problem: String?
     var copy: (String) -> Void
+
+    private func update(_ input: String) {
+        query = input
+        problem = nil
+        guard !input.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        do { result = try ZoneConversion.parse(input) }
+        catch { problem = (error as? ZoneConversion.Problem)?.hint ?? "Check the time and places." }
+    }
+
+    private func card(_ place: Binding<ZonePlace>, destination: Bool) -> some View {
+        let zone = place.wrappedValue.zone
+        let date = result.date
+        return VStack(alignment: .leading, spacing: 3) {
+            ZoneChooser(place: Binding(get: { place.wrappedValue }, set: { update(""); place.wrappedValue = $0 }),
+                        date: date, label: destination ? "To" : "From")
+                .buttonStyle(.plain).font(.system(size: 13, weight: .semibold))
+            Text(stamp(date, in: zone, format: "h:mm a"))
+                .font(.system(size: 27, weight: .semibold, design: .rounded)).monospacedDigit()
+            Text(stamp(date, in: zone, format: "EEE, MMM d · z"))
+                .font(.system(size: 12)).foregroundStyle(.secondary)
+        }
+        .lineLimit(1).minimumScaleFactor(0.85)
+        .padding(.horizontal, 13).frame(maxWidth: .infinity, minHeight: 94, alignment: .leading)
+        .background(destination ? Color.accentColor.opacity(0.13) : Color.primary.opacity(0.05),
+                    in: RoundedRectangle(cornerRadius: 12))
+    }
+
     var body: some View {
-        VStack(spacing: 16) {
-            HStack {
-                ZoneChooser(zone: $from, date: date, label: "From")
-                Spacer()
-                DatePicker("Source date and time", selection: $date, displayedComponents: [.date, .hourAndMinute])
-                    .labelsHidden().environment(\.timeZone, from)
-            }
-            HStack {
-                Button { (from, to) = (to, from) } label: { Image(systemName: "arrow.up.arrow.down") }
-                    .accessibilityLabel("Swap time zones")
-                Divider().frame(height: 16)
-                Text(stamp(date, in: from, format: "ZZZZ")).foregroundStyle(.secondary)
-                Spacer()
-                Button("Now") { date = Date() }
-            }
-            Divider()
-            HStack {
-                ZoneChooser(zone: $to, date: date, label: "To")
-                Spacer()
-                Text(stamp(date, in: to, format: "ZZZZ")).foregroundStyle(.secondary)
-            }
-            HStack {
-                VStack(alignment: .leading) {
-                    Text(stamp(date, in: to, format: "h:mm a")).font(.system(size: 30, weight: .medium, design: .rounded))
-                    Text(stamp(date, in: to, format: "EEEE, MMM d, yyyy")).foregroundStyle(.secondary)
+        VStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "globe").foregroundStyle(.secondary)
+                TextField("Boston to Iceland, 9 am", text: Binding(get: { query }, set: update))
+                    .textFieldStyle(.plain).font(.system(size: 15)).accessibilityLabel("Convert time between places")
+                    .focused($typing)
+                    .onChange(of: active) { enabled in typing = enabled }
+                    .onAppear { if active { typing = true } }
+                    .onSubmit { update(query) }
+                if !query.isEmpty {
+                    Button { update("") } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                        .buttonStyle(.plain).accessibilityLabel("Clear query")
                 }
-                Spacer()
-                Button("Copy") { copy("\(from.identifier) \(stamp(date, in: from)) → \(to.identifier) \(stamp(date, in: to))") }
+            }
+            .padding(.horizontal, 11).frame(height: 36)
+            .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+            if let problem {
+                Text(problem).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                HStack {
+                    ForEach(["9 am ET to PT", "Time in Reykjavík", "London to Tokyo, noon"], id: \.self) { sample in
+                        Button(sample) { update(sample) }
+                    }
+                }.controlSize(.small)
+            } else {
+                HStack(spacing: 9) {
+                    card($result.from, destination: false)
+                    Button {
+                        update("")
+                        (result.from, result.to) = (result.to, result.from)
+                    } label: {
+                        Image(systemName: "arrow.left.arrow.right").frame(width: 28, height: 32)
+                    }.buttonStyle(.plain).accessibilityLabel("Swap time zones")
+                    card($result.to, destination: true)
+                }
+                HStack(spacing: 8) {
+                    DatePicker("Source date and time", selection: Binding(get: { result.date }, set: { update(""); result.date = $0 }),
+                               displayedComponents: [.date, .hourAndMinute])
+                        .labelsHidden().environment(\.timeZone, result.from.zone).controlSize(.small)
+                    Button("Now") { update(""); result.date = Date() }.controlSize(.small)
+                    Spacer(minLength: 0)
+                    Text(result.difference).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                    Button("Copy") { copy(result.summary) }
+                }
             }
         }
     }
@@ -817,7 +1057,7 @@ struct ToolsPanel: View {
             ZStack(alignment: .top) {
                 CountdownView(shelf: shelf).visible(shelf.tab == .timer)
                 if shelf.tab == .awake { KeepAwakeView(awake: shelf.awake) }
-                ZoneView(copy: copy).visible(shelf.tab == .zones)
+                ZoneView(active: shelf.tab == .zones, copy: copy).visible(shelf.tab == .zones)
                 UnitView(copy: copy).visible(shelf.tab == .units)
                 PaletteView(copy: copy).visible(shelf.tab == .palette)
                 if shelf.tab == .windows { WindowsView(manager: shelf.windows) }
