@@ -702,7 +702,7 @@ fn recap_prompt(event: &CalendarEvent, notetakers: &[&str]) -> String {
         )
     };
     format!(
-        "Brainz recorded my \"{}\" meeting ({}) and saved its note in my Brain under meetings/. Open that note and add, at the top under the title: ## Summary (3-5 bullets), ## Decisions, and ## Action items as checkboxes, \"- [ ] Owner — task (due date if said)\". Use only what the transcript, my notes and cited sources say, and mark anything unclear. Keep everything already in the note as it is.{people}{merge}",
+        "Brainz recorded my \"{}\" meeting ({}) and saved its note in my Brain under meetings/. Open that note and add, at the top under the title: ## Summary (3-5 bullets), ## Decisions, ## Action items as checkboxes (mine as \"- [ ] me: task due YYYY-MM-DD\", everyone else's as \"- [ ] Name: task due YYYY-MM-DD\", leaving out \"due\" when no date was said, so Brainz can remind me), and ## Recap email: a short draft to the attendees with the decisions and who owes what, for me to review and send myself. Never send it. Use only what the transcript, my notes and cited sources say, and mark anything unclear. Keep everything already in the note as it is.{people}{merge}",
         event.title.trim(),
         event.start.format("%a %b %-d, %-I:%M %p"),
     )

@@ -63,6 +63,31 @@ const DEFAULTS: &[DefaultPrompt] = &[
         body: "Start with the team's metric definitions. Search Brain notes for growth metrics when permitted. Treat proposed metrics as provisional. Follow the approved report IDs, segments, time zones, denominators, exclusions and reporting cadence listed below. Use the fewest targeted read calls possible, favor a saved dashboard or sheet covering multiple metrics. Verify actual results for each metric before charting it. Separate usage, activation and paid outcomes. Compare complete periods at the same maturity, flag changes to tracking, and cite the report and as-of date under each chart. Lead with the decision and the largest reliable change. End with a short coverage note for any metric you could not verify and the source needed. Never infer a measure from a similarly named metric.\n\n## My definitions and saved reports\n\nAdd metric names, definitions and saved source IDs here. Keep credentials out of this file.",
     },
     DefaultPrompt {
+        filename: "Promises.md",
+        frontmatter: "id: promises\ntrigger: schedule\nschedule: daily 08:30\nsources: brain, connectors\nenabled: false\nmanual: true",
+        body: "List what I promised other people that is still open: things I said I'd do, send or decide in meetings, email and chat from the last 14 days. For each: who it's for, what, when it's due, and where I said it. Put overdue and due-within-two-days first. Skip anything already done.",
+    },
+    DefaultPrompt {
+        filename: "Waiting on.md",
+        frontmatter: "id: waiting-on\ntrigger: schedule\nschedule: daily 10:30\nsources: brain, connectors\nenabled: false\nmanual: true",
+        body: "Find threads where I asked someone for something and haven't had a reply in 3 or more working days. For each: who, what I asked, when, and a short, friendly nudge I could send. Only the ones that still matter; skip newsletters and automated mail.",
+    },
+    DefaultPrompt {
+        filename: "Keep in touch.md",
+        frontmatter: "id: keep-in-touch\ntrigger: schedule\nschedule: weekly tue 09:00\nsources: brain, connectors\nenabled: false\nmanual: true",
+        body: "Find up to 5 people who matter to my work or life whom I haven't been in touch with for a while (customers, partners, advisers, friends in my notes). For each: who they are, when we last spoke and about what, and one natural reason to reach out now.",
+    },
+    DefaultPrompt {
+        filename: "Week ahead.md",
+        frontmatter: "id: week-ahead\ntrigger: schedule\nschedule: weekly mon 07:30\nsources: brain, calendar\nenabled: false\nmanual: true",
+        body: "Look at my calendar for the week. Say how many hours are in meetings versus free, which days are overloaded, which meetings look skippable or could be shorter or async, and where to block 2-hour focus slots. Suggest; don't change anything.",
+    },
+    DefaultPrompt {
+        filename: "Friday review.md",
+        frontmatter: "id: friday-review\ntrigger: schedule\nschedule: weekly fri 15:30\nsources: brain, calendar, connectors\nenabled: false\nmanual: true",
+        body: "Write my week in review: what got done and decided, what slipped, promises still open, who I'm waiting on, and the meetings and prep coming up next week. End with the three things that matter most next week.",
+    },
+    DefaultPrompt {
         filename: "Daily review.md",
         frontmatter: "id: daily-review\ntrigger: schedule\nschedule: daily 09:00\nenabled: false\nmanual: true",
         body: "Review recent Brain notes and summarize important updates, unresolved questions, and suggested next steps. Cite the source files and keep observations separate from recommendations.",
@@ -84,6 +109,9 @@ pub(crate) struct Prompt {
     pub match_rule: String,
     pub contains: Vec<String>,
     pub schedule: Option<String>,
+    /// Where a scheduled prompt may look: `brain` notes, upcoming `calendar`
+    /// events, and read-only use of `connectors` like email and chat.
+    pub sources: Vec<String>,
     pub enabled: bool,
     pub manual: bool,
     pub body: String,
@@ -212,6 +240,16 @@ fn parse(path: &Path) -> Result<Prompt> {
             })
             .unwrap_or_default(),
         schedule: fields.get("schedule").map(|value| value.to_string()),
+        sources: fields
+            .get("sources")
+            .map(|items| {
+                items
+                    .split(',')
+                    .map(|item| item.trim().to_lowercase())
+                    .filter(|item| !item.is_empty())
+                    .collect()
+            })
+            .unwrap_or_else(|| vec!["brain".to_owned()]),
         enabled: fields.get("enabled").is_some_and(|value| *value == "true"),
         manual: fields.get("manual").is_some_and(|value| *value == "true"),
         body,
@@ -371,9 +409,25 @@ pub(crate) fn scheduled(brain: &Path) -> Result<Vec<Prompt>> {
         .collect())
 }
 
+/// Whether a `daily HH:MM` or `weekly <day> HH:MM` schedule has come
+/// round today. Each prompt runs at most once a day, tracked by the caller.
 pub(crate) fn schedule_due(schedule: &str, now: chrono::DateTime<Local>) -> Result<bool> {
-    let Some(time) = schedule.strip_prefix("daily ") else {
-        bail!("Unsupported schedule `{schedule}`; use `daily HH:MM`")
+    use chrono::Datelike as _;
+    let time = if let Some(time) = schedule.strip_prefix("daily ") {
+        time
+    } else if let Some(rest) = schedule.strip_prefix("weekly ") {
+        let (day, time) = rest
+            .split_once(' ')
+            .with_context(|| format!("Unsupported schedule `{schedule}`"))?;
+        let day: chrono::Weekday = day
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Unknown day `{day}` in `{schedule}`"))?;
+        if now.weekday() != day {
+            return Ok(false);
+        }
+        time
+    } else {
+        bail!("Unsupported schedule `{schedule}`; use `daily HH:MM` or `weekly fri HH:MM`")
     };
     let time = NaiveTime::parse_from_str(time, "%H:%M")?;
     Ok(now.time() >= time)
@@ -382,6 +436,20 @@ pub(crate) fn schedule_due(schedule: &str, now: chrono::DateTime<Local>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weekly_schedules_run_only_on_their_day() -> Result<()> {
+        use chrono::TimeZone as _;
+        // 2026-12-25 is a Friday.
+        let friday = Local.with_ymd_and_hms(2026, 12, 25, 16, 0, 0).unwrap();
+        let thursday = Local.with_ymd_and_hms(2026, 12, 24, 16, 0, 0).unwrap();
+        assert!(schedule_due("weekly fri 15:30", friday)?);
+        assert!(!schedule_due("weekly fri 15:30", thursday)?);
+        assert!(!schedule_due("weekly fri 17:00", friday)?);
+        assert!(schedule_due("daily 08:30", thursday)?);
+        assert!(schedule_due("weekly someday 08:30", friday).is_err());
+        Ok(())
+    }
 
     #[test]
     fn edits_and_schedules_belong_to_one_local_user_and_workspace() -> Result<()> {
