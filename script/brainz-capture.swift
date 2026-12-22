@@ -774,7 +774,7 @@ struct BrainzCapture {
     /// The screenshot editor, in its own window until it closes.
     @MainActor static func openEditor(_ file: URL) {
         let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
+        app.setActivationPolicy(.accessory)
         guard let image = NSImage(contentsOf: file) else {
             FileHandle.standardError.write(Data("unreadableImage\n".utf8))
             exit(1)

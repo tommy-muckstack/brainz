@@ -103,10 +103,11 @@ cat > "$helper_plist" <<'PLIST'
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>app.brainz.desktop.calendar</string>
 <key>CFBundleName</key><string>brainz-calendar</string>
+<key>LSUIElement</key><true/>
 <key>NSCalendarsFullAccessUsageDescription</key><string>Brainz shows upcoming events and can move an invite after your approval.</string>
 </dict></plist>
 PLIST
-if [[ ! -x "$repository/target/brainz-calendar" || "script/brainz-calendar.swift" -nt "$repository/target/brainz-calendar" ]]; then
+if [[ ! -x "$repository/target/brainz-calendar" || "script/brainz-calendar.swift" -nt "$repository/target/brainz-calendar" || "script/brainz-local" -nt "$repository/target/brainz-calendar" ]]; then
     swiftc -O -module-cache-path "$repository/target/brainz-swift-cache" \
         -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$helper_plist" \
         -o "$repository/target/brainz-calendar" script/brainz-calendar.swift
@@ -120,7 +121,7 @@ import plistlib, sys
 with open(sys.argv[1], 'rb') as file:
     info = plistlib.load(file)
 capture = {key: value for key, value in info.items() if key.endswith('UsageDescription')}
-capture.update(CFBundleIdentifier='app.brainz.desktop.capture', CFBundleName='Brainz Capture')
+capture.update(CFBundleIdentifier='app.brainz.desktop.capture', CFBundleName='Brainz Capture', LSUIElement=True)
 with open(sys.argv[2], 'wb') as file:
     plistlib.dump(capture, file)
 PYTHON
@@ -140,6 +141,8 @@ from pathlib import Path
 import plistlib, sys
 data = Path(sys.argv[1]).read_bytes()
 info = plistlib.loads(data)
+if info.get("LSUIElement") is not True:
+    raise SystemExit("Capture helper must start without a separate Dock icon")
 for key in ('NSCameraUsageDescription', 'NSMicrophoneUsageDescription', 'NSAudioCaptureUsageDescription'):
     if not info.get(key, '').strip():
         raise SystemExit(f'Missing capture permission description: {key}')

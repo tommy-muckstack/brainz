@@ -232,7 +232,7 @@ struct CaptureLibrary: View {
 
     @MainActor static func open(root: URL, name: String) async {
         let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
+        app.setActivationPolicy(.accessory)
         let menu = NSMenu()
         let file = NSMenu(title: "File")
         file.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
