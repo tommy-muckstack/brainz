@@ -7118,11 +7118,11 @@ impl ThreadView {
                                             if let Some(text) = Self::get_agent_message_content(
                                                 entries, entry_ix, cx,
                                             ) {
-                                                // Plain text, so it pastes cleanly
-                                                // into mail and docs.
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    markdown::markdown_to_plain_text(&text),
-                                                ));
+                                                markdown::copy_markdown(
+                                                    &text,
+                                                    &markdown::markdown_to_plain_text(&text),
+                                                    cx,
+                                                );
                                             }
                                         })
                                 })),
@@ -7701,7 +7701,7 @@ impl ThreadView {
                     let entries = this.thread.read(cx).entries();
                     if let Some(text) = Self::get_agent_message_content(entries, response_index, cx)
                     {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        markdown::copy_markdown(&text, &text, cx);
                         telemetry::event!("Brainz Chat Copied", scope = "message");
                     }
                 }))
@@ -8554,7 +8554,7 @@ impl ThreadView {
                                     if let Some(text) =
                                         Self::get_agent_message_content(entries, entry_ix, cx)
                                     {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                        markdown::copy_markdown(&text, &text, cx);
                                         telemetry::event!("Brainz Chat Copied", scope = "message");
                                     }
                                 });
@@ -8604,10 +8604,15 @@ impl ThreadView {
                             .separator()
                         })
                         .when_some(selected_text, |menu, selected_text| {
+                            let source = selected_markdown.clone();
                             menu.entry("Copy", Some(Box::new(markdown::Copy)), move |_, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    selected_text.to_string(),
-                                ));
+                                if let Some(source) = &source {
+                                    markdown::copy_markdown(source, &selected_text, cx);
+                                } else {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        selected_text.to_string(),
+                                    ));
+                                }
                                 telemetry::event!("Brainz Chat Copied", scope = "selection");
                             })
                         })
