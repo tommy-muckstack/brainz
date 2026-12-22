@@ -477,6 +477,49 @@ struct CaptureChecks {
         precondition(text.string.hasSuffix("- [ ] Follow up\n"))
     }
 
+    static func recordingWatchChecks(_ root: URL) throws {
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        var watch = RecordingWatch(lastCall: start, lastSound: start, started: start)
+        let at = { (seconds: TimeInterval) in start.addingTimeInterval(seconds) }
+        // A call app that never showed up can't end the call.
+        precondition(watch.reasonToStop(callApps: [], mic: 0.5, call: 0.5, paused: false, now: at(30)) == nil)
+        precondition(watch.reasonToStop(callApps: ["us.zoom.xos"], mic: 0.5, call: 0.5, paused: false, now: at(40)) == nil)
+        precondition(watch.reasonToStop(callApps: [], mic: 0.5, call: 0.5, paused: false, now: at(50)) == nil)
+        precondition(watch.reasonToStop(callApps: [], mic: 0.5, call: 0.5, paused: false, now: at(61)) == "Call ended")
+        watch.keep(now: at(61))
+        precondition(watch.reasonToStop(callApps: [], mic: 0.5, call: 0.5, paused: false, now: at(90)) == nil)
+        // Five quiet minutes stop it, unless paused on purpose.
+        precondition(watch.reasonToStop(callApps: [], mic: 0, call: 0, paused: false, now: at(90 + 299)) == nil)
+        precondition(watch.reasonToStop(callApps: [], mic: 0, call: 0, paused: false, now: at(90 + 301)) == "No one's talking")
+        var paused = RecordingWatch(lastCall: start, lastSound: start, started: start)
+        precondition(paused.reasonToStop(callApps: [], mic: 0, call: 0, paused: true, now: at(600)) == nil)
+        var check = RecordingWatch(lastCall: start, lastSound: start, started: start)
+        precondition(check.soundCheck(mic: 0, call: 0, micOnly: false, paused: false, muted: true, now: at(1)) == "Your mic is muted in Sound settings")
+        precondition(check.soundCheck(mic: 0, call: 0, micOnly: false, paused: false, muted: false, now: at(10)) == nil)
+        precondition(check.soundCheck(mic: 0, call: 0, micOnly: false, paused: false, muted: false, now: at(25))?.hasPrefix("Brainz can't hear your mic") == true)
+        precondition(check.soundCheck(mic: 0.5, call: 0, micOnly: true, paused: false, muted: false, now: at(200)) == nil)
+
+        // Cutting keeps the length and silences only the chosen stretch.
+        let url = root.appendingPathComponent("Track.caf")
+        let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1)!
+        let frames = 3 * 48000
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))!
+            buffer.frameLength = AVAudioFrameCount(frames)
+            for frame in 0..<frames { buffer.floatChannelData![0][frame] = 0.5 }
+            precondition(audioLevel(buffer) > 0.5)
+            try file.write(from: buffer)
+        }
+        try silence(url, trackStart: 100, cuts: [(101, 102)])
+        let read = try AVAudioFile(forReading: url)
+        precondition(read.length == AVAudioFramePosition(frames))
+        let samples = AVAudioPCMBuffer(pcmFormat: read.processingFormat, frameCapacity: AVAudioFrameCount(frames))!
+        try read.read(into: samples)
+        let data = samples.floatChannelData![0]
+        precondition(data[24000] == 0.5 && data[72000] == 0 && data[120000] == 0.5)
+    }
+
     static func transcriptTextChecks() {
         let sample = "Acme Labs and acmelabs, acme-labs. Check acme laboratories. Pay $5."
         let words = ["acme labs": "AcmeLabs", "pay": "Pay $1\\"]
@@ -576,6 +619,16 @@ struct CaptureChecks {
         gate.blank()
         precondition(!gate.sharing && !gate.active)
         transcriptTextChecks()
+        do {
+            let scratch = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try files.createDirectory(at: scratch, withIntermediateDirectories: true)
+            defer { try? files.removeItem(at: scratch) }
+            try recordingWatchChecks(scratch)
+            if ProcessInfo.processInfo.environment["BRAINZ_RECORDING_CHECKS_ONLY"] == "1" {
+                print("recording checks passed")
+                return
+            }
+        }
         try setupChecks()
         if let folder = ProcessInfo.processInfo.environment["BRAINZ_CHROME_IMAGES"] {
             VideoChromeImages.write(to: URL(fileURLWithPath: folder))

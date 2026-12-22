@@ -335,6 +335,10 @@ pub(super) struct LiveCall {
 }
 
 impl Recorder {
+    pub(super) fn is_recording(&self) -> bool {
+        self.active.is_some()
+    }
+
     pub(super) fn meeting_in_progress(&self) -> bool {
         // The helper returns only after the audio export and local save finish.
         matches!(self.active, Some((Kind::Meeting, _)))
@@ -454,6 +458,51 @@ fn capture_root() -> PathBuf {
     util::paths::home_dir().join("Library/Application Support/Brainz/Captures")
 }
 
+/// Deletes the audio of calls older than `max_age` whose note and transcript
+/// went to a Brain, so the words stay and only the sound goes. Recordings
+/// kept on this Mac only are left alone: their audio may be the only copy.
+pub(crate) fn delete_old_call_audio(max_age: chrono::Duration) -> Result<usize> {
+    delete_old_call_audio_in(&capture_root(), Local::now() - max_age)
+}
+
+fn delete_old_call_audio_in(root: &Path, before: DateTime<Local>) -> Result<usize> {
+    let mut deleted = 0;
+    let Ok(scopes) = fs::read_dir(root) else {
+        return Ok(0);
+    };
+    for scope in scopes.flatten() {
+        if !scope.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(folders) = fs::read_dir(scope.path()) else {
+            continue;
+        };
+        for folder in folders.flatten() {
+            let folder = folder.path();
+            let Some(entry) = capture_entry(&folder) else {
+                continue;
+            };
+            if entry.kind != Kind::Meeting
+                || entry.captured >= before
+                || read_private(&folder.join("BrainNote.txt"), 512).is_none()
+            {
+                continue;
+            }
+            for name in ["Meeting.m4a", "Microphone.caf", "System.caf"] {
+                let path = folder.join(name);
+                if path
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.is_file())
+                {
+                    fs::remove_file(&path)?;
+                    deleted += 1;
+                }
+            }
+        }
+    }
+    Ok(deleted)
+}
+
 fn library(brain: Option<&Path>) -> Result<PathBuf> {
     let scope = if let Some(brain) = brain {
         let brain = brain.canonicalize()?;
@@ -490,6 +539,56 @@ pub(super) fn meeting_transcript(brain: &Path, id: Uuid) -> Option<PathBuf> {
 pub(crate) fn recording_text(brain: &Path, id: Uuid) -> Option<String> {
     let path = meeting_transcript(brain, id)?;
     read_private(&path, 1_000_000).filter(|text| !text.trim().is_empty())
+}
+
+/// Starts the recap as soon as the meeting note is in the Brain, so the
+/// summary, decisions and action items are waiting instead of a button to
+/// press. Recordings kept on this Mac only get no recap.
+fn start_recap(
+    brain: &Path,
+    title: &str,
+    guests: &[String],
+    start: DateTime<Local>,
+    file: &Path,
+) -> Result<bool> {
+    let folder = file.parent().context("Missing recording folder")?;
+    let Some(note) = read_private(&folder.join("BrainNote.txt"), 512)
+        .map(|name| name.trim().to_owned())
+        .filter(|name| name.ends_with(".md") && !name.contains('/'))
+    else {
+        return Ok(false);
+    };
+    let projects = crate::avatar_projects::Projects::load(
+        &paths::data_dir().join("avatar-projects"),
+        Some(brain),
+    )?;
+    let (root, mode) = projects.route(dot_work::root());
+    let instruction = super::recap_instruction(
+        title,
+        &start.format("%a %b %-d, %-I:%M %p").to_string(),
+        &guests.join(", "),
+        Some(&note),
+        Some(&crate::todo::suggestions_relative(
+            &crate::brain_config::BrainConfig::load(brain).todo,
+        )),
+        &super::notetakers(),
+    );
+    dot_work::submit_for_brain(
+        &root,
+        mode,
+        DotCommand::Start {
+            plan: None,
+            worker_slot: None,
+            meeting: None,
+            prep_key: Some(format!("recap:{note}")),
+            series_key: None,
+            note: None,
+            instruction,
+            project_id: None,
+        },
+        Some(brain.to_path_buf()),
+    )?;
+    Ok(true)
 }
 
 fn link_recording(brain: &Path, meeting: Option<dot_work::MeetingRef>, file: &Path) -> Result<()> {
@@ -961,6 +1060,17 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
         .as_ref()
         .and_then(|meeting| meeting.event.as_deref())
         .map(notice_key);
+    let notes_notice = joined_notice.as_ref().map(|key| format!("notes@{key}"));
+    let recap = (kind == Kind::Meeting && !stop).then(|| {
+        (
+            title.clone().unwrap_or_else(|| "Meeting".to_owned()),
+            guests.clone(),
+            meeting
+                .as_ref()
+                .map(|meeting| meeting.start)
+                .unwrap_or_else(Local::now),
+        )
+    });
     let ui_font = {
         use settings::Settings as _;
         Some(
@@ -981,12 +1091,22 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
                     remove_empty_recordings(brain.as_deref());
                 }
                 let result=result?;
+                let mut recapped = false;
                 if kind==Kind::Meeting && !stop && let (true,Some(file))=&result && let Some(brain)=brain.as_deref(){
                     link_recording(brain,meeting,file).log_err();
+                    if let Some((title, guests, start)) = &recap {
+                        recapped = start_recap(brain, title, guests, *start, file)
+                            .log_err()
+                            .unwrap_or(false);
+                    }
                 }
-                Ok::<_,anyhow::Error>(result)
+                Ok::<_,anyhow::Error>((result, recapped))
             })
             .await;
+        let (result, recapped) = match result {
+            Ok((result, recapped)) => (Ok(result), recapped),
+            Err(error) => (Err(error), false),
+        };
         // A failed start reads the permissions again, so the checklist shows
         // what's off and the error can point to it.
         let fresh = if result.is_err() && !stop {
@@ -1012,6 +1132,10 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
                 recorder.notices=None;
                 recorder.saving = false;
             }
+            if recapped && let Some(key) = notes_notice {
+                cx.default_global::<MenuState>().dismissed.insert(key);
+            }
+            let recorder = &mut cx.default_global::<MenuState>().recorder;
             match result {
                 Ok((true, file)) if !stop => {
                     if let Some(key)=joined_notice{
@@ -2121,6 +2245,39 @@ pub(super) fn listen(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_call_audio_goes_only_when_the_brain_has_the_note() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let scope = root.join("scope");
+        let make = |days: i64, shared: bool| -> Result<PathBuf> {
+            let id = Uuid::new_v4();
+            let folder = scope.join(id.to_string().to_uppercase());
+            fs::create_dir_all(&folder)?;
+            let captured = Local::now() - chrono::Duration::days(days);
+            fs::write(
+                folder.join("capture.json"),
+                serde_json::json!({"id": id, "kind": "meeting", "captured": captured}).to_string(),
+            )?;
+            fs::write(folder.join("Meeting.m4a"), "audio")?;
+            fs::write(folder.join("Text.md"), "words")?;
+            if shared {
+                fs::write(folder.join("BrainNote.txt"), "call.md")?;
+            }
+            Ok(folder)
+        };
+        let old_shared = make(40, true)?;
+        let old_local = make(40, false)?;
+        let recent = make(2, true)?;
+        let deleted = delete_old_call_audio_in(&root, Local::now() - chrono::Duration::days(30))?;
+        assert_eq!(deleted, 1);
+        assert!(!old_shared.join("Meeting.m4a").exists());
+        assert!(old_shared.join("Text.md").exists());
+        assert!(old_local.join("Meeting.m4a").exists());
+        assert!(recent.join("Meeting.m4a").exists());
+        Ok(())
+    }
+
     use super::*;
 
     #[test]

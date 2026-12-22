@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import CoreAudio
 import CoreText
 import ImageIO
 import ScreenCaptureKit
@@ -302,6 +303,35 @@ final class MeetingWidget: NSObject, ObservableObject {
     private var hovering = false
     private var collapseTask: Task<Void, Never>?
     @Published var saving = false
+    /// Live sound from each side, 0 to 1, so it's plain both are being heard.
+    @Published var micLevel: Float = 0
+    @Published var callLevel: Float = 0
+    @Published var micOnly = false
+    @Published var paused = false
+    /// A sound problem worth fixing now, like a muted mic.
+    @Published var check: String?
+    /// Seconds left before the recording stops on its own, and why.
+    @Published var autoStop: (seconds: Int, reason: String)?
+    var togglePause: () -> Void = {}
+    var dropRecent: () -> Void = {}
+    var keepRecording: () -> Void = {}
+    @Published var dropped = false
+
+    /// Marks this moment in the notes; the recap makes sure it's covered.
+    func flag() {
+        guard !saving else { return }
+        let line = "⭐ \(elapsed) "
+        let joined = note.isEmpty ? line : note + (note.hasSuffix("\n") ? "" : "\n") + line
+        edit(joined)
+        if compact { page = .notes }
+    }
+
+    static let recordingNotice = "Heads up: I'm recording this call to take notes. Tell me if you'd rather I didn't."
+
+    func copyRecordingNotice() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(Self.recordingNotice, forType: .string)
+    }
     /// Notes, highlights and screenshots written above the transcript in Text.md.
     private(set) var preamble = ""
     let folder: URL
@@ -921,7 +951,7 @@ struct MeetingPanel: View {
                     Text(model.displayName(item)).lineLimit(1).truncationMode(.tail)
                     Image(systemName: "chevron.down").font(.system(size: 8))
                 }
-            }.buttonStyle(.plain).help("Assign speaker")
+            }.buttonStyle(.plain)
         } else { Text(model.displayName(item)) }
     }
 
@@ -956,18 +986,14 @@ struct MeetingPanel: View {
         let compactNotice = model.compact && model.notice != nil
         VStack(spacing: compactNotice ? 6 : 12) {
             HStack(spacing: 10) {
-                Circle().fill(.red).frame(width: 8, height: 8)
-                Text(model.elapsed).font(BrainzFont.font(13, .medium).monospacedDigit())
+                recordingDot
+                Text(model.paused ? "Paused" : model.elapsed)
+                    .font(BrainzFont.font(13, .medium).monospacedDigit())
+                    .foregroundStyle(model.paused ? .secondary : .primary)
                 if model.compact, let notice = model.notice {
                     statusLabel(notice)
                         .font(BrainzFont.font(12, .semibold)).lineLimit(1)
                         .foregroundStyle(Color.accentColor)
-                } else if model.compact, let name = model.brainName {
-                    Label(model.publishMeeting ? "Share to \(name)" : "Local only",
-                          systemImage: model.publishMeeting ? "arrow.up.doc" : "lock")
-                        .font(BrainzFont.font(11)).lineLimit(1).truncationMode(.middle)
-                        .foregroundStyle(.secondary)
-                        .help(model.publishMeeting ? "Notes and transcript will go to \(name) on stop" : "Saved only on this Mac")
                 } else if !model.compact {
                     HStack(spacing: 5) {
                         Image(systemName: "pencil").foregroundStyle(.secondary).accessibilityHidden(true)
@@ -981,7 +1007,7 @@ struct MeetingPanel: View {
                     }
                     .padding(.horizontal, 7).padding(.vertical, 4)
                     .background(.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
-                    .help("Name this recording and its notes").disabled(model.saving)
+                    .disabled(model.saving)
                 }
                 Spacer(minLength: 0)
                 if !model.compact, let brief = model.brief {
@@ -991,12 +1017,28 @@ struct MeetingPanel: View {
                     .controlSize(.small)
                     .fixedSize()
                     .disabled(model.saving)
-                    .help(model.briefFailed ? "Couldn’t open the brief. Try again." : brief.title)
+                    
                     .accessibilityIdentifier("meeting-brief")
                 }
+                meters
+                iconButton(model.paused ? "play.fill" : "pause.fill",
+                           label: model.paused ? "Resume recording" : "Pause recording") { model.togglePause() }
+                iconButton("star", label: "Flag this moment") { model.flag() }
                 Button { model.requestStop() } label: {
                     Label(model.saving ? "Saving…" : "Stop", systemImage: "stop.fill")
                 }.disabled(model.saving).accessibilityLabel("Stop and save meeting")
+            }
+            if let stop = model.autoStop {
+                HStack(spacing: 8) {
+                    Text("\(stop.reason) · saving in \(stop.seconds)s")
+                        .font(BrainzFont.font(12)).lineLimit(1)
+                    Spacer(minLength: 0)
+                    Button("Keep recording") { model.keepRecording() }.controlSize(.small)
+                }
+            } else if let check = model.check {
+                Label(check, systemImage: "exclamationmark.triangle.fill")
+                    .font(BrainzFont.font(12)).lineLimit(2).foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             if let notice = model.notice, model.compact || model.page != .suggestions {
                 VStack(alignment: .leading, spacing: 3) {
@@ -1007,7 +1049,7 @@ struct MeetingPanel: View {
                     Text(notice.excerpt).font(BrainzFont.font(12))
                         .lineLimit(model.compact ? 2 : 3).textSelection(.enabled)
                 }.frame(maxWidth: .infinity, alignment: .leading)
-            } else if model.compact { ticker }
+            } else if model.compact && model.autoStop == nil && model.check == nil { ticker }
             if !model.compact {
                 Picker("Recording details", selection: $model.page) {
                     ForEach(MeetingPage.allCases, id: \.self) { page in
@@ -1101,8 +1143,14 @@ struct MeetingPanel: View {
                     }
                     .toggleStyle(.checkbox).disabled(model.saving)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .help("This meeting only. Anyone with access to this repository may read the text.")
                 }
+                HStack(spacing: 12) {
+                    Button(model.dropped ? "Last 5 minutes removed" : "Remove last 5 minutes") { model.dropRecent() }
+                        .buttonStyle(.borderless).disabled(model.saving || model.dropped)
+                    Button("Copy recording notice") { model.copyRecordingNotice() }
+                        .buttonStyle(.borderless).disabled(model.saving)
+                    Spacer(minLength: 0)
+                }.font(BrainzFont.font(11.5)).foregroundStyle(.secondary)
             }
         }
         .font(BrainzFont.font(13))
@@ -1111,6 +1159,45 @@ struct MeetingPanel: View {
         .padding(.horizontal, 14).padding(.vertical, compactNotice ? 9 : 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor)).ignoresSafeArea()
+    }
+
+    /// Breathes while recording, holds still when paused or with Reduce Motion.
+    private var recordingDot: some View {
+        TimelineView(.animation(minimumInterval: 1 / 15, paused: reduceMotion || model.paused)) { tick in
+            let phase = reduceMotion || model.paused ? 1 : (sin(tick.date.timeIntervalSinceReferenceDate * 2.4) + 1) / 2
+            Circle().fill(model.paused ? Color.secondary : Color.red)
+                .frame(width: 8, height: 8)
+                .opacity(0.55 + 0.45 * phase)
+        }.accessibilityHidden(true)
+    }
+
+    /// Two small bars: you, then the call. A flat call bar with a mic-only
+    /// recording is shown hollow, so it's plain the call isn't captured.
+    private var meters: some View {
+        HStack(alignment: .bottom, spacing: 3) {
+            meter(model.micLevel, hollow: false)
+            meter(model.callLevel, hollow: model.micOnly)
+        }
+        .frame(height: 14)
+        .accessibilityElement()
+        .accessibilityLabel(model.micOnly ? "Recording your mic only" : "Recording you and the call")
+    }
+
+    private func meter(_ level: Float, hollow: Bool) -> some View {
+        let height = 3 + 11 * CGFloat(model.paused ? 0 : level)
+        return Capsule()
+            .fill(hollow ? Color.clear : Color.primary.opacity(0.55))
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(hollow ? 0.35 : 0), lineWidth: 1))
+            .frame(width: 4, height: height)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: height)
+    }
+
+    private func iconButton(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).imageScale(.small).frame(width: 22, height: 22).contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless).foregroundStyle(.secondary)
+        .accessibilityLabel(label).disabled(model.saving)
     }
 
     private var notesPanel: some View {
@@ -1155,7 +1242,7 @@ struct MeetingPanel: View {
                 .frame(width: 24, height: 24).contentShape(Rectangle())
         }
         .buttonStyle(.borderless).foregroundStyle(.secondary)
-        .help(title).accessibilityLabel(title).disabled(model.saving)
+        .accessibilityLabel(title).disabled(model.saving)
     }
 
     var shotButton: some View {
@@ -2146,4 +2233,142 @@ enum MeetingShots {
         let total = zip(old, new).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
         return Double(total) / Double(old.count * 255) > 0.06
     }
+}
+
+
+/// Apps reading from a microphone right now, other than Brainz, from the
+/// audio system itself. Needs no permission.
+enum MicrophoneUsers {
+    private static func property<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ value: inout T) -> Bool {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var size = UInt32(MemoryLayout<T>.size)
+        return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr
+    }
+
+    static func bundles() -> [String] {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return [] }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &ids) == noErr else { return [] }
+        let own = getpid()
+        return ids.compactMap { id in
+            var running: UInt32 = 0
+            var pid: pid_t = 0
+            guard property(id, kAudioProcessPropertyIsRunningInput, &running), running != 0,
+                  property(id, kAudioProcessPropertyPID, &pid), pid != own else { return nil }
+            var name: Unmanaged<CFString>?
+            guard property(id, kAudioProcessPropertyBundleID, &name), let bundle = name?.takeRetainedValue() as String?,
+                  !bundle.lowercased().contains("brainz") else { return nil }
+            return bundle
+        }
+    }
+
+    /// Whether the default input is muted at the system level.
+    static func inputMuted() -> Bool {
+        var device = AudioDeviceID(0)
+        guard property(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice, &device) else { return false }
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute, mScope: kAudioDevicePropertyScopeInput,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var muted: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(device, &address, 0, nil, &size, &muted) == noErr && muted != 0
+    }
+}
+
+/// Watches a recording for the call ending and for sound problems.
+struct RecordingWatch {
+    static let callEndedAfter: TimeInterval = 20
+    static let silenceAfter: TimeInterval = 5 * 60
+    static let countdown = 15
+    static let heard: Float = 0.08
+
+    var sawCall = false
+    var lastCall = Date()
+    var lastSound = Date()
+    var started = Date()
+    var micPeak: Float = 0
+    var callPeak: Float = 0
+
+    /// Why the recording should stop on its own now, if it should.
+    mutating func reasonToStop(callApps: [String], mic: Float, call: Float, paused: Bool, now: Date = Date()) -> String? {
+        if !callApps.isEmpty { sawCall = true; lastCall = now }
+        if paused || mic > Self.heard || call > Self.heard { lastSound = now }
+        if sawCall && callApps.isEmpty && now.timeIntervalSince(lastCall) >= Self.callEndedAfter { return "Call ended" }
+        if now.timeIntervalSince(lastSound) >= Self.silenceAfter { return "No one's talking" }
+        return nil
+    }
+
+    /// Keep recording re-arms the watch from now.
+    mutating func keep(now: Date = Date()) {
+        sawCall = false
+        lastSound = now
+    }
+
+    mutating func soundCheck(mic: Float, call: Float, micOnly: Bool, paused: Bool, muted: Bool, now: Date = Date()) -> String? {
+        micPeak = max(micPeak, mic)
+        callPeak = max(callPeak, call)
+        if muted { return "Your mic is muted in Sound settings" }
+        if paused { return nil }
+        let age = now.timeIntervalSince(started)
+        if age >= 20 && micPeak < Self.heard {
+            let name = AVCaptureDevice.default(for: .audio)?.localizedName
+            return "Brainz can't hear your mic" + (name.map { " (\($0))" } ?? "") + ". Check it isn't muted."
+        }
+        if !micOnly && age >= 120 && callPeak < Self.heard {
+            return "No call audio yet. If others are talking, check the call's speaker."
+        }
+        return nil
+    }
+}
+
+/// Loudness of a buffer, 0 to 1, on a scale that suits speech.
+func audioLevel(_ buffer: AVAudioPCMBuffer) -> Float {
+    guard let channels = buffer.floatChannelData, buffer.frameLength > 0 else { return 0 }
+    let count = Int(buffer.frameLength)
+    var sum: Float = 0
+    for index in 0..<count { let sample = channels[0][index]; sum += sample * sample }
+    let rms = (sum / Float(count)).squareRoot()
+    guard rms > 0 else { return 0 }
+    return min(1, max(0, (20 * log10(rms) + 55) / 45))
+}
+
+/// Replaces stretches of a recorded track with silence, keeping its length so
+/// every later timestamp still lines up.
+func silence(_ url: URL, trackStart: Double, cuts: [(Double, Double)]) throws {
+    guard !cuts.isEmpty, regular(url) else { return }
+    let temp = url.deletingLastPathComponent().appendingPathComponent("Cut-" + url.lastPathComponent)
+    do {
+        let source = try AVAudioFile(forReading: url)
+        let format = source.processingFormat
+        let output = try AVAudioFile(forWriting: temp, settings: source.fileFormat.settings,
+                                     commonFormat: format.commonFormat, interleaved: format.isInterleaved)
+        let rate = format.sampleRate
+        let ranges = cuts.map { (AVAudioFramePosition(max(0, $0.0 - trackStart) * rate),
+                                 AVAudioFramePosition(max(0, $0.1 - trackStart) * rate)) }
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 32768) else { throw CaptureError.badAudio }
+        while source.framePosition < source.length {
+            let position = source.framePosition
+            try source.read(into: buffer)
+            let length = AVAudioFramePosition(buffer.frameLength)
+            if length == 0 { break }
+            if let channels = buffer.floatChannelData {
+                for (from, to) in ranges {
+                    let first = max(from, position) - position
+                    let last = min(to, position + length) - position
+                    guard first < last else { continue }
+                    for channel in 0..<Int(format.channelCount) {
+                        for frame in Int(first)..<Int(last) { channels[channel][frame] = 0 }
+                    }
+                }
+            }
+            try output.write(from: buffer)
+        }
+    }
+    try files.removeItem(at: url)
+    try files.moveItem(at: temp, to: url)
 }

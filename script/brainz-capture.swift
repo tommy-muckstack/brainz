@@ -253,6 +253,9 @@ final class AudioTrack {
     var writer: AVAudioFile?
     var start: Double?
     var captions: (any LiveCaptions)?
+    /// While paused, silence is written so the timeline stays intact.
+    var silenced = false
+    private(set) var level: Float = 0
 
     init(_ url: URL) { self.url = url }
 
@@ -277,8 +280,18 @@ final class AudioTrack {
                                      commonFormat: format.commonFormat, interleaved: format.isInterleaved)
             start = ProcessInfo.processInfo.systemUptime
         }
+        if silenced, let channels = buffer.floatChannelData {
+            for channel in 0..<Int(format.channelCount) {
+                for frame in 0..<Int(buffer.frameLength) { channels[channel][frame] = 0 }
+            }
+        } else if silenced, let channels = buffer.int16ChannelData {
+            for channel in 0..<Int(format.channelCount) {
+                for frame in 0..<Int(buffer.frameLength) { channels[channel][frame] = 0 }
+            }
+        }
+        level = silenced ? 0 : audioLevel(buffer)
         try writer?.write(from: buffer)
-        captions?.append(buffer)
+        if !silenced { captions?.append(buffer) }
     }
 
     func close() {
@@ -319,6 +332,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
     var videoStarted: Double?
     var failure: Error?
     var stop = false
+    /// Host-clock ranges to replace with silence when saving.
+    var cuts = [(Double, Double)]()
     private(set) var durationSeconds: Int?
 
     init(folder: URL) {
@@ -475,6 +490,34 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         if let title = ProcessInfo.processInfo.environment["BRAINZ_MEETING_TITLE"] {
             widget?.title = String(title.prefix(120))
         }
+        var watch = RecordingWatch()
+        if let widget {
+            widget.micOnly = micOnly
+            widget.togglePause = { [weak self, weak widget] in
+                guard let self, let widget, !widget.saving else { return }
+                widget.paused.toggle()
+                let paused = widget.paused
+                self.queue.sync {
+                    self.microphone.silenced = paused
+                    self.system.silenced = paused
+                }
+            }
+            widget.dropRecent = { [weak self, weak widget] in
+                guard let self, let widget, !widget.saving else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                let cutoff = Int(Date().timeIntervalSince(log.started)) - 300
+                self.queue.sync {
+                    self.cuts.append((now - 300, now))
+                    log.lines.removeAll { (TranscriptText.seconds($0.time) ?? 0) >= cutoff }
+                }
+                widget.snapshot = MeetingSnapshot(lines: self.queue.sync { log.lines })
+                widget.dropped = true
+            }
+            widget.keepRecording = { [weak widget] in
+                watch.keep()
+                widget?.autoStop = nil
+            }
+        }
         widget?.show()
         let autoShots: Task<Void, Never>? = (meeting && !phoneCall && shotSource != nil && widget != nil) ? Task { @MainActor in
             guard let (filter, config) = shotSource, let widget else { return }
@@ -502,6 +545,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
             status.liveCaptions = meeting && captionStatus.isEmpty
             try JSONEncoder().encode(status).write(to: live, options: .atomic)
             var sentSpeakers = SpeakerLabels()
+            var tick = 0
             while !stop && !files.fileExists(atPath: signal.path) && !(managed && getppid() == 1) {
                 if queue.sync(execute: { failure != nil || videoDone }) { break }
                 if let widget {
@@ -525,6 +569,29 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
                     if status.liveCaptions != listening {
                         status.liveCaptions = listening
                         try? JSONEncoder().encode(status).write(to: live, options: .atomic)
+                    }
+                    let (mic, call) = queue.sync { (microphone.level, system.level) }
+                    if abs(widget.micLevel - mic) > 0.03 { widget.micLevel = mic }
+                    if abs(widget.callLevel - call) > 0.03 { widget.callLevel = call }
+                    tick += 1
+                    // Every 3 seconds: who's on the mic, sound problems and the auto stop.
+                    if tick % 12 == 0 {
+                        let apps = MicrophoneUsers.bundles()
+                        let check = watch.soundCheck(mic: mic, call: call, micOnly: micOnly, paused: widget.paused,
+                                                     muted: MicrophoneUsers.inputMuted())
+                        if widget.check != check { widget.check = check }
+                        let reason = watch.reasonToStop(callApps: apps, mic: mic, call: call, paused: widget.paused)
+                        if let reason {
+                            if let stop = widget.autoStop {
+                                if stop.seconds <= 3 { self.stop = true }
+                                else { widget.autoStop = (stop.seconds - 3, stop.reason) }
+                            } else {
+                                widget.autoStop = (RecordingWatch.countdown, reason)
+                            }
+                        } else if widget.autoStop != nil {
+                            // The call came back or someone spoke.
+                            widget.autoStop = nil
+                        }
                     }
                 }
                 try await Task.sleep(for: .milliseconds(250))
@@ -551,6 +618,12 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         }
         if meeting {
             queue.sync { microphone.close(); system.close() }
+            let cuts = queue.sync { self.cuts }
+            for track in [microphone, system] {
+                guard let start = track.start else { continue }
+                do { try silence(track.url, trackStart: start, cuts: cuts) }
+                catch { FileHandle.standardError.write(Data("Could not remove part of the recording.\n".utf8)) }
+            }
             await autoShots?.value
             // The full-call pass takes about as long as the call on slow Macs, so it
             // never holds up Stop. Notes and live captions are saved now; a

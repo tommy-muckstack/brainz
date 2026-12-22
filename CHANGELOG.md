@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- The avatar offers to record when Zoom, Meet, Teams, FaceTime, Slack or another call app starts using your mic.
+- Recordings stop on their own when the call ends or after five quiet minutes, with a 15-second countdown and Keep recording.
+- Recaps start on their own when a recording is saved to your brain. Your action items appear under Suggested in To-Do.
+- The recording pill has sound meters for you and the call, Pause, flag-a-moment and a breathing record dot.
+- Remove the last 5 minutes of a recording, and copy a short notice to tell people you're recording.
+- Sound checks: the pill warns when your mic is muted, can't be heard, or no call audio arrives.
+- Optional: delete call audio after 30 days, keeping notes and transcripts (Permissions page).
+
+### Improved
+
+- Fewer tooltips in the recording window.
+
 ## 0.1.143 (2026-12-21)
 
 ### Added

@@ -5,6 +5,7 @@
 //! child of the avatar's window, so it travels with the avatar when dragged.
 
 mod brain_lookup;
+mod call_watch;
 mod chat_images;
 mod command_center;
 pub(crate) mod native_capture;
@@ -253,6 +254,8 @@ struct MenuState {
     avatar: Option<fn(&mut App) -> Option<AnyWindowHandle>>,
     snapshot: avatar_help::Snapshot,
     top_today: Option<String>,
+    /// A call app using the mic while Brainz isn't recording.
+    live_call: Option<call_watch::LiveCall>,
 }
 
 impl Global for MenuState {}
@@ -262,6 +265,7 @@ impl Global for MenuState {}
 pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
     native_capture::LAUNCHED.get_or_init(std::time::SystemTime::now);
     native_capture::listen(cx);
+    call_watch::init(cx);
     let state = cx.default_global::<MenuState>();
     state.avatar = Some(avatar);
     if let Ok(text) = std::fs::read_to_string(dismissed_steps_file()) {
@@ -553,6 +557,8 @@ enum NoticeKind {
     },
     /// A voice from a recent call that Brainz couldn't name.
     Voice(Arc<native_capture::voices::Question>),
+    /// A call that isn't on the calendar, or wasn't joined from Brainz.
+    LiveCall(call_watch::LiveCall),
 }
 
 impl NoticeKind {
@@ -561,6 +567,7 @@ impl NoticeKind {
             Self::Meeting(event) => notice_key(event),
             Self::Call(card, index, count) => format!("call-{}-{index}-{count}", card.id),
             Self::Voice(question) => question.key.clone(),
+            Self::LiveCall(call) => call.key.clone(),
             Self::Free { key, .. } | Self::WrapUp { key } | Self::SaveNotes { key, .. } => {
                 key.clone()
             }
@@ -685,7 +692,26 @@ fn listed(names: &[&str]) -> String {
 }
 
 fn recap_prompt(event: &CalendarEvent, notetakers: &[&str]) -> String {
-    let names = guest_names(event);
+    recap_instruction(
+        event.title.trim(),
+        &event.start.format("%a %b %-d, %-I:%M %p").to_string(),
+        &guest_names(event),
+        None,
+        None,
+        notetakers,
+    )
+}
+
+/// What a recap asks for. `note` names the meeting note when Brainz knows it,
+/// so a recap that runs on its own edits the right file.
+fn recap_instruction(
+    title: &str,
+    when: &str,
+    names: &str,
+    note: Option<&str>,
+    suggested: Option<&str>,
+    notetakers: &[&str],
+) -> String {
     let people = if names.is_empty() {
         String::new()
     } else {
@@ -701,10 +727,15 @@ fn recap_prompt(event: &CalendarEvent, notetakers: &[&str]) -> String {
             listed(notetakers)
         )
     };
+    let todo = suggested
+        .map(|file| format!(" Then add each of my own action items as a line \"- [ ] task (due YYYY-MM-DD)\" to {file}, creating it if needed and skipping ones already there, so they show under Suggested in my To-Do."))
+        .unwrap_or_default();
+    let place = match note {
+        Some(note) => format!("saved its note in my Brain at meetings/{note}"),
+        None => "saved its note in my Brain under meetings/".to_owned(),
+    };
     format!(
-        "Brainz recorded my \"{}\" meeting ({}) and saved its note in my Brain under meetings/. Open that note and add, at the top under the title: ## Summary (3-5 bullets), ## Decisions, ## Action items as checkboxes (mine as \"- [ ] me: task due YYYY-MM-DD\", everyone else's as \"- [ ] Name: task due YYYY-MM-DD\", leaving out \"due\" when no date was said, so Brainz can remind me), and ## Recap email: a short draft to the attendees with the decisions and who owes what, for me to review and send myself. Never send it. Use only what the transcript, my notes and cited sources say, and mark anything unclear. Keep everything already in the note as it is.{people}{merge}",
-        event.title.trim(),
-        event.start.format("%a %b %-d, %-I:%M %p"),
+        "Brainz recorded my \"{title}\" meeting ({when}) and {place}. Open that note and add, at the top under the title: ## Summary (3-5 bullets), ## Decisions, ## Action items as checkboxes (mine as \"- [ ] me: task due YYYY-MM-DD\", everyone else's as \"- [ ] Name: task due YYYY-MM-DD\", leaving out \"due\" when no date was said, so Brainz can remind me), and ## Recap email: a short draft to the attendees with the decisions and who owes what, for me to review and send myself. Never send it. Lines in my notes marked ⭐ are moments I flagged as important: make sure the summary covers them. Use only what the transcript, my notes and cited sources say, and mark anything unclear. Keep everything already in the note as it is.{todo}{people}{merge}"
     )
 }
 
@@ -809,7 +840,7 @@ pub fn sync_notice(cx: &mut App) {
             if let Some((card, index, count)) = state.calls.current(Instant::now()) {
                 return Some(NoticeKind::Call(card, index, count));
             }
-            pick_notice(
+            let picked = pick_notice(
                 &state.events,
                 state.top_today.as_deref(),
                 Local::now(),
@@ -817,7 +848,18 @@ pub fn sync_notice(cx: &mut App) {
                 &state.recorded,
                 &state.voices,
                 state.recorder.meeting_in_progress(),
-            )
+            );
+            // A calendar meeting's own card knows the title and guests, so it
+            // wins; otherwise a call already under way comes first.
+            let live = state
+                .live_call
+                .as_ref()
+                .filter(|call| {
+                    !state.dismissed.contains(&call.key) && !state.recorder.is_recording()
+                })
+                .filter(|_| !matches!(picked, Some(NoticeKind::Meeting(_))));
+            live.map(|call| NoticeKind::LiveCall(call.clone()))
+                .or(picked)
         })
         .flatten();
     let placement = avatar.zip(kind).and_then(|(avatar, kind)| {
@@ -4634,12 +4676,35 @@ impl Render for NoticeView {
                     format!("\u{201c}{}\u{201d}", question.quote).into()
                 },
             ),
+            NoticeKind::LiveCall(call) => (
+                IconName::BrainzMeeting,
+                "Record this call?".into(),
+                if call.app == "your browser" {
+                    "A call in your browser is using the mic".into()
+                } else {
+                    format!("{} is using the mic", call.app).into()
+                },
+            ),
         };
         let mut buttons = Vec::new();
         let mut candidates = Vec::new();
         let mut voice_controls = Vec::new();
         match &self.kind {
             NoticeKind::Call(..) => unreachable!(),
+            NoticeKind::LiveCall(_) => buttons.push(
+                Button::new("brainz-notice-record-call", "Record")
+                    .style(ButtonStyle::Filled)
+                    .size(ButtonSize::Compact)
+                    .label_size(LabelSize::Small)
+                    .start_icon(Icon::new(IconName::BrainzMeeting).size(IconSize::XSmall))
+                    .aria_label("Record this call")
+                    .tab_index(0_isize)
+                    .cursor_style(gpui::CursorStyle::PointingHand)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        native_capture::trigger(native_capture::Kind::Meeting, cx);
+                        this.dismiss(window, cx);
+                    })),
+            ),
             NoticeKind::Meeting(event) if !event.has_guests() => {}
             NoticeKind::Meeting(event) => {
                 let recording = native_capture::recording(cx);

@@ -70,15 +70,22 @@ fn policy_path() -> PathBuf {
 struct Policy {
     /// Ask before any agent action that reaches outside the brain.
     ask_before_outward: bool,
+    /// Delete call audio after 30 days, keeping notes and transcripts.
+    #[serde(default)]
+    delete_call_audio: bool,
 }
 
 impl Default for Policy {
     fn default() -> Self {
         Self {
             ask_before_outward: true,
+            delete_call_audio: false,
         }
     }
 }
+
+const CALL_AUDIO_DAYS: i64 = 30;
+const CLEANUP_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
 impl Policy {
     fn load() -> Self {
@@ -103,6 +110,21 @@ impl Policy {
 pub fn init(cx: &mut App) {
     cx.background_spawn(async move {
         apply_guard(Policy::load().ask_before_outward).log_err();
+    })
+    .detach();
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_spawn(async {
+                if Policy::load().delete_call_audio {
+                    crate::capture_menu::native_capture::delete_old_call_audio(
+                        chrono::Duration::days(CALL_AUDIO_DAYS),
+                    )
+                    .log_err();
+                }
+            })
+            .await;
+            cx.background_executor().timer(CLEANUP_EVERY).await;
+        }
     })
     .detach();
     cx.observe_new(|workspace: &mut Workspace, _, _| {
@@ -548,9 +570,29 @@ impl PermissionsView {
             move || {
                 Policy {
                     ask_before_outward: on,
+                    ..Policy::load()
                 }
                 .save()?;
                 apply_guard(on)
+            },
+            cx,
+        );
+    }
+
+    fn set_delete_call_audio(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.change(
+            move || {
+                Policy {
+                    delete_call_audio: on,
+                    ..Policy::load()
+                }
+                .save()?;
+                if on {
+                    crate::capture_menu::native_capture::delete_old_call_audio(
+                        chrono::Duration::days(CALL_AUDIO_DAYS),
+                    )?;
+                }
+                Ok(())
             },
             cx,
         );
@@ -817,6 +859,21 @@ impl Render for PermissionsView {
                 .into_any_element(),
         ));
         page = page.child(chrome);
+
+        let recordings =
+            Self::section("Recordings", "Call recordings stay on this Mac.").child(Self::row(
+                "Delete call audio after 30 days",
+                "For calls saved to your brain. Notes and transcripts stay; only the sound goes.",
+                Switch::new(
+                    "brainz-delete-call-audio",
+                    snapshot.policy.delete_call_audio.into(),
+                )
+                .on_click(cx.listener(|this, state: &ToggleState, _, cx| {
+                    this.set_delete_call_audio(*state == ToggleState::Selected, cx)
+                }))
+                .into_any_element(),
+            ));
+        page = page.child(recordings);
 
         let mut changes = Self::section(
             "Files agents changed",
