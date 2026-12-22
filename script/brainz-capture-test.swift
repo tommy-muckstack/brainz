@@ -837,12 +837,17 @@ struct CaptureChecks {
         let pipe = Pipe()
         let session = UUID()
         let reader = Task { await widget.receiveNotices(from: pipe.fileHandleForReading, session: session) }
-        let answer = #"{"session":"\#(session)","brief":"open","notice":{"label":"Answer ready","excerpt":"Private answer"}}"#
+        let noticeID = UUID()
+        let answer = #"{"session":"\#(session)","brief":"open","notice":{"id":"\#(noticeID)","label":"Answer ready","excerpt":"Private answer"}}"#
         let unrelated = #"{"session":"\#(UUID())","notice":null}"#
         try pipe.fileHandleForWriting.write(contentsOf: Data("\(answer)\n\(unrelated)\n".utf8))
         for _ in 0..<100 where widget.notice == nil { try await Task.sleep(for: .milliseconds(10)) }
         precondition(widget.notice?.excerpt == "Private answer" && widget.brief == .open)
         precondition(widget.compactSize.height > small.height)
+        let improved = answer.replacingOccurrences(of: "Private answer", with: "Updated question")
+        try pipe.fileHandleForWriting.write(contentsOf: Data("\(improved)\n".utf8))
+        for _ in 0..<100 where widget.notice?.excerpt != "Updated question" { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(widget.suggestions.count == 1 && widget.suggestions.first?.notice.excerpt == "Updated question")
         let create = #"{"session":"\#(session)","brief":"create","notice":null}"#
         try pipe.fileHandleForWriting.write(contentsOf: Data("\(create)\n".utf8))
         for _ in 0..<100 where widget.brief != .create { try await Task.sleep(for: .milliseconds(10)) }
@@ -854,7 +859,7 @@ struct CaptureChecks {
         await reader.value
         precondition(widget.suggestions.count == 1)
         let tips = try String(contentsOf: meeting.appendingPathComponent("Suggestions.txt"), encoding: .utf8)
-        precondition(tips.contains("Private answer"))
+        precondition(tips.contains("Updated question") && !tips.contains("Private answer"))
         print("PASS live notices from a private pipe, session isolation and clearing")
         widget.edit("First note")
         widget.flush()

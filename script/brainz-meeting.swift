@@ -236,7 +236,11 @@ final class MeetingWidget: NSObject, ObservableObject {
     private func remember(_ item: MeetingNotice) {
         guard item.working != true, !item.excerpt.isEmpty,
               !suggestions.contains(where: { $0.notice == item }) else { return }
-        suggestions.append(Suggestion(id: item.id ?? UUID(), time: elapsed, notice: item))
+        if let id = item.id, let index = suggestions.firstIndex(where: { $0.id == id }) {
+            suggestions[index] = Suggestion(id: id, time: suggestions[index].time, notice: item)
+        } else {
+            suggestions.append(Suggestion(id: item.id ?? UUID(), time: elapsed, notice: item))
+        }
         saveSuggestions()
     }
     @Published private(set) var brief: MeetingBriefAction?

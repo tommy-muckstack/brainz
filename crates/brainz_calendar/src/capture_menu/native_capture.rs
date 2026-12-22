@@ -155,10 +155,10 @@ struct MeetingStream {
     executor: gpui::BackgroundExecutor,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct WidgetState {
     session: Uuid,
-    card: Option<Uuid>,
+    card: Option<(Uuid, String)>,
     brief: Option<BriefAction>,
     failed: bool,
 }
@@ -180,7 +180,7 @@ impl WidgetNotices {
         let failed = self.brief_failed && brief.is_some();
         let id = (card.is_some() || brief.is_some()).then(|| WidgetState {
             session,
-            card: card.as_ref().map(|card| card.id),
+            card: card.as_ref().map(|card| (card.id, card.excerpt.clone())),
             brief,
             failed,
         });
@@ -371,7 +371,7 @@ impl Recorder {
                 call.session,
                 call.brief,
             );
-        } else if let Some(displayed) = notices.displayed {
+        } else if let Some(displayed) = &notices.displayed {
             notices.update(None, displayed.session, None);
         }
     }
@@ -2128,7 +2128,8 @@ pub(super) fn listen(cx: &mut App) {
             };
             let invite = meeting.as_ref().and_then(|m|m.event.clone());
             let may_answer = last_answer.is_none_or(|last| last.elapsed() >= ANSWER_EVERY);
-            let (live, next, session, cards, still_pending, answered, next_coach) = cx
+            let executor = cx.background_executor().clone();
+            let (live, next, session, cards, still_pending, answered, next_coach, refinement) = cx
                 .background_spawn({
                     let brain = brain.clone();
                     let mut pending = std::mem::take(&mut pending);
@@ -2142,6 +2143,7 @@ pub(super) fn listen(cx: &mut App) {
                         let session = live.as_ref().filter(|call| call.stopped.is_none()).map(|call| call.session);
                         pending.retain(|item: &Pending| Some(item.session) == session);
                         let mut cards = collect_answers(&mut pending);
+                        let mut refinement = None;
                         if let Some(call) = live.as_ref().filter(|call| call.listening && call.stopped.is_none())
                             && let Some(brain) = brain.as_deref()
                             && let Some(event) = meeting.as_ref().and_then(|m|m.event.as_deref())
@@ -2155,11 +2157,15 @@ pub(super) fn listen(cx: &mut App) {
                                     && let Some(text) = read_private(&folder.join(call.session.to_string().to_uppercase()).join("Text.md"), 1_000_000)
                                 {
                                     coach.observe(&text, seconds);
+                                    refinement = coach.refinement();
                                 }
-                                if cards.is_empty() && let Some(card) = coach.due(seconds) {
+                                if cards.is_empty() && let Some(root) = call.root.as_deref()
+                                    && let Some(card) = coach.live_card(seconds, root, event, &executor) {
                                     cards.push(card);
                                 }
                             }
+                        } else {
+                            coach = None;
                         }
                         let mut answered = false;
                         if let Some((session,text)) = next.as_ref().filter(|_| previous != next)
@@ -2170,7 +2176,7 @@ pub(super) fn listen(cx: &mut App) {
                             cards.push(card);
                         }
                         let next = next.or_else(|| previous.filter(|(id, _)| Some(*id) == session));
-                        (live, next, session, cards, pending, answered, coach)
+                        (live, next, session, cards, pending, answered, coach, refinement)
                     }
                 })
                 .await;
@@ -2214,7 +2220,7 @@ pub(super) fn listen(cx: &mut App) {
             let Some(session) = session else {
                 continue;
             };
-            if cards.is_empty() {
+            if cards.is_empty() && refinement.is_none() {
                 continue;
             }
             cx.update(|cx| {
@@ -2230,6 +2236,9 @@ pub(super) fn listen(cx: &mut App) {
                 };
                 let state = cx.default_global::<MenuState>();
                 if !state.recorder.saving && state.recorder.active.as_ref() == Some(&(Kind::Meeting, Some(brain))) {
+                    if let Some((id, question)) = refinement {
+                        state.calls.refine(session, id, question);
+                    }
                     // Oldest first, so the newest ends on top.
                     for card in cards {
                         state
@@ -2439,6 +2448,7 @@ mod tests {
         calls.push_local(Uuid::new_v4(), "sample".into(), hint.clone(), now);
         recorder.sync_widget(&calls, now);
         assert!(receiver.is_empty());
+        let id = hint.id;
         calls.push_local(session, "sample".into(), hint, now);
         recorder.sync_widget(&calls, now);
         let frame: serde_json::Value = serde_json::from_str(&receiver.try_recv()?)?;
@@ -2446,11 +2456,19 @@ mod tests {
         assert_eq!(frame["notice"]["excerpt"], "Checkout conversion was 42%");
         recorder.sync_widget(&calls, now);
         assert!(receiver.is_empty());
+        calls.refine(Uuid::new_v4(), id, "Wrong call".into());
+        recorder.sync_widget(&calls, now);
+        assert!(receiver.is_empty());
+        calls.refine(session, id, "Better question".into());
+        recorder.sync_widget(&calls, now);
+        let updated: serde_json::Value = serde_json::from_str(&receiver.try_recv()?)?;
+        assert_eq!(updated["notice"]["excerpt"], "Better question");
+        assert_eq!(updated["notice"]["id"], frame["notice"]["id"]);
         recorder.live.as_mut().context("live")?.brief = Some(BriefAction::Create);
         recorder.sync_widget(&calls, now);
         let create: serde_json::Value = serde_json::from_str(&receiver.try_recv()?)?;
         assert_eq!(create["brief"], "create");
-        assert_eq!(create["notice"], frame["notice"]);
+        assert_eq!(create["notice"], updated["notice"]);
         recorder.live.as_mut().context("live")?.brief = Some(BriefAction::Open);
         calls.snooze(now);
         recorder.sync_widget(&calls, now);

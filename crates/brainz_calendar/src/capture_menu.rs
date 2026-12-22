@@ -931,8 +931,11 @@ pub fn sync_notice(cx: &mut App) {
                         notice.playback_failed = false;
                         notice.voice = NoticeView::voice_fields(&kind, window, cx);
                     }
+                    let call_updated = matches!((&notice.kind, &kind),
+                        (NoticeKind::Call(old, ..), NoticeKind::Call(new, ..)) if old != new);
                     if changed
                         || voice_updated
+                        || call_updated
                         || notice.actions != actions
                         || matches!(kind, NoticeKind::Free { .. })
                     {

@@ -366,12 +366,12 @@ impl Scorecard {
         let (topic, question) = if setback && !learned {
             (
                 "Learning",
-                "What did you change after the first sign that it wasn’t working?",
+                "What was the first signal that should have changed your plan?",
             )
         } else if conflict && !resolution {
             (
                 "Disagreement",
-                "What was the strongest argument against your approach?",
+                "What evidence from the person who disagreed came closest to changing your mind?",
             )
         } else if measured && !benchmark {
             (
@@ -396,22 +396,22 @@ impl Scorecard {
         } else if design && !example {
             (
                 "Design craft",
-                "Which specific detail would you change first?",
+                "Which specific design detail changed how a customer completed the task?",
             )
         } else if ai && !quality_signal {
             (
                 "AI quality",
-                "What’s one case where you’d want a person to override the AI?",
+                "What real failure case changed where you draw the line between AI and human review?",
             )
         } else if risk && !checked {
             (
                 "Risk",
-                "What early signal would make you pause the rollout?",
+                "What would you need to see in the first week to reverse that decision?",
             )
         } else if team && !owned {
             (
                 "Ownership",
-                "Which decision did you personally make on that project?",
+                "Which decision would have gone differently if you hadn’t been on the team?",
             )
         } else if uncertainty && !validated {
             (
@@ -421,7 +421,7 @@ impl Scorecard {
         } else if alternatives && !cost {
             (
                 "Trade-off cost",
-                "What did you give up by choosing that approach?",
+                "Which cost of that choice became clear only after you committed to it?",
             )
         } else if outcome && !measured {
             (
@@ -450,12 +450,26 @@ impl Scorecard {
             ]
             .into_iter()
             .find(|metric| has(metric));
-            match (topic, metric) {
-                ("Baseline", Some(metric)) => {
+            let percent = sentence
+                .split_whitespace()
+                .map(|word| word.trim_end_matches(['.', ',', '!', ';']))
+                .find(|word| {
+                    word.strip_suffix('%')
+                        .is_some_and(|value| value.parse::<f64>().is_ok_and(f64::is_finite))
+                });
+            match (topic, metric, percent) {
+                ("Baseline", Some(metric), Some(change)) if has("by") => {
+                    format!(
+                        "What did you compare against to measure that {change} change in {metric}?"
+                    )
+                }
+                ("Baseline", Some(metric), _) => {
                     format!("What was {metric} for that same group before the change?")
                 }
-                (_, Some(metric)) => {
-                    format!("How did you rule out other causes for the change in {metric}?")
+                (_, Some(metric), _) => {
+                    format!(
+                        "What comparison convinced you the change in {metric} came from your work?"
+                    )
                 }
                 _ => question.to_owned(),
             }

@@ -5,6 +5,8 @@ use anyhow::Result;
 use std::path::Path;
 use uuid::Uuid;
 
+mod live;
+pub(crate) use live::CoachPreferences;
 mod scorecard;
 pub(crate) use scorecard::Scorecard;
 
@@ -139,6 +141,7 @@ pub(crate) struct Coach {
     pending: Option<(i64, scorecard::Probe)>,
     asked: Vec<&'static str>,
     quiet_until: i64,
+    dialogue: live::Dialogue,
 }
 
 impl Coach {
@@ -186,6 +189,7 @@ impl Coach {
             pending: None,
             asked: Vec::new(),
             quiet_until: 0,
+            dialogue: live::Dialogue::default(),
         }
     }
 
@@ -201,6 +205,7 @@ impl Coach {
             }
             self.consumed += paragraph.len();
             let line = paragraph.trim_end();
+            self.dialogue.observe(line);
             let probe = self.scorecard.caption(line, Some(seconds));
             if let Some(probe) = probe {
                 self.pending = (!self.asked.contains(&probe.topic)).then_some((seconds, probe));
