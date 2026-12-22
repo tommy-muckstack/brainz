@@ -49,9 +49,67 @@ struct ToolsChecks {
         precondition(Palette.colors("#fff").map(Palette.hex).first == "#FFFFFF")
         precondition(Palette.colors("#DE5278").map(Palette.hex).first == "#DE5278")
         precondition(Palette.colors("123456").count == 5)
+        checkAwake()
         checkWindows()
         try checkWorkspaces()
         print("Passed timer, conversion, time zone, palette, layout, pane assignment, split sizing, swap, rollback and restore checks")
+    }
+
+    static func checkAwake() {
+        let start = Date(timeIntervalSince1970: 1000)
+        var session = AwakeSession()
+        precondition(!session.active && !session.display && session.options.isEmpty)
+        for duration in AwakeDuration.allCases {
+            session.duration = duration
+            session.start(at: start)
+            precondition(session.options == [.idleSystemSleepDisabled])
+            if let seconds = duration.seconds {
+                session.refresh(at: start.addingTimeInterval(seconds - 0.1), battery: 21)
+                precondition(session.remaining(at: start.addingTimeInterval(seconds - 0.1)) == "00:01")
+                session.refresh(at: start.addingTimeInterval(seconds), battery: 21)
+                precondition(!session.active)
+            } else {
+                session.refresh(at: start.addingTimeInterval(86400), battery: nil)
+                precondition(session.active && session.remaining(at: start) == nil)
+                session.stop()
+            }
+        }
+        session.duration = .two
+        session.display = true
+        session.start(at: start)
+        precondition(session.remaining(at: start) == "2:00:00")
+        precondition(session.options.contains(.idleDisplaySleepDisabled))
+        session.set(.recording, active: true)
+        session.refresh(at: start.addingTimeInterval(7200), battery: nil)
+        precondition(session.recordingActive && !session.manual && session.options == [.idleSystemSleepDisabled])
+        session.set(.agent, active: true)
+        session.set(.agent, active: true)
+        session.set(.recording, active: false)
+        session.set(.agent, active: false)
+        precondition(session.active && session.agentsActive)
+        session.set(.crew, active: true)
+        session.set(.agent, active: false)
+        precondition(session.agentsActive)
+        session.stop()
+        session.set(.crew, active: true)
+        precondition(!session.active)
+        session.set(.crew, active: false)
+        session.set(.crew, active: true)
+        precondition(session.active)
+        session.forAgents = false
+        precondition(!session.active)
+        session.forRecording = false
+        session.set(.recording, active: true)
+        precondition(!session.active)
+        session.forRecording = true
+        session.start(at: start)
+        session.refresh(at: start, battery: 20)
+        precondition(session.lowBattery && !session.manual && session.options.isEmpty)
+        session.refresh(at: start, battery: nil)
+        precondition(!session.active)
+        session.start(at: start)
+        precondition(session.active)
+        print("Passed Keep Awake durations, display, overlap, cancellation, automatic preferences and low battery checks")
     }
 
     static func checkWorkspaces() throws {

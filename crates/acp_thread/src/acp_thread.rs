@@ -3314,6 +3314,11 @@ pub struct AcpThread {
     idle_sleep_prevention: IdleSleepPrevention,
 }
 
+/// Lets a desktop host coordinate active turns with its other power requests.
+pub struct AgentActivity(pub fn(&mut App) -> Option<ActivityGuard>);
+
+impl gpui::Global for AgentActivity {}
+
 enum IdleSleepPrevention {
     Inactive,
     Acquiring { _task: Task<()> },
@@ -5713,6 +5718,12 @@ impl AcpThread {
             return;
         }
 
+        if let Some(begin) = cx.try_global::<AgentActivity>().map(|handler| handler.0)
+            && let Some(guard) = begin(cx)
+        {
+            self.idle_sleep_prevention = IdleSleepPrevention::Active { _guard: guard };
+            return;
+        }
         let acquisition = cx.prevent_idle_sleep("Agent thread in progress");
         self.idle_sleep_prevention = IdleSleepPrevention::Acquiring {
             _task: cx.spawn(async move |thread, cx| {
@@ -16686,6 +16697,36 @@ mod tests {
             *statuses.borrow(),
             vec![ThreadStatus::Generating, ThreadStatus::Idle]
         );
+    }
+
+    #[gpui::test]
+    async fn test_idle_sleep_prevention_uses_host_guard(cx: &mut TestAppContext) {
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        init_test(cx);
+        cx.update(|cx| {
+            cx.set_global(AgentActivity(|_| {
+                ACTIVE.fetch_add(1, SeqCst);
+                Some(ActivityGuard::new(|| {
+                    ACTIVE.fetch_sub(1, SeqCst);
+                }))
+            }));
+        });
+        let thread = new_test_thread(cx).await;
+        let (complete, request) = start_test_turn(&thread, cx);
+        cx.run_until_parked();
+        assert_eq!(ACTIVE.load(SeqCst), 1);
+        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        set_prevent_idle_sleep(false, cx);
+        cx.run_until_parked();
+        assert_eq!(ACTIVE.load(SeqCst), 0);
+        set_prevent_idle_sleep(true, cx);
+        cx.run_until_parked();
+        assert_eq!(ACTIVE.load(SeqCst), 1);
+        complete
+            .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+            .expect("turn should still be running");
+        request.await.expect("turn should finish");
+        assert_eq!(ACTIVE.load(SeqCst), 0);
     }
 
     #[gpui::test]

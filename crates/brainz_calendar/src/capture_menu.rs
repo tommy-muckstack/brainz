@@ -395,8 +395,15 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
     })
     .detach();
     cx.spawn(async move |cx| {
+        let mut working = false;
         loop {
             cx.background_executor().timer(Duration::from_secs(2)).await;
+            if let Some(active) = codex_work::crew_working()
+                && active != working
+            {
+                crate::power::Activity::Crew.set(active);
+                working = active;
+            }
             cx.update(|cx| {
                 let state = cx.default_global::<MenuState>();
                 if let Some(root) = &state.work_root

@@ -1,11 +1,12 @@
 import AppKit
 import SwiftUI
+import IOKit.ps
 
 // Use the property wrapper on Command Line Tools installations without SwiftUIMacros.
 typealias Stored<Value> = SwiftUI.State<Value>
 
 enum Tool: String, CaseIterable {
-    case timer = "Timer", zones = "Time zones", units = "Convert", palette = "Palette", windows = "Windows"
+    case timer = "Timer", awake = "Keep Awake", zones = "Time zones", units = "Convert", palette = "Palette", windows = "Windows"
 
     static var available: [Tool] {
         #if BRAINZ_DESKTOP || TOOLS_TEST
@@ -16,12 +17,13 @@ enum Tool: String, CaseIterable {
     }
 
     var panelSize: CGSize {
-        self == .windows ? CGSize(width: 476, height: 512) : CGSize(width: 420, height: 336)
+        CGSize(width: 496, height: self == .windows ? 512 : 336)
     }
 
     var icon: String {
         switch self {
         case .timer: return "timer"
+        case .awake: return "cup.and.saucer"
         case .zones: return "globe"
         case .units: return "arrow.left.arrow.right"
         case .palette: return "swatchpalette"
@@ -75,6 +77,261 @@ struct Countdown: Identifiable {
             if remaining == 0 { remaining = duration }
             deadline = now.addingTimeInterval(remaining)
         }
+    }
+}
+
+enum AwakeDuration: String, CaseIterable {
+    case quarter = "15 min", half = "30 min", hour = "1 hr", two = "2 hr", unlimited = "Until stopped"
+
+    var seconds: TimeInterval? {
+        switch self {
+        case .quarter: return 900
+        case .half: return 1800
+        case .hour: return 3600
+        case .two: return 7200
+        case .unlimited: return nil
+        }
+    }
+}
+
+struct AwakeSession {
+    enum Source: UInt8 { case recording = 1, crew, agent }
+
+    var duration = AwakeDuration.half
+    var display = false
+    var forRecording = true {
+        didSet { if forRecording { skippedRecording = false } }
+    }
+    var forAgents = true {
+        didSet { if forAgents { skippedAgents = false } }
+    }
+    private(set) var deadline: Date?
+    private(set) var lowBattery = false
+    private var recording = false
+    private var crew = false
+    private var agents = 0
+    private var skippedRecording = false
+    private var skippedAgents = false
+
+    var manual: Bool { deadline != nil }
+    var recordingActive: Bool { recording && forRecording && !skippedRecording }
+    var agentsActive: Bool { (crew || agents > 0) && forAgents && !skippedAgents }
+    var active: Bool { !lowBattery && (manual || recordingActive || agentsActive) }
+    var options: ProcessInfo.ActivityOptions {
+        guard active else { return [] }
+        return manual && display ? [.idleSystemSleepDisabled, .idleDisplaySleepDisabled] : [.idleSystemSleepDisabled]
+    }
+
+    mutating func set(_ source: Source, active: Bool) {
+        switch source {
+        case .recording:
+            recording = active
+            if !active { skippedRecording = false }
+        case .crew: crew = active
+        case .agent: agents = max(0, agents + (active ? 1 : -1))
+        }
+        if !crew && agents == 0 { skippedAgents = false }
+    }
+
+    mutating func start(at now: Date) {
+        deadline = duration.seconds.map { now.addingTimeInterval($0) } ?? .distantFuture
+    }
+
+    mutating func stop() {
+        deadline = nil
+        display = false
+        // An in-flight recording or task must not immediately undo a manual stop.
+        skippedRecording = recording
+        skippedAgents = crew || agents > 0
+    }
+
+    mutating func refresh(at now: Date, battery: Int?) {
+        lowBattery = battery.map { $0 <= 20 } ?? false
+        if lowBattery { stop() }
+        if let deadline, deadline <= now {
+            self.deadline = nil
+            display = false
+        }
+    }
+
+    func remaining(at now: Date) -> String? {
+        guard let deadline, deadline != .distantFuture else { return nil }
+        let seconds = max(0, Int(ceil(deadline.timeIntervalSince(now))))
+        if seconds < 3600 { return Countdown.label(Double(seconds)) }
+        return String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    }
+
+    var reason: String {
+        var reasons = [String]()
+        if manual { reasons.append(deadline == .distantFuture ? "Until stopped" : "Timed session") }
+        if recordingActive { reasons.append("Recording") }
+        if agentsActive { reasons.append("Agent work") }
+        return reasons.joined(separator: " · ")
+    }
+}
+
+@MainActor
+final class KeepAwake: NSObject, ObservableObject {
+    @Published private(set) var session = AwakeSession()
+    @Published private(set) var now = Date()
+    weak var shelf: Shelf?
+    private var token: NSObjectProtocol?
+    private var status: NSStatusItem?
+    private var ticker: Timer?
+    private var battery: Int?
+    private var nextBatteryCheck = Date.distantPast
+
+    override init() {
+        super.init()
+        let defaults = UserDefaults.standard
+        defaults.register(defaults: ["BrainzAwakeRecording": true, "BrainzAwakeAgents": true])
+        session.forRecording = defaults.bool(forKey: "BrainzAwakeRecording")
+        session.forAgents = defaults.bool(forKey: "BrainzAwakeAgents")
+    }
+
+    private static func batteryPercent() -> Int? {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return nil }
+        for source in sources {
+            guard let details = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
+                  details[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+                  details[kIOPSPowerSourceStateKey] as? String == kIOPSBatteryPowerValue,
+                  let current = details[kIOPSCurrentCapacityKey] as? Int,
+                  let maximum = details[kIOPSMaxCapacityKey] as? Int, maximum > 0 else { continue }
+            return current * 100 / maximum
+        }
+        return nil
+    }
+
+    func edit(_ change: (inout AwakeSession) -> Void) {
+        var next = session
+        change(&next)
+        if next.forRecording != session.forRecording {
+            UserDefaults.standard.set(next.forRecording, forKey: "BrainzAwakeRecording")
+        }
+        if next.forAgents != session.forAgents {
+            UserDefaults.standard.set(next.forAgents, forKey: "BrainzAwakeAgents")
+        }
+        update(next, checkBattery: true)
+    }
+
+    func binding<Value>(_ key: WritableKeyPath<AwakeSession, Value>) -> Binding<Value> {
+        Binding(get: { self.session[keyPath: key] }, set: { value in self.edit { $0[keyPath: key] = value } })
+    }
+
+    @objc private func showAwake() {
+        shelf?.tab = .awake
+        shelf?.show()
+    }
+
+    private func update(_ proposed: AwakeSession, checkBattery: Bool = false) {
+        now = Date()
+        var next = proposed
+        if checkBattery || now >= nextBatteryCheck {
+            battery = Self.batteryPercent()
+            nextBatteryCheck = now.addingTimeInterval(15)
+        }
+        next.refresh(at: now, battery: battery)
+        if next.options != session.options {
+            if let token { ProcessInfo.processInfo.endActivity(token) }
+            token = next.active ? ProcessInfo.processInfo.beginActivity(
+                options: next.options, reason: "Brainz Keep Awake"
+            ) : nil
+        }
+        session = next
+        guard next.active else {
+            ticker?.invalidate()
+            ticker = nil
+            guard let status else { return }
+            NSStatusBar.system.removeStatusItem(status)
+            self.status = nil
+            #if !BRAINZ_DESKTOP && !TOOLS_TEST
+            if let shelf, !shelf.visible, shelf.timers.isEmpty { NSApp.terminate(nil) }
+            #endif
+            return
+        }
+        if status == nil {
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            item.button?.target = self
+            item.button?.action = #selector(showAwake)
+            item.button?.image = NSImage(systemSymbolName: "cup.and.saucer.fill", accessibilityDescription: "Keep Awake")
+            item.button?.imagePosition = .imageLeading
+            item.button?.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            status = item
+        }
+        let remaining = next.remaining(at: now)
+        status?.button?.title = remaining.map { " " + $0 } ?? ""
+        status?.button?.toolTip = "Brainz Keep Awake · \(next.reason)"
+        let interval: TimeInterval = remaining == nil ? 15 : 1
+        if ticker?.timeInterval != interval {
+            ticker?.invalidate()
+            let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.update(self.session)
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            ticker = timer
+        }
+    }
+
+    deinit {
+        if let token { ProcessInfo.processInfo.endActivity(token) }
+        ticker?.invalidate()
+    }
+}
+
+struct KeepAwakeView: View {
+    @ObservedObject var awake: KeepAwake
+
+    var body: some View {
+        let session = awake.session
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Image(systemName: session.active ? "cup.and.saucer.fill" : "cup.and.saucer")
+                    .font(.title2).foregroundStyle(session.active ? Color.accentColor : .secondary)
+                    .frame(width: 36, height: 36)
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(session.active ? "Keeping Mac awake" : "Keep Mac awake").font(.headline)
+                    Text(session.active ? session.reason : "Screen locking follows your Mac settings.")
+                        .font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer()
+                if let time = session.remaining(at: awake.now) {
+                    Text(time).monospacedDigit().font(.title3)
+                }
+                if session.active {
+                    Button("Stop") { awake.edit { $0.stop() } }
+                        .controlSize(.large).accessibilityLabel("Stop keeping Mac awake")
+                }
+            }
+            HStack {
+                Picker("Duration", selection: awake.binding(\.duration)) {
+                    ForEach(AwakeDuration.allCases, id: \.self) { duration in
+                        Text(duration.rawValue).tag(duration)
+                    }
+                }.labelsHidden().pickerStyle(.segmented).disabled(session.manual)
+                if !session.manual {
+                    Button("Start") { awake.edit { $0.start(at: Date()) } }
+                        .buttonStyle(.borderedProminent).controlSize(.large)
+                }
+            }
+            Toggle("Keep display on for this manual session", isOn: awake.binding(\.display))
+            #if BRAINZ_DESKTOP || TOOLS_TEST
+            Divider()
+            Text("Automatically keep Mac awake").font(.headline)
+            HStack(spacing: 24) {
+                Toggle("While recording", isOn: awake.binding(\.forRecording))
+                Toggle("While agents work", isOn: awake.binding(\.forAgents))
+            }
+            #endif
+            Label(session.lowBattery ? "Low battery. Plug in to start a session." : "Stops at 20% battery when unplugged.",
+                  systemImage: session.lowBattery ? "battery.25" : "battery.75")
+                .font(.callout).foregroundStyle(session.lowBattery ? Color.orange : .secondary)
+        }
+        .onAppear { awake.edit { _ in } }
     }
 }
 
@@ -160,12 +417,14 @@ final class Shelf: NSObject, ObservableObject, NSWindowDelegate {
     private var status: NSStatusItem?
     private var window: NSWindow?
 
+    let awake = KeepAwake()
     let windows = WindowManager()
     var visible: Bool { window?.isVisible == true }
 
     override init() {
         super.init()
         windows.shelf = self
+        awake.shelf = self
     }
 
     func show() {
@@ -202,7 +461,7 @@ final class Shelf: NSObject, ObservableObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         windows.dismiss()
         #if !BRAINZ_DESKTOP
-        if timers.isEmpty { NSApp.terminate(nil) }
+        if timers.isEmpty && !awake.session.active { NSApp.terminate(nil) }
         #endif
     }
 
@@ -546,7 +805,7 @@ struct ToolsPanel: View {
                     Button { shelf.tab = tool } label: {
                         VStack(spacing: 5) {
                             Image(systemName: tool.icon).font(.system(size: 17, weight: .medium))
-                            Text(tool.rawValue).font(.system(size: 12, weight: .medium))
+                            Text(tool.rawValue).font(.system(size: 12, weight: .medium)).lineLimit(1).minimumScaleFactor(0.9)
                         }.frame(maxWidth: .infinity).frame(height: 55)
                             .background(shelf.tab == tool ? Color.primary.opacity(0.09) : Color.clear,
                                         in: RoundedRectangle(cornerRadius: 11))
@@ -557,6 +816,7 @@ struct ToolsPanel: View {
             Divider()
             ZStack(alignment: .top) {
                 CountdownView(shelf: shelf).visible(shelf.tab == .timer)
+                if shelf.tab == .awake { KeepAwakeView(awake: shelf.awake) }
                 ZoneView(copy: copy).visible(shelf.tab == .zones)
                 UnitView(copy: copy).visible(shelf.tab == .units)
                 PaletteView(copy: copy).visible(shelf.tab == .palette)

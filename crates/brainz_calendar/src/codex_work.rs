@@ -516,6 +516,16 @@ pub(crate) fn recorded_slots(root: &Path) -> HashMap<Uuid, usize> {
         .collect()
 }
 
+pub(crate) fn crew_working() -> Option<bool> {
+    let queues = QUEUES.try_lock().ok()?;
+    Some(queues.values().any(|queue| {
+        queue
+            .jobs
+            .iter()
+            .any(|job| !job.dismissed && job.work.status == Status::Working)
+    }))
+}
+
 pub fn attention(root: &Path) -> Option<Attention> {
     let queues = QUEUES.try_lock().ok()?;
     Some(

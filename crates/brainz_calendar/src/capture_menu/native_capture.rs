@@ -1016,6 +1016,7 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
         recorder.scorecard = None;
         recorder.meeting = meeting.clone();
         recorder.active = Some((kind, current.clone()));
+        crate::power::Activity::Recording.set(true);
         (current, false)
     };
     recorder.error = None;
@@ -1125,6 +1126,7 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
                 recorder.selecting = false;
             } else if !stop {
                 recorder.active = None;
+                crate::power::Activity::Recording.set(false);
                 recorder.meeting = None;
                 recorder.live=None;
                 recorder.scorecard=None;
@@ -1441,7 +1443,7 @@ pub(super) fn toolbar(hovered: Option<ToolbarItem>, cx: &Context<MenuView>) -> i
                                 .size(ButtonSize::Compact)
                                 .child(Icon::new(IconName::BrainzQuickTools).size(IconSize::Small))
                                 .tab_index(0_isize)
-                                .aria_label("Quick Tools · Timer, time zones, unit converter, color palette and window layouts")
+                                .aria_label("Quick Tools · Timer, Keep Awake, time zones, unit converter, color palette and window layouts")
                                 .on_click(|_, _, cx| open_tools(cx))
                                 .into_any_element(),
                         })

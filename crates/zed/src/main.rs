@@ -773,6 +773,10 @@ fn main() {
         channel::init(&app_state.client.clone(), app_state.user_store.clone(), cx);
         search::init(cx);
         brainz_calendar::init(cx);
+        #[cfg(target_os = "macos")]
+        cx.set_global(acp_thread::AgentActivity(
+            brainz_calendar::power::agent_activity,
+        ));
         lsp_locations::init(cx);
         cx.set_global(workspace::PaneSearchBarCallbacks {
             setup_search_bar: |languages, toolbar, window, cx| {
