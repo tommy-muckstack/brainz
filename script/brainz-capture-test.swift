@@ -362,6 +362,15 @@ struct CaptureChecks {
         try await VideoFinish.shareReady(movie, narration: nil, to: silent)
         let silentTracks = try await AVURLAsset(url: silent).loadTracks(withMediaType: .audio)
         precondition(silentTracks.isEmpty)
+        if #available(macOS 26.0, *) {
+            let transcript = try await VideoTranscript.cues(for: silent)
+            precondition(transcript == nil)
+            let missing = root.appendingPathComponent("Missing.mp4")
+            do {
+                _ = try await VideoTranscript.cues(for: missing)
+                throw CaptureError.recordingFailed
+            } catch CaptureError.missingCapture {}
+        }
         let noEvents = VideoStyle(backdrop: .none, custom: .white, zoom: true, pointer: VideoPointer(moves: [], height: 0.04))
         let unchanged = root.appendingPathComponent("Unchanged.mp4")
         try await VideoFinish.render(silent, style: noEvents, clicks: [], trim: nil, to: unchanged)
@@ -472,6 +481,7 @@ struct CaptureChecks {
         let cues = [VideoTranscript.Cue(start: 1.2, end: 3.456, text: "Checkout"), VideoTranscript.Cue(start: 3661, end: 3661, text: "Done")]
         precondition(VideoTranscript.srt(cues) == "1\n00:00:01,200 --> 00:00:03,456\nCheckout\n\n2\n01:01:01,000 --> 01:01:01,500\nDone\n")
         precondition(VideoTranscript.text(cues).contains("**00:01** Checkout"))
+        precondition(VideoTranscript.text(cues, title: "Demo").hasPrefix("# Demo\n\n**00:01** Checkout"))
         print("PASS video finish: single H.264 + AAC, narration levelled and muted, pauses cut, master kept, trim, edits, captions, poster, pixel sizing")
     }
 

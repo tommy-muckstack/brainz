@@ -748,15 +748,28 @@ enum VideoTranscript {
     static func write(for movie: URL) async throws {
         guard #available(macOS 26.0, *) else { return }
         let folder = movie.deletingLastPathComponent()
-        let audio = folder.appendingPathComponent(".transcript-\(UUID().uuidString).m4a")
-        defer { try? files.removeItem(at: audio) }
-        let asset = AVURLAsset(url: movie)
-        guard try await !asset.loadTracks(withMediaType: .audio).isEmpty,
-              let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else { return }
-        try await export.export(to: audio, as: .m4a)
-        let cues = try await transcribe(audio)
+        guard let cues = try await cues(for: movie) else { return }
         try text(cues).write(to: folder.appendingPathComponent("Text.md"), atomically: true, encoding: .utf8)
         try srt(cues).write(to: folder.appendingPathComponent("Captions.srt"), atomically: true, encoding: .utf8)
+    }
+
+    @available(macOS 26.0, *)
+    static func cues(for movie: URL) async throws -> [Cue]? {
+        guard movie.isFileURL, regular(movie) else { throw CaptureError.missingCapture }
+        let asset = AVURLAsset(url: movie)
+        guard try await !asset.loadTracks(withMediaType: .video).isEmpty else { throw CaptureError.invalidCommand }
+        guard try await !asset.loadTracks(withMediaType: .audio).isEmpty else { return nil }
+        guard let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+            throw CaptureError.badAudio
+        }
+        // A picked video may live in a read-only or shared folder.
+        let scratch = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try privateFolder(scratch)
+        defer { try? files.removeItem(at: scratch) }
+        let audio = scratch.appendingPathComponent("audio.m4a")
+        try await export.export(to: audio, as: .m4a)
+        try Task.checkCancellation()
+        return try await transcribe(audio)
     }
 
     /// Every word with its time, for editing a video by its text. Nil
@@ -794,7 +807,7 @@ enum VideoTranscript {
     private static func analyze(_ url: URL, _ each: @escaping (SpeechTranscriber.Result) -> Void) async throws {
         var locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current)
         if locale == nil { locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US")) }
-        guard let locale else { return }
+        guard let locale else { throw CaptureError.unsupportedMac }
         let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [],
                                             attributeOptions: [.audioTimeRange])
         if let install = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
@@ -805,17 +818,29 @@ enum VideoTranscript {
         let collected = Task {
             for try await result in transcriber.results { each(result) }
         }
-        if let end = try await analyzer.analyzeSequence(from: file) {
-            try await analyzer.finalizeAndFinish(through: end)
-        } else {
-            await analyzer.cancelAndFinishNow()
+        try await withTaskCancellationHandler {
+            do {
+                try Task.checkCancellation()
+                if let end = try await analyzer.analyzeSequence(from: file) {
+                    try await analyzer.finalizeAndFinish(through: end)
+                } else {
+                    await analyzer.cancelAndFinishNow()
+                }
+                try await collected.value
+            } catch {
+                collected.cancel()
+                await analyzer.cancelAndFinishNow()
+                throw error
+            }
+        } onCancel: {
+            collected.cancel()
+            Task { await analyzer.cancelAndFinishNow() }
         }
-        try await collected.value
     }
 
-    static func text(_ cues: [Cue]) -> String {
+    static func text(_ cues: [Cue], title: String = "Screen recording") -> String {
         guard !cues.isEmpty else { return "# Screen recording\n\nNo speech was heard.\n" }
-        return "# Screen recording\n\n" + cues.map { "**\(CallTranscript.clock($0.start))** \($0.text)" }.joined(separator: "\n\n") + "\n"
+        return "# \(title)\n\n" + cues.map { "**\(CallTranscript.clock($0.start))** \($0.text)" }.joined(separator: "\n\n") + "\n"
     }
 
     static func srt(_ cues: [Cue]) -> String {

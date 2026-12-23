@@ -3005,6 +3005,31 @@ impl MenuView {
                                 }),
                             ),
                     )
+                    .when(
+                        capture.kind == CaptureKind::Recording
+                            && capture.file.ends_with("Screen.mp4"),
+                        |thumb| {
+                            let movie = capture.file.clone();
+                            thumb.child(
+                                div()
+                                    .absolute()
+                                    .bottom_1()
+                                    .left_1()
+                                    .rounded_md()
+                                    .bg(colors.elevated_surface_background)
+                                    .child(
+                                        Button::new(("copy-transcript", index), "Copy transcript")
+                                            .tab_index(0_isize)
+                                            .size(ButtonSize::Compact)
+                                            .label_size(LabelSize::XSmall)
+                                            .on_click(cx.listener(move |menu, _, _, cx| {
+                                                cx.stop_propagation();
+                                                menu.copy_transcript(index, movie.clone(), cx);
+                                            })),
+                                    ),
+                            )
+                        },
+                    )
                     .when(selected_for_trash, |this| {
                         this.child(
                             v_flex()
@@ -3065,8 +3090,12 @@ impl MenuView {
                         this.child(
                             h_flex()
                                 .absolute()
-                                .bottom_1()
                                 .left_1()
+                                .when_else(
+                                    capture.file.ends_with("Screen.mp4"),
+                                    |badge| badge.top_1(),
+                                    |badge| badge.bottom_1(),
+                                )
                                 .gap_1()
                                 .px_1p5()
                                 .py_0p5()
@@ -3278,6 +3307,42 @@ impl MenuView {
                     }
                     Err(error) => {
                         this.error = Some(format!("Couldn't move screenshot to Trash: {error:#}"))
+                    }
+                }
+                cx.notify();
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    fn copy_transcript(&mut self, index: usize, movie: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn({
+                    let movie = movie.clone();
+                    async move { native_capture::video_transcript(&movie) }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if !this.same_brain(cx)
+                    || this
+                        .captures
+                        .get(index)
+                        .is_none_or(|item| item.file != movie)
+                {
+                    this.error = Some("Recording changed. Reopen the avatar.".into());
+                } else {
+                    match result {
+                        Ok(text) => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            this.copied = Some(index);
+                            this.error = None;
+                        }
+                        Err(error) => {
+                            this.copied = None;
+                            this.error = Some(error.to_string());
+                        }
                     }
                 }
                 cx.notify();
@@ -3944,24 +4009,27 @@ impl Render for MenuView {
                     cx,
                 ))
             })
-            .when(saving_video || !self.captures.is_empty(), |this| {
-                this.child(h_flex().justify_between().child(captures_header).when(
-                    !self.captures.is_empty(),
-                    |row| {
-                        row.child(
-                            Button::new("brainz-captures-library", "View all")
-                                .label_size(LabelSize::Small)
-                                .style(ButtonStyle::Transparent)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    native_capture::open_library(this.brain.clone(), cx);
-                                })),
-                        )
-                    },
-                ))
-                .when(captures_open, |this| {
-                    this.child(self.render_captures(now, cx))
-                })
-            });
+            .child(
+                h_flex()
+                    .justify_between()
+                    .when_else(
+                        saving_video || !self.captures.is_empty(),
+                        |row| row.child(captures_header),
+                        |row| row.child(Label::new("Captures").size(LabelSize::Small)),
+                    )
+                    .child(
+                        Button::new("brainz-captures-library", "View all")
+                            .label_size(LabelSize::Small)
+                            .style(ButtonStyle::Transparent)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                native_capture::open_library(this.brain.clone(), cx);
+                            })),
+                    ),
+            )
+            .when(
+                captures_open && (saving_video || !self.captures.is_empty()),
+                |this| this.child(self.render_captures(now, cx)),
+            );
         let panel = v_flex()
             .font_ui(cx)
             .rounded(px(24.))
@@ -5749,6 +5817,74 @@ mod tests {
             view.update(|window, _| window.remove_window());
         }
         assert!(CollapsedSections::load(preferences).names.is_empty());
+    }
+
+    #[gpui::test]
+    fn recording_thumbnail_copies_current_transcript(cx: &mut gpui::TestAppContext) {
+        let directory = tempfile::tempdir().expect("capture library");
+        let id = uuid::Uuid::new_v4();
+        let folder = directory
+            .path()
+            .canonicalize()
+            .expect("library path")
+            .join(id.to_string().to_uppercase());
+        std::fs::create_dir(&folder).expect("video folder");
+        std::fs::write(
+            folder.join("capture.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": id, "kind": "video", "captured": Local::now()
+            }))
+            .expect("entry"),
+        )
+        .expect("capture metadata");
+        let movie = folder.join("Screen.mp4");
+        std::fs::write(&movie, b"video").expect("video");
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let (menu, view) = cx.add_window_view(|window, cx| {
+            MenuView::new(
+                None,
+                vec![],
+                vec![Capture {
+                    transcript: None,
+                    ocr_text: None,
+                    kind: CaptureKind::Recording,
+                    file: movie.clone(),
+                    thumbnail: None,
+                    title: "Recording".into(),
+                    captured: at(9, 5),
+                }],
+                vec![],
+                directory.path().to_owned(),
+                false,
+                false,
+                window,
+                cx,
+            )
+        });
+        view.simulate_resize(gpui::size(MENU_WIDTH, MENU_HEIGHT));
+        view.run_until_parked();
+        menu.update(view, |menu, cx| menu.copy_transcript(0, movie.clone(), cx));
+        view.run_until_parked();
+        menu.read_with(view, |menu, _| assert!(menu.error.is_some()));
+        std::fs::write(folder.join("Text.md"), "**00:12** Hello").expect("transcript");
+        menu.update(view, |menu, cx| menu.copy_transcript(0, movie, cx));
+        view.run_until_parked();
+        menu.read_with(view, |menu, cx| {
+            assert!(menu.error.is_none(), "{:?}", menu.error);
+            assert_eq!(menu.copied, Some(0));
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("**00:12** Hello")
+            );
+        });
     }
 
     #[gpui::test]

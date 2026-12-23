@@ -650,6 +650,33 @@ fn capture_entry(folder: &Path) -> Option<Entry> {
     Some(entry)
 }
 
+pub(super) fn video_transcript(movie: &Path) -> Result<String> {
+    const LIMIT: u64 = 4_000_000;
+    let missing = "Transcript unavailable. Try again after processing finishes.";
+    let folder = movie.parent().context(missing)?;
+    anyhow::ensure!(
+        movie.ends_with(Kind::Video.file())
+            && capture_entry(folder).is_some_and(|entry| entry.kind == Kind::Video),
+        "Invalid recording"
+    );
+    let video = movie.symlink_metadata().context(missing)?;
+    let path = folder.join("Text.md");
+    let transcript = path.symlink_metadata().context(missing)?;
+    anyhow::ensure!(
+        video.is_file() && transcript.is_file() && transcript.modified()? >= video.modified()?,
+        "{missing}"
+    );
+    let text = read_private(&path, LIMIT + 1).context(missing)?;
+    anyhow::ensure!(text.len() <= LIMIT as usize, "Transcript too large to copy");
+    let text = text.trim();
+    anyhow::ensure!(!text.is_empty(), "{missing}");
+    anyhow::ensure!(
+        text != "# Screen recording\n\nNo speech was heard.",
+        "No speech was heard."
+    );
+    Ok(text.to_owned())
+}
+
 fn video_poster(movie: &Path) -> Option<PathBuf> {
     let poster = movie.with_file_name("Poster.png");
     poster
@@ -2336,6 +2363,17 @@ mod tests {
         )?;
         let movie = folder.join("Screen.mp4");
         fs::write(&movie, b"video")?;
+        let transcript = folder.join("Text.md");
+        assert!(video_transcript(&movie).is_err());
+        fs::write(&transcript, "**01:23** Hello\n")?;
+        assert_eq!(video_transcript(&movie)?, "**01:23** Hello");
+        fs::File::open(&transcript)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+        assert!(video_transcript(&movie).is_err());
+        fs::write(&transcript, "# Screen recording\n\nNo speech was heard.\n")?;
+        assert!(video_transcript(&movie).is_err());
+        fs::remove_file(&transcript)?;
+        std::os::unix::fs::symlink(&movie, &transcript)?;
+        assert!(video_transcript(&movie).is_err());
         let poster = folder.join("Poster.png");
         assert!(
             tile(&folder)

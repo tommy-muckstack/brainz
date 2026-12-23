@@ -53,6 +53,23 @@ capture. **⌘R** refreshes results.
 
 Search reads local files and does not upload captures or create another index.
 
+## Copy a transcript or transcribe a video file
+
+On macOS 26 or later, click **Copy transcript** on a screen recording in
+the avatar drawer or the preview that appears after saving. You can also
+right-click a video thumbnail in **Captures → View all**. If the transcript
+is still processing, try again later. To run transcription again, right-click
+the video and choose **Transcribe video…**.
+
+For a video from another app, choose **Captures → View all → Transcribe
+video…**. The file picker starts in Downloads. You can also drag a video
+from Finder into the Captures window. Choose one video with audio at a time.
+
+Brainz transcribes the video on this Mac. Search the timestamped text,
+copy the full transcript or save Markdown (.md) or subtitles (.srt) before
+closing the window. This leaves the original video in place and does not
+add the video or transcript to your Brain.
+
 ## Screen videos
 
 The toolbar picks **Area**, **Window** or **Screen**, the camera and the
