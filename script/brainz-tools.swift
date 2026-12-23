@@ -1050,7 +1050,7 @@ struct ZoneView: View {
                 TextField("Boston to Iceland, 9 am", text: Binding(get: { query }, set: update))
                     .textFieldStyle(.plain).font(.system(size: 15)).accessibilityLabel("Convert time between places")
                     .focused($typing)
-                    .onChange(of: active) { _, enabled in typing = enabled }
+                    .onChange(of: active) { enabled in typing = enabled }
                     .onAppear { if active { typing = true } }
                     .onSubmit { update(query) }
                 if !query.isEmpty {
@@ -1105,7 +1105,7 @@ struct UnitView: View {
         VStack(spacing: 16) {
             Picker("Measure", selection: $group) {
                 ForEach(Conversion.groups.indices, id: \.self) { i in Text(Conversion.groups[i].name).tag(i) }
-            }.onChange(of: group) { _, index in
+            }.onChange(of: group) { index in
                 let units = Conversion.groups[index].units
                 from = units[0]
                 to = units[1]
