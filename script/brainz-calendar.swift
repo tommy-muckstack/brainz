@@ -6,6 +6,50 @@ import AppKit
 import EventKit
 import Foundation
 
+// Some calendars list the organizer as the only attendee, or return a
+// second copy of the current user without setting isCurrentUser on it.
+struct InviteParticipant {
+    let id: String?
+    let isMe: Bool
+    let isResource: Bool
+
+    static func read(_ person: EKParticipant) -> Self {
+        let url = person.url as URL?
+        return Self(id: url?.absoluteString.removingPercentEncoding?.lowercased(),
+                    isMe: person.isCurrentUser,
+                    isResource: person.participantType == .room || person.participantType == .resource)
+    }
+}
+
+func guestIndices(_ attendees: [InviteParticipant], organizer: InviteParticipant?) -> [Int] {
+    var mine = Set(attendees.filter { $0.isMe }.compactMap { $0.id })
+    if let organizer, organizer.isMe, let id = organizer.id { mine.insert(id) }
+    let onInvite = attendees.contains { $0.isMe }
+    return attendees.indices.filter { index in
+        let person = attendees[index]
+        if person.isMe || person.isResource { return false }
+        if let id = person.id {
+            if mine.contains(id) { return false }
+            if !onInvite && id == organizer?.id { return false }
+        }
+        return true
+    }
+}
+
+#if CALENDAR_TEST
+let me = InviteParticipant(id: "me", isMe: true, isResource: false)
+let copy = InviteParticipant(id: "me", isMe: false, isResource: false)
+let other = InviteParticipant(id: "other", isMe: false, isResource: false)
+let room = InviteParticipant(id: "room", isMe: false, isResource: true)
+precondition(guestIndices([], organizer: me).isEmpty)
+precondition(guestIndices([me], organizer: other).isEmpty)
+precondition(guestIndices([copy, room], organizer: me).isEmpty)
+precondition(guestIndices([copy, me], organizer: nil).isEmpty)
+precondition(guestIndices([other], organizer: other).isEmpty)
+precondition(guestIndices([other], organizer: me) == [0])
+precondition(guestIndices([me, other, room], organizer: other) == [1])
+print("Calendar guest checks passed")
+#else
 func emit(_ status: String, _ events: [[String: Any]]) -> Never {
     let payload: [String: Any] = ["status": status, "events": events]
     let data = try! JSONSerialization.data(withJSONObject: payload)
@@ -120,10 +164,8 @@ func hex(_ color: CGColor?) -> String? {
 let list: [[String: Any]] = events.map { event in
     // Calendar can include the owner and booked rooms in the attendee count.
     let participants = event.attendees ?? []
-    let hasGuest = participants.contains {
-        !$0.isCurrentUser && $0.participantType != .room && $0.participantType != .resource
-    }
-    let invitedBySomeoneElse = !participants.isEmpty && event.organizer?.isCurrentUser == false
+    let guests = guestIndices(participants.map(InviteParticipant.read),
+                              organizer: event.organizer.map(InviteParticipant.read))
     var item: [String: Any] = [
         "id": event.eventIdentifier ?? "",
         "title": event.title ?? "Untitled",
@@ -134,7 +176,7 @@ let list: [[String: Any]] = events.map { event in
             participants.contains { $0.isCurrentUser && $0.participantStatus == .declined },
         "calendar": event.calendar.title,
         "attendees": participants.count,
-        "has_other_attendees": hasGuest || invitedBySomeoneElse,
+        "has_other_attendees": !guests.isEmpty,
     ]
     if let uid = event.calendarItemExternalIdentifier, !uid.isEmpty { item["external_uid"] = uid }
     if let location = event.location, !location.isEmpty { item["location"] = location }
@@ -142,10 +184,8 @@ let list: [[String: Any]] = events.map { event in
     let names = participants.compactMap { $0.name }.filter { !$0.isEmpty }
     if !names.isEmpty { item["attendee_names"] = Array(names.prefix(30)) }
     // The other people, for naming speakers and owners in meeting notes.
-    let guests = participants
-        .filter { !$0.isCurrentUser && $0.participantType != .room && $0.participantType != .resource }
-        .compactMap { $0.name }.filter { !$0.isEmpty }
-    if !guests.isEmpty { item["guest_names"] = Array(guests.prefix(30)) }
+    let guestNames = guests.compactMap { participants[$0].name }.filter { !$0.isEmpty }
+    if !guestNames.isEmpty { item["guest_names"] = Array(guestNames.prefix(30)) }
     if let organizer = event.organizer?.name, !organizer.isEmpty { item["organizer"] = organizer }
     // Brainz matches attendees to the brain by email domain, so the mailto
     // addresses travel too (same cap as the names).
@@ -166,3 +206,4 @@ let list: [[String: Any]] = events.map { event in
     return item
 }
 emit("ok", list)
+#endif

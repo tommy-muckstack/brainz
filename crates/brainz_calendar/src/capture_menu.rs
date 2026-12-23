@@ -926,15 +926,21 @@ pub fn sync_notice(cx: &mut App) {
                     let changed = notice.kind.key() != kind.key();
                     let voice_updated = matches!((&notice.kind, &kind),
                         (NoticeKind::Voice(old), NoticeKind::Voice(new)) if old != new);
+                    if changed {
+                        notice.brief = None;
+                    }
                     if changed || voice_updated {
                         notice.playback = None;
                         notice.playback_failed = false;
                         notice.voice = NoticeView::voice_fields(&kind, window, cx);
                     }
+                    let meeting_updated = matches!((&notice.kind, &kind),
+                        (NoticeKind::Meeting(old), NoticeKind::Meeting(new)) if old != new);
                     let call_updated = matches!((&notice.kind, &kind),
                         (NoticeKind::Call(old, ..), NoticeKind::Call(new, ..)) if old != new);
                     if changed
                         || voice_updated
+                        || meeting_updated
                         || call_updated
                         || notice.actions != actions
                         || matches!(kind, NoticeKind::Free { .. })
@@ -1938,10 +1944,20 @@ impl MenuView {
         .detach();
     }
 
-    /// Brings a Brainz window forward on its Calendar tab and closes the menu.
     /// Hands a calendar event to the crew to prepare a brief. False when
     /// this Brain has no worker that can prep.
     fn start_brief(&mut self, event_id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(event) = self.events.iter().find(|event| event.id == event_id) else {
+            self.error = Some(
+                "Couldn't find this calendar event. Refresh the avatar and try again.".to_owned(),
+            );
+            cx.notify();
+            return true;
+        };
+        // Consume a stale click without falling through to a generic prep prompt.
+        if !event.has_guests() {
+            return true;
+        }
         let Some(mode) = self
             .dot_inbox
             .as_ref()
@@ -1949,13 +1965,6 @@ impl MenuView {
             .map(|inbox| inbox.mode)
         else {
             return false;
-        };
-        let Some(event) = self.events.iter().find(|event| event.id == event_id) else {
-            self.error = Some(
-                "Couldn't find this calendar event. Refresh the avatar and try again.".to_owned(),
-            );
-            cx.notify();
-            return true;
         };
         let brain = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
         let command = brief_command(
@@ -1976,6 +1985,9 @@ impl MenuView {
 
     /// The crew's brief for this event: its id and whether it is finished.
     fn brief_for(&self, event: &CalendarEvent) -> Option<(uuid::Uuid, bool)> {
+        if !event.has_guests() {
+            return None;
+        }
         let key = proactive::key(event);
         self.dot_inbox.as_ref()?.items.iter().find_map(|work| {
             (work.prep_key.as_deref() == Some(key.as_str())
@@ -3953,9 +3965,7 @@ impl Render for MenuView {
                                                 ))
                                                 .child(div().flex_1())
                                                 .when(
-                                                    document.is_some()
-                                                        || event.has_guests()
-                                                        || self.brief_for(&event).is_some(),
+                                                    document.is_some() || event.has_guests(),
                                                     |tile| {
                                                         tile.child(self.event_actions(
                                                             index, &event, group, cx,
@@ -4277,6 +4287,7 @@ impl NoticeView {
                         .ok()
                         .flatten();
                     if let Some((root, key)) = lookup {
+                        let lookup_key = key.clone();
                         let brief = cx
                             .background_spawn(async move {
                                 let inbox = codex_work::snapshot(&root).log_err()?;
@@ -4291,7 +4302,10 @@ impl NoticeView {
                             })
                             .await;
                         this.update(cx, |notice, cx| {
-                            if notice.brief != brief {
+                            if matches!(&notice.kind, NoticeKind::Meeting(event)
+                                if event.has_guests() && proactive::key(event) == lookup_key)
+                                && notice.brief != brief
+                            {
                                 notice.brief = brief;
                                 cx.notify();
                             }
@@ -4985,6 +4999,11 @@ impl Render for NoticeView {
         }
         let (icon, title, detail): (IconName, SharedString, SharedString) = match &self.kind {
             NoticeKind::Call(..) => unreachable!(),
+            NoticeKind::Meeting(event) if !event.has_guests() => (
+                IconName::BrainzCalendar,
+                event.title.clone(),
+                countdown_label(event, now).into(),
+            ),
             NoticeKind::Meeting(event) => (
                 IconName::BrainzCalendar,
                 event.title.clone(),

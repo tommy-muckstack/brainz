@@ -266,7 +266,12 @@ impl AgentArtifact {
         let selected = work
             .sections
             .iter()
-            .rfind(|part| part.kind() == "Scorecard")
+            .rfind(|part| part.kind() == "Recap")
+            .or_else(|| {
+                work.sections
+                    .iter()
+                    .rfind(|part| part.kind() == "Scorecard")
+            })
             .or_else(|| {
                 work.sections
                     .iter()
@@ -1043,6 +1048,7 @@ impl ResultNote {
                                     part.kind(),
                                     "Task"
                                         | "Pre-meeting brief"
+                                        | "Recap"
                                         | "Notes"
                                         | "Decision"
                                         | "Follow-up"
@@ -1563,6 +1569,7 @@ impl ResultNote {
             "Discovery",
             "Pre-meeting brief",
             "Live",
+            "Recap",
             "Scorecard",
             "Notes",
             "Q&A",

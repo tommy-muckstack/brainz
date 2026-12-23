@@ -2113,6 +2113,15 @@ mod tests {
         event.has_other_attendees = Some(false);
         assert!(!due(&event, now));
         event.has_other_attendees = Some(true);
+        event.attendees = 0;
+        event.organizer = Some("Calendar owner".into());
+        event.url = Some("https://meet.google.com/abc-defg-hij".into());
+        assert!(!due(&event, now));
+        event.attendees = 1;
+        event.self_email = Some("me@example.org".into());
+        event.attendee_emails = vec!["Me@example.org".into()];
+        assert!(!due(&event, now));
+        event.attendee_emails = vec!["guest@example.org".into()];
         assert!(due(&event, event.start - chrono::Duration::minutes(29)));
         assert!(due(&event, event.start - chrono::Duration::seconds(1)));
         assert!(!due(&event, event.start));

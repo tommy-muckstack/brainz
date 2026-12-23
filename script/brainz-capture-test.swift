@@ -817,6 +817,22 @@ struct CaptureChecks {
         precondition(!widget.publishMeeting)
         let small = widget.compactSize
         precondition(small.width <= 200 && small.height <= 40)
+        let end = now.addingTimeInterval(120)
+        widget.updateDeadline(end: end, now: now.addingTimeInterval(-0.1))
+        precondition(widget.deadline == nil && widget.compactSize == small)
+        widget.updateDeadline(end: end, now: now)
+        precondition(widget.deadline?.label == "2:00 left" && widget.deadline?.pulse == true)
+        precondition(widget.compactSize.height > small.height && widget.compactSize.width == small.width)
+        widget.paused = true
+        widget.updateDeadline(end: end, now: end.addingTimeInterval(-0.3))
+        precondition(widget.deadline?.label == "0:01 left" && widget.deadline?.pulse == false)
+        widget.updateDeadline(end: end, now: end)
+        precondition(widget.deadline?.label == "Time’s up" && widget.deadline?.pulse == true)
+        widget.updateDeadline(end: end, now: end.addingTimeInterval(65))
+        precondition(widget.deadline?.label == "1:05 over" && widget.autoStop == nil)
+        widget.paused = false
+        widget.updateDeadline(end: nil, now: now)
+        precondition(widget.deadline == nil && widget.compactSize == small)
         widget.snapshot = MeetingSnapshot(lines: [.init(speaker: "Me", time: "00:01", text: "Testing")])
         precondition(widget.compactSize == small)
         widget.micOnly = true

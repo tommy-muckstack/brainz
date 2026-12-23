@@ -227,6 +227,21 @@ pub struct CalendarEvent {
 
 impl CalendarEvent {
     pub fn has_guests(&self) -> bool {
+        // A link, a calendar owner or a stale organizer flag isn't evidence of a guest.
+        if self.attendees == 0 && self.attendee_names.is_empty() && self.attendee_emails.is_empty()
+        {
+            return false;
+        }
+        if let Some(me) = &self.self_email
+            && !self.attendee_emails.is_empty()
+            && self.attendee_emails.len() >= self.attendees as usize
+            && self
+                .attendee_emails
+                .iter()
+                .all(|address| address.eq_ignore_ascii_case(me))
+        {
+            return false;
+        }
         // Older helpers return only raw participant counts and names.
         self.has_other_attendees.unwrap_or_else(|| {
             self.attendees > 1 || self.attendee_names.len() > 1 || self.attendee_emails.len() > 1

@@ -212,6 +212,25 @@ struct MeetingNotice: Decodable, Equatable {
     }
 }
 
+struct MeetingDeadline: Equatable {
+    let seconds: Int
+
+    init?(end: Date?, now: Date) {
+        guard let end else { return nil }
+        let remaining = end.timeIntervalSince(now)
+        guard remaining <= 120, let value = Int(exactly: remaining.rounded(.up)) else { return nil }
+        seconds = value
+    }
+
+    var label: String {
+        if (-4...0).contains(seconds) { return "Time’s up" }
+        let duration = String(format: "%d:%02d", seconds.magnitude / 60, seconds.magnitude % 60)
+        return seconds > 0 ? "\(duration) left" : "\(duration) over"
+    }
+
+    var pulse: Bool { seconds > 116 || (-4...0).contains(seconds) }
+}
+
 @MainActor
 final class MeetingWidget: NSObject, ObservableObject {
     @Published var notice: MeetingNotice?
@@ -294,6 +313,12 @@ final class MeetingWidget: NSObject, ObservableObject {
     var publishMeeting: Bool { brainName != nil && shareMeeting }
     var sharedShots: [URL] { publishMeeting && shareShots ? shots : [] }
     @Published var elapsed = "00:00"
+    @Published private(set) var deadline: MeetingDeadline?
+
+    func updateDeadline(end: Date?, now: Date) {
+        let value = MeetingDeadline(end: end, now: now)
+        if value != deadline { deadline = value }
+    }
     @Published var snapshot = MeetingSnapshot()
     @Published var shots = [URL]()
     @Published var capturing = false
@@ -447,9 +472,10 @@ final class MeetingWidget: NSObject, ObservableObject {
 
     private var expandedSize = NSSize(width: 386, height: 338)
     var compactSize: NSSize {
-        if autoStop != nil { return NSSize(width: 316, height: 66) }
-        if check != nil || notice != nil { return NSSize(width: 300, height: 76) }
-        return NSSize(width: micOnly ? 250 : 196, height: 40)
+        let extra: CGFloat = deadline == nil ? 0 : 27
+        if autoStop != nil { return NSSize(width: 316, height: 66 + extra) }
+        if check != nil || notice != nil { return NSSize(width: 300, height: 76 + extra) }
+        return NSSize(width: micOnly ? 250 : 196, height: 40 + extra)
     }
 
     func fitCompactPanel() {
@@ -1043,6 +1069,16 @@ struct MeetingPanel: View {
                     Label(model.saving ? "Saving…" : "Stop", systemImage: "stop.fill")
                 }.fixedSize().disabled(model.saving).accessibilityLabel("Stop and save meeting")
             }
+            if let deadline = model.deadline {
+                Label(deadline.label, systemImage: deadline.seconds > 0 ? "timer" : "alarm.fill")
+                    .font(BrainzFont.font(13, .bold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 22)
+                    .background(Color(red: 0.77, green: 0.09, blue: 0.12), in: RoundedRectangle(cornerRadius: 6))
+                    .accessibilityLabel("Scheduled meeting time, \(deadline.label)")
+                    .accessibilityIdentifier("meeting-deadline")
+            }
             if let stop = model.autoStop {
                 HStack(spacing: 8) {
                     Text("\(stop.reason) · saving in \(stop.seconds)s")
@@ -1175,7 +1211,21 @@ struct MeetingPanel: View {
         .onChange(of: model.compactSize) { _, _ in model.fitCompactPanel() }
         .padding(.horizontal, compact ? 9 : 14).padding(.vertical, compact ? 5 : 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: compact ? .center : .top)
-        .background(Color(nsColor: .windowBackgroundColor)).ignoresSafeArea()
+        .background(Color(nsColor: .windowBackgroundColor))
+        .overlay {
+            if let deadline = model.deadline {
+                let pulse = deadline.pulse && !reduceMotion
+                TimelineView(.animation(minimumInterval: 1 / 20, paused: !pulse)) { tick in
+                    let wave = sin(tick.date.timeIntervalSinceReferenceDate * 2 * .pi)
+                    RoundedRectangle(cornerRadius: 15)
+                        .strokeBorder(Color.red, lineWidth: pulse ? 3 : 2)
+                        .opacity(pulse ? 0.62 + 0.38 * wave : 0.85)
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+        }
+        .ignoresSafeArea()
         .onHover { model.hover($0) }
     }
 

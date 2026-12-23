@@ -490,6 +490,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         if let title = ProcessInfo.processInfo.environment["BRAINZ_MEETING_TITLE"] {
             widget?.title = String(title.prefix(120))
         }
+        let scheduledEnd = ProcessInfo.processInfo.environment["BRAINZ_MEETING_END"]
+            .flatMap(TimeInterval.init).map { Date(timeIntervalSince1970: $0) }
         var watch = RecordingWatch()
         if let widget {
             widget.micOnly = micOnly
@@ -551,6 +553,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
                 if let widget {
                     let elapsed = log.time(log.started.addingTimeInterval(Date().timeIntervalSince(widget.started)))
                     if widget.elapsed != elapsed { widget.elapsed = elapsed }
+                    widget.updateDeadline(end: scheduledEnd, now: Date())
                     // Every tick, so words stream in rather than arriving once a second.
                     let snapshot = queue.sync {
                         MeetingSnapshot(lines: log.lines,

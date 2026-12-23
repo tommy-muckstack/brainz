@@ -591,9 +591,13 @@ fn start_recap(
     Ok(true)
 }
 
-fn link_recording(brain: &Path, meeting: Option<dot_work::MeetingRef>, file: &Path) -> Result<()> {
+fn link_recording(
+    brain: &Path,
+    meeting: Option<dot_work::MeetingRef>,
+    file: &Path,
+) -> Result<Option<(PathBuf, dot_work::MeetingRef)>> {
     let Some(root) = proactive::route(brain)? else {
-        return Ok(());
+        return Ok(None);
     };
     let folder = file.parent().context("Missing recording folder")?;
     let entry: Entry = serde_json::from_str(
@@ -618,6 +622,11 @@ fn link_recording(brain: &Path, meeting: Option<dot_work::MeetingRef>, file: &Pa
     meeting.duration_seconds = entry.duration_seconds;
     let notes = read_private(&folder.join("Notes.md"), 256_000).unwrap_or_default();
     codex_work::snapshot(&root)?;
+    // Check before attaching. Attaching creates a notes-only document even
+    // when no Brief was requested or prepared.
+    let has_brief = codex_work::meeting::recording_brief(&root, &meeting.key)?
+        .0
+        .is_some();
     // capture.json stores duration, but only active.json has the live caption flag.
     // Use the saved transcript immediately, before the full audio pass finishes.
     let scorecard = meeting
@@ -632,7 +641,82 @@ fn link_recording(brain: &Path, meeting: Option<dot_work::MeetingRef>, file: &Pa
             let text = read_private(&folder.join("Text.md"), 1_000_000).unwrap_or_default();
             coach.finish(&text)
         });
-    codex_work::meeting::attach_recording(&root, meeting, notes, scorecard)
+    codex_work::meeting::attach_recording(&root, meeting.clone(), notes, scorecard)?;
+    Ok(has_brief.then_some((root, meeting)))
+}
+
+fn recap_evidence(folder: &Path) -> Option<String> {
+    // The helper writes this receipt only after sharing the recording.
+    // A local-only recording can still have Text.md and Notes.md.
+    let name = read_private(&folder.join("BrainNote.txt"), 512)?;
+    if !name.trim().ends_with(".md") || name.contains('/') {
+        return None;
+    }
+    let notes = read_private(&folder.join("Notes.md"), 256_000).unwrap_or_default();
+    let document = read_private(&folder.join("Text.md"), 1_000_000).unwrap_or_default();
+    let transcript = document
+        .split_once("# Meeting transcript\n\n")
+        .map_or("", |(_, transcript)| transcript.trim());
+    if transcript.is_empty() && folder.join("Transcribe.json").is_file() {
+        return None;
+    }
+    if notes.trim().is_empty() && transcript.trim().is_empty() {
+        return None;
+    }
+    // Keep the closing commitments even on unusually long recordings.
+    let excerpt = if transcript.len() > 120_000 {
+        let front = transcript.floor_char_boundary(72_000);
+        let back = transcript.ceil_char_boundary(transcript.len() - 48_000);
+        format!(
+            "{}\n[Middle omitted]\n{}",
+            &transcript[..front],
+            &transcript[back..]
+        )
+    } else {
+        transcript.to_owned()
+    };
+    Some(format!(
+        "Recording notes\n{}\n\nTranscript\n{excerpt}",
+        notes.chars().take(12_000).collect::<String>()
+    ))
+}
+
+fn recap_brief(
+    root: PathBuf,
+    brain: &Path,
+    meeting: dot_work::MeetingRef,
+    file: &Path,
+    executor: &gpui::BackgroundExecutor,
+) -> Result<()> {
+    let folder = file.parent().context("Missing recording folder")?;
+    if let Some(evidence) = recap_evidence(folder) {
+        return codex_work::meeting::queue_recap(&root, &meeting, evidence);
+    }
+    // With no live captions the detached full-call pass may publish later.
+    // Never hold Stop or a worker slot open waiting for transcription.
+    let pending = folder.join("Transcribe.json");
+    if read_private(&pending, 2_000_000)
+        .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())
+        .is_some_and(|data| data["saveToBrain"] == true)
+    {
+        let folder = folder.to_owned();
+        let brain = brain.to_owned();
+        executor
+            .spawn(async move {
+                // A crashed helper may leave its pending file for the next launch.
+                let timeout = Instant::now() + Duration::from_secs(4 * 60 * 60);
+                while pending.is_file() && Instant::now() < timeout {
+                    smol::Timer::after(Duration::from_secs(5)).await;
+                }
+                if proactive::route(&brain).ok().flatten().as_ref() == Some(&root)
+                    && let Some(evidence) = recap_evidence(&folder)
+                {
+                    codex_work::meeting::queue_recap(&root, &meeting, evidence).log_err();
+                }
+            })
+            .detach();
+    }
+    Ok(())
 }
 
 pub(super) fn latest_transcript(brain: Option<&Path>) -> Option<PathBuf> {
@@ -815,7 +899,7 @@ fn invoke(
     brain: Option<&Path>,
     kind: Kind,
     stop: bool,
-    title: Option<String>,
+    meeting: Option<&dot_work::MeetingRef>,
     guests: Vec<String>,
     ui_font: Option<String>,
     stream: Option<CaptureStream>,
@@ -833,8 +917,14 @@ fn invoke(
         command.arg("stop").arg(active.id.to_string());
     } else {
         command.arg(kind.command()).arg("--managed");
-        if let Some(title) = title {
-            command.env("BRAINZ_MEETING_TITLE", title);
+        if let Some(meeting) = meeting {
+            command.env("BRAINZ_MEETING_TITLE", &meeting.title);
+            if let Some(event) = meeting.event.as_deref()
+                && !event.all_day
+                && event.end > event.start
+            {
+                command.env("BRAINZ_MEETING_END", event.end.timestamp().to_string());
+            }
         }
         if !guests.is_empty() {
             command.env("BRAINZ_MEETING_GUESTS", guests.join("\n"));
@@ -987,7 +1077,11 @@ pub(crate) fn trigger(kind: Kind, cx: &mut App) {
 
 fn active_meeting(events: &[CalendarEvent], now: DateTime<Local>) -> Option<dot_work::MeetingRef> {
     let mut active = events.iter().filter(|event| {
-        !event.all_day && !event.skip_auto_prep && event.start <= now && now < event.end
+        !event.all_day
+            && !event.skip_auto_prep
+            && event.has_guests()
+            && event.start <= now
+            && now < event.end
     });
     let event = active.next()?;
     active.next().is_none().then(|| event.into())
@@ -1088,6 +1182,7 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
         .as_ref()
         .and_then(|meeting| meeting.event.as_deref())
         .map(notice_key);
+    let executor = cx.background_executor().clone();
     let notes_notice = joined_notice.as_ref().map(|key| format!("notes@{key}"));
     let recap = (kind == Kind::Meeting && !stop).then(|| {
         (
@@ -1114,15 +1209,16 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
         }
         let result = cx
             .background_spawn(async move {
-                let result = invoke(brain.as_deref(), kind, stop, title, guests, ui_font, stream);
+                let result = invoke(brain.as_deref(), kind, stop, meeting.as_ref(), guests, ui_font, stream);
                 if kind != Kind::Screenshot {
                     remove_empty_recordings(brain.as_deref());
                 }
                 let result=result?;
                 let mut recapped = false;
                 if kind==Kind::Meeting && !stop && let (true,Some(file))=&result && let Some(brain)=brain.as_deref(){
-                    link_recording(brain,meeting,file).log_err();
-                    if let Some((title, guests, start)) = &recap {
+                    if let Some((root, linked)) = link_recording(brain,meeting,file).log_err().flatten() {
+                        recapped = recap_brief(root, brain, linked, file, &executor).log_err().is_some();
+                    } else if let Some((title, guests, start)) = &recap {
                         recapped = start_recap(brain, title, guests, *start, file)
                             .log_err()
                             .unwrap_or(false);
@@ -1703,13 +1799,16 @@ fn active_call(
         .zip(meeting)
         .filter(|_| entry.duration_seconds.is_none())
         .and_then(|(root, meeting)| {
-            let event = meeting.event.as_deref()?;
+            meeting
+                .event
+                .as_deref()
+                .filter(|event| event.has_guests())?;
             let (id, signed_in) =
                 codex_work::meeting::recording_brief(root, &meeting.key).log_err()?;
             if id.is_some() {
                 Some(BriefAction::Open)
             } else {
-                (signed_in && event.has_guests()).then_some(BriefAction::Create)
+                signed_in.then_some(BriefAction::Create)
             }
         });
     let call = LiveCall {
@@ -2013,6 +2112,7 @@ fn resolve_brief(
         current == root && mode == DotMode::Codex,
         "Meeting workspace changed."
     );
+    anyhow::ensure!(event.has_guests(), "Brief unavailable.");
     let key = proactive::key(event);
     let (existing, signed_in) = codex_work::meeting::recording_brief(root, &key)?;
     let id = if let Some(id) = existing {
@@ -2020,7 +2120,7 @@ fn resolve_brief(
     } else {
         // A stale Open click must never start a new worker.
         anyhow::ensure!(
-            action == BriefAction::Create && signed_in && event.has_guests(),
+            action == BriefAction::Create && signed_in,
             "Brief unavailable."
         );
         let command = brief_command(event, Some(brain), mode, &projects, None);
@@ -2283,6 +2383,57 @@ pub(super) fn listen(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_solo_block_never_claims_a_recording_or_hides_a_real_call() {
+        let now = chrono::Local::now();
+        let solo = crate::capture_menu::tests::event("Focus", now, 30, false);
+        assert!(super::active_meeting(std::slice::from_ref(&solo), now).is_none());
+        let mut call = crate::capture_menu::tests::event("Call", now, 30, false);
+        call.attendees = 1;
+        call.has_other_attendees = Some(true);
+        let meeting = super::active_meeting(&[solo, call], now);
+        assert_eq!(
+            meeting.map(|meeting| meeting.title).as_deref(),
+            Some("Call")
+        );
+    }
+
+    #[test]
+    fn recap_only_reads_shared_recordings_and_waits_for_missing_captions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().canonicalize()?;
+        let receipt = folder.join("BrainNote.txt");
+        fs::write(folder.join("Notes.md"), "⭐ Review Monday")?;
+        fs::write(
+            folder.join("Text.md"),
+            "# Weekly\n\n## Screenshots\n\n![Private](Shot.png)",
+        )?;
+        assert!(recap_evidence(&folder).is_none());
+        fs::write(&receipt, "../wrong.md")?;
+        assert!(recap_evidence(&folder).is_none());
+        fs::write(&receipt, "Weekly.md")?;
+        assert!(
+            recap_evidence(&folder)
+                .context("notes")?
+                .contains("Review Monday")
+        );
+        fs::write(folder.join("Transcribe.json"), r#"{"saveToBrain":true}"#)?;
+        assert!(recap_evidence(&folder).is_none());
+        let transcript = format!(
+            "# Weekly\n\n![Private](Shot.png)\n\n# Meeting transcript\n\n**Me · 00:00**  Let's test it.\n{}\n**Call · 47:00**  I'll ship Friday.",
+            "📝".repeat(34_000)
+        );
+        fs::write(folder.join("Text.md"), transcript)?;
+        let text = recap_evidence(&folder).context("transcript")?;
+        assert!(
+            text.contains("Review Monday")
+                && text.contains("Let's test it.")
+                && text.contains("I'll ship Friday.")
+        );
+        assert!(!text.contains("Shot.png") && text.contains("Middle omitted"));
+        Ok(())
+    }
+
     #[test]
     fn old_call_audio_goes_only_when_the_brain_has_the_note() -> Result<()> {
         let temp = tempfile::tempdir()?;
