@@ -890,6 +890,8 @@ struct KeyRecorder: NSViewRepresentable {
 }
 
 struct WindowsView: View {
+    @Environment(\.colorScheme) private var scheme
+    private var colors: ToolColors { ToolColors(scheme: scheme) }
     @ObservedObject var manager: WindowManager
     @Stored private var hovered: WindowLayout?
     @FocusState private var keyboardLayout: WindowLayout?
@@ -964,11 +966,11 @@ struct WindowsView: View {
                     Canvas { context, size in
                         for frame in style.frames(in: CGRect(origin: .zero, size: size)) {
                             let path = Path(roundedRect: frame.insetBy(dx: 1, dy: 1), cornerRadius: 1.8)
-                            context.fill(path, with: .color(selected ? .accentColor : .secondary))
+                            context.fill(path, with: .color(selected ? colors.accent : .secondary))
                         }
                     }.frame(width: 28, height: 19)
                         .frame(maxWidth: .infinity).frame(height: 32)
-                        .background(selected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.055),
+                        .background(selected ? colors.wash : Color.primary.opacity(0.055),
                                     in: RoundedRectangle(cornerRadius: 7))
                         .contentShape(Rectangle())
                 }.buttonStyle(.plain).help(style.rawValue).accessibilityLabel(style.rawValue)
@@ -983,8 +985,8 @@ struct WindowsView: View {
             let frames = manager.plan.style.frames(in: area, ratio: manager.plan.ratio)
             ZStack(alignment: .topLeading) {
                 RoundedRectangle(cornerRadius: 14)
-                    .fill(LinearGradient(colors: [Color(red: 0.12, green: 0.23, blue: 0.35),
-                                                  Color(red: 0.13, green: 0.16, blue: 0.25)],
+                    .fill(LinearGradient(colors: [Color(red: 0.24, green: 0.21, blue: 0.18),
+                                                  Color(red: 0.17, green: 0.16, blue: 0.15)],
                                          startPoint: .topLeading, endPoint: .bottomTrailing))
                 ForEach(Array(frames.enumerated()), id: \.offset) { index, frame in
                     pane(index, frame: frame)
@@ -1021,7 +1023,7 @@ struct WindowsView: View {
         let highlighted = dropIndex == index
         let shape = RoundedRectangle(cornerRadius: 8)
         return ZStack {
-            shape.fill(highlighted ? Color.accentColor.opacity(0.42) : .white.opacity(item == nil ? 0.055 : 0.14))
+            shape.fill(highlighted ? colors.accent.opacity(0.42) : .white.opacity(item == nil ? 0.055 : 0.14))
             shape.strokeBorder(.white.opacity(highlighted ? 1 : 0.38),
                                style: StrokeStyle(lineWidth: highlighted ? 2 : 1, dash: item == nil ? [5, 4] : []))
             if let item {
@@ -1142,7 +1144,7 @@ struct WindowsView: View {
                     if manager.target != nil { manager.arrange(.bring) }
                 }.help(manager.selected?.localizedName ?? "Choose window")
             }
-            else { Button("Apply layout") { manager.arrangePlan() }.buttonStyle(.borderedProminent) }
+            else { Button("Apply layout") { manager.arrangePlan() }.buttonStyle(ToolAction()) }
         }.frame(height: 34)
     }
 
@@ -1185,7 +1187,7 @@ struct WindowsView: View {
                     .help(hint(.restore)).onHover { hovered = $0 ? .restore : nil }
             }.frame(height: 28)
             HStack {
-                Button("Bring to Center") { manager.arrange(.bring) }.buttonStyle(.borderedProminent)
+                Button("Bring to Center") { manager.arrange(.bring) }.buttonStyle(ToolAction())
                     .onHover { manager.outline($0 ? .bring : nil) }
                 Button(manager.swap == nil ? "Swap Windows" : "Confirm swap") {
                     if manager.swap == nil { manager.beginSwap() } else { manager.arrange(.bring) }
@@ -1200,7 +1202,7 @@ struct WindowsView: View {
                     Button { manager.arrange(layout) } label: {
                         glyph(layout)
                             .frame(maxWidth: .infinity).frame(height: 43)
-                            .background(hovered == layout ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.055),
+                            .background(hovered == layout ? colors.wash : Color.primary.opacity(0.055),
                                         in: RoundedRectangle(cornerRadius: 7))
                             .contentShape(Rectangle())
                     }.buttonStyle(.plain).disabled(manager.selected == nil)

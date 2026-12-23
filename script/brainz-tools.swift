@@ -17,7 +17,12 @@ enum Tool: String, CaseIterable {
     }
 
     var panelSize: CGSize {
-        CGSize(width: 496, height: self == .windows ? 512 : 336)
+        var height: CGFloat = 344
+        if self == .windows { height = 490 }
+        #if BRAINZ_DESKTOP || TOOLS_TEST
+        if self == .awake { height = 383 }
+        #endif
+        return CGSize(width: 668, height: height)
     }
 
     var icon: String {
@@ -282,56 +287,192 @@ final class KeepAwake: NSObject, ObservableObject {
     }
 }
 
+struct ToolColors {
+    let scheme: ColorScheme
+    var dark: Bool { scheme == .dark }
+    var paper: Color { dark ? Color(red: 0.147, green: 0.145, blue: 0.137) : Color(red: 0.995, green: 0.989, blue: 0.967) }
+    var rail: Color { dark ? Color(red: 0.11, green: 0.109, blue: 0.10) : Color(red: 0.954, green: 0.944, blue: 0.916) }
+    var ink: Color { dark ? Color(red: 0.98, green: 0.962, blue: 0.91) : Color(red: 0.15, green: 0.14, blue: 0.12) }
+    var muted: Color { ink.opacity(dark ? 0.70 : 0.72) }
+    var accent: Color { dark ? Color(red: 1, green: 0.835, blue: 0.595) : Color(red: 0.52, green: 0.285, blue: 0.075) }
+    var wash: Color { accent.opacity(dark ? 0.14 : 0.10) }
+}
+
+struct ToolAction: ButtonStyle {
+    var secondary = false
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        let colors = ToolColors(scheme: scheme)
+        configuration.label.font(.system(size: 13, weight: .semibold))
+            .padding(.horizontal, 16).frame(minHeight: 33)
+            .foregroundStyle(secondary ? colors.ink : colors.paper)
+            .background(secondary ? colors.ink.opacity(0.09) : colors.ink, in: Capsule())
+            .opacity(!enabled ? 0.38 : configuration.isPressed ? 0.76 : 1)
+            .contentShape(Capsule())
+    }
+}
+
+private struct ToolChoice: ButtonStyle {
+    var selected: Bool
+    @Environment(\.colorScheme) private var scheme
+    func makeBody(configuration: Configuration) -> some View {
+        let colors = ToolColors(scheme: scheme)
+        configuration.label
+            .font(.system(size: 12, weight: selected ? .semibold : .medium))
+            .lineLimit(1).minimumScaleFactor(0.92)
+            .frame(maxWidth: .infinity).frame(height: 32)
+            .foregroundStyle(selected ? colors.accent : colors.muted)
+            .background(selected ? colors.wash : colors.ink.opacity(configuration.isPressed ? 0.12 : 0.045),
+                        in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(colors.accent.opacity(selected ? 0.65 : 0)))
+            .contentShape(Rectangle())
+            .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct CoffeeCup: View {
+    let awake: Bool
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        let colors = ToolColors(scheme: scheme)
+        Canvas { context, _ in
+            let ink = Color(red: 0.19, green: 0.14, blue: 0.11)
+            let glaze = Color(red: 1, green: 0.81, blue: 0.54)
+            func oval(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat) -> Path {
+                Path(ellipseIn: CGRect(x: x, y: y, width: width, height: height))
+            }
+            func line(_ path: Path, _ color: Color, _ width: CGFloat) {
+                context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: width, lineCap: .round))
+            }
+            context.fill(oval(9, 60, 77, 10), with: .color(colors.ink.opacity(0.12)))
+            line(oval(61, 30, 20, 19), glaze, 5)
+            var cup = Path()
+            cup.move(to: CGPoint(x: 17, y: 26))
+            cup.addCurve(to: CGPoint(x: 44, y: 65), control1: CGPoint(x: 17, y: 54), control2: CGPoint(x: 25, y: 65))
+            cup.addCurve(to: CGPoint(x: 71, y: 26), control1: CGPoint(x: 63, y: 65), control2: CGPoint(x: 71, y: 54))
+            context.fill(cup, with: .color(glaze))
+            context.fill(oval(17, 20, 54, 13), with: .color(Color(red: 1, green: 0.91, blue: 0.75)))
+            context.fill(oval(21, 24, 46, 7), with: .color(ink))
+            for x: CGFloat in [34, 54] {
+                if awake {
+                    context.fill(oval(x - 2, 40, 4, 7), with: .color(ink))
+                } else {
+                    var eye = Path()
+                    eye.move(to: CGPoint(x: x - 3, y: 43))
+                    eye.addQuadCurve(to: CGPoint(x: x + 3, y: 43), control: CGPoint(x: x, y: 48))
+                    line(eye, ink, 2)
+                }
+                context.fill(oval(x - 4, 49, 8, 4), with: .color(.red.opacity(0.28)))
+            }
+            var smile = Path()
+            smile.move(to: CGPoint(x: 41, y: 48))
+            smile.addQuadCurve(to: CGPoint(x: 47, y: 48), control: CGPoint(x: 44, y: 52))
+            line(smile, ink, 1.7)
+            for x: CGFloat in [38, 49] {
+                var steam = Path()
+                steam.move(to: CGPoint(x: x, y: 19))
+                steam.addCurve(to: CGPoint(x: x, y: x == 38 ? 6 : 2),
+                               control1: CGPoint(x: x + 6, y: 13), control2: CGPoint(x: x - 5, y: 11))
+                line(steam, colors.muted, 2)
+            }
+        }
+        .frame(width: 92, height: 72).accessibilityHidden(true)
+    }
+}
+
 struct KeepAwakeView: View {
     @ObservedObject var awake: KeepAwake
+    @Environment(\.colorScheme) private var scheme
+    private var colors: ToolColors { ToolColors(scheme: scheme) }
+
+    private var status: String {
+        let session = awake.session
+        if session.lowBattery { return "Plug in your Mac to start a session." }
+        if let time = session.remaining(at: awake.now) {
+            return "\(time) left" + (session.recordingActive || session.agentsActive ? " · Automatic mode also active" : "")
+        }
+        if session.active { return session.manual ? session.reason : "Automatic · " + session.reason }
+        return "Keep your Mac running while you step away."
+    }
 
     var body: some View {
         let session = awake.session
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(session.active ? "Mac is awake" : "Keep Mac awake")
+                        .font(.system(size: 27, weight: .medium, design: .serif))
+                    Text(status).monospacedDigit().font(.system(size: 12)).foregroundStyle(colors.muted)
+                }
+                Spacer(minLength: 0)
+                CoffeeCup(awake: session.active)
+            }
+            Spacer()
+            if !session.manual {
+                HStack(spacing: 6) {
+                    ForEach(AwakeDuration.allCases, id: \.self) { duration in
+                        Button(duration.rawValue) { awake.edit { $0.duration = duration } }
+                            .frame(width: duration == .unlimited ? 111 : nil)
+                            .accessibilityLabel("Duration, \(duration.rawValue)")
+                            .buttonStyle(ToolChoice(selected: session.duration == duration))
+                    }
+                }
+            } else if let total = session.duration.seconds, let deadline = session.deadline {
+                ProgressView(value: min(1, max(0, 1 - deadline.timeIntervalSince(awake.now) / total)))
+                    .progressViewStyle(.linear).accessibilityLabel("Session progress")
+                    .frame(height: 32)
+            } else {
+                Label("No time limit", systemImage: "infinity").foregroundStyle(colors.muted).frame(height: 32)
+            }
+            Spacer()
             HStack(spacing: 12) {
-                Image(systemName: session.active ? "cup.and.saucer.fill" : "cup.and.saucer")
-                    .font(.title2).foregroundStyle(session.active ? Color.accentColor : .secondary)
-                    .frame(width: 36, height: 36)
-                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                Image(systemName: "display").font(.system(size: 16)).foregroundStyle(colors.muted)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(session.active ? "Keeping Mac awake" : "Keep Mac awake").font(.headline)
-                    Text(session.active ? session.reason : "Screen locking follows your Mac settings.")
-                        .font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                    Text("Keep display on").font(.system(size: 13, weight: .medium))
+                    Text("Manual sessions only. Screen lock still applies.").font(.system(size: 12)).foregroundStyle(colors.muted)
                 }
                 Spacer()
-                if let time = session.remaining(at: awake.now) {
-                    Text(time).monospacedDigit().font(.title3)
-                }
-                if session.active {
-                    Button("Stop") { awake.edit { $0.stop() } }
-                        .controlSize(.large).accessibilityLabel("Stop keeping Mac awake")
-                }
+                Toggle("Keep display on for this manual session", isOn: awake.binding(\.display))
+                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
             }
-            HStack {
-                Picker("Duration", selection: awake.binding(\.duration)) {
-                    ForEach(AwakeDuration.allCases, id: \.self) { duration in
-                        Text(duration.rawValue).tag(duration)
-                    }
-                }.labelsHidden().pickerStyle(.segmented).disabled(session.manual)
-                if !session.manual {
-                    Button("Start") { awake.edit { $0.start(at: Date()) } }
-                        .buttonStyle(.borderedProminent).controlSize(.large)
-                }
-            }
-            Toggle("Keep display on for this manual session", isOn: awake.binding(\.display))
             #if BRAINZ_DESKTOP || TOOLS_TEST
+            Spacer()
             Divider()
-            Text("Automatically keep Mac awake").font(.headline)
-            HStack(spacing: 24) {
+            Spacer()
+            HStack(spacing: 18) {
+                Text("Auto-start").foregroundStyle(colors.muted)
+                Spacer()
                 Toggle("While recording", isOn: awake.binding(\.forRecording))
                 Toggle("While agents work", isOn: awake.binding(\.forAgents))
-            }
+            }.font(.system(size: 12)).toggleStyle(.switch).controlSize(.small)
             #endif
-            Label(session.lowBattery ? "Low battery. Plug in to start a session." : "Stops at 20% battery when unplugged.",
+            Spacer()
+            HStack {
+                if session.active {
+                    Button { awake.edit { $0.stop() } } label: {
+                        Label(session.manual ? "Stop" : "Stop auto session", systemImage: "stop.fill").frame(maxWidth: .infinity, minHeight: 41)
+                    }.buttonStyle(ToolAction(secondary: !session.manual)).accessibilityLabel("Stop keeping Mac awake")
+                }
+                if !session.manual {
+                    Button { awake.edit { $0.start(at: Date()) } } label: {
+                        let title = session.duration == .unlimited ? "Start until stopped" : "Start for \(session.duration.rawValue)"
+                        Label(title, systemImage: "play.fill").frame(maxWidth: .infinity, minHeight: 41)
+                    }.disabled(session.lowBattery)
+                }
+            }.buttonStyle(ToolAction())
+            Label(session.lowBattery ? "Low battery" : "Stops at 20% battery when unplugged",
                   systemImage: session.lowBattery ? "battery.25" : "battery.75")
-                .font(.callout).foregroundStyle(session.lowBattery ? Color.orange : .secondary)
+                .font(.system(size: 11)).foregroundStyle(colors.muted)
+                .frame(maxWidth: .infinity).padding(.top, 11)
         }
         .onAppear { awake.edit { _ in } }
+        .task(id: session.lowBattery) {
+            while awake.session.lowBattery {
+                do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                awake.edit { _ in }
+            }
+        }
     }
 }
 
@@ -554,52 +695,64 @@ struct CountdownView: View {
     @ObservedObject var shelf: Shelf
     var body: some View {
         VStack(spacing: 12) {
-            HStack {
-                TextField("mm:ss", text: $shelf.duration).font(.system(size: 26, weight: .medium, design: .rounded))
-                    .textFieldStyle(.plain).frame(width: 116).accessibilityLabel("Minutes or minutes and seconds")
+            let empty = shelf.timers.isEmpty
+            HStack(spacing: 10) {
+                TextField("mm:ss", text: $shelf.duration).font(.system(size: empty ? 42 : 26, weight: .medium, design: .rounded))
+                    .textFieldStyle(.plain).multilineTextAlignment(.trailing).frame(width: empty ? 168 : 105).accessibilityLabel("Minutes or minutes and seconds")
                     .onSubmit { shelf.start() }
                 Text(shelf.duration.contains(":") ? "min : sec" : "minutes").foregroundStyle(.secondary)
-                Spacer()
-                Button("Start") { shelf.start() }
-                    .buttonStyle(.borderedProminent).controlSize(.large)
-                    .disabled(Countdown.seconds(shelf.duration) == nil)
+                if !empty {
+                    Spacer()
+                    start.padding(.trailing, 5)
+                } else { Spacer().frame(width: 92) }
             }
+            .frame(maxWidth: .infinity, minHeight: empty ? 90 : 42)
+            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 14))
             HStack {
                 ForEach([1, 5, 10, 15, 25, 45], id: \.self) { value in
-                    Button("\(value)m") { shelf.duration = "\(value)" }.buttonStyle(.bordered)
+                    Button("\(value) min") { shelf.duration = "\(value)" }.buttonStyle(ToolChoice(selected: shelf.duration == "\(value)"))
                 }
-                Spacer()
             }
-            Divider()
             if shelf.timers.isEmpty {
-                Spacer()
-                Text("Enter minutes or mm:ss").foregroundStyle(.secondary)
-            }
-            ScrollView {
-                VStack {
-                    ForEach(shelf.timers) { timer in
-                        HStack {
-                            Text(Countdown.label(timer.remaining)).monospacedDigit().font(.title2)
-                            Text(timer.remaining == 0 ? "Done" : timer.deadline == nil ? "Paused" : "of " + Countdown.label(timer.duration))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button {
-                                if let i = shelf.timers.firstIndex(where: { $0.id == timer.id }) { shelf.timers[i].audible.toggle() }
-                            } label: { Image(systemName: timer.audible ? "bell" : "bell.slash") }
-                            .accessibilityLabel(timer.audible ? "Mute timer" : "Enable timer sound")
-                            Button {
-                                if let i = shelf.timers.firstIndex(where: { $0.id == timer.id }) { shelf.timers[i].toggle(Date()); shelf.update() }
-                            } label: { Image(systemName: timer.deadline != nil ? "pause.fill" : timer.remaining == 0 ? "arrow.clockwise" : "play.fill") }
-                            .accessibilityLabel(timer.deadline != nil ? "Pause timer" : timer.remaining == 0 ? "Restart timer" : "Resume timer")
-                            Button {
-                                shelf.timers.removeAll { $0.id == timer.id }
-                                shelf.update()
-                            } label: { Image(systemName: "xmark") }.accessibilityLabel("Dismiss timer")
-                        }.padding(.vertical, 3)
+                Spacer(minLength: 0)
+                start
+                Text("Enter minutes or mm:ss, or choose a preset.").font(.callout).foregroundStyle(.secondary)
+            } else {
+                Divider()
+                ScrollView {
+                    VStack {
+                        ForEach(shelf.timers) { timer in
+                            HStack {
+                                Text(Countdown.label(timer.remaining)).monospacedDigit().font(.title2)
+                                Text(timer.remaining == 0 ? "Done" : timer.deadline == nil ? "Paused" : "of " + Countdown.label(timer.duration))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    if let i = shelf.timers.firstIndex(where: { $0.id == timer.id }) { shelf.timers[i].audible.toggle() }
+                                } label: { Image(systemName: timer.audible ? "bell" : "bell.slash") }
+                                .accessibilityLabel(timer.audible ? "Mute timer" : "Enable timer sound")
+                                Button {
+                                    if let i = shelf.timers.firstIndex(where: { $0.id == timer.id }) { shelf.timers[i].toggle(Date()); shelf.update() }
+                                } label: { Image(systemName: timer.deadline != nil ? "pause.fill" : timer.remaining == 0 ? "arrow.clockwise" : "play.fill") }
+                                .accessibilityLabel(timer.deadline != nil ? "Pause timer" : timer.remaining == 0 ? "Restart timer" : "Resume timer")
+                                Button {
+                                    shelf.timers.removeAll { $0.id == timer.id }
+                                    shelf.update()
+                                } label: { Image(systemName: "xmark") }.accessibilityLabel("Dismiss timer")
+                            }.padding(.vertical, 3)
+                        }
                     }
                 }
             }
         }
+    }
+    private var start: some View {
+        Button { shelf.start() } label: {
+            Label("Start timer", systemImage: "play.fill")
+                .frame(maxWidth: shelf.timers.isEmpty ? .infinity : nil, minHeight: shelf.timers.isEmpty ? 41 : 33)
+        }
+        .buttonStyle(ToolAction())
+        .disabled(Countdown.seconds(shelf.duration) == nil)
     }
 }
 
@@ -854,6 +1007,7 @@ struct ZoneChooser: View {
 }
 
 struct ZoneView: View {
+    @Environment(\.colorScheme) private var scheme
     @FocusState private var typing: Bool
     var active: Bool
     @Stored private var query = ""
@@ -885,7 +1039,7 @@ struct ZoneView: View {
         }
         .lineLimit(1).minimumScaleFactor(0.85)
         .padding(.horizontal, 13).frame(maxWidth: .infinity, minHeight: 94, alignment: .leading)
-        .background(destination ? Color.accentColor.opacity(0.13) : Color.primary.opacity(0.05),
+        .background(destination ? ToolColors(scheme: scheme).wash : Color.primary.opacity(0.05),
                     in: RoundedRectangle(cornerRadius: 12))
     }
 
@@ -896,7 +1050,7 @@ struct ZoneView: View {
                 TextField("Boston to Iceland, 9 am", text: Binding(get: { query }, set: update))
                     .textFieldStyle(.plain).font(.system(size: 15)).accessibilityLabel("Convert time between places")
                     .focused($typing)
-                    .onChange(of: active) { enabled in typing = enabled }
+                    .onChange(of: active) { _, enabled in typing = enabled }
                     .onAppear { if active { typing = true } }
                     .onSubmit { update(query) }
                 if !query.isEmpty {
@@ -931,7 +1085,7 @@ struct ZoneView: View {
                     Button("Now") { update(""); result.date = Date() }.controlSize(.small)
                     Spacer(minLength: 0)
                     Text(result.difference).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
-                    Button("Copy") { copy(result.summary) }
+                    Button("Copy") { copy(result.summary) }.buttonStyle(ToolAction())
                 }
             }
         }
@@ -939,6 +1093,7 @@ struct ZoneView: View {
 }
 
 struct UnitView: View {
+    @Environment(\.colorScheme) private var scheme
     @Stored private var group = 0
     @Stored private var value = "5"
     @Stored private var from = "mi"
@@ -950,33 +1105,36 @@ struct UnitView: View {
         VStack(spacing: 16) {
             Picker("Measure", selection: $group) {
                 ForEach(Conversion.groups.indices, id: \.self) { i in Text(Conversion.groups[i].name).tag(i) }
-            }.onChange(of: group) { index in
+            }.onChange(of: group) { _, index in
                 let units = Conversion.groups[index].units
                 from = units[0]
                 to = units[1]
             }
-            HStack {
-                TextField("Value", text: $value).textFieldStyle(.roundedBorder).font(.title2)
-                Picker("Source unit", selection: $from) {
-                    ForEach(conversion.units, id: \.self) { Text($0) }
-                }.labelsHidden().frame(width: 104)
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Picker("From", selection: $from) {
+                        ForEach(conversion.units, id: \.self) { Text($0) }
+                    }
+                    TextField("Value", text: $value).textFieldStyle(.plain).font(.system(size: 26, weight: .medium, design: .rounded))
+                }
+                .padding(14).frame(maxWidth: .infinity, minHeight: 98)
+                .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 13))
+                Button { (from, to) = (to, from) } label: {
+                    Image(systemName: "arrow.left.arrow.right").frame(width: 26, height: 32)
+                }.buttonStyle(.plain).accessibilityLabel("Swap units")
+                VStack(alignment: .leading, spacing: 10) {
+                    Picker("To", selection: $to) {
+                        ForEach(conversion.units, id: \.self) { Text($0) }
+                    }
+                    Text(answer ?? "Enter a number").font(.system(size: 26, weight: .medium, design: .rounded))
+                        .lineLimit(1).minimumScaleFactor(0.5).textSelection(.enabled)
+                }
+                .padding(14).frame(maxWidth: .infinity, minHeight: 98)
+                .background(ToolColors(scheme: scheme).wash, in: RoundedRectangle(cornerRadius: 13))
             }
             HStack {
-                Button { (from, to) = (to, from) } label: { Image(systemName: "arrow.up.arrow.down") }
-                    .accessibilityLabel("Swap units")
-                Divider().frame(height: 16)
                 Spacer()
-                Picker("Result unit", selection: $to) {
-                    ForEach(conversion.units, id: \.self) { Text($0) }
-                }.labelsHidden().frame(width: 104)
-            }
-            Divider()
-            HStack {
-                Text(answer.map { "\($0) \(to)" } ?? "Enter a number")
-                    .font(.system(size: 28, weight: .medium, design: .rounded))
-                    .lineLimit(1).minimumScaleFactor(0.55).textSelection(.enabled)
-                Spacer()
-                Button("Copy") { if let answer { copy(answer) } }.disabled(answer == nil)
+                Button("Copy result") { if let answer { copy(answer) } }.buttonStyle(ToolAction()).disabled(answer == nil)
             }
         }
     }
@@ -998,7 +1156,7 @@ struct PaletteView: View {
                         if let color { input = Palette.hex(color) }
                     }
                 } label: { Label("Pick", systemImage: "eyedropper") }
-                Button("Copy all") { copy(colors.map(Palette.hex).joined(separator: " ")) }.disabled(colors.isEmpty)
+                Button("Copy all") { copy(colors.map(Palette.hex).joined(separator: " ")) }.buttonStyle(ToolAction()).disabled(colors.isEmpty)
             }
             if colors.isEmpty {
                 Text("Enter a three- or six-digit hex color.").foregroundStyle(.secondary)
@@ -1038,36 +1196,59 @@ struct ToolsPanel: View {
         }
     }
 
+    @Environment(\.colorScheme) private var scheme
+    @Stored private var hovered: Tool?
+
     var body: some View {
-        VStack(spacing: 14) {
-            HStack(spacing: 3) {
+        let colors = ToolColors(scheme: scheme)
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Quick Tools").font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(colors.muted).padding(.leading, 11).padding(.bottom, 9)
                 ForEach(Tool.available, id: \.self) { tool in
+                    let selected = shelf.tab == tool
                     Button { shelf.tab = tool } label: {
-                        VStack(spacing: 5) {
-                            Image(systemName: tool.icon).font(.system(size: 17, weight: .medium))
-                            Text(tool.rawValue).font(.system(size: 12, weight: .medium)).lineLimit(1).minimumScaleFactor(0.9)
-                        }.frame(maxWidth: .infinity).frame(height: 55)
-                            .background(shelf.tab == tool ? Color.primary.opacity(0.09) : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 11))
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityAddTraits(shelf.tab == tool ? .isSelected : [])
+                        HStack(spacing: 10) {
+                            Image(systemName: tool.icon).font(.system(size: 15, weight: .medium)).frame(width: 18)
+                            Text(tool.rawValue).font(.system(size: 13, weight: selected ? .semibold : .regular))
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 11).frame(height: 36)
+                        .foregroundStyle(selected ? colors.accent : colors.ink.opacity(0.84))
+                        .background(selected ? colors.wash : colors.ink.opacity(hovered == tool ? 0.06 : 0),
+                                    in: RoundedRectangle(cornerRadius: 10))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+                    .onHover { over in hovered = over ? tool : nil }
                 }
+                Spacer(minLength: 0)
             }
+            .padding(.horizontal, 10).padding(.top, 44).padding(.bottom, 12)
+            .frame(width: 156).background(colors.rail)
             Divider()
-            ZStack(alignment: .top) {
-                CountdownView(shelf: shelf).visible(shelf.tab == .timer)
-                if shelf.tab == .awake { KeepAwakeView(awake: shelf.awake) }
-                ZoneView(active: shelf.tab == .zones, copy: copy).visible(shelf.tab == .zones)
-                UnitView(copy: copy).visible(shelf.tab == .units)
-                PaletteView(copy: copy).visible(shelf.tab == .palette)
-                if shelf.tab == .windows { WindowsView(manager: shelf.windows) }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            VStack(alignment: .leading, spacing: 19) {
+                if shelf.tab != .awake {
+                    Text(shelf.tab.rawValue).font(.system(size: 26, weight: .medium, design: .serif))
+                }
+                ZStack(alignment: .top) {
+                    CountdownView(shelf: shelf).visible(shelf.tab == .timer)
+                    if shelf.tab == .awake { KeepAwakeView(awake: shelf.awake) }
+                    ZoneView(active: shelf.tab == .zones, copy: copy).visible(shelf.tab == .zones)
+                    UnitView(copy: copy).visible(shelf.tab == .units)
+                    PaletteView(copy: copy).visible(shelf.tab == .palette)
+                    if shelf.tab == .windows { WindowsView(manager: shelf.windows) }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            }
+            .padding(.horizontal, 25).padding(.top, shelf.tab == .awake ? 24 : 30).padding(.bottom, 22)
         }
-        .padding(.horizontal, 18).padding(.top, 31).padding(.bottom, 16)
         .frame(width: shelf.tab.panelSize.width, height: shelf.tab.panelSize.height)
+        .foregroundStyle(colors.ink)
+        .background(colors.paper)
+        .tint(scheme == .dark ? Color(red: 0.81, green: 0.55, blue: 0.30) : colors.accent)
         .overlay(alignment: .topTrailing) {
             if copied { Label("Copied", systemImage: "checkmark").foregroundStyle(.secondary).padding(.trailing, 20).padding(.top, 7) }
         }
+        .ignoresSafeArea()
         .onExitCommand { NSApp.keyWindow?.performClose(nil) }
     }
 }

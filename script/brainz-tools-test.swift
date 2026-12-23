@@ -88,6 +88,9 @@ struct ToolsChecks {
 
     static func checkAwake() {
         let start = Date(timeIntervalSince1970: 1000)
+        precondition(Tool.available == [.timer, .awake, .zones, .units, .palette, .windows])
+        precondition(Tool.available.allSatisfy { $0.panelSize.width == Tool.awake.panelSize.width })
+        precondition(Tool.awake.panelSize.height > Tool.timer.panelSize.height)
         var session = AwakeSession()
         precondition(!session.active && !session.display && session.options.isEmpty)
         for duration in AwakeDuration.allCases {
