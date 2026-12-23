@@ -370,6 +370,71 @@ fn rebuild(work: &mut Work) {
     work.edited_result = None;
 }
 
+// Only clean up generated prep on arrival. Subsequent editor saves preserve
+// the user's spacing, and literal examples in fenced blocks keep blank lines.
+fn compact_prep(body: &str) -> String {
+    fn list_item(line: &str) -> bool {
+        let number = line.trim_start_matches(|ch: char| ch.is_ascii_digit());
+        line.starts_with("- ")
+            || line.starts_with("* ")
+            || line.starts_with("+ ")
+            || line.starts_with("• ")
+            || (number.len() < line.len() && (number.starts_with(". ") || number.starts_with(") ")))
+    }
+
+    fn table_row(row: &str) -> bool {
+        row.starts_with('|') && row.ends_with('|')
+    }
+
+    let mut output = Vec::new();
+    let mut fence: Option<&str> = None;
+    let mut previous = "";
+    let mut gap = false;
+    let mut lines = body.lines().peekable();
+    while let Some(line) = lines.next() {
+        let text = line.trim();
+        if let Some(marker) = fence {
+            output.push(line);
+            if text.starts_with(marker) && text.trim_start_matches(&marker[..1]).is_empty() {
+                fence = None;
+                previous = text;
+            }
+            continue;
+        }
+        if text.is_empty() {
+            gap = true;
+            continue;
+        }
+        let heading =
+            previous.starts_with('#') && previous.trim_start_matches('#').starts_with(' ');
+        let same_table = gap
+            && table_row(previous)
+            && table_row(text)
+            && !lines.peek().is_some_and(|next| {
+                next.contains('-')
+                    && next
+                        .chars()
+                        .all(|ch| matches!(ch, '|' | ':' | '-' | ' ' | '\t'))
+            });
+        if gap
+            && !previous.is_empty()
+            && !heading
+            && !(list_item(previous) && list_item(text))
+            && !same_table
+        {
+            output.push("");
+        }
+        gap = false;
+        if text.starts_with("```") || text.starts_with("~~~") {
+            let marker = &text[..1];
+            fence = Some(&text[..text.len() - text.trim_start_matches(marker).len()]);
+        }
+        output.push(line);
+        previous = text;
+    }
+    output.join("\n")
+}
+
 fn combine(jobs: &mut Vec<Job>, id: Uuid) -> Result<Uuid> {
     let index = jobs
         .iter()
@@ -447,6 +512,7 @@ fn combine(jobs: &mut Vec<Job>, id: Uuid) -> Result<Uuid> {
         parent.work.temporary_until = None;
     }
     if part.kind() == "Pre-meeting brief" {
+        part.body = compact_prep(&part.body);
         parent.work.sections.insert(0, part);
     } else {
         parent.work.sections.push(part);
@@ -1144,6 +1210,37 @@ pub(crate) mod tests {
         job.work.result = Some(body.into());
         job.update(Status::Ready, "Ready");
         job
+    }
+
+    #[test]
+    fn compact_only_new_prep_and_keep_table_rows_and_sources() -> Result<()> {
+        let raw = "\nDecide today.\n\n\n## Open\n \n- One\n\n- Two\n\n| Who | Ask |\n\n| --- | --- |\n\n| Jo | Ship? |\n\n## Sources\n\n- plan.md\n";
+        let expected = "Decide today.\n\n## Open\n- One\n- Two\n\n| Who | Ask |\n| --- | --- |\n| Jo | Ship? |\n\n## Sources\n- plan.md";
+        let prep = result("one", "prep", raw);
+        let reply = result("one", "question", raw);
+        let mut jobs = Vec::new();
+        for job in [prep, reply] {
+            let id = job.work.id;
+            jobs.push(job);
+            combine(&mut jobs, id)?;
+        }
+        let parts = &jobs.first().context("meeting")?.work.sections;
+        assert_eq!(parts.first().context("prep")?.body, expected);
+        assert_eq!(parts.last().context("reply")?.body, raw);
+        assert_eq!(compact_prep(expected), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn prep_keeps_literal_spacing_and_paragraph_breaks() {
+        let literal = "First  \nline\n\nNext\n\n```md\n## Example\n\n\n- One\n\n- Two\n```";
+        assert_eq!(compact_prep(literal), literal);
+        let tables = "| A | B |\n|---|---|\n| x | y |\n\n| C | D |\n|---|---|\n| u | v |";
+        assert_eq!(compact_prep(tables), tables);
+        assert_eq!(
+            compact_prep("## Ask\r\n\r\n1. Who?\r\n\r\n2. When?"),
+            "## Ask\n1. Who?\n2. When?"
+        );
     }
 
     #[test]

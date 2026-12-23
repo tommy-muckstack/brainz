@@ -234,7 +234,7 @@ impl ResultNote {
             return;
         }
         let editor = note_editor("", true, window, cx);
-        paper_editor(&editor, cx);
+        brief.paper_editor(&editor, cx);
         let comparison = Comparison::new(original.text, &proposed.text);
         let frames = if cx.reduce_motion() {
             1

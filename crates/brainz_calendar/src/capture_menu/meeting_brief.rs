@@ -92,25 +92,17 @@ fn title_size(width: f32) -> f32 {
     }
 }
 
-fn paper_text(editor: &mut Editor, size: f32, cx: &mut Context<Editor>) {
+fn paper_text(editor: &mut Editor, size: f32, line_height: f32, cx: &mut Context<Editor>) {
     editor.set_text_style_refinement(gpui::TextStyleRefinement {
         font_family: Some("Google Sans".into()),
         font_size: Some(px(size).into()),
         color: Some(rgb(INK).into()),
-        line_height: Some(gpui::relative(1.67)),
+        line_height: Some(gpui::relative(line_height)),
         ..Default::default()
     });
     editor.set_current_line_highlight(Some(editor::CurrentLineHighlight::None));
     editor.set_cursor_color(Some(rgb(0x3455ae).into()), cx);
     editor.set_selection_color(Some(rgb(0xcadfff).into()), cx);
-}
-
-pub(super) fn paper_editor(editor: &Entity<Editor>, cx: &mut App) {
-    editor.update(cx, |ed, cx| {
-        paper_text(ed, 17., cx);
-        ed.set_surface_color(Some(gpui::white()), cx);
-        ed.set_show_vertical_scrollbar(false, cx);
-    })
 }
 
 fn slack_review(
@@ -136,7 +128,7 @@ fn selectable(
         |window, cx| {
             let mut editor = Editor::auto_height_unbounded(1, window, cx);
             editor.set_soft_wrap();
-            paper_text(&mut editor, 14., cx);
+            paper_text(&mut editor, 14., 1.67, cx);
             editor.set_surface_color(
                 Some(rgb(if question { 0xe7edf6 } else { 0xf7f9fc }).into()),
                 cx,
@@ -310,7 +302,7 @@ impl AgentArtifact {
                 window,
                 cx,
             );
-            paper_text(&mut editor, 15., cx);
+            paper_text(&mut editor, 15., 1.67, cx);
             editor
         });
         let related = meeting::related(root, &meeting).unwrap_or_default();
@@ -384,6 +376,20 @@ impl AgentArtifact {
             project: work.project_id.clone(),
         })
     }
+    pub(super) fn is_prep(&self) -> bool {
+        self.current()
+            .is_some_and(|part| part.kind() == "Pre-meeting brief")
+    }
+
+    pub(super) fn paper_editor(&self, editor: &Entity<Editor>, cx: &mut App) {
+        let line_height = if self.is_prep() { 1.45 } else { 1.67 };
+        editor.update(cx, |ed, cx| {
+            paper_text(ed, 17., line_height, cx);
+            ed.set_surface_color(Some(gpui::white()), cx);
+            ed.set_show_vertical_scrollbar(false, cx);
+        })
+    }
+
     pub(super) fn adapt(&mut self, window: &Window, cx: &App) {
         if self.auto_chat {
             self.open = !compact(window) || self.input.focus_handle(cx).is_focused(window);
@@ -634,7 +640,7 @@ impl ResultNote {
         self.original = body.to_owned();
         self.last_text = body.to_owned();
         self.editor = note_editor(body, false, window, cx);
-        paper_editor(&self.editor, cx);
+        brief.paper_editor(&self.editor, cx);
         self.source = note_editor(body, true, window, cx);
         self.editor_tables.clear();
         self.source_tables.clear();
@@ -1643,7 +1649,7 @@ impl ResultNote {
         let size = title_size(brief.page_width(window));
         let field = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            paper_text(&mut editor, size, cx);
+            paper_text(&mut editor, size, 1.67, cx);
             editor.set_text_style_refinement(gpui::TextStyleRefinement {
                 font_family: Some("Google Sans".into()),
                 font_weight: Some(gpui::FontWeight::SEMIBOLD),
