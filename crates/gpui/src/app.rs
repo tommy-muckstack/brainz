@@ -2469,10 +2469,7 @@ impl App {
     /// Register a callback to be invoked when the application is about to quit.
     /// It is not possible to cancel the quit event at this point.
     #[track_caller]
-    pub fn on_app_quit<Fut>(
-        &self,
-        on_quit: impl FnMut(&mut App) -> Fut + 'static,
-    ) -> Subscription
+    pub fn on_app_quit<Fut>(&self, on_quit: impl FnMut(&mut App) -> Fut + 'static) -> Subscription
     where
         Fut: 'static + Future<Output = ()>,
     {

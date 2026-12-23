@@ -207,15 +207,16 @@ impl<'a, T: 'static> Context<'a, T> {
         T: 'static,
     {
         let handle = self.weak_entity();
-        self.app.on_app_quit_from(std::panic::Location::caller(), move |cx| {
-            let future = handle.update(cx, |entity, cx| on_quit(entity, cx)).ok();
-            async move {
-                if let Some(future) = future {
-                    future.await;
+        self.app
+            .on_app_quit_from(std::panic::Location::caller(), move |cx| {
+                let future = handle.update(cx, |entity, cx| on_quit(entity, cx)).ok();
+                async move {
+                    if let Some(future) = future {
+                        future.await;
+                    }
                 }
-            }
-            .boxed_local()
-        })
+                .boxed_local()
+            })
     }
 
     /// Tell GPUI that this entity has changed and observers of it should be notified.

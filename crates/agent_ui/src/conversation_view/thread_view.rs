@@ -2040,9 +2040,7 @@ impl ThreadView {
                 ThreadError::NoModelSelected => {
                     ("no_model_selected", None, "No model selected.".into())
                 }
-                ThreadError::OutOfCredits { message } => {
-                    ("out_of_credits", None, message.clone())
-                }
+                ThreadError::OutOfCredits { message } => ("out_of_credits", None, message.clone()),
                 ThreadError::ApiError { provider } => (
                     "api_error",
                     None,
@@ -12838,7 +12836,11 @@ impl ThreadView {
 
     /// Brainz: out of usage credits. Says so plainly and offers the model
     /// picker, instead of the raw provider error.
-    fn render_out_of_credits_error(&self, message: SharedString, cx: &mut Context<Self>) -> Callout {
+    fn render_out_of_credits_error(
+        &self,
+        message: SharedString,
+        cx: &mut Context<Self>,
+    ) -> Callout {
         Callout::new()
             .severity(Severity::Warning)
             .icon(IconName::Warning)
