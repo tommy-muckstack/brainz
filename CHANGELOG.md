@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.145 (2026-12-23)
+
 ### Added
 
 - Keep Awake can prevent sleep for a set time, until you stop it, or while Brainz records or runs agents. Manual sessions can also keep the display on. Screen lock still applies.
