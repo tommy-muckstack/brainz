@@ -1,6 +1,3 @@
-> [!IMPORTANT]
-> Remove this line to confirm you've reviewed this PR before submitting.
-
 # Brainz
 
 [Mac capture and agent tools](docs/brainz/CAPTURE.md) · Use the avatar for screenshots, screen video and meeting audio. Open Quick Tools for timers, Keep Awake, time zones, unit conversions, color palettes and window layouts across Mac apps. The meeting widget pairs your notes with a timestamped transcript. A working meeting brief brings together prep, grounded answers and private follow-up drafts. The guide covers Markdown sync, local OCR, optional on-device captions, CLI and MCP instructions. Type `demo Brainz` to walk through a scripted call, annotated before-and-after screenshots and optional real drafts.

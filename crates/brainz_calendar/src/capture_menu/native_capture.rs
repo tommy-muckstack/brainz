@@ -701,12 +701,13 @@ fn recap_brief(
     {
         let folder = folder.to_owned();
         let brain = brain.to_owned();
+        let timer = executor.clone();
         executor
             .spawn(async move {
                 // A crashed helper may leave its pending file for the next launch.
                 let timeout = Instant::now() + Duration::from_secs(4 * 60 * 60);
                 while pending.is_file() && Instant::now() < timeout {
-                    smol::Timer::after(Duration::from_secs(5)).await;
+                    timer.timer(Duration::from_secs(5)).await;
                 }
                 if proactive::route(&brain).ok().flatten().as_ref() == Some(&root)
                     && let Some(evidence) = recap_evidence(&folder)
