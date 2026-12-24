@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.146 (2026-12-24)
+
 ### Added
 
 - Window layouts for 32:9 displays: a wide center you can resize, a center with stacked sides, and four columns.
