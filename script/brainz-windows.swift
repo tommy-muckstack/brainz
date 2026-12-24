@@ -111,6 +111,9 @@ private extension AXUIElement {
         let resize = current.size != destination.size
         guard movable(kAXPositionAttribute), !resize || movable(kAXSizeAttribute) else { return false }
         var frame = destination
+        // A busy app can take longer than the quick lookup limit to resize. Timing
+        // out reports a failure for a window that goes on to move correctly.
+        AXUIElementSetMessagingTimeout(self, 0.6)
         guard let position = AXValueCreate(.cgPoint, &frame.origin),
               let size = AXValueCreate(.cgSize, &frame.size) else { return false }
         // macOS can clamp a large window's position or a small window's size at a display edge.
@@ -219,6 +222,19 @@ struct WindowTarget: Equatable {
         return window.bounds
     }
 
+    /// Assistive software can leave this on, which makes Chrome and Electron apps
+    /// animate each move and stop partway. Turn it off while arranging.
+    static func setEnhanced(_ app: NSRunningApplication, _ on: Bool) {
+        AXUIElementSetAttributeValue(root(app), "AXEnhancedUserInterface" as CFString, on as CFBoolean)
+    }
+    static func calm(_ apps: [NSRunningApplication]) -> [NSRunningApplication] {
+        let changed = Set(apps).filter {
+            $0.processIdentifier != getpid() && root($0).read("AXEnhancedUserInterface") as? Bool == true
+        }
+        changed.forEach { setEnhanced($0, false) }
+        return Array(changed)
+    }
+
     func activate() {
         window.raise()
         app.activate(options: [])
@@ -249,7 +265,20 @@ enum Placement {
                       y: min(max(frame.minY, area.minY), area.maxY - height), width: width, height: height)
     }
 
+    /// Where a window that refuses to shrink into `pane` should sit: on the same
+    /// side of the display, fully visible.
+    static func anchor(_ size: CGSize, to pane: CGRect, in area: CGRect) -> CGRect {
+        func start(_ low: CGFloat, _ high: CGFloat, _ length: CGFloat, _ first: CGFloat, _ last: CGFloat) -> CGFloat {
+            let wanted = abs(low - first) <= 2 ? first : abs(high - last) <= 2 ? last - length : (low + high - length) / 2
+            return max(first, min(wanted, last - length)).rounded()
+        }
+        let size = CGSize(width: min(size.width, area.width), height: min(size.height, area.height))
+        return CGRect(origin: CGPoint(x: start(pane.minX, pane.maxX, size.width, area.minX, area.maxX),
+                                      y: start(pane.minY, pane.maxY, size.height, area.minY, area.maxY)), size: size)
+    }
+
     static func execute<Key>(_ plan: [Move<Key>], atomic: Bool,
+                             accept: (CGRect, Move<Key>) -> Bool = { _, _ in false },
                              read: (Key) -> CGRect?, write: (Move<Key>) -> Bool) -> (changes: [Move<Key>], missed: Int) {
         var changes: [Move<Key>] = []
         var missed = 0
@@ -259,7 +288,7 @@ enum Placement {
                 let success = write(move)
                 if let actual = read(move.target) {
                     if actual != move.before { changes.append(Move(target: move.target, before: move.before, after: actual)) }
-                    if success && close(actual, move.after) { continue }
+                    if success && (close(actual, move.after) || accept(actual, move)) { continue }
                 }
             }
             missed += 1
@@ -301,34 +330,95 @@ struct WindowHistory<Key: Equatable> {
 }
 
 enum Tiling: String, CaseIterable {
-    case desk = "25 / 50 / 25", split = "Side by side", wide = "Wide left", narrow = "Wide right", columns = "Thirds"
+    case desk = "Wide center", studio = "Center with stacked sides", quad = "Four columns"
+    case split = "Side by side", wide = "Wide left", narrow = "Wide right", columns = "Thirds"
     case rows = "Top and bottom", stack = "Stack right", grid = "Quarters", full = "One window"
 
+    /// The first divider's position, or the center column's share when centered.
     var ratio: CGFloat { self == .wide ? 2 / 3 : self == .narrow ? 1 / 3 : 0.5 }
-    var adjustable: Bool { self != .desk && self != .columns && self != .full && self != .rows }
+    var centered: Bool { self == .desk || self == .studio }
+    var adjustable: Bool { ![.columns, .quad, .full, .rows].contains(self) }
 
-    func frames(in area: CGRect, ratio: CGFloat? = nil) -> [CGRect] {
-        let x = area.minX + (area.width * (ratio ?? self.ratio)).rounded()
-        let y = area.minY + (area.height / 2).rounded()
-        func column(_ left: CGFloat, _ right: CGFloat) -> CGRect {
-            CGRect(x: left, y: area.minY, width: right - left, height: area.height)
-        }
-        func halves(_ box: CGRect) -> [CGRect] {
-            [CGRect(x: box.minX, y: box.minY, width: box.width, height: y - box.minY),
-             CGRect(x: box.minX, y: y, width: box.width, height: box.maxY - y)]
-        }
-        let left = column(area.minX, x), right = column(x, area.maxX)
+    /// Pane numbers in each column, top to bottom.
+    var columns: [[Int]] {
         switch self {
-        case .split, .wide, .narrow: return [left, right]
-        case .desk: return [WindowLayout.outerLeft, .middleHalf, .outerRight].map { $0.frame(in: area, current: area) }
-        case .columns: return [WindowLayout.first, .middle, .last].map { $0.frame(in: area, current: area) }
-        case .rows: return halves(area)
-        case .stack: return [left] + halves(right)
-        case .grid:
-            let a = halves(left), b = halves(right)
-            return [a[0], b[0], a[1], b[1]]
-        case .full: return [area]
+        case .split, .wide, .narrow: return [[0], [1]]
+        case .desk, .columns: return [[0], [1], [2]]
+        case .studio: return [[0, 3], [1], [2, 4]]
+        case .quad: return [[0], [1], [2], [3]]
+        case .rows: return [[0, 1]]
+        case .stack: return [[0], [1, 2]]
+        case .grid: return [[0, 2], [1, 3]]
+        case .full: return [[0]]
         }
+    }
+
+    static func ultrawide(_ size: CGSize) -> Bool { size.width > 2.6 * size.height }
+
+    /// The most useful layouts for a display come first.
+    static func choices(for size: CGSize) -> [Self] {
+        ultrawide(size) ? [.desk, .studio, .quad, .columns, .split, .wide, .narrow, .stack, .grid, .full]
+            : size.width < size.height ? [.rows, .full, .split, .stack, .grid, .columns]
+            : [.split, .wide, .narrow, .columns, .desk, .stack, .grid, .rows, .full]
+    }
+
+    /// Divide a length into `shares`, giving each part at least its minimum. When
+    /// the minimums can't all fit, the parts overlap evenly and stay on the display.
+    static func divide(_ total: CGFloat, _ shares: [CGFloat], least: [CGFloat]) -> [ClosedRange<CGFloat>] {
+        let least = least.map { min($0, total) }
+        let needed = least.reduce(0, +)
+        if needed > total {
+            let last = least.last ?? 0
+            let squeeze = needed > last ? (total - last) / (needed - last) : 0
+            var used: CGFloat = 0
+            return least.map { length in
+                defer { used += length }
+                let start = max(0, min((used * squeeze).rounded(), total - length))
+                return start...(start + length)
+            }
+        }
+        var fixed = Set<Int>()
+        var lengths = shares
+        while true {
+            let room = total - fixed.reduce(0) { $0 + least[$1] }
+            let weight = shares.indices.filter { !fixed.contains($0) }.reduce(0) { $0 + shares[$1] }
+            for i in shares.indices { lengths[i] = fixed.contains(i) ? least[i] : room * shares[i] / max(weight, 0.0001) }
+            let short = shares.indices.filter { !fixed.contains($0) && lengths[$0] < least[$0] }
+            if short.isEmpty { break }
+            fixed.formUnion(short)
+        }
+        // Round the boundaries, not the lengths, so neighbors share an edge.
+        var edge: CGFloat = 0, sum: CGFloat = 0
+        return lengths.enumerated().map { i, length in
+            sum += length
+            let start = edge
+            edge = i == lengths.count - 1 ? total : max(start, sum.rounded())
+            return start...edge
+        }
+    }
+
+    func frames(in area: CGRect, ratio: CGFloat? = nil, least: [CGSize] = []) -> [CGRect] {
+        let ratio = ratio ?? self.ratio
+        let columns = self.columns
+        let shares: [CGFloat] = centered ? [(1 - ratio) / 2, ratio, (1 - ratio) / 2]
+            : columns.count == 2 ? [ratio, 1 - ratio] : columns.map { _ in 1 / CGFloat(columns.count) }
+        func smallest(_ pane: Int) -> CGSize { least.indices.contains(pane) ? least[pane] : .zero }
+        let across = Self.divide(area.width, shares, least: columns.map { $0.map { smallest($0).width }.max() ?? 0 })
+        var result = Array(repeating: CGRect.zero, count: columns.joined().count)
+        for (column, x) in zip(columns, across) {
+            let down = Self.divide(area.height, column.map { _ in 1 / CGFloat(column.count) }, least: column.map { smallest($0).height })
+            for (pane, y) in zip(column, down) {
+                result[pane] = CGRect(x: area.minX + x.lowerBound, y: area.minY + y.lowerBound,
+                                      width: x.upperBound - x.lowerBound, height: y.upperBound - y.lowerBound)
+            }
+        }
+        return result
+    }
+}
+
+extension NSScreen {
+    var number: CGDirectDisplayID {
+        deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID ?? 0
     }
 }
 
@@ -428,7 +518,6 @@ final class WindowManager: NSObject, ObservableObject {
     var selectedIndex: Int? { target.flatMap { choices.firstIndex(of: $0.window) } }
     @Published var bindings: [String: WindowBinding] = [:]
     @Published var recordingKey: WindowLayout?
-    @Published var swap: WindowTarget?
     private var register: (@convention(c) (UInt32, UInt32, UInt32) -> Bool)?
     private var lastWork: NSRunningApplication?
     private var intended: WindowTarget?
@@ -482,7 +571,6 @@ final class WindowManager: NSObject, ObservableObject {
         presentation.cancel()
         generation += 1
         outline(nil)
-        swap = nil
         screenTask?.cancel()
         screenTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .milliseconds(750)) } catch { return }
@@ -521,7 +609,6 @@ final class WindowManager: NSObject, ObservableObject {
     func dismiss() {
         if projectVisible { projects.clear() }
         outline(nil)
-        swap = nil
         recordingKey = nil
         choices = []
         titles = []
@@ -547,7 +634,6 @@ final class WindowManager: NSObject, ObservableObject {
         guard bindings[action.rawValue] != nil else { return }
         if presenting { return }
         if action == .undo { undoLayout(); return }
-        swap = nil
         outline(nil)
         let app = NSWorkspace.shared.frontmostApplication
         guard let focus = WindowTarget(app) else {
@@ -557,10 +643,9 @@ final class WindowManager: NSObject, ObservableObject {
             lastWork = app
             projectVisible = false
             presentationVisible = false
-            single = true
             shelf?.tab = .windows
             shelf?.show()
-            message = "Choose window"
+            feedback = "Click a window first, then press the shortcut."
             return
         }
         target = focus
@@ -598,7 +683,6 @@ final class WindowManager: NSObject, ObservableObject {
 
     @Published fileprivate var plan = Arrangement<PaneApp>()
     @Published var feedback = ""
-    @Published var single = false
     @Published private var accessHint = ""
 
     var instruction: String {
@@ -628,7 +712,16 @@ final class WindowManager: NSObject, ObservableObject {
         feedback = ""
         updateHint()
     }
-    @Published fileprivate var display: NSScreen?
+    /// Keep the display's number, not its NSScreen. An old NSScreen reports the
+    /// size from before a monitor was connected or its resolution changed.
+    @Published private var displayNumber: CGDirectDisplayID?
+    private var pickedDisplay = false
+    var display: NSScreen? { NSScreen.screens.first { $0.number == displayNumber } }
+    func pick(_ screen: NSScreen) {
+        displayNumber = screen.number
+        pickedDisplay = true
+        feedback = ""
+    }
     @Published fileprivate var screens: [NSScreen] = []
     @Published var undoFrames: [Move<WindowTarget>] = []
     var canUndo: Bool { !undoFrames.isEmpty }
@@ -637,12 +730,15 @@ final class WindowManager: NSObject, ObservableObject {
         trusted = AXIsProcessTrusted()
 
         screens = NSScreen.screens
-        if !screens.contains(where: { $0 == display }) {
-            display = screens.first { $0.visibleFrame.width > 2.6 * $0.visibleFrame.height } ?? NSScreen.main ?? screens.first
+        if display == nil { pickedDisplay = false }
+        if !pickedDisplay {
+            let beside = intended?.bounds.flatMap { WindowLayout.display(for: $0, in: areas) }
+            displayNumber = (screens.first { Tiling.ultrawide($0.visibleFrame.size) }
+                ?? screens.first { LiveWindow.flip($0.visibleFrame) == beside } ?? NSScreen.main ?? screens.first)?.number
         }
         if !configured, let display {
             configured = true
-            if display.visibleFrame.width > 2.6 * display.visibleFrame.height { changeLayout(.desk) }
+            if Tiling.ultrawide(display.visibleFrame.size) { changeLayout(.desk) }
         }
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
@@ -671,7 +767,8 @@ final class WindowManager: NSObject, ObservableObject {
     }
 
     func arrangePlan() {
-        guard let display, NSScreen.screens.contains(display) else {
+        guard !working else { return }
+        guard let display else {
             refresh()
             feedback = "Display changed. Check your layout."
             return
@@ -684,9 +781,8 @@ final class WindowManager: NSObject, ObservableObject {
         }
         if let issue = requestAccess(items.map(\.app)) { feedback = issue; return }
         updateHint()
-        let frames = plan.style.frames(in: LiveWindow.flip(display.visibleFrame), ratio: plan.ratio)
-        var moves: [Change] = []
-        for (pane, frame) in zip(plan.panes, frames) {
+        var moves: [(pane: Int, change: Change)] = []
+        for (index, pane) in plan.panes.enumerated() {
             guard let pane else { continue }
             let candidates = pane.window.map { [$0] } ?? WindowTarget.windows(pane.app)
             if candidates.count > 1 { feedback = "Click the pane to choose a \(pane.name) window."; return }
@@ -694,14 +790,117 @@ final class WindowManager: NSObject, ObservableObject {
                 feedback = "Open a window in \(pane.name) first."
                 return
             }
-            let destination = WindowTarget(app: pane.app, window: live)
-            guard !moves.contains(where: { $0.target == destination }) else {
+            let target = WindowTarget(app: pane.app, window: live)
+            guard !moves.contains(where: { $0.change.target == target }) else {
                 feedback = "Choose different windows in \(pane.name)."
                 return
             }
-            moves.append(Change(target: destination, before: original, after: frame))
+            moves.append((index, Change(target: target, before: original, after: original)))
         }
-        perform(moves)
+        let style = plan.style, ratio = plan.ratio, area = LiveWindow.flip(display.visibleFrame)
+        feedback = "Arranging…"
+        Task { await lay(moves, style: style, ratio: ratio, in: area) }
+    }
+
+    /// Wait for a window to reach its place. Some apps resize a moment after they
+    /// accept the request, and some stop at their own minimum size.
+    private func settle(_ target: WindowTarget, near goal: CGRect) async -> CGRect? {
+        var last = target.bounds
+        var calm = 0
+        for _ in 0..<14 {
+            if let last, Placement.close(last, goal) { return last }
+            try? await Task.sleep(for: .milliseconds(30))
+            let now = target.bounds
+            calm = now == last ? calm + 1 : 0
+            last = now
+            if calm == 4 { break }
+        }
+        return last
+    }
+
+    /// Place every window, learn which ones have a minimum size, and share the
+    /// remaining room among the others until the whole layout fits the display.
+    func lay(_ moves: [(pane: Int, change: Change)], style: Tiling, ratio: CGFloat, in area: CGRect) async {
+        guard !working, !moves.isEmpty else { return }
+        working = true
+        defer { working = false }
+        let stamp = generation
+        let calmed = WindowTarget.calm(moves.map(\.change.target.app))
+        defer { calmed.forEach { WindowTarget.setEnhanced($0, true) } }
+        let first = style.frames(in: area, ratio: ratio)
+        var least = first.map { _ in CGSize.zero }
+        // Don't squeeze an app below a readable size to make room for another.
+        for move in moves {
+            least[move.pane] = CGSize(width: min(320, first[move.pane].width), height: min(200, first[move.pane].height))
+        }
+        var goals = first
+        var actual: [Int: CGRect] = [:]
+        var roomy: Set<Int> = []
+        for _ in 0..<5 {
+            var learned = false
+            for move in moves {
+                guard generation == stamp else { feedback = "Display changed. Check your layout."; return }
+                if let now = move.change.target.bounds, !Placement.close(now, goals[move.pane]) {
+                    _ = move.change.target.window.place(goals[move.pane], from: now)
+                }
+            }
+            for move in moves {
+                let goal = goals[move.pane], target = move.change.target
+                var now = await settle(target, near: goal)
+                if let frame = now, !Placement.close(frame, goal),
+                   abs(frame.minX - goal.minX) > 2 || abs(frame.minY - goal.minY) > 2
+                    // A window arriving from a smaller display can keep that display's size.
+                    || frame.width < goal.width - 40 || frame.height < goal.height - 40 {
+                    _ = target.window.place(goal, from: frame)
+                    now = await settle(target, near: goal)
+                }
+                actual[move.pane] = now
+                // Only a window that moved tells us its real minimum.
+                guard let now, abs(now.minX - goal.minX) <= 2 || abs(now.maxX - area.maxX) <= 2 else { continue }
+                if now.width > goal.width + 2, now.width > least[move.pane].width {
+                    least[move.pane].width = now.width
+                    learned = true
+                }
+                if now.height > goal.height + 2, now.height > least[move.pane].height {
+                    least[move.pane].height = now.height
+                    learned = true
+                }
+                if now.width > goal.width + 2 || now.height > goal.height + 2 { roomy.insert(move.pane) }
+            }
+            guard learned else { break }
+            goals = style.frames(in: area, ratio: ratio, least: least)
+        }
+        guard generation == stamp else { feedback = "Display changed. Check your layout."; return }
+        var stuck: [String] = [], changes: [Change] = []
+        for move in moves {
+            let goal = goals[move.pane], name = move.change.target.app.localizedName ?? "a window"
+            guard let now = actual[move.pane], area.insetBy(dx: -3, dy: -3).contains(now),
+                  Placement.close(CGRect(origin: now.origin, size: goal.size), goal, tolerance: 24) else {
+                stuck.append(name)
+                if let now = actual[move.pane], now != move.change.before {
+                    changes.append(Change(target: move.change.target, before: move.change.before, after: now))
+                }
+                continue
+            }
+            if now != move.change.before { changes.append(Change(target: move.change.target, before: move.change.before, after: now)) }
+        }
+        if !changes.isEmpty {
+            undoFrames = changes
+            previousFocus = intended
+            lastSwap = nil
+            for change in changes { history.remember(change.target.window, from: change.before, to: change.after) }
+        }
+        for move in moves { move.change.target.window.raise() }
+        let overlap = moves.contains { a in
+            moves.contains { b in a.pane < b.pane && goals[a.pane].intersection(goals[b.pane]).width > 2
+                && goals[a.pane].intersection(goals[b.pane]).height > 2 }
+        }
+        func list(_ names: [String]) -> String { ListFormatter.localizedString(byJoining: Array(Set(names)).sorted()) }
+        let wide = moves.filter { roomy.contains($0.pane) }.compactMap(\.change.target.app.localizedName)
+        feedback = !stuck.isEmpty ? "Couldn’t place \(list(stuck)). Try again or choose another window."
+            : overlap ? "These apps need more room than this display has, so they overlap a little."
+            : wide.isEmpty ? "Layout applied" : "Layout applied, with extra room for \(list(wide))."
+        message = feedback
     }
 
     typealias Change = Move<WindowTarget>
@@ -713,12 +912,21 @@ final class WindowManager: NSObject, ObservableObject {
         defer { working = false }
         let stamp = generation
         let screens = areas
-        let result = Placement.execute(moves, atomic: atomic, read: { $0.bounds }, write: { change in
+        let result = Placement.execute(moves, atomic: atomic, accept: { actual, change in
+            // An app at its minimum size, sitting where it was asked to go.
+            guard !atomic, let area = WindowLayout.display(for: change.after, in: screens) else { return false }
+            return actual.width >= change.after.width - 2 && actual.height >= change.after.height - 2
+                && Placement.close(actual, Placement.anchor(actual.size, to: change.after, in: area), tolerance: 3)
+        }, read: { $0.bounds }, write: { change in
             guard self.generation == stamp, self.areas == screens, change.target.bounds == change.before else { return false }
             let window = change.target.window
             guard window.place(change.after, from: change.before) else { return false }
             if let actual = change.target.bounds, !Placement.close(actual, change.after) {
-                let retry = Placement.fit(change.after, in: screens)
+                var retry = Placement.fit(change.after, in: screens)
+                if !atomic, actual.width > change.after.width + 2 || actual.height > change.after.height + 2,
+                   let area = WindowLayout.display(for: change.after, in: screens) {
+                    retry = Placement.anchor(actual.size, to: change.after, in: area)
+                }
                 return window.place(retry, from: actual)
             }
             return true
@@ -735,7 +943,7 @@ final class WindowManager: NSObject, ObservableObject {
             if let focus { focus.activate() }
             else { for move in moves { move.target.window.raise() } }
         }
-        let summary = result.missed == 0 ? "Layout applied" : "Couldn’t fit \(result.missed). Try a wider pane."
+        let summary = result.missed == 0 ? "Layout applied" : "Couldn’t move \(result.missed == 1 ? "a window" : "\(result.missed) windows"). Try again."
         feedback = summary
         message = summary
         return result.missed
@@ -792,15 +1000,9 @@ final class WindowManager: NSObject, ObservableObject {
         message = titles[index]
     }
 
-    func beginSwap() {
-        guard let target, target.bounds != nil else { message = "Choose window"; return }
-        swap = target
-        outline(nil)
-        message = "Choose the second window"
-    }
-
     func arrange(_ layout: WindowLayout) {
         outline(nil)
+        defer { feedback = message }
         if layout == .undo { undoLayout(); return }
         guard let selected else { message = "Choose window"; return }
         if let issue = requestAccess([selected]) { message = issue; return }
@@ -808,12 +1010,6 @@ final class WindowManager: NSObject, ObservableObject {
               let screen = WindowLayout.display(for: current, in: areas) else {
             select(selected, automatic: true)
             message = "Choose window"
-            return
-        }
-        if let swap {
-            guard swap != target, let other = swap.bounds else { message = "Choose another window"; return }
-            self.swap = nil
-            exchange(swap, other, target, current)
             return
         }
         let next: CGRect
@@ -893,8 +1089,6 @@ struct WindowsView: View {
     @Environment(\.colorScheme) private var scheme
     private var colors: ToolColors { ToolColors(scheme: scheme) }
     @ObservedObject var manager: WindowManager
-    @Stored private var hovered: WindowLayout?
-    @FocusState private var keyboardLayout: WindowLayout?
     @Stored private var bindingAction = WindowLayout.bring
     @Stored private var settings = false
 
@@ -916,36 +1110,28 @@ struct WindowsView: View {
     private var manual: some View {
         VStack(spacing: 11) {
             HStack {
-                Picker("Mode", selection: $manager.single) {
-                    Text("Arrange").tag(false)
-                    Text("Single window").tag(true)
-                }.labelsHidden().pickerStyle(.segmented).frame(width: 208)
+                Menu {
+                    ForEach(manager.screens, id: \.self) { screen in
+                        Button(screen.localizedName) { manager.pick(screen) }
+                    }
+                } label: {
+                    Label(manager.display?.localizedName ?? "Display", systemImage: "display").lineLimit(1)
+                }.menuStyle(.borderlessButton).fixedSize().accessibilityLabel("Display to arrange")
                 Spacer()
-                if !manager.single {
-                    Menu {
-                        ForEach(manager.screens, id: \.self) { screen in
-                            Button(screen.localizedName) { manager.display = screen; manager.feedback = "" }
-                        }
-                    } label: {
-                        Label(manager.display?.localizedName ?? "Display", systemImage: "display").lineLimit(1)
-                    }.menuStyle(.borderlessButton).fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: 175).help("Choose a display")
-                }
+                Button { settings.toggle() } label: { Image(systemName: "keyboard") }
+                    .buttonStyle(.plain).accessibilityLabel("Window shortcuts")
+                    .popover(isPresented: $settings) { shortcuts }
             }.frame(height: 26)
-            if manager.single {
-                singleWindow.onAppear { manager.refresh() }.onDisappear { manager.outline(nil) }
-            } else {
-                presets
-                canvas
-                tray
-                Divider()
-                footer
-            }
+            presets
+            canvas
+            tray
+            Divider()
+            footer
         }
         .onAppear { manager.refresh() }
         .onExitCommand {
-            if manager.swap != nil { manager.swap = nil; manager.message = "Swap cancelled" }
-            else { manager.shelf?.hide(); manager.dismiss() }
+            manager.shelf?.hide()
+            manager.dismiss()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             manager.refresh()
@@ -957,7 +1143,7 @@ struct WindowsView: View {
 
     private var presets: some View {
         HStack(spacing: 5) {
-            ForEach(Tiling.allCases, id: \.self) { style in
+            ForEach(Tiling.choices(for: manager.display?.visibleFrame.size ?? CGSize(width: 16, height: 10)), id: \.self) { style in
                 let selected = manager.plan.style == style
                 Button {
                     manager.changeLayout(style)
@@ -981,37 +1167,48 @@ struct WindowsView: View {
 
     private var canvas: some View {
         GeometryReader { geometry in
-            let area = CGRect(origin: .zero, size: geometry.size).insetBy(dx: 6, dy: 6)
+            // Draw the display in its own proportions, so a pane looks as wide as it will be.
+            let screen = manager.display?.visibleFrame.size ?? CGSize(width: 16, height: 10)
+            let scale = min(geometry.size.width / screen.width, geometry.size.height / screen.height)
+            let size = CGSize(width: max(screen.width * scale, min(300, geometry.size.width)), height: screen.height * scale)
+            let board = CGRect(x: (geometry.size.width - size.width) / 2, y: (geometry.size.height - size.height) / 2,
+                               width: size.width, height: size.height)
+            let area = board.insetBy(dx: 6, dy: 6)
             let frames = manager.plan.style.frames(in: area, ratio: manager.plan.ratio)
             ZStack(alignment: .topLeading) {
                 RoundedRectangle(cornerRadius: 14)
                     .fill(LinearGradient(colors: [Color(red: 0.24, green: 0.21, blue: 0.18),
                                                   Color(red: 0.17, green: 0.16, blue: 0.15)],
                                          startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .frame(width: board.width, height: board.height).position(x: board.midX, y: board.midY)
                 ForEach(Array(frames.enumerated()), id: \.offset) { index, frame in
                     pane(index, frame: frame)
                         .frame(width: frame.width - 6, height: frame.height - 6)
                         .position(x: frame.midX, y: frame.midY)
                 }
-                if manager.plan.style.adjustable, let left = frames.first {
-                    Capsule().fill(Color.white.opacity(0.65)).frame(width: 3, height: 27)
-                        .frame(width: 14, height: area.height).contentShape(Rectangle())
-                        .position(x: left.maxX, y: area.midY)
-                        .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named("layout"))
-                            .onChanged { value in
-                                resizing = true
-                                manager.feedback = ""
-                                manager.plan.resize((value.location.x - area.minX) / area.width)
-                            }.onEnded { _ in resizing = false })
-                        .help("Drag to change the split")
-                        .accessibilityLabel("Pane width")
-                        .accessibilityAdjustableAction { direction in
-                            manager.plan.resize(manager.plan.ratio + (direction == .increment ? 0.05 : -0.05))
-                        }
+                if manager.plan.style.adjustable {
+                    let centered = manager.plan.style.centered
+                    ForEach(Array((centered ? [frames[0].maxX, frames[1].maxX] : [frames[0].maxX]).enumerated()), id: \.offset) { side, x in
+                        Capsule().fill(Color.white.opacity(0.65)).frame(width: 3, height: 27)
+                            .frame(width: 14, height: area.height).contentShape(Rectangle())
+                            .position(x: x, y: area.midY)
+                            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named("layout"))
+                                .onChanged { value in
+                                    resizing = true
+                                    manager.feedback = ""
+                                    let place = (value.location.x - area.minX) / area.width
+                                    manager.plan.resize(!centered ? place : side == 0 ? 1 - 2 * place : 2 * place - 1)
+                                }.onEnded { _ in resizing = false })
+                            .accessibilityLabel(centered ? "Center width" : "Pane width")
+                            .accessibilityAdjustableAction { direction in
+                                manager.plan.resize(manager.plan.ratio + (direction == .increment ? 0.05 : -0.05))
+                            }
+                    }
                     if resizing {
                         Text("\(Int((manager.plan.ratio * 100).rounded()))%")
-                            .font(.caption.monospacedDigit()).padding(5).background(.black.opacity(0.7), in: Capsule())
-                            .foregroundStyle(.white).position(x: left.maxX, y: 22).allowsHitTesting(false)
+                            .font(Brand.font(10)).monospacedDigit().padding(5).background(.black.opacity(0.7), in: Capsule())
+                            .foregroundStyle(.white).position(x: centered ? area.midX : frames[0].maxX, y: board.minY + 22)
+                            .allowsHitTesting(false)
                     }
                 }
             }.coordinateSpace(name: "layout")
@@ -1029,7 +1226,7 @@ struct WindowsView: View {
             if let item {
                 VStack(spacing: 3) {
                     appIcon(item.app, size: frame.height < 100 ? 27 : 40)
-                    Text(item.title ?? item.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                    Text(item.title ?? item.name).font(Brand.font(12, .medium)).lineLimit(1)
                 }.padding(.horizontal, 9).frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle()).onTapGesture { showChoices(index) }
                     .draggable("\(dragID):pane:\(index)") { appIcon(item.app, size: 38) }
@@ -1042,7 +1239,7 @@ struct WindowsView: View {
                 Button { showChoices(index) } label: {
                     VStack(spacing: 5) {
                         Image(systemName: "plus.circle").font(.system(size: 19))
-                        Text(highlighted ? "Release here" : "Drop app").font(.system(size: 12, weight: .medium))
+                        Text(highlighted ? "Release here" : "Drop app").font(Brand.font(12, .medium))
                     }.foregroundStyle(.white.opacity(0.85)).frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityLabel("Choose app for pane \(index + 1)")
             }
@@ -1064,14 +1261,14 @@ struct WindowsView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 4) {
                         if let item, manager.selected == item.app && !manager.titles.isEmpty {
-                            Text(item.name).font(.headline)
+                            Text(item.name).font(Brand.font(13, .semibold))
                             ForEach(Array(manager.titles.enumerated()), id: \.offset) { choice, title in
                                 Button(title) { manager.choosePaneWindow(index, choice: choice); pickerIndex = nil }
                                     .lineLimit(1).buttonStyle(.plain).padding(.vertical, 3)
                             }
                             Divider()
                         }
-                        Text("Choose app").font(.headline)
+                        Text("Choose app").font(Brand.font(13, .semibold))
                         ForEach(manager.apps, id: \.processIdentifier) { app in
                             Button {
                                 manager.assign(PaneApp(app: app), at: index)
@@ -1107,7 +1304,7 @@ struct WindowsView: View {
             ForEach(manager.apps.prefix(6), id: \.processIdentifier) { app in
                 VStack(spacing: 3) {
                     appIcon(app, size: 33)
-                    Text(app.localizedName ?? "App").font(.system(size: 10.5)).lineLimit(1).truncationMode(.tail)
+                    Text(app.localizedName ?? "App").font(Brand.font(10.5)).lineLimit(1).truncationMode(.tail)
                 }.frame(width: 59, height: 54).contentShape(Rectangle())
                     .onTapGesture {
                         if let empty = manager.plan.panes.firstIndex(where: { $0 == nil }) {
@@ -1123,7 +1320,7 @@ struct WindowsView: View {
             } label: {
                 VStack(spacing: 3) {
                     Image(systemName: "ellipsis.circle").font(.system(size: 20)).frame(height: 33)
-                    Text("All apps").font(.system(size: 10.5))
+                    Text("All apps").font(Brand.font(10.5))
                 }.frame(width: 54, height: 54)
             }.buttonStyle(.plain).foregroundStyle(.secondary)
         }.frame(height: 54)
@@ -1132,97 +1329,17 @@ struct WindowsView: View {
     private var footer: some View {
         HStack(spacing: 9) {
             Text(manager.instruction).help(manager.instruction)
-                .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2)
+                .font(Brand.font(12)).foregroundStyle(.secondary).lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if manager.feedback.hasPrefix("Allow access") {
                 Button("Settings…") { WindowAccess.settings() }.help("Open Accessibility settings for Brainz")
             }
             if manager.canUndo { Button("Undo") { manager.undoLayout() } }
             if manager.plan.panes.allSatisfy({ $0 == nil }) {
-                Button(manager.target == nil ? "Choose window…" : "Bring to Center") {
-                    manager.single = true
-                    if manager.target != nil { manager.arrange(.bring) }
-                }.help(manager.selected?.localizedName ?? "Choose window")
+                if manager.target != nil { Button("Bring to Center") { manager.arrange(.bring) } }
             }
             else { Button("Apply layout") { manager.arrangePlan() }.buttonStyle(ToolAction()) }
         }.frame(height: 34)
-    }
-
-    private var singleWindow: some View {
-        VStack(spacing: 9) {
-            HStack(spacing: 8) {
-                Menu {
-                    if !manager.titles.isEmpty {
-                        Section(manager.selected?.localizedName ?? "Windows") {
-                            ForEach(Array(manager.titles.enumerated()), id: \.offset) { index, title in
-                                Button { manager.chooseWindow(index) } label: {
-                                    if manager.selectedIndex == index {
-                                        Label(title, systemImage: "checkmark")
-                                    } else { Text(title) }
-                                }
-                            }
-                        }
-                        Divider()
-                    }
-                    ForEach(manager.apps, id: \.processIdentifier) { app in
-                        Button(app.localizedName ?? "Application") { manager.select(app) }
-                    }
-                    Divider()
-                    Button("Refresh windows") {
-                        manager.refresh()
-                        manager.select(manager.selected)
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        if let icon = manager.selected?.icon { Image(nsImage: icon).resizable().frame(width: 16, height: 16) }
-                        Text(manager.selected?.localizedName ?? "Choose window").lineLimit(1)
-                    }
-                }.frame(width: 132).help("Choose an app or one of its windows")
-                Text(hovered.map { hint($0) } ?? manager.message)
-                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button { manager.arrange(.restore) } label: {
-                    Label("Restore", systemImage: "arrow.uturn.backward")
-                }.controlSize(.small).disabled(!manager.canRestore)
-                    .help(hint(.restore)).onHover { hovered = $0 ? .restore : nil }
-            }.frame(height: 28)
-            HStack {
-                Button("Bring to Center") { manager.arrange(.bring) }.buttonStyle(ToolAction())
-                    .onHover { manager.outline($0 ? .bring : nil) }
-                Button(manager.swap == nil ? "Swap Windows" : "Confirm swap") {
-                    if manager.swap == nil { manager.beginSwap() } else { manager.arrange(.bring) }
-                }
-                Button("Undo Layout") { manager.undoLayout() }.disabled(!manager.canUndo)
-                Spacer()
-                Button { settings.toggle() } label: { Image(systemName: "keyboard") }
-                    .help("Configure shortcuts").popover(isPresented: $settings) { shortcuts }
-            }
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 5), spacing: 5) {
-                ForEach(WindowLayout.allCases.dropLast(3), id: \.self) { layout in
-                    Button { manager.arrange(layout) } label: {
-                        glyph(layout)
-                            .frame(maxWidth: .infinity).frame(height: 43)
-                            .background(hovered == layout ? colors.wash : Color.primary.opacity(0.055),
-                                        in: RoundedRectangle(cornerRadius: 7))
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain).disabled(manager.selected == nil)
-                        .accessibilityLabel(layout.rawValue).help(hint(layout))
-                        .focused($keyboardLayout, equals: layout)
-                        .onHover { hovered = $0 ? layout : nil; manager.outline(hovered ?? keyboardLayout) }
-                }
-            }.onChange(of: keyboardLayout) { value in manager.outline(value) }
-            if manager.swap != nil { Text("Choose a different window, then confirm. Escape cancels.").font(.callout) }
-            else if let app = manager.selected, !WindowAccess.allowed([app]) {
-                HStack {
-                    Text("Allow Brainz to move " + (app.localizedName ?? "these") + " windows.").lineLimit(1)
-                    Button("Settings…") { WindowAccess.settings() }
-                    Button("Try again") {
-                        if let issue = manager.requestAccess([app]) { manager.message = issue }
-                        else { manager.select(app) }
-                    }
-                }.font(.callout)
-            }
-        }
     }
 
     private var shortcuts: some View {
@@ -1241,21 +1358,7 @@ struct WindowsView: View {
                     if let binding { manager.bind(action, binding) } else { manager.recordingKey = nil }
                 })
             }
-            Text(manager.message).font(.caption)
+            Text(manager.message).font(Brand.font(10))
         }.padding(14).frame(width: 315).onDisappear { manager.recordingKey = nil }
-    }
-
-    private func hint(_ layout: WindowLayout) -> String {
-        layout.rawValue + (manager.bindings[layout.rawValue].map { "   " + $0.label } ?? "")
-    }
-
-    private func glyph(_ layout: WindowLayout) -> some View {
-        let area = CGRect(x: 0, y: 0, width: 30, height: 20)
-        let tile = layout.frame(in: area, current: CGRect(x: 0, y: 0, width: 16, height: 12)).insetBy(dx: 1.5, dy: 1.5)
-        return ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: 4).strokeBorder(Color.secondary.opacity(0.65), lineWidth: 1.25)
-            RoundedRectangle(cornerRadius: 2).fill(Color.accentColor)
-                .frame(width: tile.width, height: tile.height).offset(x: tile.minX, y: tile.minY)
-        }.frame(width: area.width, height: area.height)
     }
 }

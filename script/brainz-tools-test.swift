@@ -79,11 +79,75 @@ struct ToolsChecks {
         precondition(stamp(future.date, in: future.to.zone, format: "yyyy-MM-dd HH:mm") == "2026-12-24 14:30")
         let reverse = try convert("Iceland to Boston, midnight Friday")
         precondition(stamp(reverse.date, in: local, format: "EEE HH:mm") == "Thu 19:00")
-        for invalid in ["Boston to Atlantis", "25:00 London", "9:60 am Tokyo", "0pm Boston", "Boston to", ""] {
+        // Every country and territory with a clock of its own.
+        let english = Locale(identifier: "en_US")
+        for region in Locale.Region.isoRegions where region.identifier.count == 2 && region.subRegions.isEmpty {
+            guard !["BV", "HM"].contains(region.identifier), let name = english.localizedString(forRegionCode: region.identifier) else { continue }
+            precondition((try? convert("Boston to \(name), 9 am")) != nil, name)
+        }
+        for id in TimeZone.knownTimeZoneIdentifiers { precondition(ZonePlace.resolve(id, local: local)?.zone.identifier == id, id) }
+        for phrase in ["Boston to Ireland, 9 am", "9.00am Boston to Dublin", "0900 Boston to Dublin", "9am Boston time in Ireland",
+                       "what time is it in Ireland when it's 9am in Boston", "if it's 9am in Boston what time is it in Ireland",
+                       "Boston, MA to Killarney, Ireland, 9 am", "Boston Ireland 9am", "9am my time in Ireland", "Boston - Ireland 9am"] {
+            let answer = try convert(phrase)
+            precondition(answer.to.zone.identifier == "Europe/Dublin" && answer.date == dates.date(from: "2026-12-22T14:00:00Z")!, phrase)
+        }
+        for (name, id) in ["Cambridge, MA": "America/New_York", "Cambridge, UK": "Europe/London", "Paris, Texas": "America/Chicago",
+                           "London, Ontario": "America/Toronto", "Georgia": "America/New_York", "Tbilisi, Georgia": "Asia/Tbilisi",
+                           "The Hague": "Europe/Amsterdam", "the Netherlands": "Europe/Amsterdam", "St. John's": "America/St_Johns",
+                           "Barrow in Furness": "Europe/London", "São Paulo": "America/Sao_Paulo", "Łódź": "Europe/Warsaw"] {
+            precondition(ZonePlace.resolve(name, local: local)?.zone.identifier == id, name)
+        }
+        for invalid in ["Boston to Irelnd", "25:00 London", "9:60 am Tokyo", "0pm Boston", "Boston to", ""] {
             precondition((try? convert(invalid)) == nil)
         }
         precondition((try? convert("Boston to UTC, 2:30am", dates.date(from: "2026-03-08T12:00:00Z")!)) == nil)
         precondition((try? convert("Boston to UTC, 1:30am", dates.date(from: "2026-11-01T12:00:00Z")!)) == nil)
+    }
+
+    /// Every layout on every kind of display, including apps that refuse to be narrow.
+    static func checkFitting() {
+        // 49-inch 5120x1440 with and without the Dock, 34-inch, 4K, 13- and 14-inch, scaled, portrait, small.
+        let displays = [CGSize(width: 5120, height: 1415), CGSize(width: 5120, height: 1340), CGSize(width: 3440, height: 1415),
+                        CGSize(width: 3840, height: 2135), CGSize(width: 2560, height: 1415), CGSize(width: 1512, height: 874),
+                        CGSize(width: 1440, height: 800), CGSize(width: 1280, height: 720), CGSize(width: 1080, height: 1895), CGSize(width: 1024, height: 665)]
+        let demands: [[CGFloat]] = [[200, 200, 200, 200, 200], [500, 500, 500, 500, 500], [760, 200, 200, 500, 200], [200, 940, 400, 200, 200], [320, 320, 940, 320, 320]]
+        for origin in [CGPoint(x: 0, y: 25), CGPoint(x: -5120, y: -300), CGPoint(x: 1512, y: 25)] {
+            for display in displays {
+                let area = CGRect(origin: origin, size: display)
+                precondition(Set(Tiling.choices(for: display)).count == Tiling.choices(for: display).count)
+                for style in Tiling.allCases {
+                    for widths in demands {
+                        let least = widths.prefix(style.columns.joined().count).map { CGSize(width: $0, height: 300) }
+                        let frames = style.frames(in: area, least: Array(least))
+                        let needed = style.columns.reduce(0) { $0 + ($1.map { least[$0].width }.max() ?? 0) }
+                        for (index, frame) in frames.enumerated() {
+                            precondition(area.contains(frame) && frame.width >= min(least[index].width, area.width) - 1)
+                        }
+                        if needed <= area.width {
+                            precondition(frames.reduce(0) { $0 + $1.width * $1.height } == area.width * area.height)
+                            for (a, b) in zip(frames.indices, frames.indices.dropFirst()) { precondition(frames[a].intersection(frames[b]).isEmpty) }
+                        }
+                    }
+                }
+            }
+        }
+        let desk = CGRect(x: 0, y: 25, width: 5120, height: 1415)
+        precondition(Tiling.choices(for: desk.size).first == .desk && Tiling.choices(for: CGSize(width: 1512, height: 874)).first == .split)
+        precondition(Tiling.quad.frames(in: desk).map(\.width) == [1280, 1280, 1280, 1280])
+        precondition(Tiling.desk.frames(in: desk, ratio: 0.6).map(\.width) == [1024, 3072, 1024])
+        let studio = Tiling.studio.frames(in: desk)
+        precondition(studio[1] == CGRect(x: 1280, y: 25, width: 2560, height: 1415) && studio[0].maxY == studio[3].minY)
+        // A 13-inch Mac: the sides grow to what the apps need and the center gives way.
+        let laptop = CGRect(x: 0, y: 33, width: 1512, height: 874)
+        precondition(Tiling.desk.frames(in: laptop, least: [500, 320, 500].map { CGSize(width: $0, height: 200) }).map(\.width) == [500, 512, 500])
+        precondition(Placement.anchor(CGSize(width: 500, height: 874), to: CGRect(x: 1134, y: 33, width: 378, height: 874), in: laptop).maxX == 1512)
+        // The timer pill stays in the corner, clear of the meeting recorder.
+        let visible = CGRect(x: 0, y: 75, width: 1512, height: 874)
+        let corner = TimerPills.frame(count: 1, in: visible, avoiding: nil)
+        precondition(corner.maxX == 1488 && corner.maxY == 925 && TimerPills.size(9) == TimerPills.size(4))
+        let recorder = CGRect(x: 1200, y: 860, width: 288, height: 63)
+        precondition(!TimerPills.frame(count: 3, in: visible, avoiding: recorder).intersects(recorder))
     }
 
     static func checkAwake() {
@@ -277,6 +341,7 @@ struct ToolsChecks {
                 }
             }
         }
+        checkFitting()
         var history = WindowHistory<Int>()
         history.remember(1, from: window, to: main)
         history.remember(2, from: main, to: other)

@@ -555,9 +555,9 @@ presentation buttons. Choose a tool in the sidebar. Opening Quick Tools
 does not start a recording or send questions to a provider.
 
 - **Timer** accepts minutes or mm:ss, up to 24 hours. Start multiple timers.
-  Start tucks Quick Tools into the menu bar. Click the countdown to pause,
-  mute, restart or dismiss a timer. A checkmark indicates a finished timer.
-  Timers do not survive a restart.
+  Start shrinks Quick Tools into a countdown in the top-right corner. Click it
+  to open your timers, or point at it to pause or dismiss. Finished timers move
+  to the top. Timers do not survive a restart.
 - **Keep Awake** prevents idle sleep for 15 minutes to two hours or until
   you stop it. Turn on **Keep display on** to keep the screen lit during a
   manual session. Screen locking still follows macOS settings. Click the
@@ -566,20 +566,24 @@ does not start a recording or send questions to a provider.
   In the full app, use **Auto-start** to control wakefulness during
   recordings and agent work. Both switches start enabled. Automatic
   sessions let the display sleep.
-- **Time zones** accepts requests like “9 am Boston to Iceland”. Search
-  by city, swap zones or copy both times with offsets. Use Now to refresh
-  the source time.
+- **Time zones** accepts requests like “9 am Boston to Ireland” or “what time
+  is it in Cork when it's 9am in Boston”. It knows every country, US states,
+  Canadian provinces, Australian states and cities of 15,000 people or more,
+  all without a network request. Add a region to pick between places that share
+  a name, such as “Cambridge, MA”. Swap zones or copy both times with offsets.
+  Place data is from [GeoNames](https://www.geonames.org) (CC BY 4.0). Rebuild
+  it with `script/brainz-places.py`.
 - **Convert** supports length, weight, temperature, volume, area, speed and time.
 - **Palette** accepts a hex color or an eyedropper selection. Choose one
   swatch to copy it, or copy all five colors.
-- **Windows** lets you arrange several apps on one display or move a
-  single window. It’s built into Brainz Quick Tools.
+- **Windows** arranges several apps on one display. It’s built into Brainz
+  Quick Tools.
 
 ### Arrange windows
 
 1. Choose a display and a layout. Drag an app icon onto each pane you want
    to fill, or click a pane and choose an app. Leave other panes empty.
-2. Drag panes to swap them. Drag the vertical divider to adjust the split.
+2. Drag panes to swap them. Drag a divider to adjust the split.
    Click a filled pane to choose a specific window once that app allows
    access. Otherwise Brainz uses its focused window.
 3. Click **Apply layout**. On macOS 27.3 and later, Brainz asks for control
@@ -590,28 +594,26 @@ does not start a recording or send questions to a provider.
    windows that moved again after you applied it.
 
 Planning and editing a layout do not move windows. The draft lasts for the
-Quick Tools session. Exit full screen before arranging a window. Some apps
-enforce a minimum size.
+Quick Tools session. Exit full screen before arranging a window.
 
-### Single window
+### Displays, sizes and shortcuts
 
-Choose **Single window**, select an app, then click a layout to move its
-window immediately. **Restore** returns it to its position before the first
-consecutive layout change. Brainz remembers up to 32 windows per session.
+Brainz picks an ultrawide display when one is connected, otherwise the one your
+current window is on. Choose another from the menu. On a 32:9 display the first
+layouts are a wide center with two sides, the same with each side stacked, and
+four columns. Drag either divider to change the width of the center.
 
-**Bring to Center** uses the middle half. It swaps with a known occupant
-or one unambiguous matching frame. Repeat with the same unchanged pair to
-reverse it. For **Swap Windows**, choose the first window, click Swap,
-choose the second and confirm. Escape cancels. **Undo Layout** skips
-windows that have moved since the change. These actions and shortcuts live
-in Brainz, so dismissing Quick Tools keeps the last undo available.
+Some apps won't go below a minimum width. Brainz gives those apps the room they
+need and shares the rest, so a three-column layout still fits a 13-inch Mac.
+If the apps can't all fit, they overlap a little and stay on the display.
 
-Use the keyboard button in **Single window** to record or clear a global
-shortcut. New actions start unassigned. The existing capture, Inbox and
-flyout shortcuts and Command-Z are reserved. Layout diagrams distinguish
-the four full-height columns from corner quarters. The wide-screen preset
-uses 25%, 50% and 25% of usable display width. Dragging an app within
-the preview does not intercept drags elsewhere on the desktop.
+Use the keyboard button to record or clear a global shortcut that moves the
+current window, such as **Left third**, **Bring to Center** or **Restore**. New
+actions start unassigned. The existing capture, Inbox and flyout shortcuts and
+Command-Z are reserved. **Bring to Center** uses the middle half and swaps with
+the window already there. Repeat it with the same pair to reverse it.
+**Restore** returns a window to its position before the first consecutive
+layout change. Brainz remembers up to 32 windows per session.
 
 ### Quick Tools commands
 
@@ -625,7 +627,7 @@ tools=/Applications/Brainz.app/Contents/MacOS/brainz-tools
 "$tools" palette '#E6BE58'
 ```
 
-Run the local checks with `swiftc -parse-as-library -D TOOLS_TEST script/brainz-tools.swift script/brainz-windows.swift script/brainz-workspaces.swift script/brainz-present.swift script/brainz-tools-test.swift -o target/tools-test && target/tools-test`.
+Run the local checks with `swiftc -parse-as-library -D TOOLS_TEST script/brainz-tools.swift script/brainz-places.swift script/brainz-windows.swift script/brainz-workspaces.swift script/brainz-present.swift script/brainz-tools-test.swift -o target/tools-test && target/tools-test`.
 
 ### Present
 

@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added
+
+- Window layouts for 32:9 displays: a wide center you can resize, a center with stacked sides, and four columns.
+- Time zones understands every country, US states, Canadian provinces, Australian states and about 34,000 cities. Add a region for places that share a name, like “Cambridge, MA”.
+
+### Improved
+
+- Starting a timer shrinks Quick Tools into a countdown in the top-right corner. Pause or dismiss it there.
+- Quick Tools uses your Brainz font.
+- Windows has one simple view. Record shortcuts from the keyboard button.
+
+### Fixed
+
+- Layouts with three or more windows fit on a 13-inch Mac. Apps that need more width get it, and the others share the rest.
+- Layouts use the display's current size after you connect or disconnect a monitor.
+
 ## 0.1.145 (2026-12-23)
 
 ### Added

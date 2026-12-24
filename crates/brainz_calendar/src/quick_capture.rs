@@ -467,6 +467,7 @@ mod native {
         crate::capture_menu::init(avatar_window, cx);
         crate::capture_menu::quick_actions::install(flyout_anchor, cx);
         crate::desktop::dispatch(crate::desktop::INIT, &[]);
+        crate::desktop::sync_font(cx);
         let (sender, receiver) = smol::channel::bounded(1);
         if PRESSED.set(sender).is_err() {
             return;
@@ -523,6 +524,7 @@ mod native {
                     Some((_, _, Shortcut::Inbox)) => open(cx),
                     Some((_, _, Shortcut::Flyout)) => toggle_flyout(cx),
                     None if index >= crate::desktop::FIRST_KEY => {
+                        crate::desktop::sync_font(cx);
                         crate::desktop::dispatch(index, &[]);
                     }
                     None => {}

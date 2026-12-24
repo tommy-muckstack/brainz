@@ -1411,6 +1411,7 @@ pub(super) fn open_library(brain: Option<PathBuf>, cx: &mut App) {
 }
 
 fn open_tools(cx: &mut App) {
+    crate::desktop::sync_font(cx);
     if crate::desktop::dispatch(crate::desktop::TOOLS, &[]) {
         close_menu(cx);
         return;
@@ -1555,6 +1556,7 @@ pub(super) fn toolbar(hovered: Option<ToolbarItem>, cx: &Context<MenuView>) -> i
                                 .tab_index(0_isize)
                                 .aria_label("Present · Choose windows or end presentation")
                                 .on_click(|_, _, cx| {
+                                    crate::desktop::sync_font(cx);
                                     if crate::desktop::dispatch(crate::desktop::PRESENT, &[]) {
                                         close_menu(cx);
                                     } else {

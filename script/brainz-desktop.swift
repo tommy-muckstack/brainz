@@ -31,6 +31,9 @@ import AppKit
         windows.presentationVisible = true
         desktop.tab = .windows
         desktop.show()
+    case 9:
+        guard let bytes, (1...128).contains(length) else { return false }
+        desktop.useFont(String(decoding: UnsafeBufferPointer(start: bytes, count: length), as: UTF8.self))
     case 1000...: windows.shortcut(Int(action - 1000))
     default: return false
     }

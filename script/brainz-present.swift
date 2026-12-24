@@ -128,7 +128,7 @@ struct PresentView: View {
         VStack(spacing: 14) {
             if manager.presenting {
                 Image(systemName: "display").font(.largeTitle).foregroundStyle(Color.accentColor)
-                Text(session.live ? "Brainz Presentation" : "Choose this window in Meet or Zoom").font(.headline)
+                Text(session.live ? "Brainz Presentation" : "Choose this window in Meet or Zoom").font(Brand.font(13, .semibold))
                 Text(session.live ? "Use the separate controls to preview, show or pause a window." : session.name)
                     .lineLimit(3).textSelection(.enabled)
                 Text("Stop sharing in your meeting app before ending the presentation.").foregroundStyle(.secondary)
@@ -144,7 +144,7 @@ struct PresentView: View {
                 HStack {
                     Button("Back") { manager.presentationVisible = false }
                     Spacer()
-                    Label("Present a window", systemImage: "display").font(.headline)
+                    Label("Present a window", systemImage: "display").font(Brand.font(13, .semibold))
                     Spacer()
                     Button("Retry") {
                         manager.refresh()
@@ -168,7 +168,7 @@ struct PresentView: View {
                     RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.16))
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.accentColor, lineWidth: 1.5))
                         .frame(width: 128, height: 72)
-                    Text("16:9").font(.headline.monospacedDigit())
+                    Text("16:9").font(Brand.font(13, .semibold)).monospacedDigit()
                 }.frame(width: 256, height: 80).accessibilityHidden(true)
                 Text("Center at 16:9, then share this window in Meet or Zoom.").foregroundStyle(.secondary)
                 Button("Fit window for sharing") { session.start() }
@@ -176,10 +176,10 @@ struct PresentView: View {
                 Divider()
                 Button("Present multiple windows") { session.multiple() }
                 Text("Preview and switch windows with Screen Recording access.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(Brand.font(12)).foregroundStyle(.secondary)
             }
             if !session.message.isEmpty {
-                Text(session.message).font(.callout)
+                Text(session.message).font(Brand.font(12))
                 if session.message.hasPrefix("Allow access") { Button("Open Settings") { WindowAccess.settings() } }
             }
         }.multilineTextAlignment(.center)

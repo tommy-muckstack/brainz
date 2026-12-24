@@ -342,12 +342,12 @@ struct ProjectLayoutView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(session.scope?.name ?? "Workspace").font(.headline).lineLimit(1)
+                Text(session.scope?.name ?? "Workspace").font(Brand.font(13, .semibold)).lineLimit(1)
                 Spacer()
                 Button("Back") { session.clear() }
             }
             Text(session.message.isEmpty ? "Choose windows to save their current positions." : session.message)
-                .font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                .font(Brand.font(12)).foregroundStyle(.secondary).lineLimit(2)
             if session.message.hasPrefix("Allow access") {
                 Button("Open Settings…") { WindowAccess.settings() }
             }

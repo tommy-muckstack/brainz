@@ -13,6 +13,7 @@ pub(crate) const PROJECT: u32 = 2;
 pub(crate) const RESUME: u32 = 3;
 pub(crate) const UNPIN: u32 = 4;
 pub(crate) const PRESENT: u32 = 5;
+const FONT: u32 = 9;
 pub(crate) const FIRST_KEY: u32 = 1000;
 
 fn load() -> Option<Dispatch> {
@@ -33,6 +34,15 @@ fn load() -> Option<Dispatch> {
             return None;
         }
         Some(std::mem::transmute::<*mut libc::c_void, Dispatch>(symbol))
+    }
+}
+
+/// Sends Quick Tools the user's UI font, so its panels match the rest of Brainz.
+pub(crate) fn sync_font(cx: &gpui::App) {
+    use settings::Settings as _;
+    let family = &theme_settings::ThemeSettings::get_global(cx).ui_font.family;
+    if !family.is_empty() && family.len() <= 128 {
+        dispatch(FONT, family.as_bytes());
     }
 }
 
