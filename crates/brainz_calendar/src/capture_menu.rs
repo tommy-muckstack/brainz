@@ -1947,15 +1947,9 @@ impl MenuView {
     /// Hands a calendar event to the crew to prepare a brief. False when
     /// this Brain has no worker that can prep.
     fn start_brief(&mut self, event_id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(event) = self.events.iter().find(|event| event.id == event_id) else {
-            self.error = Some(
-                "Couldn't find this calendar event. Refresh the avatar and try again.".to_owned(),
-            );
-            cx.notify();
-            return true;
-        };
+        let event = self.events.iter().find(|event| event.id == event_id);
         // Consume a stale click without falling through to a generic prep prompt.
-        if !event.has_guests() {
+        if event.is_some_and(|event| !event.has_guests()) {
             return true;
         }
         let Some(mode) = self
@@ -1965,6 +1959,13 @@ impl MenuView {
             .map(|inbox| inbox.mode)
         else {
             return false;
+        };
+        let Some(event) = event else {
+            self.error = Some(
+                "Couldn't find this calendar event. Refresh the avatar and try again.".to_owned(),
+            );
+            cx.notify();
+            return true;
         };
         let brain = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
         let command = brief_command(
