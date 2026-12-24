@@ -136,6 +136,7 @@ fn open_preview(file: PathBuf, video: bool, cx: &mut App) {
                     file,
                     poster,
                     copied: false,
+                    transcript_status: None,
                     video,
                     hovered: false,
                     generation: 0,
@@ -154,6 +155,7 @@ pub(super) struct ScreenshotPreview {
     video: bool,
     hovered: bool,
     copied: bool,
+    transcript_status: Option<&'static str>,
     generation: usize,
 }
 
@@ -173,6 +175,43 @@ impl ScreenshotPreview {
         .detach();
     }
 
+    fn show_transcript_status(&mut self, status: &'static str, cx: &mut Context<Self>) {
+        self.transcript_status = Some(status);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            this.update(cx, |this, cx| {
+                if this.transcript_status == Some(status) {
+                    this.transcript_status = None;
+                    cx.notify();
+                }
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    fn copy_transcript(&mut self, cx: &mut Context<Self>) {
+        let movie = self.file.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { super::video_transcript(&movie) })
+                .await;
+            this.update(cx, |this, cx| {
+                let status = match result {
+                    Ok(text) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        "Text copied"
+                    }
+                    Err(_) => "Text unavailable",
+                };
+                this.show_transcript_status(status, cx);
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
     fn copy(&mut self, cx: &mut Context<Self>) {
         if self.video {
             let movie = self.file.clone();
@@ -184,8 +223,12 @@ impl ScreenshotPreview {
                     .status()
                     .await;
                 this.update(cx, |this, cx| {
-                    this.copied = copied.is_ok_and(|status| status.success());
-                    cx.notify();
+                    let message = if copied.is_ok_and(|status| status.success()) {
+                        "Video copied"
+                    } else {
+                        "Copy failed"
+                    };
+                    this.show_transcript_status(message, cx);
                 })
                 .log_err();
             })
@@ -289,18 +332,35 @@ impl Render for ScreenshotPreview {
                     .w_full()
                     .gap_0p5()
                     .pl_1()
-                    .child(
-                        Label::new(match (self.copied, video) {
-                            (true, _) => "Copied",
-                            (false, true) => "Video saved",
-                            (false, false) => "Click to edit",
-                        })
-                        .size(LabelSize::XSmall)
-                        .color(if self.copied || video {
-                            Color::Success
-                        } else {
-                            Color::Muted
-                        }),
+                    .when_else(
+                        video,
+                        |row| {
+                            row.child(
+                                Button::new(
+                                    "preview-transcript",
+                                    self.transcript_status.unwrap_or("Copy transcript"),
+                                )
+                                .aria_label("Copy transcript")
+                                .size(ButtonSize::Compact)
+                                .label_size(LabelSize::XSmall)
+                                .on_click(cx.listener(|this, _, _, cx| this.copy_transcript(cx))),
+                            )
+                        },
+                        |row| {
+                            row.child(
+                                Label::new(if self.copied {
+                                    "Copied"
+                                } else {
+                                    "Click to edit"
+                                })
+                                .size(LabelSize::XSmall)
+                                .color(if self.copied {
+                                    Color::Success
+                                } else {
+                                    Color::Muted
+                                }),
+                            )
+                        },
                     )
                     .child(div().flex_1())
                     .when(!video, |row| {

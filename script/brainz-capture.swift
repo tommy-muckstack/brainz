@@ -490,6 +490,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         if let title = ProcessInfo.processInfo.environment["BRAINZ_MEETING_TITLE"] {
             widget?.title = String(title.prefix(120))
         }
+        let scheduledEnd = ProcessInfo.processInfo.environment["BRAINZ_MEETING_END"]
+            .flatMap(TimeInterval.init).map { Date(timeIntervalSince1970: $0) }
         var watch = RecordingWatch()
         if let widget {
             widget.micOnly = micOnly
@@ -551,6 +553,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
                 if let widget {
                     let elapsed = log.time(log.started.addingTimeInterval(Date().timeIntervalSince(widget.started)))
                     if widget.elapsed != elapsed { widget.elapsed = elapsed }
+                    widget.updateDeadline(end: scheduledEnd, now: Date())
                     // Every tick, so words stream in rather than arriving once a second.
                     let snapshot = queue.sync {
                         MeetingSnapshot(lines: log.lines,
@@ -774,7 +777,7 @@ struct BrainzCapture {
     /// The screenshot editor, in its own window until it closes.
     @MainActor static func openEditor(_ file: URL) {
         let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
+        app.setActivationPolicy(.accessory)
         guard let image = NSImage(contentsOf: file) else {
             FileHandle.standardError.write(Data("unreadableImage\n".utf8))
             exit(1)
@@ -860,6 +863,11 @@ struct BrainzCapture {
             try await Task.detached {
                 try VoicePreview.play(VoicePreview.read(audio, start: start, duration: duration))
             }.value
+        case "name-clips":
+            guard args.count == 4, let id = UUID(uuidString: args[1]) else { throw CaptureError.invalidCommand }
+            let answer = try JSONDecoder().decode(VoiceNaming.Answer.self, from: Data(args[3].utf8))
+            try VoiceNaming.answer(root.appendingPathComponent(id.uuidString), label: args[2],
+                                   answer: answer, workspace: workspace)
         case "name-voice":
             // name-voice <meeting id> <Speaker N> <name>; an empty name means "not sure".
             guard args.count == 4, let id = UUID(uuidString: args[1]) else { throw CaptureError.invalidCommand }
@@ -1108,25 +1116,120 @@ enum VoiceNaming {
         String(name.filter { !"*\n\r[]<>`|#".contains($0) }.trimmingCharacters(in: .whitespaces).prefix(80))
     }
 
+    private static func heading(_ line: String, brain: Bool)
+        -> (speaker: String, time: String, second: Double, suffix: Substring)? {
+        let prefix = brain ? "> **" : "**"
+        guard line.hasPrefix(prefix), let end = line.range(of: "**  ") else { return nil }
+        let parts = line[..<end.lowerBound].dropFirst(prefix.count).components(separatedBy: " · ")
+        guard parts.count == 2 else { return nil }
+        let (speaker, time) = brain ? (parts[1], parts[0]) : (parts[0], parts[1])
+        guard let second = TranscriptText.seconds(time) else { return nil }
+        return (speaker, time, Double(second), line[end.lowerBound...])
+    }
+
+    struct Answer: Decodable {
+        let clips: [Speakers.Clip]
+        let names: [String]
+    }
+
     static func answer(_ folder: URL, label: String, name: String, workspace: URL?,
                        library url: URL = VoiceLibrary.standard) throws {
-        guard label.hasPrefix("Speaker "), var pending = VoiceQuestions.load(folder) else { return }
-        var library = VoiceLibrary.load(url)
-        let renamed = pending.answer(label, name: clean(name), library: &library)
-        if !renamed.isEmpty { try library.save() }
-        try pending.store(in: folder)
-        guard !renamed.isEmpty else { return }
-        let text = folder.appendingPathComponent("Text.md")
-        if regular(text), var document = try? String(contentsOf: text, encoding: .utf8) {
-            for (from, to) in renamed { document = document.replacingOccurrences(of: "**\(from) · ", with: "**\(to) · ") }
-            try Data(document.utf8).write(to: text, options: .atomic)
-        }
-        let note = folder.appendingPathComponent("BrainNote.txt")
-        if let workspace, regular(note), let name = try? String(contentsOf: note, encoding: .utf8),
-           let destination = BrainDestination(workspace) {
-            try destination.renameSpeakers(note: name.trimmingCharacters(in: .whitespacesAndNewlines), renamed)
-        }
+        try answer(folder, label: label, answer: Answer(clips: [], names: name.isEmpty ? [] : [name]),
+                   workspace: workspace, library: url)
     }
+
+    static func answer(_ folder: URL, label: String, answer: Answer, workspace: URL?,
+                       library url: URL = VoiceLibrary.standard) throws {
+        guard label.hasPrefix("Speaker "), var pending = VoiceQuestions.load(folder),
+              let question = pending.questions.first(where: { $0.label == label }) else {
+            throw CaptureError.invalidCommand
+        }
+        if answer.names.isEmpty {
+            pending.questions.removeAll { $0.label == label }
+            try pending.store(in: folder)
+            return
+        }
+        guard answer.clips.count <= 2, answer.names.count == max(1, answer.clips.count) else {
+            throw CaptureError.invalidCommand
+        }
+        let names = try answer.names.map { raw -> String in
+            if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "" }
+            guard let name = SpeakerLabels.clean(raw) else { throw CaptureError.invalidCommand }
+            return name
+        }
+        guard names.contains(where: { !$0.isEmpty }) else { throw CaptureError.invalidCommand }
+        let clips = try answer.clips.map { clip -> Speakers.Clip in
+            guard (0...6_000_000).contains(clip.start), (1...5).contains(clip.duration) else {
+                throw CaptureError.invalidCommand
+            }
+            guard let stored = question.clips else { return clip }
+            guard let match = stored.first(where: {
+                abs($0.start - clip.start) < 0.0001 && abs($0.duration - clip.duration) < 0.0001
+            }) else { throw CaptureError.invalidCommand }
+            return match
+        }
+        let text = folder.appendingPathComponent("Text.md")
+        let document = regular(text) ? try String(contentsOf: text, encoding: .utf8) : ""
+        var library = VoiceLibrary.load(url)
+        var renamed = [(String, String)]()
+        var turns = [String: String]()
+        var credits = [String]()
+        if let first = names.first, names.allSatisfy({ $0 == first }) {
+            renamed = pending.answer(label, name: first, library: &library)
+        } else {
+            // The fingerprint describes the whole cluster. Neither person owns it.
+            pending.questions.removeAll { $0.label == label }
+            let headings = document.components(separatedBy: "\n").compactMap { heading($0, brain: false) }
+            let times = headings.filter { $0.speaker == label }.map(\.time)
+            let matches = clips.map { clip -> [String] in
+                if let turns = clip.turns { return turns }
+                // Older questions only have the audio clock and whole-second paragraphs.
+                if let nearby = headings.first(where: {
+                    $0.speaker == label && $0.second >= floor(clip.start) && $0.second < clip.start + clip.duration
+                }) { return [nearby.time] }
+                if let previous = headings.last(where: { $0.second < clip.start }),
+                   previous.speaker == label, clip.start - previous.second <= 24 {
+                    return [previous.time]
+                }
+                return []
+            }
+            for index in clips.indices where !names[index].isEmpty {
+                let unique = matches[index].filter { time in
+                    matches.filter { $0.contains(time) }.count == 1 && times.filter { $0 == time }.count == 1
+                }
+                for time in unique { turns[time] = names[index] }
+                if unique.isEmpty {
+                    // A merged paragraph cannot safely be assigned to either person.
+                    credits.append("- Clip \(index + 1) · \(CallTranscript.clock(clips[index].start)) · \(names[index])")
+                }
+            }
+        }
+        func apply(_ input: String, brain: Bool) -> String {
+            var result = input.components(separatedBy: "\n").map { line -> String in
+                guard let row = heading(line, brain: brain),
+                      let name = renamed.first(where: { $0.0 == row.speaker })?.1 ?? (row.speaker == label ? turns[row.time] : nil)
+                else { return line }
+                return (brain ? "> **\(row.time) · \(name)" : "**\(name) · \(row.time)") + row.suffix
+            }.joined(separator: "\n")
+            if !credits.isEmpty {
+                let section = "\n\n### Clip speakers · \(label)\n\n" + credits.joined(separator: "\n") + "\n"
+                if !result.contains(section) { result += section }
+            }
+            return result
+        }
+        let next = apply(document, brain: false)
+        let note = folder.appendingPathComponent("BrainNote.txt")
+        if let workspace, regular(note), let destination = BrainDestination(workspace) {
+            let name = try String(contentsOf: note, encoding: .utf8)
+            try destination.renameSpeakers(note: name.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                apply($0, brain: true)
+            }
+        }
+        if !renamed.isEmpty { try library.save() }
+        if next != document { try Data(next.utf8).write(to: text, options: .atomic) }
+        try pending.store(in: folder)
+    }
+
 }
 
 /// Runs in its own session after the recorder exits, one job per meeting.

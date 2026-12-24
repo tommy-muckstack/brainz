@@ -1154,8 +1154,12 @@ impl Markdown {
         if self.selection.end <= self.selection.start {
             return;
         }
-        let text = text.text_for_range(self.selection.start..self.selection.end);
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let range = self.selection.start..self.selection.end;
+        let plain = text.text_for_range(range.clone());
+        let source = self
+            .parsed_markdown
+            .rebalanced_markdown_for_selection(range);
+        copy_markdown(&source, &plain, cx);
     }
 
     fn copy_as_markdown(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -1764,22 +1768,31 @@ pub struct MarkdownElement {
     on_render: Option<Box<dyn Fn(RenderedText)>>,
 }
 
-/// Brainz: turns Markdown source into plain text for the clipboard: bold and
-/// code markers go, headings lose their hashes, links keep their text (and
-/// the URL in parentheses when it differs). Meant for emails and notes.
-/// Brainz: a GitHub-flavoured Markdown table as an HTML table, so it pastes
-/// as a real table (bold, links and all) into Google Docs, Word or Sheets.
-pub fn table_to_html(source: &str) -> String {
-    let options =
-        pulldown_cmark::Options::ENABLE_TABLES | pulldown_cmark::Options::ENABLE_STRIKETHROUGH;
+/// Only generate markup ourselves. Copying an answer must never load remote
+/// images, pass through raw HTML or turn a local command into a clickable link.
+fn clipboard_html(source: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
+    let events = Parser::new_ext(source.trim(), options).filter_map(|event| match event {
+        Event::Html(text) | Event::InlineHtml(text) => Some(Event::Text(text)),
+        Event::Start(Tag::Image { .. }) | Event::End(TagEnd::Image) => None,
+        Event::Start(mut tag @ Tag::Link { .. }) => {
+            if let Tag::Link { dest_url, .. } = &mut tag
+                && !["https://", "http://", "mailto:"].iter().any(|prefix| {
+                    dest_url
+                        .get(..prefix.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+                })
+            {
+                *dest_url = "#".into();
+            }
+            Some(Event::Start(tag))
+        }
+        other => Some(other),
+    });
     let mut body = String::new();
-    pulldown_cmark::html::push_html(
-        &mut body,
-        pulldown_cmark::Parser::new_ext(source.trim(), options),
-    );
-    if !body.contains("<table>") {
-        return String::new();
-    }
+    pulldown_cmark::html::push_html(&mut body, events);
     let cell = "border:1px solid #bbb;padding:4px 8px;vertical-align:top;";
     let body = body
         .replace("<table>", "<table style=\"border-collapse:collapse;\">")
@@ -1796,9 +1809,21 @@ pub fn table_to_html(source: &str) -> String {
     format!("<meta charset=\"utf-8\">{body}")
 }
 
-/// Brainz: puts a table on the clipboard as HTML for documents and as
-/// tab-separated text for spreadsheets and plain-text apps.
-fn copy_table(html: &str, tsv: &str, cx: &mut App) {
+pub fn table_to_html(source: &str) -> String {
+    let html = clipboard_html(source);
+    if html.contains("<table ") {
+        html
+    } else {
+        String::new()
+    }
+}
+
+/// Offer both formats in one clipboard item so the destination can choose.
+pub fn copy_markdown(source: &str, plain: &str, cx: &mut App) {
+    copy_formatted(&clipboard_html(source), plain, cx);
+}
+
+fn copy_formatted(html: &str, plain: &str, cx: &mut App) {
     #[cfg(target_os = "macos")]
     if !html.is_empty() {
         use cocoa::{
@@ -1819,14 +1844,14 @@ fn copy_table(html: &str, tsv: &str, cx: &mut App) {
             pasteboard.clearContents();
             let html_type = ns_string("public.html");
             let html = ns_string(html);
-            let tsv = ns_string(tsv);
+            let plain = ns_string(plain);
             let _: bool = msg_send![pasteboard, setString: html forType: html_type];
-            let _: bool = msg_send![pasteboard, setString: tsv forType: NSPasteboardTypeString];
+            let _: bool = msg_send![pasteboard, setString: plain forType: NSPasteboardTypeString];
         }
         return;
     }
     let _ = html;
-    cx.write_to_clipboard(ClipboardItem::new_string(tsv.to_owned()));
+    cx.write_to_clipboard(ClipboardItem::new_string(plain.to_owned()));
 }
 
 /// A GitHub-flavoured Markdown table as tab-separated rows (header first,
@@ -3439,7 +3464,7 @@ impl Element for MarkdownElement {
                                     .tooltip_label("Copy table for Docs, Sheets or Excel")
                                     .custom_on_click(move |_, cx| {
                                         cx.stop_propagation();
-                                        copy_table(&html, &tsv, cx);
+                                        copy_formatted(&html, &tsv, cx);
                                     })
                                     .visible_on_hover(group_name.clone()),
                                 ),
@@ -7002,6 +7027,26 @@ mod tests {
         let word_range = rendered.surrounding_word_range(51); // Inside "code"
         let selected_text = rendered.text_for_range(word_range);
         assert_eq!(selected_text, "code");
+    }
+
+    #[test]
+    fn clipboard_html_preserves_a_whole_response() {
+        let source = "## Top uses\n\n**High volume**\n\n| # | Job | Example | Evidence |\n|---|---|---|---|\n| 1 | *Parts* | A \\| B | 23K |\n\n- Next step";
+        let html = clipboard_html(source);
+        assert!(html.contains("<h2>Top uses</h2>"));
+        assert!(html.contains("<strong>High volume</strong>"));
+        assert_eq!(html.matches("<th ").count(), 4);
+        assert_eq!(html.matches("<td ").count(), 4);
+        assert!(html.contains("<em>Parts</em>"));
+        assert!(html.contains("A | B"));
+        assert!(html.contains("<li>Next step</li>"));
+        assert!(!html.contains("---"));
+        let unsafe_input = "<script>alert(1)</script>\n\n![photo](https://example.org/pixel) [run](javascript:x) <img src=x>";
+        let html = clipboard_html(unsafe_input);
+        assert!(html.contains("photo"));
+        for forbidden in ["<script", "<img", "javascript:", "/pixel"] {
+            assert!(!html.contains(forbidden));
+        }
     }
 
     #[test]

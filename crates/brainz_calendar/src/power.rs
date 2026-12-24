@@ -31,6 +31,38 @@ pub fn init(cx: &mut App) {
         .detach();
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum Activity {
+    Recording = 1,
+    Crew = 2,
+    Agent = 3,
+}
+
+#[cfg(target_os = "macos")]
+impl Activity {
+    pub(crate) fn set(self, active: bool) -> bool {
+        crate::desktop::dispatch(crate::desktop::KEEP_AWAKE, &[self as u8, u8::from(active)])
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn agent_activity(cx: &mut App) -> Option<gpui::ActivityGuard> {
+    if !Activity::Agent.set(true) {
+        return None;
+    }
+    // The guard is Send, but AppKit needs the matching release on the main thread.
+    let (release, released) = futures::channel::oneshot::channel::<()>();
+    cx.spawn(async move |_| {
+        if released.await.is_err() {
+            Activity::Agent.set(false);
+        }
+    })
+    .detach();
+    Some(gpui::ActivityGuard::new(move || drop(release)))
+}
+
 /// True on battery power or in Low Power Mode.
 pub fn saving() -> bool {
     SAVING.load(Ordering::Relaxed)

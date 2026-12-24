@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+## 0.1.145 (2026-12-23)
+
+### Added
+
+- Keep Awake can prevent sleep for a set time, until you stop it, or while Brainz records or runs agents. Manual sessions can also keep the display on. Screen lock still applies.
+- The meeting recorder counts down the last two minutes and shows overtime. When you save a recording to your Brain, the existing meeting brief can now include the recap.
+- Copy a transcript from a recording thumbnail or transcribe a local video on macOS 26 or later. Export text or subtitles and name speakers separately for each clip.
+
+### Improved
+
+- Quick Tools has a sidebar, a light and dark appearance, and a side-by-side converter. Type a request like “9 am Boston to Iceland” in Time zones.
+- Solo calendar events keep their countdown without generating a brief or prompting you to record.
+- Pre-meeting briefs put the most important decision or question first, with shorter tables and less space between lines.
+- Live interview follow-ups can use recent answers and your own coaching instructions.
+- Copy formatted chat responses or selections into Google Docs. Bold and other formatting survive line breaks and deletions in briefs and sticky notes.
+- Brainz tries the Claude artifact link you provide. Calendar and capture helpers stay out of the Dock.
+
 ## 0.1.144 (2026-12-21)
 
 ### Added

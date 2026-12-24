@@ -108,6 +108,16 @@ impl Stack {
         self.last = Some(now);
     }
 
+    // An improved question keeps the original visibility, selection and expiry.
+    pub(crate) fn refine(&mut self, session: Uuid, id: Uuid, question: String) {
+        if self.packet.session == session
+            && !self.dismissed.contains(&id)
+            && let Some(card) = self.packet.cards.iter_mut().find(|card| card.id == id)
+        {
+            card.excerpt = question;
+        }
+    }
+
     pub fn reject(&mut self, key: &str) {
         if self
             .packet

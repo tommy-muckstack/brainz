@@ -200,7 +200,7 @@ final class VideoEditorModel: ObservableObject {
 enum VideoEditor {
     @MainActor static func open(_ movie: URL) {
         let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
+        app.setActivationPolicy(.accessory)
         guard regular(movie) else {
             FileHandle.standardError.write(Data("missingCapture\n".utf8))
             exit(1)

@@ -5,6 +5,7 @@ type Receive = extern "C" fn(*const u8, usize) -> bool;
 type Dispatch = unsafe extern "C" fn(u32, *const u8, usize, Register, Receive) -> bool;
 pub(crate) const RETURN_FOCUS: u32 = 6;
 pub(crate) const PRESENTING: u32 = 7;
+pub(crate) const KEEP_AWAKE: u32 = 8;
 
 pub(crate) const INIT: u32 = 0;
 pub(crate) const TOOLS: u32 = 1;

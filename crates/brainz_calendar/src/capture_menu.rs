@@ -395,8 +395,15 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
     })
     .detach();
     cx.spawn(async move |cx| {
+        let mut working = false;
         loop {
             cx.background_executor().timer(Duration::from_secs(2)).await;
+            if let Some(active) = codex_work::crew_working()
+                && active != working
+            {
+                crate::power::Activity::Crew.set(active);
+                working = active;
+            }
             cx.update(|cx| {
                 let state = cx.default_global::<MenuState>();
                 if let Some(root) = &state.work_root
@@ -794,7 +801,16 @@ fn notice_size(kind: &NoticeKind, _actions: &NoticeActions, cx: &App) -> Size<Pi
     if let NoticeKind::Voice(question) = kind {
         return Size {
             width: (px(316.) * scale).round(),
-            height: (px(88. + 26. * question.candidates.len() as f32) * scale).round(),
+            height: (px(96.
+                + 32. * question.clips.len().max(1) as f32
+                + 26. * question.candidates.len() as f32
+                + if question.clips.len() > 1 && !question.candidates.is_empty() {
+                    22.
+                } else {
+                    0.
+                })
+                * scale)
+                .round(),
         };
     }
     if matches!(kind, NoticeKind::Call(..)) {
@@ -906,16 +922,26 @@ pub fn sync_notice(cx: &mut App) {
     let appeared = match notice {
         Some(notice) => {
             let changed = notice
-                .update(cx, |notice, _, cx| {
+                .update(cx, |notice, window, cx| {
                     let changed = notice.kind.key() != kind.key();
                     let voice_updated = matches!((&notice.kind, &kind),
                         (NoticeKind::Voice(old), NoticeKind::Voice(new)) if old != new);
+                    if changed {
+                        notice.brief = None;
+                    }
                     if changed || voice_updated {
                         notice.playback = None;
                         notice.playback_failed = false;
+                        notice.voice = NoticeView::voice_fields(&kind, window, cx);
                     }
+                    let meeting_updated = matches!((&notice.kind, &kind),
+                        (NoticeKind::Meeting(old), NoticeKind::Meeting(new)) if old != new);
+                    let call_updated = matches!((&notice.kind, &kind),
+                        (NoticeKind::Call(old, ..), NoticeKind::Call(new, ..)) if old != new);
                     if changed
                         || voice_updated
+                        || meeting_updated
+                        || call_updated
                         || notice.actions != actions
                         || matches!(kind, NoticeKind::Free { .. })
                     {
@@ -1918,10 +1944,14 @@ impl MenuView {
         .detach();
     }
 
-    /// Brings a Brainz window forward on its Calendar tab and closes the menu.
     /// Hands a calendar event to the crew to prepare a brief. False when
     /// this Brain has no worker that can prep.
     fn start_brief(&mut self, event_id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let event = self.events.iter().find(|event| event.id == event_id);
+        // Consume a stale click without falling through to a generic prep prompt.
+        if event.is_some_and(|event| !event.has_guests()) {
+            return true;
+        }
         let Some(mode) = self
             .dot_inbox
             .as_ref()
@@ -1930,7 +1960,7 @@ impl MenuView {
         else {
             return false;
         };
-        let Some(event) = self.events.iter().find(|event| event.id == event_id) else {
+        let Some(event) = event else {
             self.error = Some(
                 "Couldn't find this calendar event. Refresh the avatar and try again.".to_owned(),
             );
@@ -1956,6 +1986,9 @@ impl MenuView {
 
     /// The crew's brief for this event: its id and whether it is finished.
     fn brief_for(&self, event: &CalendarEvent) -> Option<(uuid::Uuid, bool)> {
+        if !event.has_guests() {
+            return None;
+        }
         let key = proactive::key(event);
         self.dot_inbox.as_ref()?.items.iter().find_map(|work| {
             (work.prep_key.as_deref() == Some(key.as_str())
@@ -2985,6 +3018,31 @@ impl MenuView {
                                 }),
                             ),
                     )
+                    .when(
+                        capture.kind == CaptureKind::Recording
+                            && capture.file.ends_with("Screen.mp4"),
+                        |thumb| {
+                            let movie = capture.file.clone();
+                            thumb.child(
+                                div()
+                                    .absolute()
+                                    .bottom_1()
+                                    .left_1()
+                                    .rounded_md()
+                                    .bg(colors.elevated_surface_background)
+                                    .child(
+                                        Button::new(("copy-transcript", index), "Copy transcript")
+                                            .tab_index(0_isize)
+                                            .size(ButtonSize::Compact)
+                                            .label_size(LabelSize::XSmall)
+                                            .on_click(cx.listener(move |menu, _, _, cx| {
+                                                cx.stop_propagation();
+                                                menu.copy_transcript(index, movie.clone(), cx);
+                                            })),
+                                    ),
+                            )
+                        },
+                    )
                     .when(selected_for_trash, |this| {
                         this.child(
                             v_flex()
@@ -3045,8 +3103,12 @@ impl MenuView {
                         this.child(
                             h_flex()
                                 .absolute()
-                                .bottom_1()
                                 .left_1()
+                                .when_else(
+                                    capture.file.ends_with("Screen.mp4"),
+                                    |badge| badge.top_1(),
+                                    |badge| badge.bottom_1(),
+                                )
                                 .gap_1()
                                 .px_1p5()
                                 .py_0p5()
@@ -3258,6 +3320,42 @@ impl MenuView {
                     }
                     Err(error) => {
                         this.error = Some(format!("Couldn't move screenshot to Trash: {error:#}"))
+                    }
+                }
+                cx.notify();
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    fn copy_transcript(&mut self, index: usize, movie: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn({
+                    let movie = movie.clone();
+                    async move { native_capture::video_transcript(&movie) }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if !this.same_brain(cx)
+                    || this
+                        .captures
+                        .get(index)
+                        .is_none_or(|item| item.file != movie)
+                {
+                    this.error = Some("Recording changed. Reopen the avatar.".into());
+                } else {
+                    match result {
+                        Ok(text) => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            this.copied = Some(index);
+                            this.error = None;
+                        }
+                        Err(error) => {
+                            this.copied = None;
+                            this.error = Some(error.to_string());
+                        }
                     }
                 }
                 cx.notify();
@@ -3868,9 +3966,7 @@ impl Render for MenuView {
                                                 ))
                                                 .child(div().flex_1())
                                                 .when(
-                                                    document.is_some()
-                                                        || event.has_guests()
-                                                        || self.brief_for(&event).is_some(),
+                                                    document.is_some() || event.has_guests(),
                                                     |tile| {
                                                         tile.child(self.event_actions(
                                                             index, &event, group, cx,
@@ -3924,24 +4020,27 @@ impl Render for MenuView {
                     cx,
                 ))
             })
-            .when(saving_video || !self.captures.is_empty(), |this| {
-                this.child(h_flex().justify_between().child(captures_header).when(
-                    !self.captures.is_empty(),
-                    |row| {
-                        row.child(
-                            Button::new("brainz-captures-library", "View all")
-                                .label_size(LabelSize::Small)
-                                .style(ButtonStyle::Transparent)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    native_capture::open_library(this.brain.clone(), cx);
-                                })),
-                        )
-                    },
-                ))
-                .when(captures_open, |this| {
-                    this.child(self.render_captures(now, cx))
-                })
-            });
+            .child(
+                h_flex()
+                    .justify_between()
+                    .when_else(
+                        saving_video || !self.captures.is_empty(),
+                        |row| row.child(captures_header),
+                        |row| row.child(Label::new("Captures").size(LabelSize::Small)),
+                    )
+                    .child(
+                        Button::new("brainz-captures-library", "View all")
+                            .label_size(LabelSize::Small)
+                            .style(ButtonStyle::Transparent)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                native_capture::open_library(this.brain.clone(), cx);
+                            })),
+                    ),
+            )
+            .when(
+                captures_open && (saving_video || !self.captures.is_empty()),
+                |this| this.child(self.render_captures(now, cx)),
+            );
         let panel = v_flex()
             .font_ui(cx)
             .rounded(px(24.))
@@ -4128,6 +4227,24 @@ impl Render for MenuView {
     }
 }
 
+#[derive(Default)]
+struct VoiceFields {
+    names: Vec<Entity<Editor>>,
+    subscriptions: Vec<gpui::Subscription>,
+    active: usize,
+    saving: bool,
+    failed: bool,
+}
+
+impl VoiceFields {
+    fn values(&self, cx: &App) -> Vec<String> {
+        self.names
+            .iter()
+            .map(|editor| editor.read(cx).text(cx).trim().to_owned())
+            .collect()
+    }
+}
+
 /// The card kept beside the avatar: the next meeting, free time after one,
 /// or the end-of-day wrap-up. Only its dismiss button closes it for good,
 /// and only for that one card.
@@ -4136,6 +4253,7 @@ pub struct NoticeView {
     actions: NoticeActions,
     playback: Option<(usize, gpui::Task<()>)>,
     playback_failed: bool,
+    voice: VoiceFields,
     /// The brief Auto-prep finished for this meeting, with its work folder.
     brief: Option<(PathBuf, uuid::Uuid)>,
     _transparency: gpui::Subscription,
@@ -4150,6 +4268,7 @@ impl NoticeView {
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
+            voice: Self::voice_fields(&kind, window, cx),
             kind,
             actions,
             playback: None,
@@ -4169,6 +4288,7 @@ impl NoticeView {
                         .ok()
                         .flatten();
                     if let Some((root, key)) = lookup {
+                        let lookup_key = key.clone();
                         let brief = cx
                             .background_spawn(async move {
                                 let inbox = codex_work::snapshot(&root).log_err()?;
@@ -4183,7 +4303,10 @@ impl NoticeView {
                             })
                             .await;
                         this.update(cx, |notice, cx| {
-                            if notice.brief != brief {
+                            if matches!(&notice.kind, NoticeKind::Meeting(event)
+                                if event.has_guests() && proactive::key(event) == lookup_key)
+                                && notice.brief != brief
+                            {
                                 notice.brief = brief;
                                 cx.notify();
                             }
@@ -4204,6 +4327,254 @@ impl NoticeView {
                 }
             }),
         }
+    }
+
+    fn voice_fields(kind: &NoticeKind, window: &mut Window, cx: &mut Context<Self>) -> VoiceFields {
+        let mut fields = VoiceFields::default();
+        let NoticeKind::Voice(question) = kind else {
+            return fields;
+        };
+        for index in 0..question.clips.len().max(1) {
+            let field = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("Type a name…", window, cx);
+                editor
+            });
+            fields.subscriptions.push(cx.subscribe(
+                &field,
+                move |this, _, event: &editor::EditorEvent, cx| {
+                    match event {
+                        editor::EditorEvent::Focused => this.voice.active = index,
+                        editor::EditorEvent::BufferEdited => this.voice.failed = false,
+                        _ => return,
+                    }
+                    cx.notify();
+                },
+            ));
+            fields.names.push(field);
+        }
+        fields
+    }
+
+    fn save_names(&mut self, skip: bool, cx: &mut Context<Self>) {
+        let NoticeKind::Voice(question) = &self.kind else {
+            return;
+        };
+        let names = if skip {
+            Vec::new()
+        } else {
+            self.voice.values(cx)
+        };
+        if self.voice.saving || (!skip && names.iter().all(String::is_empty)) {
+            return;
+        }
+        self.playback = None;
+        self.voice.saving = true;
+        self.voice.failed = false;
+        for editor in &self.voice.names {
+            editor.update(cx, |editor, _| editor.set_read_only(true));
+        }
+        cx.notify();
+        let brain = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
+        let question = question.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn({
+                let question = question.clone();
+                async move { native_capture::voices::answer(brain.as_deref(), &question, names) }
+            }).await;
+            if let Some(questions) = result.log_err() {
+                cx.update(|cx| {
+                    cx.default_global::<MenuState>().voices = questions;
+                    sync_notice(cx);
+                });
+            } else {
+                this.update(cx, |notice, cx| {
+                    if matches!(&notice.kind, NoticeKind::Voice(current) if current == &question) {
+                        notice.voice.saving = false;
+                        notice.voice.failed = true;
+                        for editor in &notice.voice.names {
+                            editor.update(cx, |editor, _| editor.set_read_only(false));
+                        }
+                        cx.notify();
+                    }
+                })
+                .log_err();
+            }
+        })
+        .detach();
+    }
+
+    fn voice_controls(
+        &self,
+        question: &native_capture::voices::Question,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors();
+        let active = self.voice.active;
+        let saving = self.voice.saving;
+        let values = self.voice.values(cx);
+        let empty = values.iter().all(String::is_empty);
+        let multiple = question.clips.len() > 1;
+        let mut form = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .pr_1()
+            .capture_any_mouse_down(activate_on_press)
+            .on_action(cx.listener(move |this, _: &menu::Confirm, window, cx| {
+                if let Some(next) = this.voice.names.get(this.voice.active + 1) {
+                    window.focus(&next.focus_handle(cx), cx);
+                } else {
+                    this.save_names(false, cx);
+                }
+            }));
+        for (index, field) in self.voice.names.iter().enumerate() {
+            let playing = self
+                .playback
+                .as_ref()
+                .is_some_and(|(current, _)| *current == index);
+            let action = if playing { "Stop" } else { "Play" };
+            let icon = if playing {
+                IconName::Stop
+            } else {
+                IconName::PlayFilled
+            };
+            let field = field.clone();
+            form = form.child(
+                h_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .when(!question.clips.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .debug_selector(move || format!("voice-control-{index}"))
+                                .child(
+                                    Button::new(
+                                        ("voice-clip", index),
+                                        format!("{action} clip {}", index + 1),
+                                    )
+                                    .style(ButtonStyle::Filled)
+                                    .size(ButtonSize::Default)
+                                    .label_size(LabelSize::Small)
+                                    .start_icon(Icon::new(icon).size(IconSize::XSmall))
+                                    .aria_label(format!(
+                                        "{action} {} clip {}",
+                                        question.label,
+                                        index + 1
+                                    ))
+                                    .tab_index(0_isize)
+                                    .disabled(saving)
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            if let Some(editor) = this.voice.names.get(index) {
+                                                window.focus(&editor.focus_handle(cx), cx);
+                                            }
+                                            this.toggle_clip(index, cx);
+                                        },
+                                    )),
+                                ),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .px_2()
+                            .h_7()
+                            .rounded_md()
+                            .bg(colors.editor_background)
+                            .border_1()
+                            .border_color(if active == index {
+                                colors.text_accent
+                            } else {
+                                colors.border
+                            })
+                            .debug_selector(move || format!("voice-name-{index}"))
+                            .child(field),
+                    ),
+            );
+        }
+        if !question.candidates.is_empty() {
+            if multiple {
+                form = form.child(
+                    Label::new(format!("Suggestions for clip {}", active + 1))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                );
+            }
+            for (index, name) in question.candidates.iter().enumerate() {
+                let name = name.clone();
+                form = form.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .debug_selector(move || format!("voice-choice-{index}"))
+                        .child(
+                            Button::new(("brainz-notice-voice", index), name.clone())
+                                .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                                .size(ButtonSize::Default)
+                                .full_width()
+                                .truncate(true)
+                                .tooltip(ui::Tooltip::text(name.clone()))
+                                .tab_index(0_isize)
+                                .label_size(LabelSize::Small)
+                                .disabled(saving)
+                                .aria_label(if multiple {
+                                    format!("Set clip {} to {name}", active + 1)
+                                } else {
+                                    format!("Set speaker to {name}")
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(editor) = this.voice.names.get(active) {
+                                        editor.update(cx, |editor, cx| {
+                                            editor.set_text(name.clone(), window, cx)
+                                        });
+                                        window.focus(&editor.focus_handle(cx), cx);
+                                    }
+                                })),
+                        ),
+                );
+            }
+        }
+        form.child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .pt_1()
+                .child(
+                    Button::new("brainz-notice-voice-skip", "Not sure")
+                        .size(ButtonSize::Default)
+                        .tab_index(0_isize)
+                        .label_size(LabelSize::Small)
+                        .disabled(saving)
+                        .aria_label("Skip this speaker without saving names")
+                        .on_click(cx.listener(|this, _, _, cx| this.save_names(true, cx))),
+                )
+                .child(
+                    div().debug_selector(|| "voice-save".into()).child(
+                        Button::new(
+                            "brainz-notice-voice-save",
+                            if saving {
+                                "Saving…"
+                            } else if multiple && values.iter().all(|name| !name.is_empty()) {
+                                "Save names"
+                            } else {
+                                "Save name"
+                            },
+                        )
+                        .style(ButtonStyle::Filled)
+                        .size(ButtonSize::Default)
+                        .tab_index(0_isize)
+                        .label_size(LabelSize::Small)
+                        .disabled(saving || empty)
+                        .on_click(cx.listener(|this, _, _, cx| this.save_names(false, cx))),
+                    ),
+                ),
+        )
+        .into_any_element()
     }
 
     fn toggle_clip(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -4629,6 +5000,11 @@ impl Render for NoticeView {
         }
         let (icon, title, detail): (IconName, SharedString, SharedString) = match &self.kind {
             NoticeKind::Call(..) => unreachable!(),
+            NoticeKind::Meeting(event) if !event.has_guests() => (
+                IconName::BrainzCalendar,
+                event.title.clone(),
+                countdown_label(event, now).into(),
+            ),
             NoticeKind::Meeting(event) => (
                 IconName::BrainzCalendar,
                 event.title.clone(),
@@ -4667,9 +5043,24 @@ impl Render for NoticeView {
             ),
             NoticeKind::Voice(question) => (
                 IconName::BrainzMeeting,
-                format!("Who was {} in {}?", question.label, question.title).into(),
-                if self.playback_failed {
+                if question.clips.len() > 1 {
+                    format!("Who spoke in {}?", question.title)
+                } else {
+                    format!("Who was {} in {}?", question.label, question.title)
+                }
+                .into(),
+                if self.voice.failed {
+                    "Couldn’t save. Check the names and retry.".into()
+                } else if self.playback_failed {
                     "Couldn’t play this clip. Try again.".into()
+                } else if question.clips.len() > 1 {
+                    let values = self.voice.values(cx);
+                    if matches!(values.as_slice(), [first, second] if !first.is_empty() && first == second)
+                    {
+                        format!("Apply to all of {} and learn this voice.", question.label).into()
+                    } else {
+                        "Name each clip. Leave blanks if unsure.".into()
+                    }
                 } else if question.quote.is_empty() {
                     "Brainz will know their voice next time".into()
                 } else {
@@ -4687,8 +5078,7 @@ impl Render for NoticeView {
             ),
         };
         let mut buttons = Vec::new();
-        let mut candidates = Vec::new();
-        let mut voice_controls = Vec::new();
+        let mut voice_controls = None;
         match &self.kind {
             NoticeKind::Call(..) => unreachable!(),
             NoticeKind::LiveCall(_) => buttons.push(
@@ -4832,62 +5222,7 @@ impl Render for NoticeView {
                 )
             }
             NoticeKind::Voice(question) => {
-                for (index, _) in question.clips.iter().enumerate() {
-                    let playing = self
-                        .playback
-                        .as_ref()
-                        .is_some_and(|(active, _)| *active == index);
-                    let action = if playing { "Stop" } else { "Play" };
-                    let icon = if playing {
-                        IconName::Stop
-                    } else {
-                        IconName::PlayFilled
-                    };
-                    voice_controls.push(
-                        Button::new(
-                            ("voice-clip", index),
-                            format!("{action} clip {}", index + 1),
-                        )
-                        .style(ButtonStyle::Filled)
-                        .size(ButtonSize::Default)
-                        .label_size(LabelSize::Small)
-                        .start_icon(Icon::new(icon).size(IconSize::XSmall))
-                        .aria_label(format!("{action} {} clip {}", question.label, index + 1))
-                        .tab_index(0_isize)
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_clip(index, cx))),
-                    );
-                }
-                for (index, name) in question.candidates.iter().enumerate() {
-                    let (asked, name) = (question.clone(), name.clone());
-                    candidates.push(
-                        Button::new(("brainz-notice-voice", index), name.clone())
-                            .style(ButtonStyle::Tinted(ui::TintColor::Accent))
-                            .size(ButtonSize::Default)
-                            .full_width()
-                            .truncate(true)
-                            .tooltip(ui::Tooltip::text(name.clone()))
-                            .tab_index(0_isize)
-                            .label_size(LabelSize::Small)
-                            .aria_label(format!("{} was {name}", asked.label))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                native_capture::voices::answer(&asked, Some(&name), cx);
-                                this.dismiss(window, cx);
-                            })),
-                    );
-                }
-                let asked = question.clone();
-                voice_controls.push(
-                    Button::new("brainz-notice-voice-skip", "Not sure")
-                        .style(ButtonStyle::Subtle)
-                        .size(ButtonSize::Default)
-                        .tab_index(0_isize)
-                        .label_size(LabelSize::Small)
-                        .aria_label("Leave this voice unnamed")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            native_capture::voices::answer(&asked, None, cx);
-                            this.dismiss(window, cx);
-                        })),
-                );
+                voice_controls = Some(self.voice_controls(question, cx));
             }
             NoticeKind::WrapUp { .. } => buttons.push(
                 Button::new("brainz-notice-wrap", "Wrap up")
@@ -4942,38 +5277,7 @@ impl Render for NoticeView {
                             .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))),
                     ),
             )
-            .when(!candidates.is_empty(), |card| {
-                card.child(
-                    v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_1()
-                        .pr_1()
-                        .child(
-                            h_flex().w_full().justify_between().gap_1().children(
-                                voice_controls
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(index, button)| {
-                                        div()
-                                            .flex_none()
-                                            .debug_selector(move || {
-                                                format!("voice-control-{index}")
-                                            })
-                                            .child(button)
-                                    }),
-                            ),
-                        )
-                        .children(candidates.into_iter().enumerate().map(|(index, button)| {
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .debug_selector(move || format!("voice-choice-{index}"))
-                                .child(button)
-                        })),
-                )
-            })
+            .children(voice_controls)
             .when(!buttons.is_empty(), |this| {
                 this.child(h_flex().pl(px(22.)).gap_1().children(buttons).when(
                     matches!(self.kind, NoticeKind::Free { .. }),
@@ -5065,6 +5369,8 @@ mod tests {
             let settings = settings::SettingsStore::test(cx);
             cx.set_global(settings);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
+            cx.set_global(db::AppDatabase::test_new());
+            editor::init(cx);
         });
         let kind = NoticeKind::Voice(Arc::new(Question {
             key: "voice-test".into(),
@@ -5092,16 +5398,18 @@ mod tests {
             cx.add_window_view(|window, cx| NoticeView::new(kind, actions, window, cx));
         cx.simulate_resize(size);
         cx.run_until_parked();
-        let mut right = px(3.);
         let mut bottom = px(3.);
-        for control in ["voice-control-0", "voice-control-1", "voice-control-2"] {
-            let bounds = cx.debug_bounds(control).expect("clip or skip");
+        for (control, input) in [
+            ("voice-control-0", "voice-name-0"),
+            ("voice-control-1", "voice-name-1"),
+        ] {
+            let bounds = cx.debug_bounds(control).expect("play");
+            let field = cx.debug_bounds(input).expect("speaker");
             assert!(
-                bounds.left() >= right && bounds.right() < size.width - px(3.),
-                "{bounds:?}"
+                bounds.top() >= bottom && bounds.left() > px(3.) && bounds.right() <= field.left()
             );
-            right = bounds.right();
-            bottom = bounds.bottom();
+            assert!(field.right() < size.width - px(3.) && field.size.width > px(120.));
+            bottom = field.bottom();
         }
         for choice in [
             "voice-choice-0",
@@ -5122,6 +5430,28 @@ mod tests {
             );
             bottom = bounds.bottom();
         }
+        let save = cx.debug_bounds("voice-save").expect("save");
+        assert!(
+            save.top() >= bottom && save.bottom() < size.height - px(3.),
+            "{save:?}"
+        );
+        for (input, keys) in [("voice-name-0", "a d a"), ("voice-name-1", "l i n")] {
+            let field = cx.debug_bounds(input).expect("name");
+            cx.simulate_click(field.center(), Default::default());
+            cx.simulate_keystrokes(keys);
+            cx.run_until_parked();
+        }
+        view.read_with(cx, |notice, cx| {
+            assert_eq!(notice.voice.values(cx), ["ada", "lin"])
+        });
+        let suggestion = cx.debug_bounds("voice-choice-0").expect("suggestion");
+        cx.simulate_click(suggestion.center(), Default::default());
+        cx.run_until_parked();
+        view.read_with(cx, |notice, cx| {
+            let names = notice.voice.values(cx);
+            assert_eq!(names[0], "ada");
+            assert!(names[1].starts_with("guest0@"));
+        });
         view.update(cx, |notice, cx| {
             notice.toggle_clip(0, cx);
             assert_eq!(notice.playback.as_ref().map(|value| value.0), Some(0));
@@ -5507,6 +5837,74 @@ mod tests {
             view.update(|window, _| window.remove_window());
         }
         assert!(CollapsedSections::load(preferences).names.is_empty());
+    }
+
+    #[gpui::test]
+    fn recording_thumbnail_copies_current_transcript(cx: &mut gpui::TestAppContext) {
+        let directory = tempfile::tempdir().expect("capture library");
+        let id = uuid::Uuid::new_v4();
+        let folder = directory
+            .path()
+            .canonicalize()
+            .expect("library path")
+            .join(id.to_string().to_uppercase());
+        std::fs::create_dir(&folder).expect("video folder");
+        std::fs::write(
+            folder.join("capture.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": id, "kind": "video", "captured": Local::now()
+            }))
+            .expect("entry"),
+        )
+        .expect("capture metadata");
+        let movie = folder.join("Screen.mp4");
+        std::fs::write(&movie, b"video").expect("video");
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let (menu, view) = cx.add_window_view(|window, cx| {
+            MenuView::new(
+                None,
+                vec![],
+                vec![Capture {
+                    transcript: None,
+                    ocr_text: None,
+                    kind: CaptureKind::Recording,
+                    file: movie.clone(),
+                    thumbnail: None,
+                    title: "Recording".into(),
+                    captured: at(9, 5),
+                }],
+                vec![],
+                directory.path().to_owned(),
+                false,
+                false,
+                window,
+                cx,
+            )
+        });
+        view.simulate_resize(gpui::size(MENU_WIDTH, MENU_HEIGHT));
+        view.run_until_parked();
+        menu.update(view, |menu, cx| menu.copy_transcript(0, movie.clone(), cx));
+        view.run_until_parked();
+        menu.read_with(view, |menu, _| assert!(menu.error.is_some()));
+        std::fs::write(folder.join("Text.md"), "**00:12** Hello").expect("transcript");
+        menu.update(view, |menu, cx| menu.copy_transcript(0, movie, cx));
+        view.run_until_parked();
+        menu.read_with(view, |menu, cx| {
+            assert!(menu.error.is_none(), "{:?}", menu.error);
+            assert_eq!(menu.copied, Some(0));
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("**00:12** Hello")
+            );
+        });
     }
 
     #[gpui::test]

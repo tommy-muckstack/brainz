@@ -1,9 +1,6 @@
-> [!IMPORTANT]
-> Remove this line to confirm you've reviewed this PR before submitting.
-
 # Brainz
 
-[Mac capture and agent tools](docs/brainz/CAPTURE.md) · Use the avatar for screenshots, screen video and meeting audio. Use the four-square grid for timers, time zones, unit conversions, color palettes and window layouts across Mac apps. The meeting widget pairs your notes with a timestamped transcript. A working meeting brief brings together prep, grounded answers and private follow-up drafts. The guide covers Markdown sync, local OCR, optional on-device captions, CLI and MCP instructions. Type `demo Brainz` to walk through a scripted call, annotated before-and-after screenshots and optional real drafts.
+[Mac capture and agent tools](docs/brainz/CAPTURE.md) · Use the avatar for screenshots, screen video and meeting audio. Open Quick Tools for timers, Keep Awake, time zones, unit conversions, color palettes and window layouts across Mac apps. The meeting widget pairs your notes with a timestamped transcript. A working meeting brief brings together prep, grounded answers and private follow-up drafts. The guide covers Markdown sync, local OCR, optional on-device captions, CLI and MCP instructions. Type `demo Brainz` to walk through a scripted call, annotated before-and-after screenshots and optional real drafts.
 
 Canvas assistant development: [local CLI, MCP, and reviewable proposals](docs/brainz/CANVAS_AGENTS.md).
 Canvas persistence development: [incremental saves and external images](docs/brainz/CANVAS_STORAGE.md).

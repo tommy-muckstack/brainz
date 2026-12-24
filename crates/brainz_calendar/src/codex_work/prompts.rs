@@ -305,7 +305,15 @@ fn matches(prompt: &Prompt, text: &str) -> bool {
     }
 }
 
-pub(crate) const RESUME: &str = "Skip the meeting title, date and calendar header. When prior notes clearly match this meeting or discussion, begin with ## Where we left off. In up to three short bullets give the last decision, any outstanding commitment and its owner, and what still needs confirmation. Identify the prior date if known. Never infer completion or carry over unrelated work. Omit this section entirely without evidence. Use short ## headings for today's topics, avoid repeating the recap, and collect all cited filenames or links under a single final ## Sources heading.";
+pub(crate) const RESUME: &str = "Unless explicitly asked for more detail, use at most 120 words excluding sources. \
+    Open with one sentence naming the decision, blocker or question that needs my attention today. \
+    Skip calendar details, introductions, generic advice and closing summaries. \
+    When prior notes clearly match, use ## Where we left off only for a decision or open commitment that matters today. \
+    Include its owner and date only when known. Never infer completion or carry over unrelated work. \
+    Prefer one Markdown pipe table for related items, most important first. Use 2–3 columns, a matching separator row and up to 4 rows. \
+    Use short phrases in cells and headings like Topic | What changed | Ask. State each fact once. \
+    Omit empty sections. Keep headings next to their content and bullets and table rows together without blank lines. \
+    Collect cited filenames or links under a single final ## Sources heading.";
 
 pub(crate) struct MeetingPrompt {
     pub instruction: String,
@@ -524,6 +532,12 @@ fn interview_prompts_use_invite_evidence_and_respect_preferences() -> Result<()>
         guest_names: vec![],
         self_email: None,
     };
+    for title in ["Release review", "1:1 with Jo"] {
+        event.title = title.into();
+        let prep = select_meeting(&prompts, &event)?;
+        assert!(!prep.interview && prep.instruction.ends_with(RESUME));
+        assert!(prep.instruction.contains("120 words") && prep.instruction.contains("pipe table"));
+    }
     for title in [
         "Interview Alex Sample - Senior Product Manager, Growth",
         "Phone screen · PM",

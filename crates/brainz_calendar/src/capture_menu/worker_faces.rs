@@ -642,12 +642,13 @@ mod tests {
     use Status::*;
 
     fn snapshot(items: &[(u128, Status)]) -> DotInbox {
+        let updated_at = chrono::Utc::now();
         let items: Vec<_> = items
             .iter()
             .map(|(id, status)| {
                 serde_json::json!({
                     "id":Uuid::from_u128(*id), "title":format!("Job {id}"), "status":status,
-                    "milestone":"Reviewing", "updated_at":"2026-12-15T10:00:00Z",
+                    "milestone":"Reviewing", "updated_at":updated_at,
                     "project_id":if *id==2 {"brainz"} else {"growth"}
                 })
             })

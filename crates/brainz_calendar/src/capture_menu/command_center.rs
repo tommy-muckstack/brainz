@@ -1,6 +1,7 @@
 //! The main avatar chooses a local role independently of execution capacity.
 use super::workbench::small;
 use super::*;
+use codex_work::interview::CoachPreferences;
 use codex_work::opportunity::{self, Intent};
 use codex_work::specialists::{Plan, Role};
 use ui::Tooltip;
@@ -16,7 +17,26 @@ pub(super) struct Composer {
     actions: bool,
     skip_opportunity_review: bool,
     expanded: bool,
-    editing: Option<(Role, Entity<Editor>)>,
+    editing: Option<(PromptTarget, Entity<Editor>)>,
+}
+
+#[derive(Clone, Copy)]
+enum PromptTarget {
+    Role(Role),
+    Coach { enabled: bool },
+}
+
+impl PromptTarget {
+    fn save(self, root: &Path, text: &str) -> anyhow::Result<()> {
+        match self {
+            Self::Role(role) => role.save(root, text),
+            Self::Coach { enabled } => CoachPreferences {
+                enabled,
+                prompt: text.trim().to_owned(),
+            }
+            .save(root),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1235,23 +1255,43 @@ impl MenuView {
             .into_any_element()
     }
 
-    fn edit_role(&mut self, role: Role, window: &mut Window, cx: &mut Context<Self>) {
-        match role.load(&self.dot_root) {
-            Ok(text) => {
+    fn edit_prompt(&mut self, target: PromptTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let loaded = match target {
+            PromptTarget::Role(role) => role.load(&self.dot_root).map(|text| (target, text)),
+            PromptTarget::Coach { .. } => CoachPreferences::load(&self.dot_root).map(|settings| {
+                (
+                    PromptTarget::Coach {
+                        enabled: settings.enabled,
+                    },
+                    settings.prompt,
+                )
+            }),
+        };
+        match loaded {
+            Ok((target, text)) => {
                 let editor = cx.new(|cx| {
                     let mut ed = Editor::auto_height(3, 8, window, cx);
                     ed.set_text(text, window, cx);
                     ed
                 });
                 window.focus(&editor.focus_handle(cx), cx);
-                self.command.editing = Some((role, editor));
+                self.command.editing = Some((target, editor));
             }
             Err(e) => self.error = Some(e.to_string()),
         }
         cx.notify();
     }
 
-    fn role_editor(&self, role: Role, editor: &Entity<Editor>, cx: &Context<Self>) -> AnyElement {
+    fn role_editor(
+        &self,
+        target: PromptTarget,
+        editor: &Entity<Editor>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let (role, title) = match target {
+            PromptTarget::Role(role) => (role, format!("{} instructions", role.name())),
+            PromptTarget::Coach { .. } => (Role::Meetings, "Live Interview Coach".into()),
+        };
         let field = editor.clone();
         let reset = editor.clone();
         v_flex()
@@ -1264,10 +1304,26 @@ impl MenuView {
                     .gap_2()
                     .child(role.face().portrait(None).render(30.))
                     .child(
-                        Label::new(format!("{} instructions", role.name()))
+                        Label::new(title)
                             .weight(gpui::FontWeight::SEMIBOLD),
                     ),
             )
+            .when_some(match target {
+                PromptTarget::Coach { enabled } => Some(enabled),
+                _ => None,
+            }, |panel, enabled| {
+                panel.child(h_flex().gap_2()
+                    .child(Label::new("AI follow-ups").size(LabelSize::Small))
+                    .child(ui::Switch::new("coach-enabled", enabled.into())
+                        .aria_label("AI interview follow-ups")
+                        .on_click(cx.listener(|this, state: &ui::ToggleState, _, cx| {
+                            if let Some((PromptTarget::Coach { enabled }, _)) = &mut this.command.editing {
+                                *enabled = *state == ui::ToggleState::Selected;
+                                cx.notify();
+                            }
+                        }))))
+                    .child(small("With Auto-prep, sends interview details and short transcript excerpts to your selected AI. Off keeps questions on this Mac."))
+            })
             .child(editor.clone())
             .child(
                 Label::new("Saved on this Mac for this Brain.")
@@ -1279,7 +1335,11 @@ impl MenuView {
                     .gap_1()
                     .child(Button::new("reset-role", "Default").on_click(cx.listener(
                         move |_, _, window, cx| {
-                            reset.update(cx, |ed, cx| ed.set_text(role.instructions(), window, cx));
+                            let text = match target {
+                                PromptTarget::Role(role) => role.instructions().to_owned(),
+                                PromptTarget::Coach { .. } => CoachPreferences::default().prompt,
+                            };
+                            reset.update(cx, |ed, cx| ed.set_text(text, window, cx));
                         },
                     )))
                     .child(div().flex_1())
@@ -1296,7 +1356,7 @@ impl MenuView {
                                 if !this.same_brain(cx) || !this.local_command() {
                                     this.error = Some("Reopen this Brain before saving.".into());
                                 } else if let Err(e) =
-                                    role.save(&this.dot_root, &field.read(cx).text(cx))
+                                    target.save(&this.dot_root, &field.read(cx).text(cx))
                                 {
                                     this.error = Some(e.to_string());
                                 } else {
@@ -1621,6 +1681,18 @@ impl MenuView {
             panel = panel.child(small("Market intelligence")).child(examples);
         }
         let mut roles = v_flex().gap_1();
+        if self.brain.is_some() && self.local_command() {
+            roles = roles.child(
+                Button::new("edit-live-interview-coach", "Live Interview Coach")
+                    .start_icon(Icon::new(IconName::Pencil).size(IconSize::XSmall))
+                    .tooltip(Tooltip::text(
+                        "Customize live interview questions and AI access",
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.edit_prompt(PromptTarget::Coach { enabled: false }, window, cx)
+                    })),
+            );
+        }
         for role in Role::ALL {
             let selected = plan.lead == role && !quick && !plan.actions;
             roles = roles.child(
@@ -1704,11 +1776,11 @@ impl MenuView {
                         )
                         .aria_label(format!("Edit {} instructions", role.name()))
                         .tooltip(Tooltip::text("Edit private instructions"))
-                        .on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.edit_role(role, window, cx)
-                            }),
-                        ),
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.edit_prompt(PromptTarget::Role(role), window, cx)
+                            },
+                        )),
                     ),
             );
         }

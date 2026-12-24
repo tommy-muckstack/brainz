@@ -454,15 +454,8 @@ impl Mark {
     }
 }
 
-/// A run of bold or underlined words: the hidden markers on either side and
-/// the words between them, as byte ranges of the whole note.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) struct Styled {
-    pub mark: Mark,
-    pub open: Range<usize>,
-    pub inner: Range<usize>,
-    pub close: Range<usize>,
-}
+pub(crate) type Styled = crate::marked_text::Styled<Mark>;
+use crate::marked_text::MarkEdit;
 
 /// Every bold and underlined run in `text`. A run never spans lines, and
 /// markers pair up left to right; an unpaired one stays plain text.
@@ -603,6 +596,18 @@ pub(crate) fn toggle_mark(
         _ => selection.start..selection.end + added,
     };
     (edits, selection)
+}
+
+fn edit_styled_text(text: &str, selection: Range<usize>, key: MarkEdit) -> Option<(String, usize)> {
+    crate::marked_text::edit(text, selection, key, &styled_runs(text), |previous| {
+        let (indent, marker) = list_marker(previous)?;
+        if previous.len() <= indent + marker {
+            return None;
+        }
+        let mut prefix = previous[..indent].to_owned();
+        prefix.push_str(&next_marker(&previous[indent..indent + marker]));
+        Some(prefix)
+    })
 }
 
 /// Lines that carry their marker onto the next line when Enter is pressed,
@@ -928,33 +933,7 @@ fn move_line(text: &str, from: usize, to: usize) -> String {
     lines.join("\n")
 }
 
-/// The one edit that turns `old` into `new`: everything between their
-/// shared start and shared end. Keeps links folded into chips elsewhere in
-/// the note untouched.
-fn minimal_edit(old: &str, new: &str) -> (std::ops::Range<usize>, String) {
-    let prefix = old
-        .char_indices()
-        .zip(new.chars())
-        .find(|((_, a), b)| a != b)
-        .map(|((at, _), _)| at)
-        .unwrap_or(old.len().min(new.len()));
-    let prefix = (0..=prefix)
-        .rev()
-        .find(|at| old.is_char_boundary(*at) && new.is_char_boundary(*at))
-        .unwrap_or(0);
-    let mut suffix = old[prefix..]
-        .chars()
-        .rev()
-        .zip(new[prefix..].chars().rev())
-        .take_while(|(a, b)| a == b)
-        .map(|(a, _)| a.len_utf8())
-        .sum::<usize>();
-    suffix = suffix.min(old.len() - prefix).min(new.len() - prefix);
-    (
-        prefix..old.len() - suffix,
-        new[prefix..new.len() - suffix].to_owned(),
-    )
-}
+use crate::marked_text::minimal_edit;
 
 #[cfg(test)]
 mod tests {
@@ -1027,6 +1006,44 @@ mod tests {
     #[test]
     fn enter_after_a_checkbox_starts_an_open_checkbox() {
         assert_eq!(bullet_edits("☑ a", "☑ a\n"), vec![(6, 6, "☐ ")]);
+    }
+
+    #[test]
+    fn edit_styled_text_handles_mixed_runs_lists_and_literal_stars() {
+        use super::{MarkEdit::*, edit_styled_text};
+        let edit = |text: &str, at, key| edit_styled_text(text, at..at, key).unwrap();
+        for (open, close) in [
+            ("**", "**"),
+            ("<i>", "</i>"),
+            ("<u>", "</u>"),
+            ("~~", "~~"),
+            ("**<i>", "</i>**"),
+        ] {
+            let text = format!("{open}ab{close}");
+            let first = format!("{open}a{close}");
+            assert_eq!(edit(&text, open.len(), Enter).0, format!("\n{text}"));
+            assert_eq!(
+                edit(&text, open.len() + 1, Enter).0,
+                format!("{first}\n{open}b{close}")
+            );
+            assert_eq!(edit(&text, open.len() + 2, Enter).0, format!("{text}\n"));
+            assert_eq!(edit(&text, text.len(), Backspace).0, first);
+            assert_eq!(edit(&first, first.len(), Backspace), (String::new(), 0));
+        }
+        assert_eq!(
+            edit("  ☐ **abcd**", "  ☐ **ab".len(), Enter).0,
+            "  ☐ **ab**\n  ☐ **cd**"
+        );
+        assert_eq!(edit("9. **ab**", 7, Enter).0, "9. **ab**\n10. ");
+        assert_eq!(edit("****", 2, Backspace), (String::new(), 0));
+        assert_eq!(edit("****", 2, Enter), ("\n".into(), 1));
+        assert_eq!(
+            edit_styled_text("**abc** hi <u>def</u>", 4..15, Delete)
+                .unwrap()
+                .0,
+            "**ab**<u>ef</u>"
+        );
+        assert!(edit_styled_text("**unpaired", 2..2, Delete).is_none());
     }
 
     #[test]
@@ -1365,6 +1382,111 @@ mod windows {
             view.update_in(cx, |view, _, cx| {
                 f32::from(view.editor.read(cx).pixel_position_of_cursor(cx).unwrap().x)
             })
+        }
+
+        fn select(
+            view: &gpui::Entity<StickyView>,
+            range: std::ops::Range<usize>,
+            cx: &mut VisualTestContext,
+        ) {
+            view.update_in(cx, |view, window, cx| {
+                window.focus(&view.editor.focus_handle(cx), cx);
+                view.editor.update(cx, |editor, cx| {
+                    editor.change_selections(Default::default(), window, cx, |selections| {
+                        selections.select_ranges([editor::MultiBufferOffset(range.start)
+                            ..editor::MultiBufferOffset(range.end)])
+                    });
+                });
+            });
+            cx.run_until_parked();
+        }
+
+        #[gpui::test]
+        fn sticky_returns_exit_bold_and_backspace_removes_visible_letters(cx: &mut TestAppContext) {
+            init(cx);
+            let (view, cx) = open("", cx);
+            select(&view, 0..0, cx);
+            cx.simulate_keystrokes("cmd-b");
+            cx.simulate_input("Christmas Week");
+            cx.run_until_parked();
+            assert_eq!(text_and_cursor(&view, cx).0, "**Christmas Week**");
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            assert_eq!(
+                text_and_cursor(&view, cx),
+                ("**Christmas Week**\n".into(), 19)
+            );
+            cx.simulate_input("Tuesday");
+            cx.run_until_parked();
+            assert_eq!(text_and_cursor(&view, cx).0, "**Christmas Week**\nTuesday");
+            select(&view, 18..18, cx);
+            cx.simulate_keystrokes("backspace backspace backspace");
+            cx.run_until_parked();
+            assert_eq!(
+                text_and_cursor(&view, cx),
+                ("**Christmas W**\nTuesday".into(), 13)
+            );
+            cx.simulate_input("ork");
+            cx.run_until_parked();
+            assert_eq!(text_and_cursor(&view, cx).0, "**Christmas Work**\nTuesday");
+        }
+
+        #[gpui::test]
+        fn sticky_word_and_line_deletion_preserve_paired_marks(cx: &mut TestAppContext) {
+            init(cx);
+            let (view, cx) = open("**Christmas Week**\n**New Year**", cx);
+            select(&view, 18..18, cx);
+            cx.simulate_keystrokes("alt-backspace");
+            cx.run_until_parked();
+            assert_eq!(text_and_cursor(&view, cx).0, "**Christmas **\n**New Year**");
+            cx.simulate_keystrokes("cmd-backspace");
+            cx.run_until_parked();
+            assert_eq!(text_and_cursor(&view, cx).0, "\n**New Year**");
+            select(&view, 1..1, cx);
+            cx.simulate_keystrokes("alt-delete");
+            cx.run_until_parked();
+            assert_eq!(text_and_cursor(&view, cx).0, "\n** Year**");
+            cx.simulate_keystrokes("cmd-delete");
+            cx.run_until_parked();
+            assert_eq!(text_and_cursor(&view, cx).0, "\n");
+        }
+
+        #[gpui::test]
+        fn sticky_split_marks_undo_and_rejoin(cx: &mut TestAppContext) {
+            init(cx);
+            let (view, cx) = open("**abcd**", cx);
+            select(&view, 4..4, cx);
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            assert_eq!(text_and_cursor(&view, cx), ("**ab**\n**cd**".into(), 9));
+            cx.simulate_keystrokes("cmd-z");
+            cx.run_until_parked();
+            assert_eq!(text_and_cursor(&view, cx).0, "**abcd**");
+            cx.simulate_keystrokes("cmd-shift-z");
+            cx.run_until_parked();
+            assert_eq!(text_and_cursor(&view, cx).0, "**ab**\n**cd**");
+            select(&view, 9..9, cx);
+            cx.simulate_keystrokes("backspace");
+            cx.run_until_parked();
+            assert_eq!(
+                super::super::strip_marks(&text_and_cursor(&view, cx).0),
+                "abcd"
+            );
+        }
+
+        #[gpui::test]
+        fn sticky_delete_from_before_bold_and_remove_last_grapheme(cx: &mut TestAppContext) {
+            init(cx);
+            let (view, cx) = open("**a👩🏽‍💻**", cx);
+            select(&view, 0..0, cx);
+            cx.simulate_keystrokes("delete");
+            cx.run_until_parked();
+            assert_eq!(text_and_cursor(&view, cx).0, "**👩🏽‍💻**");
+            let end = "**👩🏽‍💻**".len();
+            select(&view, end..end, cx);
+            cx.simulate_keystrokes("backspace");
+            cx.run_until_parked();
+            assert_eq!(text_and_cursor(&view, cx), ("".into(), 0));
         }
 
         #[gpui::test]
@@ -2757,6 +2879,20 @@ mod windows {
         }
     }
 
+    impl crate::marked_text::MarkedEditor for StickyView {
+        fn editable(&self) -> Option<&Entity<Editor>> {
+            Some(&self.editor)
+        }
+
+        fn transform(
+            text: &str,
+            selection: std::ops::Range<usize>,
+            key: super::MarkEdit,
+        ) -> Option<(String, usize)> {
+            super::edit_styled_text(text, selection, key)
+        }
+    }
+
     impl Render for StickyView {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let boxes = self.box_positions(window, cx);
@@ -3167,7 +3303,7 @@ mod windows {
             .absolute()
             .size_full();
             let group = SharedString::from(format!("brainz-sticky-{}", self.id));
-            v_flex()
+            crate::marked_text::capture(v_flex(), cx)
                 .when(dragging, |this| this.cursor(CursorStyle::ClosedHand))
                 .group(group.clone())
                 .key_context("BrainzSticky")

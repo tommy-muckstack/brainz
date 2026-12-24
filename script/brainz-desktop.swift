@@ -14,6 +14,10 @@ import AppKit
         windows.start(register)
     case 6: SelectionService.shared.returnFocus()
     case 7: return windows.presenting
+    case 8:
+        guard length == 2, let bytes, let source = AwakeSession.Source(rawValue: bytes[0]),
+              bytes[1] <= 1 else { return false }
+        desktop.awake.edit { $0.set(source, active: bytes[1] == 1) }
     case 1:
         windows.presentationVisible = false
         windows.projectVisible = false

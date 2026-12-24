@@ -49,9 +49,12 @@ struct LibraryCapture: Identifiable {
 
     func text() -> String? {
         let url = file.deletingLastPathComponent().appendingPathComponent("Text.md")
-        guard let saved = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-              kind == .meeting || saved >= modified,
+        guard regular(file),
+              let current = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+              let saved = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+              kind == .meeting || saved >= current,
               let text = Self.read(url, limit: 4_000_000), !text.isEmpty else { return nil }
+        if kind == .video && text == "# Screen recording\n\nNo speech was heard." { return nil }
         return text
     }
 
@@ -136,6 +139,105 @@ private struct LibraryThumbnail: View {
     }
 }
 
+private struct TranscriptSource: Identifiable {
+    let movie: URL
+    var id: URL { movie }
+}
+
+@available(macOS 26.0, *)
+private struct VideoTranscriptSheet: View {
+    let movie: URL
+    @Environment(\.dismiss) private var dismiss
+    @CaptureState private var cues: [VideoTranscript.Cue] = []
+    @CaptureState private var query = ""
+    @CaptureState private var failure: String?
+    @CaptureState private var status = ""
+
+    private var title: String { movie.deletingPathExtension().lastPathComponent }
+    private var transcript: String { VideoTranscript.text(cues, title: title) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Image(systemName: "text.bubble").foregroundStyle(Color.accentColor)
+                Text("Video transcript").font(.title2.bold())
+                Spacer()
+                Button(cues.isEmpty && failure == nil ? "Cancel" : "Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            Text(movie.lastPathComponent).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            if let failure {
+                Text(failure).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if cues.isEmpty {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("Transcribing on this Mac…").font(.headline)
+                    Text("The first transcript may require a speech model download.").foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                TextField("Find in transcript", text: $query).textFieldStyle(.roundedBorder)
+                let matches = cues.indices.filter { query.isEmpty || cues[$0].text.localizedStandardContains(query) }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        if matches.isEmpty { Text("No matching speech").foregroundStyle(.secondary) }
+                        ForEach(matches, id: \.self) { index in
+                            let cue = cues[index]
+                            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                                Text(CallTranscript.clock(cue.start)).monospacedDigit().foregroundStyle(.secondary)
+                                Text(verbatim: cue.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }.padding(12)
+                }.background(.background, in: RoundedRectangle(cornerRadius: 8))
+                HStack {
+                    Text(status.isEmpty ? "Copy or save the full transcript before closing." : status)
+                        .font(.callout).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
+                    Spacer()
+                    Menu("Save as…") {
+                        Button("Markdown (.md)") { save(captions: false) }
+                        Button("Subtitles (.srt)") { save(captions: true) }
+                    }.fixedSize()
+                    Button("Copy transcript") {
+                        NSPasteboard.general.clearContents()
+                        status = NSPasteboard.general.setString(transcript, forType: .string) ? "Transcript copied" : "Copy failed"
+                    }.buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .padding(22).frame(width: 640, height: 450).background(Color(nsColor: .windowBackgroundColor))
+        .task {
+            do {
+                guard let speech = try await VideoTranscript.cues(for: movie) else {
+                    failure = "This video has no audio track."
+                    return
+                }
+                if speech.isEmpty { failure = "No speech was heard in this video." }
+                else { cues = speech }
+            } catch CaptureError.unsupportedMac {
+                failure = "On-device speech recognition is unavailable on this Mac."
+            } catch {
+                if !Task.isCancelled { failure = "Couldn’t transcribe this file. Check that it plays with sound in QuickTime and that Brainz can read it." }
+            }
+        }
+    }
+
+    private func save(captions: Bool) {
+        let panel = NSSavePanel()
+        let suffix = captions ? "srt" : "md"
+        panel.nameFieldStringValue = "\(title).\(suffix)"
+        if let type = UTType(filenameExtension: suffix) { panel.allowedContentTypes = [type] }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard url.standardizedFileURL.resolvingSymlinksInPath() != movie.standardizedFileURL.resolvingSymlinksInPath() else {
+            status = "Choose a different filename."
+            return
+        }
+        do {
+            try (captions ? VideoTranscript.srt(cues) : transcript).write(to: url, atomically: true, encoding: .utf8)
+            status = "Saved \(url.lastPathComponent)"
+        } catch { status = "Couldn’t save. Choose another destination." }
+    }
+}
+
 struct CaptureLibrary: View {
     let root: URL
     @CaptureState private var query = ""
@@ -146,6 +248,18 @@ struct CaptureLibrary: View {
     @CaptureState private var loading = true
     @CaptureState private var failure = false
     @FocusState private var searching: Bool
+    @CaptureState private var source: TranscriptSource?
+    @CaptureState private var notice: String?
+    @CaptureState private var targeting = false
+
+    private func chooseVideo() {
+        let panel = NSOpenPanel()
+        panel.directoryURL = files.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        panel.allowedContentTypes = [.movie]
+        panel.prompt = "Transcribe"
+        panel.message = "Choose a video to transcribe on this Mac."
+        if panel.runModal() == .OK, let url = panel.url { source = TranscriptSource(movie: url) }
+    }
 
     private struct Request: Equatable {
         let query: String
@@ -173,6 +287,12 @@ struct CaptureLibrary: View {
                     Text("Videos").tag(Kind.video as Kind?)
                     Text("Meetings").tag(Kind.meeting as Kind?)
                 }.pickerStyle(.segmented).labelsHidden().padding(.horizontal, 14)
+                if #available(macOS 26.0, *) {
+                    Button(action: chooseVideo) {
+                        Label("Transcribe video…", systemImage: "waveform").frame(maxWidth: .infinity)
+                    }.controlSize(.large).padding(.horizontal, 14)
+                    .help("Choose a video or drop one into Captures")
+                }
                 List(results, selection: $selection) { item in
                     HStack(spacing: 10) {
                         LibraryThumbnail(item: item)
@@ -182,7 +302,29 @@ struct CaptureLibrary: View {
                         }
                     }.padding(.vertical, 4).tag(item.id)
                     .onDrag { NSItemProvider(contentsOf: item.file) ?? NSItemProvider() }
+                    .contextMenu {
+                        if item.kind == .video {
+                            if #available(macOS 26.0, *) {
+                                Button("Transcribe video…") { source = TranscriptSource(movie: item.file) }
+                            }
+                            Button("Copy transcript") {
+                                guard let text = item.text() else {
+                                    notice = "Transcript unavailable. Try again after processing finishes."
+                                    return
+                                }
+                                NSPasteboard.general.clearContents()
+                                notice = NSPasteboard.general.setString(text, forType: .string) ? "Transcript copied" : "Copy failed"
+                            }
+                        }
+                    }
                 }.listStyle(.sidebar)
+                if let notice {
+                    Text(notice).font(.callout).foregroundStyle(.secondary).padding(.horizontal)
+                        .task(id: notice) {
+                            try? await Task.sleep(nanoseconds: 3_000_000_000)
+                            if !Task.isCancelled { self.notice = nil }
+                        }
+                }
                 Divider()
                 HStack {
                     Text("\(results.count) \(results.count == 1 ? "capture" : "captures")").foregroundStyle(.secondary)
@@ -211,6 +353,26 @@ struct CaptureLibrary: View {
         .frame(minWidth: 860, minHeight: 510)
         .background(Color(nsColor: .windowBackgroundColor))
         .background(Button("Find") { searching = true }.keyboardShortcut("f").opacity(0))
+        .overlay {
+            if targeting {
+                RoundedRectangle(cornerRadius: 12).stroke(Color.accentColor, lineWidth: 3).padding(4)
+                    .overlay(Text("Drop a video to transcribe").font(.headline).padding().background(.regularMaterial, in: Capsule()))
+                    .allowsHitTesting(false)
+            }
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard #available(macOS 26.0, *) else { notice = "Video transcription requires macOS 26 or later."; return false }
+            guard urls.count == 1, let url = urls.first, url.isFileURL,
+                  UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) == true else {
+                notice = "Drop one video file at a time."
+                return false
+            }
+            source = TranscriptSource(movie: url)
+            return true
+        } isTargeted: { targeting = $0 }
+        .sheet(item: $source) { item in
+            if #available(macOS 26.0, *) { VideoTranscriptSheet(movie: item.movie) }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in revision += 1 }
         .task(id: Request(query: query, kind: kind, revision: revision)) {
             loading = true
@@ -232,7 +394,7 @@ struct CaptureLibrary: View {
 
     @MainActor static func open(root: URL, name: String) async {
         let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
+        app.setActivationPolicy(.accessory)
         let menu = NSMenu()
         let file = NSMenu(title: "File")
         file.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")

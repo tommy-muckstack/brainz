@@ -112,6 +112,7 @@ struct MeetingLine: Equatable, Codable {
     let speaker: String
     let time: String
     let text: String
+    var voiceClip: Int? = nil
 }
 
 // Only remote speech can be named. A turn ends when the mic takes over.
@@ -211,6 +212,25 @@ struct MeetingNotice: Decodable, Equatable {
     }
 }
 
+struct MeetingDeadline: Equatable {
+    let seconds: Int
+
+    init?(end: Date?, now: Date) {
+        guard let end else { return nil }
+        let remaining = end.timeIntervalSince(now)
+        guard remaining <= 120, let value = Int(exactly: remaining.rounded(.up)) else { return nil }
+        seconds = value
+    }
+
+    var label: String {
+        if (-4...0).contains(seconds) { return "Time’s up" }
+        let duration = String(format: "%d:%02d", seconds.magnitude / 60, seconds.magnitude % 60)
+        return seconds > 0 ? "\(duration) left" : "\(duration) over"
+    }
+
+    var pulse: Bool { seconds > 116 || (-4...0).contains(seconds) }
+}
+
 @MainActor
 final class MeetingWidget: NSObject, ObservableObject {
     @Published var notice: MeetingNotice?
@@ -235,7 +255,11 @@ final class MeetingWidget: NSObject, ObservableObject {
     private func remember(_ item: MeetingNotice) {
         guard item.working != true, !item.excerpt.isEmpty,
               !suggestions.contains(where: { $0.notice == item }) else { return }
-        suggestions.append(Suggestion(id: item.id ?? UUID(), time: elapsed, notice: item))
+        if let id = item.id, let index = suggestions.firstIndex(where: { $0.id == id }) {
+            suggestions[index] = Suggestion(id: id, time: suggestions[index].time, notice: item)
+        } else {
+            suggestions.append(Suggestion(id: item.id ?? UUID(), time: elapsed, notice: item))
+        }
         saveSuggestions()
     }
     @Published private(set) var brief: MeetingBriefAction?
@@ -289,6 +313,12 @@ final class MeetingWidget: NSObject, ObservableObject {
     var publishMeeting: Bool { brainName != nil && shareMeeting }
     var sharedShots: [URL] { publishMeeting && shareShots ? shots : [] }
     @Published var elapsed = "00:00"
+    @Published private(set) var deadline: MeetingDeadline?
+
+    func updateDeadline(end: Date?, now: Date) {
+        let value = MeetingDeadline(end: end, now: now)
+        if value != deadline { deadline = value }
+    }
     @Published var snapshot = MeetingSnapshot()
     @Published var shots = [URL]()
     @Published var capturing = false
@@ -403,7 +433,7 @@ final class MeetingWidget: NSObject, ObservableObject {
     }
 
     func show() {
-        let panel = NSWindow(contentRect: NSRect(origin: .zero, size: Self.compactSize),
+        let panel = NSWindow(contentRect: NSRect(origin: .zero, size: compactSize),
                              styleMask: [.titled, .fullSizeContentView, .resizable], backing: .buffered, defer: false)
         panel.titleVisibility = .hidden
         panel.title = "Brainz Meeting"
@@ -416,10 +446,13 @@ final class MeetingWidget: NSObject, ObservableObject {
         panel.isReleasedWhenClosed = false
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.contentView = NSHostingView(rootView: MeetingPanel(model: self))
-        panel.minSize = Self.compactSize
+        let host = NSHostingView(rootView: MeetingPanel(model: self))
+        // AppKit would otherwise keep the expanded transcript's minimum size on collapse.
+        host.sizingOptions = []
+        panel.contentView = host
+        panel.minSize = compactSize
         if let area = NSScreen.main?.visibleFrame {
-            panel.setFrameTopLeftPoint(NSPoint(x: area.maxX - 24 - Self.compactSize.width, y: area.maxY - 26))
+            panel.setFrameTopLeftPoint(NSPoint(x: area.maxX - 24 - compactSize.width, y: area.maxY - 26))
         }
         let edit = NSMenu(title: "Edit")
         edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
@@ -438,7 +471,17 @@ final class MeetingWidget: NSObject, ObservableObject {
     }
 
     private var expandedSize = NSSize(width: 386, height: 338)
-    private static let compactSize = NSSize(width: 320, height: 82)
+    var compactSize: NSSize {
+        let extra: CGFloat = deadline == nil ? 0 : 27
+        if autoStop != nil { return NSSize(width: 316, height: 66 + extra) }
+        if check != nil || notice != nil { return NSSize(width: 300, height: 76 + extra) }
+        return NSSize(width: micOnly ? 250 : 196, height: 40 + extra)
+    }
+
+    func fitCompactPanel() {
+        guard compact, let panel, panel.frame.size != compactSize else { return }
+        resize(panel, to: compactSize, animated: false)
+    }
 
     func hover(_ inside: Bool) {
         hovering = inside
@@ -458,15 +501,22 @@ final class MeetingWidget: NSObject, ObservableObject {
     /// Grows from and shrinks back into its top-right corner, the way MyMan's pill does.
     func setExpanded(_ expanded: Bool) {
         guard let panel, compact == expanded else { return }
-        let old = panel.frame
-        if !compact { expandedSize = old.size }
+        if !compact { expandedSize = panel.frame.size }
         compact = !expanded
-        panel.minSize = compact ? Self.compactSize : NSSize(width: 362, height: 260)
-        let size = compact ? Self.compactSize : expandedSize
+        resize(panel, to: compact ? compactSize : expandedSize, animated: true)
+    }
+
+    private func resize(_ panel: NSWindow, to size: NSSize, animated: Bool) {
+        let old = panel.frame
+        panel.minSize = compact ? size : NSSize(width: 362, height: 260)
         var frame = NSRect(x: old.maxX - size.width, y: old.maxY - size.height, width: size.width, height: size.height)
         frame = panel.constrainFrameRect(frame, to: panel.screen)
+        guard animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            panel.setFrame(frame, display: true)
+            return
+        }
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.30
+            context.duration = 0.22
             context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             panel.animator().setFrame(frame, display: true)
         }
@@ -962,20 +1012,6 @@ struct MeetingPanel: View {
         }
     }
 
-    /// The newest words under the timer, so the call is readable without opening the window.
-    private var ticker: some View {
-        HStack(spacing: 6) {
-            if let latest {
-                speakerButton(latest).font(BrainzFont.font(11.5, .semibold))
-                Text(latest.text).lineLimit(1).truncationMode(.head)
-                    .foregroundStyle(model.snapshot.partials.isEmpty ? .secondary : .primary)
-            } else {
-                Text(model.status.isEmpty ? "Listening…" : model.status).foregroundStyle(.secondary).lineLimit(1)
-            }
-        }
-        .font(BrainzFont.font(12)).frame(maxWidth: .infinity, alignment: .leading)
-    }
-
     private var liveStatus: String? {
         if !model.status.isEmpty { return model.status }
         if model.snapshot.lines.isEmpty && model.snapshot.partials.isEmpty { return "Listening" }
@@ -983,14 +1019,19 @@ struct MeetingPanel: View {
     }
 
     var body: some View {
-        let compactNotice = model.compact && model.notice != nil
-        VStack(spacing: compactNotice ? 6 : 12) {
-            HStack(spacing: 10) {
+        let compact = model.compact
+        let showTip = compact ? model.check == nil && model.autoStop == nil : model.page != .suggestions
+        VStack(spacing: compact ? 5 : 12) {
+            HStack(spacing: compact ? 4 : 10) {
                 recordingDot
                 Text(model.paused ? "Paused" : model.elapsed)
                     .font(BrainzFont.font(13, .medium).monospacedDigit())
                     .foregroundStyle(model.paused ? .secondary : .primary)
-                if model.compact, let notice = model.notice {
+                    .fixedSize()
+                if compact && model.micOnly {
+                    Text("Mic only").font(BrainzFont.font(11, .medium)).foregroundStyle(.orange).fixedSize()
+                }
+                if compact, showTip, let notice = model.notice {
                     statusLabel(notice)
                         .font(BrainzFont.font(12, .semibold)).lineLimit(1)
                         .foregroundStyle(Color.accentColor)
@@ -1020,13 +1061,23 @@ struct MeetingPanel: View {
                     
                     .accessibilityIdentifier("meeting-brief")
                 }
+                if !compact { iconButton("star", label: "Flag this moment") { model.flag() } }
                 meters
                 iconButton(model.paused ? "play.fill" : "pause.fill",
                            label: model.paused ? "Resume recording" : "Pause recording") { model.togglePause() }
-                iconButton("star", label: "Flag this moment") { model.flag() }
                 Button { model.requestStop() } label: {
                     Label(model.saving ? "Saving…" : "Stop", systemImage: "stop.fill")
-                }.disabled(model.saving).accessibilityLabel("Stop and save meeting")
+                }.fixedSize().disabled(model.saving).accessibilityLabel("Stop and save meeting")
+            }
+            if let deadline = model.deadline {
+                Label(deadline.label, systemImage: deadline.seconds > 0 ? "timer" : "alarm.fill")
+                    .font(BrainzFont.font(13, .bold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 22)
+                    .background(Color(red: 0.77, green: 0.09, blue: 0.12), in: RoundedRectangle(cornerRadius: 6))
+                    .accessibilityLabel("Scheduled meeting time, \(deadline.label)")
+                    .accessibilityIdentifier("meeting-deadline")
             }
             if let stop = model.autoStop {
                 HStack(spacing: 8) {
@@ -1038,18 +1089,20 @@ struct MeetingPanel: View {
             } else if let check = model.check {
                 Label(check, systemImage: "exclamationmark.triangle.fill")
                     .font(BrainzFont.font(12)).lineLimit(2).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: compact)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if let notice = model.notice, model.compact || model.page != .suggestions {
+            if showTip, let notice = model.notice {
                 VStack(alignment: .leading, spacing: 3) {
                     if !model.compact {
                         statusLabel(notice)
                             .font(BrainzFont.font(12, .semibold)).foregroundStyle(Color.accentColor).lineLimit(1)
                     }
                     Text(notice.excerpt).font(BrainzFont.font(12))
-                        .lineLimit(model.compact ? 2 : 3).textSelection(.enabled)
+                        .lineLimit(compact ? 2 : 3).fixedSize(horizontal: false, vertical: compact)
+                        .textSelection(.enabled)
                 }.frame(maxWidth: .infinity, alignment: .leading)
-            } else if model.compact && model.autoStop == nil && model.check == nil { ticker }
+            }
             if !model.compact {
                 Picker("Recording details", selection: $model.page) {
                     ForEach(MeetingPage.allCases, id: \.self) { page in
@@ -1154,11 +1207,26 @@ struct MeetingPanel: View {
             }
         }
         .font(BrainzFont.font(13))
-        .onHover { model.hover($0) }
         .onChange(of: focused) { _, editing in model.editingTitle = editing }
-        .padding(.horizontal, 14).padding(.vertical, compactNotice ? 9 : 14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(Color(nsColor: .windowBackgroundColor)).ignoresSafeArea()
+        .onChange(of: model.compactSize) { _, _ in model.fitCompactPanel() }
+        .padding(.horizontal, compact ? 9 : 14).padding(.vertical, compact ? 5 : 14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: compact ? .center : .top)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .overlay {
+            if let deadline = model.deadline {
+                let pulse = deadline.pulse && !reduceMotion
+                TimelineView(.animation(minimumInterval: 1 / 20, paused: !pulse)) { tick in
+                    let wave = sin(tick.date.timeIntervalSinceReferenceDate * 2 * .pi)
+                    RoundedRectangle(cornerRadius: 15)
+                        .strokeBorder(Color.red, lineWidth: pulse ? 3 : 2)
+                        .opacity(pulse ? 0.62 + 0.38 * wave : 0.85)
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+        }
+        .ignoresSafeArea()
+        .onHover { model.hover($0) }
     }
 
     /// Breathes while recording, holds still when paused or with Reduce Motion.
@@ -1325,9 +1393,8 @@ final class BrainDestination {
         return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
     }
 
-    /// Replaces an existing file atomically: the old version stays until the new one is complete.
     /// Puts names in place of "Speaker N" in a meeting's Brain transcript.
-    func renameSpeakers(note name: String, _ renamed: [(String, String)]) throws {
+    func renameSpeakers(note name: String, transform: (String) -> String) throws {
         guard !name.contains("/"), name.hasSuffix(".md") else { return }
         try verify()
         let meetings = try subfolder("meetings", parent: directory)
@@ -1335,8 +1402,7 @@ final class BrainDestination {
         let transcripts = try subfolder("transcripts", parent: meetings)
         defer { close(transcripts) }
         guard let text = read(name, in: transcripts) else { return }
-        var next = text
-        for (from, to) in renamed { next = next.replacingOccurrences(of: " · \(from)**", with: " · \(to)**") }
+        let next = transform(text)
         if next != text { try replace(next, in: transcripts, name: name) }
     }
 
@@ -1529,6 +1595,8 @@ enum Speakers {
     struct Clip: Codable, Equatable {
         let start: Double
         let duration: Double
+        // Transcript timestamps include the recorder startup delay. Audio starts at zero.
+        var turns: [String]? = nil
     }
 
     // The mix starts with whichever track began first. The speaker analysis
@@ -1636,16 +1704,14 @@ enum Speakers {
         for voice in order where named[voice] == nil { numbers[voice] = "Speaker \(numbers.count + 2)" }
         let labels = owners.map { voice in voice.flatMap { named[$0] ?? numbers[$0] } ?? "Call" }
         var questions = [Question]()
-        if !open.isEmpty {
-            for voice in voices where named[voice] == nil {
-                guard let label = numbers[voice], let print = analysis.voices[voice] else { continue }
-                let said = zip(owners, phrases).filter { $0.0 == voice }.map { $0.1.2 }
-                let quote = said.first { $0.split(separator: " ").count >= 5 } ?? said.first ?? ""
-                questions.append(Question(label: label, embedding: print, quote: String(quote.prefix(160)),
-                                          candidates: Array(open.prefix(4)),
-                                          clips: clips(for: voice, segments: analysis.segments, offset: mixOffset,
-                                                       excluding: microphone)))
-            }
+        for voice in voices where named[voice] == nil {
+            guard let label = numbers[voice], let print = analysis.voices[voice] else { continue }
+            let said = zip(owners, phrases).filter { $0.0 == voice }.map { $0.1.2 }
+            let quote = said.first { $0.split(separator: " ").count >= 5 } ?? said.first ?? ""
+            questions.append(Question(label: label, embedding: print, quote: String(quote.prefix(160)),
+                                      candidates: Array(open.prefix(4)),
+                                      clips: clips(for: voice, segments: analysis.segments, offset: mixOffset,
+                                                   excluding: microphone)))
         }
         return Resolution(labels: labels, learned: learned, questions: questions)
     }
@@ -1732,7 +1798,7 @@ struct VoiceQuestions: Codable {
     func store(in folder: URL) throws {
         let url = folder.appendingPathComponent(Self.file)
         if questions.isEmpty {
-            try? FileManager.default.removeItem(at: url)
+            if regular(url) { try FileManager.default.removeItem(at: url) }
             return
         }
         try JSONEncoder().encode(self).write(to: url, options: .atomic)
@@ -1758,12 +1824,11 @@ struct VoiceQuestions: Codable {
         for position in questions.indices {
             questions[position].candidates.removeAll { $0.lowercased() == name.lowercased() }
         }
-        if questions.count == 1, questions[0].candidates.count == 1 {
+        if question.candidates.contains(name), questions.count == 1, questions[0].candidates.count == 1 {
             let last = questions.removeFirst()
             library.learn(.init(name: last.candidates[0], embedding: last.embedding, confirmed: false))
             renamed.append((last.label, last.candidates[0]))
         }
-        questions.removeAll { $0.candidates.isEmpty }
         return renamed
     }
 }
@@ -1815,7 +1880,7 @@ enum TranscriptText {
         for line in lines {
             let time = seconds(line.time)
             defer { previous = time }
-            guard let last = turns.last, last.speaker == line.speaker,
+            guard let last = turns.last, last.speaker == line.speaker, last.voiceClip == line.voiceClip,
                   oneGuest || line.speaker != "Call",
                   let time, let previous, let start = seconds(last.time),
                   (0...8).contains(time - previous), time - start <= 24,
@@ -1824,7 +1889,7 @@ enum TranscriptText {
                 continue
             }
             turns[turns.count - 1] = MeetingLine(speaker: last.speaker, time: last.time,
-                                                text: last.text + " " + line.text)
+                                                text: last.text + " " + line.text, voiceClip: line.voiceClip)
         }
         return turns
     }
@@ -1890,25 +1955,44 @@ enum CallTranscript {
                     labels = resolved.labels
                     resolution = resolved
                 }
-                for (index, (offset, _, text)) in phrases.enumerated() {
+                for (index, (offset, end, text)) in phrases.enumerated() {
                     let at = source.offset + offset
                     let override = source.speaker == "Call" ? speakers.name(at: clock(at)) : nil
                     let speaker = override ?? labels?[index] ?? source.speaker
+                    let clips = resolution?.questions.first { $0.label == speaker }?.clips ?? []
+                    let matches = clips.indices.filter { index in
+                        let clip = clips[index]
+                        return clip.start < end + mixOffset && clip.start + clip.duration > offset + mixOffset
+                    }
                     lines.append((at, MeetingLine(speaker: speaker, time: clock(at),
-                                                  text: TranscriptText.normalized(text, corrections))))
+                                                  text: TranscriptText.normalized(text, corrections),
+                                                  voiceClip: matches.count == 1 ? matches.first : nil)))
                 }
             } catch {
                 FileHandle.standardError.write(Data("Transcription failed for \(source.speaker).\n".utf8))
                 throw error
             }
         }
+        let sorted = lines.sorted { $0.0 < $1.0 }.map(\.1)
         if var library = voices, let resolution {
             for learned in resolution.learned { library.learn(learned) }
             if !resolution.learned.isEmpty { try? library.save() }
-            let remaining = Set(lines.map { $0.1.speaker })
-            try? VoiceQuestions(title: title, questions: resolution.questions.filter { remaining.contains($0.label) }).store(in: folder)
+            let turns = TranscriptText.paragraphs(sorted, oneGuest: guests.count == 1)
+            let questions = resolution.questions.compactMap { original -> Speakers.Question? in
+                var question = original
+                let spoken = turns.filter { $0.speaker == original.label }
+                guard !spoken.isEmpty else { return nil }
+                if var clips = question.clips {
+                    for index in clips.indices {
+                        clips[index].turns = spoken.filter { $0.voiceClip == index }.map(\.time)
+                    }
+                    question.clips = clips
+                }
+                return question
+            }
+            try? VoiceQuestions(title: title, questions: questions).store(in: folder)
         }
-        return lines.sorted { $0.0 < $1.0 }.map(\.1)
+        return sorted
     }
 
     static func clock(_ seconds: Double) -> String {

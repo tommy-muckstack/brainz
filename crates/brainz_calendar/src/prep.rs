@@ -169,7 +169,10 @@ pub fn choose_banner(
 ) -> Option<Banner> {
     let lead = chrono::Duration::minutes(i64::from(config.calendar.prep_lead_minutes));
     let mut prep: Option<Banner> = None;
-    for event in events.iter().filter(|event| !event.all_day) {
+    for event in events
+        .iter()
+        .filter(|event| !event.all_day && event.has_guests())
+    {
         let in_prep_window = event.start - lead <= now && now < event.end;
         if !in_prep_window {
             continue;
@@ -543,8 +546,8 @@ mod tests {
             end: start + chrono::Duration::minutes(minutes),
             all_day: false,
             calendar: "Work".into(),
-            attendees: 0,
-            has_other_attendees: None,
+            attendees: 2,
+            has_other_attendees: Some(true),
             location: None,
             color: None,
             external_uid: None,
@@ -589,6 +592,9 @@ mod tests {
             event("b", "Dentist", start, 45),
         ];
         let none = HashSet::new();
+        let mut solo = events[0].clone();
+        solo.has_other_attendees = Some(false);
+        assert!(choose_banner(&[solo], &index, &config, start, &none).is_none());
         let early = start - chrono::Duration::minutes(11);
         assert!(choose_banner(&events, &index, &config, early, &none).is_none());
         let banner = choose_banner(

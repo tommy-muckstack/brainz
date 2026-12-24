@@ -53,6 +53,23 @@ capture. **⌘R** refreshes results.
 
 Search reads local files and does not upload captures or create another index.
 
+## Copy a transcript or transcribe a video file
+
+On macOS 26 or later, click **Copy transcript** on a screen recording in
+the avatar drawer or the preview that appears after saving. You can also
+right-click a video thumbnail in **Captures → View all**. If the transcript
+is still processing, try again later. To run transcription again, right-click
+the video and choose **Transcribe video…**.
+
+For a video from another app, choose **Captures → View all → Transcribe
+video…**. The file picker starts in Downloads. You can also drag a video
+from Finder into the Captures window. Choose one video with audio at a time.
+
+Brainz transcribes the video on this Mac. Search the timestamped text,
+copy the full transcript or save Markdown (.md) or subtitles (.srt) before
+closing the window. This leaves the original video in place and does not
+add the video or transcript to your Brain.
+
 ## Screen videos
 
 The toolbar picks **Area**, **Window** or **Screen**, the camera and the
@@ -533,15 +550,25 @@ Stop, canceled selection, shortcut conflicts and playback on that Mac.
 
 ## Quick Tools
 
-Open the four-square grid at the right of the avatar capture row. Quick
-Tools runs locally. It does not start a recording or send questions to a provider.
+Click **Quick Tools** in the avatar’s bottom row, between the meeting and
+presentation buttons. Choose a tool in the sidebar. Opening Quick Tools
+does not start a recording or send questions to a provider.
 
 - **Timer** accepts minutes or mm:ss, up to 24 hours. Start multiple timers.
   Start tucks Quick Tools into the menu bar. Click the countdown to pause,
   mute, restart or dismiss a timer. A checkmark indicates a finished timer.
   Timers do not survive a restart.
-- **Time zones** converts the selected date and time. Search by city, swap
-  zones or copy both times with offsets. Use Now to refresh the source time.
+- **Keep Awake** prevents idle sleep for 15 minutes to two hours or until
+  you stop it. Turn on **Keep display on** to keep the screen lit during a
+  manual session. Screen locking still follows macOS settings. Click the
+  coffee cup in the menu bar to reopen the session or stop it. Sessions
+  stop at 20% battery when unplugged.
+  In the full app, use **Auto-start** to control wakefulness during
+  recordings and agent work. Both switches start enabled. Automatic
+  sessions let the display sleep.
+- **Time zones** accepts requests like “9 am Boston to Iceland”. Search
+  by city, swap zones or copy both times with offsets. Use Now to refresh
+  the source time.
 - **Convert** supports length, weight, temperature, volume, area, speed and time.
 - **Palette** accepts a hex color or an eyedropper selection. Choose one
   swatch to copy it, or copy all five colors.

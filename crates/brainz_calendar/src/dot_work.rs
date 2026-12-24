@@ -149,6 +149,7 @@ impl Section {
             Some("prep") => "Pre-meeting brief",
             Some("notes") => "Notes",
             Some("scorecard") => "Scorecard",
+            Some("recap") => "Recap",
             Some("research" | "calendar" | "question") => "Q&A",
             _ => "Follow-up",
         }

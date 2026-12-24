@@ -505,8 +505,8 @@ impl ResultNote {
             window,
             cx,
         );
-        if grouped {
-            meeting_brief::paper_editor(&editor, cx);
+        if let Some(brief) = &brief {
+            brief.paper_editor(&editor, cx);
         }
         let source = note_editor(&original, true, window, cx);
         let (edits, selections) = Self::subscribe_editor(&editor, window, cx);
@@ -1052,6 +1052,7 @@ fn render_table(
     table: &brief_format::Table,
     chart: Option<(&brief_chart::Chart, gpui::EntityId)>,
     paper: bool,
+    fit_content: bool,
     jump: Option<(gpui::WeakEntity<Editor>, usize)>,
     cx: &mut editor::display_map::BlockContext,
 ) -> AnyElement {
@@ -1177,8 +1178,9 @@ fn render_table(
             ))
     };
     let grid = v_flex()
+        .debug_selector(|| "brief-table-grid".into())
         .w_full()
-        .when(chart.is_none(), |grid| grid.max_h_full())
+        .when(chart.is_none() && !fit_content, |grid| grid.max_h_full())
         .overflow_hidden()
         .rounded_lg()
         .border_1()
@@ -1201,8 +1203,14 @@ fn render_table(
         .id(cx.block_id)
         .w(cx.max_width - cx.margins.gutter.full_width() - px(8.))
         .ml(cx.margins.gutter.full_width())
-        .h(cx.line_height * cx.height as f32)
-        .py_1()
+        // Let the editor measure wrapped rows and round up to a whole line.
+        .map(|block| {
+            if fit_content {
+                block.py(px(2.))
+            } else {
+                block.h(cx.line_height * cx.height as f32).py_1()
+            }
+        })
         .child(content)
         .into_any_element()
 }
@@ -1463,6 +1471,7 @@ impl ResultNote {
             return;
         }
         let paper = self.brief.is_some();
+        let prep = self.brief.as_ref().is_some_and(AgentArtifact::is_prep);
         let width = self.brief.as_ref().map_or_else(
             || f32::from(window.bounds().size.width) - 40.,
             |brief| brief.page_width(window) - 14.,
@@ -1513,6 +1522,7 @@ impl ResultNote {
                                     &table,
                                     chart.as_ref().map(|chart| (chart, id)),
                                     paper,
+                                    prep && chart.is_none(),
                                     jump.clone(),
                                     cx,
                                 )
@@ -1824,6 +1834,27 @@ impl ResultNote {
     }
 }
 
+impl crate::marked_text::MarkedEditor for ResultNote {
+    fn editable(&self) -> Option<&Entity<Editor>> {
+        (!self.viewing_original
+            && self.approval.is_none()
+            && self.insert.is_none()
+            && self
+                .brief
+                .as_ref()
+                .is_none_or(|brief| brief.revision.is_none()))
+        .then_some(&self.editor)
+    }
+
+    fn transform(
+        text: &str,
+        selection: Range<usize>,
+        key: crate::marked_text::MarkEdit,
+    ) -> Option<(String, usize)> {
+        brief_format::edit_styled_text(text, selection, key)
+    }
+}
+
 impl Render for ResultNote {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(brief) = &mut self.brief {
@@ -1849,7 +1880,7 @@ impl Render for ResultNote {
         } else {
             "Saved with task".to_owned()
         };
-        v_flex()
+        crate::marked_text::capture(v_flex(), cx)
             .id("result-note")
             .group("result-note")
             .size_full()
@@ -2994,8 +3025,10 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn command_i_formats_selected_brief_text_before_signature_help(cx: &mut gpui::TestAppContext) {
+    fn open_brief<'a>(
+        body: &str,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (Entity<ResultNote>, &'a mut gpui::VisualTestContext) {
         cx.update(|cx| {
             let settings = settings::SettingsStore::test(cx);
             cx.set_global(settings);
@@ -3012,11 +3045,12 @@ mod tests {
             cx.bind_keys(bindings);
         });
         let work = serde_json::from_value(serde_json::json!({
-            "id":Uuid::new_v4(),"title":"Weekly","status":"ready","result":"Ship it Friday",
+            "id":Uuid::new_v4(),"title":"Weekly","status":"ready","result":body,
             "meeting":{"key":"one","calendar":"Work","start":Local::now(),"title":"Weekly"},
-            "sections":[{"key":"live:prep:a","title":"Weekly","body":"Ship it Friday","done":false}],
+            "sections":[{"key":"live:prep:a","title":"Weekly","body":body,"done":false}],
             "milestone":"Finished","updated_at":chrono::Utc::now()
-        })).expect("meeting");
+        }))
+        .expect("meeting");
         let (note, cx) = cx.add_window_view(|window, cx| {
             ResultNote::new(
                 PathBuf::new(),
@@ -3029,15 +3063,148 @@ mod tests {
             )
         });
         cx.simulate_resize(gpui::size(px(1050.), px(720.)));
+        (note, cx)
+    }
+
+    fn select_brief(
+        note: &Entity<ResultNote>,
+        selection: Range<usize>,
+        cx: &mut gpui::VisualTestContext,
+    ) {
         note.update_in(cx, |note, window, cx| {
             note.focus(window, cx);
             note.editor.update(cx, |editor, cx| {
                 editor.change_selections(Default::default(), window, cx, |selections| {
-                    selections.select_ranges([MultiBufferOffset(8)..MultiBufferOffset(14)])
+                    selections.select_ranges([
+                        MultiBufferOffset(selection.start)..MultiBufferOffset(selection.end)
+                    ])
                 });
             });
         });
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn prep_table_fits_its_rows_without_a_spare_line(cx: &mut gpui::TestAppContext) {
+        let body = "Decide today.\n\n| Who | Ask |\n| --- | --- |\n| Jo | Can support cover the rollout on Friday if we ship the pilot today? |\n## Next\n- Call Jo";
+        let (note, cx) = open_brief(body, cx);
+        let mut heights = Vec::new();
+        for width in [1050., 410.] {
+            cx.simulate_resize(gpui::size(px(width), px(780.)));
+            note.update_in(cx, |note, window, cx| {
+                note.select_part("live:prep:a".into(), window, cx);
+            });
+            cx.run_until_parked();
+            let grid = cx.debug_bounds("brief-table-grid").expect("visible grid");
+            heights.push(grid.size.height);
+            note.update_in(cx, |note, window, cx| {
+                let id = *note.editor_tables.first().expect("prep table");
+                note.editor.update(cx, |editor, cx| {
+                    let block = editor
+                        .display_snapshot(cx)
+                        .block_for_id(editor::display_map::BlockId::Custom(id))
+                        .expect("visible table");
+                    let line = editor
+                        .style(cx)
+                        .text
+                        .line_height_in_pixels(window.rem_size());
+                    let height = line * block.height() as f32;
+                    assert!(
+                        height >= grid.size.height && height < grid.size.height + line + px(4.),
+                        "block {height:?}, grid {grid:?}, line {line:?}"
+                    );
+                    assert_eq!(editor.text(cx), body);
+                });
+            });
+        }
+        assert!(
+            heights.first() < heights.last(),
+            "the narrow row should wrap"
+        );
+    }
+
+    #[gpui::test]
+    fn enter_after_bold_exits_the_style_in_a_brief(cx: &mut gpui::TestAppContext) {
+        let (note, cx) = open_brief("Christmas Week", cx);
+        select_brief(&note, 0..14, cx);
+        cx.simulate_keystrokes("cmd-b");
+        cx.run_until_parked();
+        select_brief(&note, 16..16, cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.simulate_input("Tuesday");
+        cx.run_until_parked();
+        note.read_with(cx, |note, cx| {
+            assert_eq!(note.editor.read(cx).text(cx), "**Christmas Week**\nTuesday");
+        });
+    }
+
+    #[gpui::test]
+    fn backspace_after_bold_deletes_visible_letters_in_a_brief(cx: &mut gpui::TestAppContext) {
+        let (note, cx) = open_brief("**Christmas Week**", cx);
+        select_brief(&note, 18..18, cx);
+        cx.simulate_keystrokes("backspace backspace backspace");
+        cx.run_until_parked();
+        note.read_with(cx, |note, cx| {
+            assert_eq!(note.editor.read(cx).text(cx), "**Christmas W**");
+        });
+        cx.simulate_input("ork");
+        cx.run_until_parked();
+        note.read_with(cx, |note, cx| {
+            assert_eq!(note.editor.read(cx).text(cx), "**Christmas Work**");
+        });
+    }
+
+    #[gpui::test]
+    fn splitting_a_formatted_checklist_is_one_undoable_edit(cx: &mut gpui::TestAppContext) {
+        let original = "- [x] **abcd**";
+        let (note, cx) = open_brief(original, cx);
+        select_brief(&note, 10..10, cx);
+        let text = |cx: &mut gpui::VisualTestContext| {
+            note.read_with(cx, |note, cx| note.editor.read(cx).text(cx))
+        };
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(text(cx), "- [x] **ab**\n- [ ] **cd**");
+        cx.simulate_keystrokes("cmd-z");
+        cx.run_until_parked();
+        assert_eq!(text(cx), original);
+        cx.simulate_keystrokes("cmd-shift-z");
+        cx.run_until_parked();
+        cx.simulate_input("X");
+        cx.run_until_parked();
+        assert_eq!(text(cx), "- [x] **ab**\n- [ ] **Xcd**");
+        note.read_with(cx, |note, cx| {
+            assert_eq!(note.source.read(cx).text(cx), original)
+        });
+    }
+
+    #[gpui::test]
+    fn word_and_line_deletion_in_a_brief_leave_no_empty_tags(cx: &mut gpui::TestAppContext) {
+        let (note, cx) = open_brief("**Christmas Week**", cx);
+        select_brief(&note, 18..18, cx);
+        cx.simulate_keystrokes("alt-backspace");
+        cx.run_until_parked();
+        note.read_with(cx, |note, cx| {
+            assert_eq!(note.editor.read(cx).text(cx), "**Christmas **")
+        });
+        cx.simulate_keystrokes("cmd-backspace");
+        cx.run_until_parked();
+        note.read_with(cx, |note, cx| assert_eq!(note.editor.read(cx).text(cx), ""));
+        cx.simulate_keystrokes("cmd-i");
+        cx.simulate_input("Hi");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        note.read_with(cx, |note, cx| {
+            assert_eq!(note.editor.read(cx).text(cx), "<i>Hi</i>\n")
+        });
+    }
+
+    #[gpui::test]
+    fn command_i_formats_selected_brief_text_before_signature_help(cx: &mut gpui::TestAppContext) {
+        let (note, cx) = open_brief("Ship it Friday", cx);
+        select_brief(&note, 8..14, cx);
         cx.simulate_keystrokes("cmd-i");
         cx.run_until_parked();
         note.update_in(cx, |note, _, cx| {

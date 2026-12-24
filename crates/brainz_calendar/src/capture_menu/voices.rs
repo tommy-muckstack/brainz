@@ -1,8 +1,4 @@
-//! "Who was Speaker 2?" after a call. The transcript job leaves Voices.json
-//! in a meeting's capture folder for voices it couldn't name from the voice
-//! library or the invite; the avatar asks about one at a time, offering the
-//! invitees nobody has been matched to yet. An answer teaches Brainz that
-//! voice and renames it in the meeting's transcripts.
+//! Speaker review for recent calls. A single detected voice can contain several people.
 use super::*;
 
 /// Questions older than this are left alone.
@@ -24,7 +20,7 @@ struct Asked {
     clips: Option<Vec<Clip>>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq)]
 pub(crate) struct Clip {
     pub start: f64,
     pub duration: f64,
@@ -58,6 +54,10 @@ pub(crate) fn pending(brain: Option<&Path>) -> Vec<Question> {
         else {
             continue;
         };
+        // The job publishes the questions before writing the final transcript.
+        if entry.path().join("Transcribe.json").exists() {
+            continue;
+        }
         let path = entry.path().join("Voices.json");
         let Ok(modified) = fs::symlink_metadata(&path).and_then(|meta| meta.modified()) else {
             continue;
@@ -89,7 +89,7 @@ fn parse(id: Uuid, text: &str, folder: &Path) -> Option<Vec<Question>> {
         pending
             .questions
             .into_iter()
-            .filter(|asked| asked.label.starts_with("Speaker ") && !asked.candidates.is_empty())
+            .filter(|asked| asked.label.starts_with("Speaker "))
             .map(|asked| Question {
                 key: format!("voice-{id}-{}", asked.label),
                 id,
@@ -176,42 +176,28 @@ pub(crate) async fn play(brain: Option<PathBuf>, id: Uuid, clip: Clip) -> Result
     Ok(())
 }
 
-/// Records the answer (None: not sure) and checks for the next question.
-pub(crate) fn answer(question: &Question, name: Option<&str>, cx: &mut App) {
-    let brain = crate::github_sync::state(cx).and_then(|state| state.read(cx).repo().cloned());
-    let (id, label, name) = (
-        question.id.to_string(),
-        question.label.clone(),
-        name.unwrap_or_default().to_owned(),
-    );
-    cx.spawn(async move |cx| {
-        let brain_for_scan = brain.clone();
-        cx.background_spawn(async move {
-            let executable = std::env::current_exe()?;
-            #[allow(clippy::disallowed_methods, reason = "runs on the background executor")]
-            let mut command = Command::new(executable.with_file_name("brainz-capture"));
-            if let Some(brain) = &brain {
-                command.arg("--workspace").arg(brain);
-            }
-            #[allow(clippy::disallowed_methods, reason = "runs on the background executor")]
-            let status = command
-                .args(["name-voice", &id, &label, &name])
-                .stdin(std::process::Stdio::null())
-                .status()?;
-            anyhow::ensure!(status.success(), "Couldn't save the speaker's name");
-            anyhow::Ok(())
-        })
-        .await
-        .log_err();
-        let questions = cx
-            .background_spawn(async move { pending(brain_for_scan.as_deref()) })
-            .await;
-        cx.update(|cx| {
-            cx.default_global::<MenuState>().voices = questions;
-            sync_notice(cx);
-        });
-    })
-    .detach();
+pub(crate) fn answer(
+    brain: Option<&Path>,
+    question: &Question,
+    names: Vec<String>,
+) -> Result<Vec<Question>> {
+    let executable = std::env::current_exe()?;
+    #[allow(clippy::disallowed_methods, reason = "runs on the background executor")]
+    let mut command = Command::new(executable.with_file_name("brainz-capture"));
+    if let Some(brain) = brain {
+        command.arg("--workspace").arg(brain);
+    }
+    let answer = serde_json::json!({"clips": question.clips, "names": names});
+    #[allow(clippy::disallowed_methods, reason = "runs on the background executor")]
+    let status = command
+        .arg("name-clips")
+        .arg(question.id.to_string())
+        .arg(&question.label)
+        .arg(answer.to_string())
+        .stdin(std::process::Stdio::null())
+        .status()?;
+    anyhow::ensure!(status.success(), "Couldn't save the speaker names");
+    Ok(pending(brain))
 }
 
 #[cfg(test)]
@@ -219,7 +205,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_open_questions_with_choices_are_asked() {
+    fn open_questions_allow_typing_without_invitees() {
         let id = Uuid::new_v4();
         let text = r#"{"title":"  ","questions":[
             {"label":"Speaker 2","embedding":[0.1],"quote":" Thanks all ","candidates":["Ada","Grace","Lin","Mo"]},
@@ -227,7 +213,8 @@ mod tests {
             {"label":"Ada","embedding":[0.1],"quote":"","candidates":["Grace"]}]}"#;
         let folder = tempfile::tempdir().expect("capture directory");
         let questions = parse(id, text, folder.path()).expect("parses");
-        assert_eq!(questions.len(), 1);
+        assert_eq!(questions.len(), 2);
+        assert!(questions[1].candidates.is_empty());
         assert_eq!(questions[0].title, "Your last call");
         assert_eq!(questions[0].quote, "Thanks all");
         assert_eq!(questions[0].candidates, ["Ada", "Grace", "Lin", "Mo"]);

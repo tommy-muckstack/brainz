@@ -195,6 +195,70 @@ struct CaptureChecks {
         print("PASS Jira consent, site isolation, scoped upload, exact PNG and no retry after uncertain transfer")
     }
 
+    static func clipNamingChecks(_ root: URL) throws {
+        let folder = root.appendingPathComponent(UUID().uuidString)
+        let repo = folder.appendingPathComponent("brain")
+        try privateFolder(folder)
+        try privateFolder(repo)
+        guard let destination = BrainDestination(repo) else { throw CaptureError.invalidWorkspace }
+        let label = "Speaker 2"
+        let lines = [
+            MeetingLine(speaker: label, time: "00:04", text: "First person", voiceClip: 1),
+            MeetingLine(speaker: label, time: "00:09", text: "Second person", voiceClip: 0),
+            MeetingLine(speaker: label, time: "00:14", text: "Unreviewed"),
+            MeetingLine(speaker: "Speaker 20", time: "00:20", text: "Another person")
+        ]
+        let turns = TranscriptText.paragraphs(lines, oneGuest: false)
+        precondition(turns == lines)
+        let entry = Entry(id: UUID(), kind: .meeting, captured: formatter.string(from: Date()))
+        guard let note = try destination.save(entry: entry, title: "Review", notes: "", lines: lines) else {
+            throw CaptureError.invalidWorkspace
+        }
+        try Data(note.utf8).write(to: folder.appendingPathComponent("BrainNote.txt"))
+        let local = folder.appendingPathComponent("Text.md")
+        let library = folder.appendingPathComponent("Test-library.json")
+        let clips = [Speakers.Clip(start: 7.5, duration: 3, turns: ["00:09"]),
+                     Speakers.Clip(start: 2, duration: 2, turns: ["00:04"])]
+        func prepare(_ clips: [Speakers.Clip]?) throws {
+            try CallTranscript.write(turns, to: local)
+            try VoiceQuestions(title: "Review", questions: [
+                .init(label: label, embedding: Array(repeating: 0.1, count: 64), quote: "", candidates: [], clips: clips),
+                .init(label: "Speaker 3", embedding: [0, 1], quote: "", candidates: ["Invitee"])
+            ]).store(in: folder)
+        }
+        try prepare(clips)
+        let json = #"{"clips":[{"start":7.5,"duration":3},{"start":2,"duration":2}],"names":[" Morgan ","José"]}"#
+        let answer = try JSONDecoder().decode(VoiceNaming.Answer.self, from: Data(json.utf8))
+        try VoiceNaming.answer(folder, label: label, answer: answer, workspace: repo, library: library)
+        let text = try String(contentsOf: local, encoding: .utf8)
+        let shared = try String(contentsOf: repo.appendingPathComponent("meetings/transcripts/\(note)"), encoding: .utf8)
+        precondition(text.contains("**José · 00:04**") && text.contains("**Morgan · 00:09**"))
+        precondition(shared.contains("**00:04 · José**") && shared.contains("**00:09 · Morgan**"))
+        precondition(text.contains("**Speaker 2 · 00:14**") && shared.contains("**00:20 · Speaker 20**"))
+        precondition(!regular(library) && VoiceQuestions.load(folder)?.questions.map(\.label) == ["Speaker 3"])
+
+        try prepare(nil)
+        let legacy = [Speakers.Clip(start: 4, duration: 3), Speakers.Clip(start: 9.1, duration: 2)]
+        try VoiceNaming.answer(folder, label: label, answer: .init(clips: legacy, names: ["", "Lin"]),
+                               workspace: nil, library: library)
+        let partial = try String(contentsOf: local, encoding: .utf8)
+        precondition(partial.contains("**Speaker 2 · 00:04**") && partial.contains("**Lin · 00:09**") && !regular(library))
+        try prepare(nil)
+        let merged = [Speakers.Clip(start: 4, duration: 2), Speakers.Clip(start: 6, duration: 2)]
+        try VoiceNaming.answer(folder, label: label, answer: .init(clips: merged, names: ["Lin", "Mo"]),
+                               workspace: nil, library: library)
+        let ambiguous = try String(contentsOf: local, encoding: .utf8)
+        precondition(ambiguous.contains("**Speaker 2 · 00:04**") && ambiguous.contains("Clip 1 · 00:04 · Lin")
+                     && ambiguous.contains("Clip 2 · 00:06 · Mo") && !regular(library))
+        try prepare(clips)
+        let same = VoiceNaming.Answer(clips: clips, names: ["Lin", "Lin"])
+        try VoiceNaming.answer(folder, label: label, answer: same, workspace: nil, library: library)
+        let confirmed = try String(contentsOf: local, encoding: .utf8)
+        precondition(confirmed.contains("**Lin · 00:14**") && VoiceLibrary.load(library).profiles.map(\.name) == ["Lin"])
+        precondition(VoiceQuestions.load(folder)?.questions.map(\.label) == ["Speaker 3"])
+        print("PASS per-clip speaker names, split transcript turns, partial answers and voice learning")
+    }
+
     /// Spoken audio in the format screen capture saves comes back as
     /// timed lines with the right speaker.
     static func transcriptChecks(_ root: URL) async throws {
@@ -298,6 +362,15 @@ struct CaptureChecks {
         try await VideoFinish.shareReady(movie, narration: nil, to: silent)
         let silentTracks = try await AVURLAsset(url: silent).loadTracks(withMediaType: .audio)
         precondition(silentTracks.isEmpty)
+        if #available(macOS 26.0, *) {
+            let transcript = try await VideoTranscript.cues(for: silent)
+            precondition(transcript == nil)
+            let missing = root.appendingPathComponent("Missing.mp4")
+            do {
+                _ = try await VideoTranscript.cues(for: missing)
+                throw CaptureError.recordingFailed
+            } catch CaptureError.missingCapture {}
+        }
         let noEvents = VideoStyle(backdrop: .none, custom: .white, zoom: true, pointer: VideoPointer(moves: [], height: 0.04))
         let unchanged = root.appendingPathComponent("Unchanged.mp4")
         try await VideoFinish.render(silent, style: noEvents, clicks: [], trim: nil, to: unchanged)
@@ -408,6 +481,7 @@ struct CaptureChecks {
         let cues = [VideoTranscript.Cue(start: 1.2, end: 3.456, text: "Checkout"), VideoTranscript.Cue(start: 3661, end: 3661, text: "Done")]
         precondition(VideoTranscript.srt(cues) == "1\n00:00:01,200 --> 00:00:03,456\nCheckout\n\n2\n01:01:01,000 --> 01:01:01,500\nDone\n")
         precondition(VideoTranscript.text(cues).contains("**00:01** Checkout"))
+        precondition(VideoTranscript.text(cues, title: "Demo").hasPrefix("# Demo\n\n**00:01** Checkout"))
         print("PASS video finish: single H.264 + AAC, narration levelled and muted, pauses cut, master kept, trim, edits, captions, poster, pixel sizing")
     }
 
@@ -648,6 +722,7 @@ struct CaptureChecks {
         try privateFolder(root)
         defer { try? files.removeItem(at: root) }
 
+        try clipNamingChecks(root)
         try await libraryChecks(root)
         try await evidenceChecks(root)
         try await transcriptChecks(root)
@@ -740,6 +815,36 @@ struct CaptureChecks {
         meetingNoteChecks()
         let widget = MeetingWidget(folder: meeting, started: now, status: "", stop: {})
         precondition(!widget.publishMeeting)
+        let small = widget.compactSize
+        precondition(small.width <= 200 && small.height <= 40)
+        let end = now.addingTimeInterval(120)
+        widget.updateDeadline(end: end, now: now.addingTimeInterval(-0.1))
+        precondition(widget.deadline == nil && widget.compactSize == small)
+        widget.updateDeadline(end: end, now: now)
+        precondition(widget.deadline?.label == "2:00 left" && widget.deadline?.pulse == true)
+        precondition(widget.compactSize.height > small.height && widget.compactSize.width == small.width)
+        widget.paused = true
+        widget.updateDeadline(end: end, now: end.addingTimeInterval(-0.3))
+        precondition(widget.deadline?.label == "0:01 left" && widget.deadline?.pulse == false)
+        widget.updateDeadline(end: end, now: end)
+        precondition(widget.deadline?.label == "Time’s up" && widget.deadline?.pulse == true)
+        widget.updateDeadline(end: end, now: end.addingTimeInterval(65))
+        precondition(widget.deadline?.label == "1:05 over" && widget.autoStop == nil)
+        widget.paused = false
+        widget.updateDeadline(end: nil, now: now)
+        precondition(widget.deadline == nil && widget.compactSize == small)
+        widget.snapshot = MeetingSnapshot(lines: [.init(speaker: "Me", time: "00:01", text: "Testing")])
+        precondition(widget.compactSize == small)
+        widget.micOnly = true
+        precondition(widget.compactSize.width > small.width && widget.compactSize.height == small.height)
+        widget.micOnly = false
+        widget.check = "Your mic is muted"
+        precondition(widget.compactSize.height > small.height)
+        widget.autoStop = (15, "Call ended")
+        precondition(widget.compactSize.width >= 300 && widget.compactSize.height > small.height)
+        widget.check = nil
+        widget.autoStop = nil
+        precondition(widget.compactSize == small)
         let paired = MeetingWidget(folder: meeting, started: now, status: "", brainName: "Example", stop: {})
         paired.shots = [meeting.appendingPathComponent("sample.png")]
         precondition(paired.shareMeeting && paired.publishMeeting && paired.sharedShots.isEmpty)
@@ -758,23 +863,29 @@ struct CaptureChecks {
         let pipe = Pipe()
         let session = UUID()
         let reader = Task { await widget.receiveNotices(from: pipe.fileHandleForReading, session: session) }
-        let answer = #"{"session":"\#(session)","brief":"open","notice":{"label":"Answer ready","excerpt":"Private answer"}}"#
+        let noticeID = UUID()
+        let answer = #"{"session":"\#(session)","brief":"open","notice":{"id":"\#(noticeID)","label":"Answer ready","excerpt":"Private answer"}}"#
         let unrelated = #"{"session":"\#(UUID())","notice":null}"#
         try pipe.fileHandleForWriting.write(contentsOf: Data("\(answer)\n\(unrelated)\n".utf8))
         for _ in 0..<100 where widget.notice == nil { try await Task.sleep(for: .milliseconds(10)) }
         precondition(widget.notice?.excerpt == "Private answer" && widget.brief == .open)
+        precondition(widget.compactSize.height > small.height)
+        let improved = answer.replacingOccurrences(of: "Private answer", with: "Updated question")
+        try pipe.fileHandleForWriting.write(contentsOf: Data("\(improved)\n".utf8))
+        for _ in 0..<100 where widget.notice?.excerpt != "Updated question" { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(widget.suggestions.count == 1 && widget.suggestions.first?.notice.excerpt == "Updated question")
         let create = #"{"session":"\#(session)","brief":"create","notice":null}"#
         try pipe.fileHandleForWriting.write(contentsOf: Data("\(create)\n".utf8))
         for _ in 0..<100 where widget.brief != .create { try await Task.sleep(for: .milliseconds(10)) }
         precondition(widget.brief == .create && widget.notice == nil)
         try pipe.fileHandleForWriting.write(contentsOf: Data("{\"session\":\"\(session)\",\"notice\":null}\n".utf8))
         for _ in 0..<100 where widget.brief != nil { try await Task.sleep(for: .milliseconds(10)) }
-        precondition(widget.brief == nil && widget.notice == nil)
+        precondition(widget.brief == nil && widget.notice == nil && widget.compactSize == small)
         try pipe.fileHandleForWriting.close()
         await reader.value
         precondition(widget.suggestions.count == 1)
         let tips = try String(contentsOf: meeting.appendingPathComponent("Suggestions.txt"), encoding: .utf8)
-        precondition(tips.contains("Private answer"))
+        precondition(tips.contains("Updated question") && !tips.contains("Private answer"))
         print("PASS live notices from a private pipe, session isolation and clearing")
         widget.edit("First note")
         widget.flush()
