@@ -33,7 +33,8 @@ fn retry_notes(request: &str) -> bool {
 fn query(job: &Job) -> Option<String> {
     // A deliberate request can supply evidence to a text-only lead. Never give
     // reviewers, automatic prompts or generated instructions a way to opt in.
-    if job.automatic.is_some()
+    if job.work.away.is_some()
+        || job.automatic.is_some()
         || job.monitor.is_some()
         || job.actions()
         || job.connector_task

@@ -4,6 +4,7 @@
 //! from shortly before an event until it ends or is dismissed. The notice is a
 //! child of the avatar's window, so it travels with the avatar when dragged.
 
+mod away;
 mod brain_lookup;
 mod call_watch;
 mod chat_images;
@@ -13,6 +14,7 @@ pub(crate) mod quick_actions;
 mod result_note;
 mod shelf;
 mod shelf_ui;
+mod teach;
 mod watch_setup;
 pub(crate) mod work_tabs;
 mod workbench;
@@ -1541,6 +1543,9 @@ pub struct MenuView {
     dot_expanded: bool,
     show_decisions: bool,
     show_follow_through: bool,
+    away: Option<away::Picker>,
+    show_away: bool,
+    teacher: Option<Entity<teach::Teacher>>,
     observing: Option<uuid::Uuid>,
     dot_error: Option<String>,
     dot_feedback: Option<&'static str>,
@@ -1837,6 +1842,9 @@ impl MenuView {
             dot_expanded: !section_collapsed("work", cx),
             show_decisions: false,
             show_follow_through: false,
+            away: None,
+            show_away: false,
+            teacher: None,
             observing: None,
             dot_error: None,
             dot_feedback: None,
@@ -1877,6 +1885,7 @@ impl MenuView {
             || cx.default_global::<MenuState>().recorder.selecting
             || self.dismiss_add_menu(window, cx)
             || self.dot_submitting
+            || (self.teacher.is_some() && (self.composing || self.background_edit))
             || self.command.avatar.is_some()
             || !self.images.items.is_empty()
             || self.command.sources.attachment().is_some()

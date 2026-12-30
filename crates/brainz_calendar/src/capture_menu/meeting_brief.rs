@@ -290,6 +290,7 @@ pub(super) struct AgentArtifact {
     more: bool,
     reviewer: Option<Role>,
     reviewers_open: bool,
+    pub(super) teacher: Option<Entity<teach::Teacher>>,
     waiting: Option<String>,
     edit_target: Option<(String, String)>,
     slack: Option<Entity<brain_lookup::SlackDraft>>,
@@ -433,6 +434,7 @@ impl AgentArtifact {
             more: false,
             reviewer: None,
             reviewers_open: false,
+            teacher: None,
             panel: Panel::Chat,
             signals: Default::default(),
             prepared_ticket: None,
@@ -765,6 +767,7 @@ impl ResultNote {
                 cx,
             );
             if let Some(artifact) = &mut finished.brief {
+                artifact.teacher = brief.teacher.take();
                 if !input.is_empty() {
                     artifact
                         .input
@@ -2745,6 +2748,47 @@ impl ResultNote {
             .bg(gpui::white())
             .border_1()
             .border_color(rgb(0xdbe1e9));
+        if self.local {
+            composer = composer
+                .child(
+                    h_flex().child(
+                        Button::new(
+                            "teach-correction",
+                            if brief.teacher.is_some() {
+                                "Close instructions"
+                            } else {
+                                "Teach Brainz once"
+                            },
+                        )
+                        .color(ink(MUTED))
+                        .size(ButtonSize::Compact)
+                        .label_size(LabelSize::Small)
+                        .tooltip(Tooltip::text(
+                            "Save this correction for matching tasks. Your message stays unsent.",
+                        ))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let Some(brief) = &mut this.brief else {
+                                return;
+                            };
+                            if brief.teacher.take().is_none() {
+                                let text = brief.input.read(cx).text(cx);
+                                match teach::Teacher::open(
+                                    this.root.clone(),
+                                    text,
+                                    false,
+                                    window,
+                                    cx,
+                                ) {
+                                    Ok(teacher) => brief.teacher = Some(teacher),
+                                    Err(error) => brief.message = Some(error.to_string()),
+                                }
+                            }
+                            cx.notify();
+                        })),
+                    ),
+                )
+                .children(brief.teacher.clone());
+        }
         if brief.reviewers_open {
             let mut prompts = h_flex().gap_1().flex_wrap();
             for (name, prompt) in [

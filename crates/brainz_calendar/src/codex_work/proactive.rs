@@ -1678,6 +1678,13 @@ pub(super) fn reviewed_draft(
             continue;
         };
         let id = commitments::key(task);
+        if works.iter().any(|other| {
+            other.away.as_ref().is_some_and(|(_, key)| key == &id)
+                && (other.status.active()
+                    || other.status == Status::Ready && other.updated_at >= since)
+        }) {
+            continue;
+        }
         if settings.hidden_commitments.contains_key(&id)
             || settings.seen.contains_key(&id)
             || board.contains(&id)

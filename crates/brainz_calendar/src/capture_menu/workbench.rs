@@ -156,6 +156,7 @@ impl MenuView {
                     .child(action("task-cancel", "Cancel").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.composing = false;
+                            this.teacher = None;
                             this.task_note = None;
                             this.task_meeting = None;
                             this.steering = None;
@@ -599,6 +600,7 @@ impl MenuView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.teacher = None;
         self.suggestion_key = None;
         self.composing = true;
         self.requested_slot = None;
@@ -1006,6 +1008,7 @@ impl MenuView {
             .toggle_state(self.background_edit)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.background_edit = !this.background_edit;
+                this.teacher = None;
                 if !this.background_edit {
                     this.projects.selected = None;
                     this.command.sources = Default::default();
@@ -1034,9 +1037,46 @@ impl MenuView {
             }))
     }
 
+    fn teach_controls(&self, manage: bool, cx: &Context<Self>) -> impl IntoElement {
+        v_flex()
+            .gap_1()
+            .child(
+                action(
+                    "teach-brainz",
+                    if self.teacher.is_some() {
+                        "Close instructions"
+                    } else {
+                        "Teach Brainz once"
+                    },
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if !this.same_brain(cx) {
+                        return;
+                    }
+                    if this.teacher.take().is_none() {
+                        let text = if manage {
+                            String::new()
+                        } else {
+                            this.dot_editor.read(cx).text(cx)
+                        };
+                        match teach::Teacher::open(this.dot_root.clone(), text, manage, window, cx)
+                        {
+                            Ok(teacher) => this.teacher = Some(teacher),
+                            Err(error) => this.error = Some(error.to_string()),
+                        }
+                    }
+                    cx.notify();
+                })),
+            )
+            .children(self.teacher.clone())
+    }
+
     fn background_controls(&self, cx: &Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors();
-        let mut panel = v_flex().gap_1().child(small("Background work"));
+        let mut panel = v_flex()
+            .gap_1()
+            .child(self.teach_controls(true, cx))
+            .child(small("Background work"));
         if self.brain.is_some()
             && self
                 .dot_inbox
@@ -2155,7 +2195,9 @@ impl MenuView {
             return panel;
         }
         if codex && self.brain.is_some() && !self.composing && !self.background_edit {
-            panel = panel.child(self.follow_through_panel(&tasks, cx));
+            panel = panel
+                .child(self.away_panel(&tasks, busy, cx))
+                .child(self.follow_through_panel(&tasks, cx));
         }
         panel = panel.children(self.decision_history(&tasks, cx));
         if self.prep_in_crew()
@@ -2174,6 +2216,9 @@ impl MenuView {
         let slack =
             codex && self.composing && codex_work::tools::slack::compose_request(&instruction);
         if self.composing {
+            if codex && self.steering.is_some() && !self.background_edit {
+                panel = panel.child(self.teach_controls(false, cx));
+            }
             if codex && self.steering.is_none() && self.task_note.is_none() && self.brain.is_some()
             {
                 panel = panel.child(

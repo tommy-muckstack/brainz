@@ -194,6 +194,38 @@ itself creates no alert.
 
 Both leave the checkbox open. Check it when the work is done.
 
+### Work while I’m away
+
+Open **Work → Work while I’m away** to review up to 12 suggestions. Brainz
+starts with open **Today** items in priority order, then checks verified
+personal commitments from the last seven days in the selected project.
+It looks for work it can draft, such as an analysis, a launch update or
+a ticket description. It skips matching active work and recent results.
+
+Choose up to four items and select **Let Brainz work**. Brainz checks the
+list again and applies your daily worker limit. You can close the drawer.
+Leave Brainz running and your Mac awake. Expand **Away work** to review
+the latest batch. Each result also appears in Work.
+
+The worker receives the selected item and its source context. With
+**Auto-read** for Brain notes, it can also use matching excerpts from the
+paired Brain. These drafts leave the board and meeting checkboxes alone.
+Brainz does not post, send or file anything for this batch.
+
+### Teach Brainz once
+
+Open **Crew settings → Teach Brainz once** to save, edit or remove a
+topic and instruction. You can also start from a correction typed in a
+task chat or while steering a task. Review the text and choose **Save
+instruction**. Saving leaves the original message unsent.
+
+For example, use the topic `trial conversion` and the instruction
+“Exclude internal accounts. Compare mature cohorts by acquisition channel.”
+All topic words must match the task title or request. The worker receives
+up to three matching instructions, most specific first. A direct request
+takes priority. These preferences stay on this Mac for this Brain and
+do not grant access to any source. Meeting recaps and monitors skip them.
+
 ### Reviewing follow-through
 
 Expand **Work** in the avatar. The active card says **Needs approval** when

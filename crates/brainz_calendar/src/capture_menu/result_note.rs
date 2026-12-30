@@ -1983,7 +1983,12 @@ impl Render for ResultNote {
                     }
                     return;
                 }
-                if this.brief.as_ref().is_some_and(|b| b.revision.is_some()) {
+                if this.brief.as_ref().is_some_and(|b| {
+                    b.revision.is_some()
+                        || b.teacher
+                            .as_ref()
+                            .is_some_and(|editor| editor.read(cx).focused(window, cx))
+                }) {
                     return;
                 }
                 let modifiers = key.modifiers;
