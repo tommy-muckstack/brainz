@@ -1015,6 +1015,13 @@ impl MenuView {
                 {
                     match codex_work::grants::Grants::load(&this.dot_root) {
                         Ok(grants) => {
+                            this.meeting_repositories = this
+                                .brain
+                                .as_deref()
+                                .and_then(|brain| {
+                                    crate::sidebar_repositories::saved(brain).log_err()
+                                })
+                                .unwrap_or_default();
                             this.research_sources = grants.sources(&this.dot_root);
                             this.grants = grants;
                         }
@@ -1223,6 +1230,20 @@ impl MenuView {
                     }
                 })),
         );
+        for (index, path) in self.meeting_repositories.iter().enumerate() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let selected = self.background.meeting_repositories.contains(path);
+            let path = path.clone();
+            panel = panel.child(action(("recap-source", index), format!("Meeting context · {name}"))
+                .toggle_state(selected)
+                .disabled(!selected && self.grants.access("brainz:notes") != Some(Access::Research))
+                .tooltip(ui::Tooltip::text(format!("Include matching excerpts from {} in private recaps and follow-up drafts. Requires Brain notes Auto-read.", path.display())))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.same_brain(cx) {
+                        this.apply_preference(proactive::Choice::MeetingRepository(path.clone()), cx);
+                    }
+                })));
+        }
         if !self
             .research_sources
             .iter()
@@ -1297,7 +1318,7 @@ impl MenuView {
                 "Meeting follow-ups",
                 IconName::Sparkle,
                 self.background.followups,
-                "New meeting notes · Up to 3,500 characters. Drafts expire in 24h.",
+                "Private drafts from reviewed recaps and new meeting notes.",
             )
         };
         h_flex()

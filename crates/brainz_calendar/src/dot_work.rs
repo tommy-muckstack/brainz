@@ -114,6 +114,8 @@ pub struct Section {
     pub(crate) images: Vec<crate::codex_work::wireframe::Frame>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) prior_turns: Vec<(String, Option<String>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) commitments: Vec<(String, String)>,
     #[serde(skip)]
     pub(crate) replace_selection: bool,
     #[cfg(target_os = "macos")]

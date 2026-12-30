@@ -3029,6 +3029,53 @@ mod tests {
         body: &str,
         cx: &'a mut gpui::TestAppContext,
     ) -> (Entity<ResultNote>, &'a mut gpui::VisualTestContext) {
+        open_section("live:prep:a", body, cx)
+    }
+
+    #[gpui::test]
+    fn recap_draft_previews_the_prompt_without_changing_the_task(cx: &mut gpui::TestAppContext) {
+        let body = "## Action items\n- [ ] me: Write the launch plan";
+        let (note, cx) = open_section("live:recap:a", body, cx);
+        cx.run_until_parked();
+        let shortcut = cx.debug_bounds("recap-task").expect("task shortcut");
+        cx.simulate_click(shortcut.center(), Default::default());
+        cx.run_until_parked();
+        note.read_with(cx, |note, cx| {
+            let brief = note.brief.as_ref().expect("brief");
+            assert!(brief.open);
+            assert!(
+                brief
+                    .input
+                    .read(cx)
+                    .text(cx)
+                    .contains("Write the launch plan")
+            );
+            assert_eq!(note.editor.read(cx).text(cx), body);
+        });
+        note.update_in(cx, |note, window, cx| {
+            note.brief
+                .as_ref()
+                .expect("brief")
+                .input
+                .update(cx, |editor, cx| {
+                    editor.set_text("Keep my edits", window, cx);
+                });
+        });
+        cx.run_until_parked();
+        let shortcut = cx.debug_bounds("recap-task").expect("task shortcut");
+        cx.simulate_click(shortcut.center(), Default::default());
+        cx.run_until_parked();
+        note.read_with(cx, |note, cx| {
+            let brief = note.brief.as_ref().expect("brief");
+            assert_eq!(brief.input.read(cx).text(cx), "Keep my edits");
+        });
+    }
+
+    fn open_section<'a>(
+        key: &str,
+        body: &str,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (Entity<ResultNote>, &'a mut gpui::VisualTestContext) {
         cx.update(|cx| {
             let settings = settings::SettingsStore::test(cx);
             cx.set_global(settings);
@@ -3047,7 +3094,7 @@ mod tests {
         let work = serde_json::from_value(serde_json::json!({
             "id":Uuid::new_v4(),"title":"Weekly","status":"ready","result":body,
             "meeting":{"key":"one","calendar":"Work","start":Local::now(),"title":"Weekly"},
-            "sections":[{"key":"live:prep:a","title":"Weekly","body":body,"done":false}],
+            "sections":[{"key":key,"title":"Weekly","body":body,"done":false}],
             "milestone":"Finished","updated_at":chrono::Utc::now()
         }))
         .expect("meeting");
