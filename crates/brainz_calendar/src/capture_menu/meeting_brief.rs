@@ -5,6 +5,8 @@ mod attachments;
 mod chat;
 #[path = "brief_concepts.rs"]
 mod concepts;
+#[path = "brief_files.rs"]
+mod files;
 use codex_work::wireframe::Frame;
 #[path = "brief_live.rs"]
 mod live;
@@ -43,9 +45,47 @@ fn icon(
         .tooltip(Tooltip::text(label))
 }
 
+fn copy_message(key: &str, text: &str, question: bool) -> impl IntoElement {
+    let name = if question { "question" } else { "reply" };
+    div()
+        .debug_selector(move || format!("copy-chat-{name}"))
+        .child(
+            ui::CopyButton::new(
+                SharedString::from(format!("copy-{name}-{key}")),
+                text.to_owned(),
+            )
+            .tooltip_label(if question {
+                "Copy question"
+            } else {
+                "Copy full reply"
+            }),
+        )
+}
+
+fn question_bubble(key: &str, text: &str, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_start()
+        .gap_1()
+        .px_3()
+        .py_2()
+        .rounded(px(16.))
+        .bg(rgb(0xe7edf6))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .debug_selector(|| "chat-question".into())
+                .child(selectable(key, text, true, window, cx)),
+        )
+        .child(copy_message(key, text, true))
+}
+
 fn earlier_turns(
     key: &str,
     turns: &[(String, Option<String>)],
+    scroll: &ScrollHandle,
     window: &mut Window,
     cx: &mut App,
 ) -> Vec<AnyElement> {
@@ -57,16 +97,7 @@ fn earlier_turns(
                 .w_full()
                 .min_w_0()
                 .pl_4()
-                .child(
-                    div()
-                        .w_full()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(16.))
-                        .bg(rgb(0xe7edf6))
-                        .debug_selector(|| "chat-question".into())
-                        .child(selectable(&id, message, true, window, cx)),
-                )
+                .child(question_bubble(&id, message, window, cx))
                 .into_any_element(),
         );
         if let Some(reply) = clarification {
@@ -74,7 +105,12 @@ fn earlier_turns(
                 div()
                     .w_full()
                     .min_w_0()
-                    .child(chat::answer(&id, reply, window, cx))
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .child(copy_message(&id, reply, false)),
+                    )
+                    .child(chat::answer(&id, reply, scroll, window, cx))
                     .into_any_element(),
             );
         }
@@ -287,6 +323,8 @@ pub(super) struct AgentArtifact {
     signals: SignalPanel,
     prepared_ticket: Option<String>,
     outline: bool,
+    peeking_contents: bool,
+    contents_scroll: ScrollHandle,
     more: bool,
     reviewer: Option<Role>,
     reviewers_open: bool,
@@ -295,6 +333,8 @@ pub(super) struct AgentArtifact {
     edit_target: Option<(String, String)>,
     slack: Option<Entity<brain_lookup::SlackDraft>>,
     review_slack: Option<String>,
+    file: Option<files::Draft>,
+    picker: Option<files::Picker>,
     original_request: String,
     pub(super) title_editor: Option<(Entity<Editor>, gpui::Subscription)>,
     related: Vec<Related>,
@@ -430,7 +470,9 @@ impl AgentArtifact {
             input,
             open: slack.is_some() || task && !compact(window),
             auto_chat: task && slack.is_none(),
-            outline: !task && window.bounds().size.width >= px(620.),
+            outline: false,
+            peeking_contents: false,
+            contents_scroll: ScrollHandle::new(),
             more: false,
             reviewer: None,
             reviewers_open: false,
@@ -444,6 +486,8 @@ impl AgentArtifact {
             original_request,
             title_editor: None,
             review_slack: None,
+            file: None,
+            picker: None,
             related,
             message: None,
             chat_scroll,
@@ -470,6 +514,9 @@ impl AgentArtifact {
     pub(super) fn adapt(&mut self, window: &Window, cx: &App) {
         if self.auto_chat {
             self.open = !compact(window) || self.input.focus_handle(cx).is_focused(window);
+        }
+        if self.open && compact(window) || self.expanded_wireframe.is_some() {
+            self.peeking_contents = false;
         }
     }
     fn task(&self) -> bool {
@@ -907,6 +954,14 @@ impl ResultNote {
             let target = brief.edit_target.take();
             let review_slack = std::mem::take(&mut brief.review_slack);
             if let Some(reply) = reply {
+                if self.local && meeting::save_request(&reply.title) && review_slack.is_none() {
+                    if brief.file.is_none() {
+                        brief.file = Some(files::Draft::new(&reply, window, cx));
+                    }
+                    brief.chat_scroll.scroll_to_bottom();
+                    cx.notify();
+                    return;
+                }
                 if let Some(request) = review_slack {
                     brief.slack = Some(slack_review(&reply.body, &request, window, cx));
                 }
@@ -960,6 +1015,35 @@ impl ResultNote {
             .collect();
         if question.is_empty() {
             window.focus(&brief.input.focus_handle(cx), cx);
+            return;
+        }
+        if self.local
+            && steerable.is_none()
+            && self.images.items.is_empty()
+            && self.images.files.is_empty()
+            && matches!(
+                question.to_lowercase().trim_end_matches(['.', '!']),
+                "save to brain"
+                    | "save to the brain"
+                    | "save this to my brain"
+                    | "save this to the brain"
+                    | "save this to brain"
+                    | "save that to the brain"
+                    | "save that to my brain"
+                    | "save that to brain"
+                    | "save the last reply to my brain"
+            )
+            && let Some(reply) = brief
+                .parts
+                .iter()
+                .rev()
+                .find(|part| matches!(part.kind(), "Q&A" | "Follow-up"))
+        {
+            brief.file = Some(files::Draft::new(reply, window, cx));
+            brief
+                .input
+                .update(cx, |editor, cx| editor.set_text("", window, cx));
+            cx.notify();
             return;
         }
         let wants_slack = slack::compose_request(question);
@@ -1276,12 +1360,19 @@ impl ResultNote {
                     icon(
                         "outline",
                         IconName::ListTree,
-                        "Toggle contents",
+                        if brief.task() || compact(window) {
+                            "Toggle contents"
+                        } else if brief.outline {
+                            "Auto-hide contents"
+                        } else {
+                            "Keep contents open · Hover at the left edge to preview"
+                        },
                         brief.outline,
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
                         if let Some(b) = &mut this.brief {
                             b.outline = !b.outline;
+                            b.peeking_contents = false;
                             if compact(window) {
                                 b.auto_chat = false;
                                 b.open = false;
@@ -1514,7 +1605,7 @@ impl ResultNote {
         if let Some(frame) = &brief.expanded_wireframe {
             return self.expanded_concept(frame, window, cx);
         }
-        let mut body = h_flex().flex_1().min_h_0().items_start();
+        let mut body = h_flex().relative().flex_1().min_h_0().items_start();
         if !brief.open || !compact(window) {
             let narrow = window.bounds().size.width < px(620.);
             let mut page = h_flex()
@@ -1558,6 +1649,40 @@ impl ResultNote {
                     }),
             );
         }
+        if !brief.task() && !brief.outline && (!brief.open || !compact(window)) {
+            // Grow the same hitbox into the drawer so crossing into its rows
+            // keeps it open without changing the editor or table layout.
+            body = body.child(
+                div()
+                    .id("contents-edge")
+                    .debug_selector(|| "contents-edge".into())
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(20.))
+                    .occlude()
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if let Some(brief) = &mut this.brief {
+                            brief.peeking_contents = *hovered;
+                            cx.notify();
+                        }
+                    }))
+                    .when(brief.peeking_contents, |drawer| {
+                        drawer
+                            .w(px(248.))
+                            .max_w_full()
+                            .bg(gpui::white())
+                            .border_r_1()
+                            .border_color(rgb(RULE))
+                            .rounded_r_lg()
+                            .shadow_md()
+                            .pl_4()
+                            .py_3()
+                            .child(self.contents(brief, window, cx))
+                    }),
+            );
+        }
         v_flex()
             .flex_1()
             .min_h_0()
@@ -1598,9 +1723,12 @@ impl ResultNote {
     ) -> AnyElement {
         let mut nav = v_flex()
             .id("brief-contents")
+            .debug_selector(|| "brief-contents".into())
+            .track_scroll(&brief.contents_scroll)
             .h_full()
             .flex_none()
-            .w(px(brief.contents_width(window)))
+            .w_full()
+            .when(brief.outline, |nav| nav.w(px(brief.contents_width(window))))
             .overflow_y_scroll()
             .pr_5()
             .pt_1()
@@ -2484,6 +2612,30 @@ impl ResultNote {
                             cx.notify();
                         })),
                 );
+            if self.local {
+                let key = part.key.clone();
+                actions = actions.child(
+                    div().debug_selector(|| "save-chat-reply".into()).child(
+                        icon(
+                            ("save-reply", i),
+                            IconName::FileMarkdown,
+                            "Save to Brain",
+                            false,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if let Some(brief) = &mut this.brief
+                                    && let Some(reply) =
+                                        brief.parts.iter().find(|part| part.key == key)
+                                {
+                                    brief.file = Some(files::Draft::new(reply, window, cx));
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                    ),
+                );
+            }
             if brief.selected != part.key && brief.revision.is_none() {
                 for (append, glyph, label) in [
                     (true, IconName::Plus, "Append to current section"),
@@ -2526,26 +2678,25 @@ impl ResultNote {
                 }
             }
             thread = thread
-                .children(earlier_turns(&part.key, &part.prior_turns, window, cx))
+                .children(earlier_turns(
+                    &part.key,
+                    &part.prior_turns,
+                    &brief.chat_scroll,
+                    window,
+                    cx,
+                ))
                 .child(
                     v_flex()
                         .w_full()
                         .min_w_0()
                         .flex_none()
                         .gap_2()
-                        .child(
-                            div().w_full().min_w_0().pl_4().child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded(px(16.))
-                                    .bg(rgb(0xe7edf6))
-                                    .debug_selector(|| "chat-question".into())
-                                    .child(selectable(&part.key, &part.title, true, window, cx)),
-                            ),
-                        )
+                        .child(div().w_full().min_w_0().pl_4().child(question_bubble(
+                            &part.key,
+                            &part.title,
+                            window,
+                            cx,
+                        )))
                         .child(
                             h_flex()
                                 .gap_1p5()
@@ -2564,14 +2715,17 @@ impl ResultNote {
                                     brief.lead.name().to_owned()
                                 } else {
                                     part.author.clone()
-                                }),
+                                })
+                                .child(div().flex_1())
+                                .child(copy_message(&part.key, &part.body, false)),
                         )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .child(chat::answer(&part.key, &part.body, window, cx)),
-                        )
+                        .child(div().w_full().min_w_0().child(chat::answer(
+                            &part.key,
+                            &part.body,
+                            &brief.chat_scroll,
+                            window,
+                            cx,
+                        )))
                         .when(!part.images.is_empty(), |row| {
                             row.child(self.concepts(brief, &part.key, &part.images, window, cx))
                         })
@@ -2589,6 +2743,46 @@ impl ResultNote {
                                 )
                             },
                         )
+                        .when_some(part.saved_note.clone(), |row, path| {
+                            let target = PathBuf::from(&path);
+                            row.child(
+                                h_flex()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .text_color(rgb(0x267250))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .id(("open-saved-note", i))
+                                            .cursor_pointer()
+                                            .tooltip(Tooltip::text("Open saved note in Brainz"))
+                                            .child(format!("Saved in Brain · {path}"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let result =
+                                                    this.request_brain(cx).and_then(|brain| {
+                                                        workbench::open_document(
+                                                            &brain.context(
+                                                                "Open your paired Brain.",
+                                                            )?,
+                                                            &target,
+                                                            None,
+                                                            cx,
+                                                        )
+                                                    });
+                                                if let Some(brief) = &mut this.brief {
+                                                    brief.message =
+                                                        result.err().map(|error| error.to_string());
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        ui::CopyButton::new(("copy-note-path", i), path)
+                                            .tooltip_label("Copy saved path"),
+                                    ),
+                            )
+                        })
                         .child(
                             actions
                                 .child(div().flex_1())
@@ -2615,16 +2809,14 @@ impl ResultNote {
         if let Some(key) = &brief.waiting {
             if let Some(job) = brief.related.iter().find(|job| job.key == *key) {
                 thread = thread
-                    .children(earlier_turns(&job.key, &job.prior_turns, window, cx))
-                    .child(
-                        div()
-                            .rounded_xl()
-                            .p_2()
-                            .bg(rgb(0xe7edf6))
-                            .w_full()
-                            .min_w_0()
-                            .child(selectable(&job.key, &job.title, true, window, cx)),
-                    )
+                    .children(earlier_turns(
+                        &job.key,
+                        &job.prior_turns,
+                        &brief.chat_scroll,
+                        window,
+                        cx,
+                    ))
+                    .child(question_bubble(&job.key, &job.title, window, cx))
                     .child(
                         h_flex()
                             .gap_1p5()
@@ -2635,7 +2827,8 @@ impl ResultNote {
                                 } else {
                                     job.detail.clone()
                                 },
-                            )),
+                            ))
+                            .child(copy_message(&job.key, &job.detail, false)),
                     );
                 if job.expired_sources {
                     let id = job.id;
@@ -2748,10 +2941,23 @@ impl ResultNote {
             .bg(gpui::white())
             .border_1()
             .border_color(rgb(0xdbe1e9));
-        if self.local {
+        if let Some(file) = &brief.file {
+            composer = composer.child(self.file_panel(file, cx));
+        }
+        if let Some(picker) = &brief.picker
+            && brief.file.is_none()
+        {
+            composer = composer.child(self.note_picker(picker, cx));
+        }
+        if self.local && brief.file.is_none() {
             composer = composer
                 .child(
-                    h_flex().child(
+                    h_flex().flex_wrap().gap_1().child(
+                        Button::new("find-in-brain",if brief.picker.is_some(){"Close notes"}else{"Find in Brain"})
+                            .size(ButtonSize::Compact).color(ink(MUTED))
+                            .tooltip(Tooltip::text("Search the paired Brain and attach a Markdown note"))
+                            .on_click(cx.listener(|this,_,window,cx|this.toggle_notes(window,cx)))
+                    ).child(
                         Button::new(
                             "teach-correction",
                             if brief.teacher.is_some() {
@@ -2770,6 +2976,7 @@ impl ResultNote {
                             let Some(brief) = &mut this.brief else {
                                 return;
                             };
+                            brief.picker=None;
                             if brief.teacher.take().is_none() {
                                 let text = brief.input.read(cx).text(cx);
                                 match teach::Teacher::open(
@@ -2787,7 +2994,7 @@ impl ResultNote {
                         })),
                     ),
                 )
-                .children(brief.teacher.clone());
+                .when(brief.picker.is_none(),|panel|panel.children(brief.teacher.clone()));
         }
         if brief.reviewers_open {
             let mut prompts = h_flex().gap_1().flex_wrap();

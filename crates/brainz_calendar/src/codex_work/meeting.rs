@@ -13,6 +13,33 @@ pub(super) fn manual(job: &Job) -> bool {
         .is_some_and(|key| key.starts_with("live:question:") || key.starts_with("live:action:"))
 }
 
+pub(crate) fn save_request(text: &str) -> bool {
+    let text = text.to_lowercase().replace('’', "'");
+    let words = super::commitments::normalized(&text);
+    ![
+        "don't",
+        "do not",
+        "never ",
+        "where did",
+        "did you save",
+        "how do i",
+    ]
+    .iter()
+    .any(|word| text.contains(word))
+        && (text.contains(".md")
+            || words
+                .split_whitespace()
+                .any(|word| matches!(word, "brain" | "brainz"))
+            || words.contains("new file")
+            || words.contains("new note"))
+        && words.split_whitespace().any(|word| {
+            matches!(
+                word,
+                "save" | "store" | "create" | "write" | "append" | "update" | "replace" | "add"
+            )
+        })
+}
+
 pub(super) fn request_title(job: &Job) -> String {
     let instruction = job
         .instructions
@@ -276,6 +303,24 @@ pub(super) fn add_context(job: &mut Job, jobs: &[Job]) {
     }
     let mut text = job.note.take().unwrap_or_default();
     let selected = text.clone();
+    if manual(job) {
+        let saved = parent
+            .work
+            .sections
+            .iter()
+            .rev()
+            .filter_map(|part| {
+                Some((
+                    part.title.chars().take(120).collect::<String>(),
+                    part.saved_note.as_deref()?,
+                ))
+            })
+            .take(5)
+            .collect::<Vec<_>>();
+        if !saved.is_empty() {
+            text.insert_str(0, &format!("Brainz confirmed earlier local saves (request and relative path, newest first, historical only): {}\n",serde_json::json!(saved)));
+        }
+    }
     if task_id(meeting).is_some() {
         let previous = parent
             .work
@@ -652,6 +697,7 @@ fn checkpoint(part: &mut Section, author: &str, typing: bool) {
 pub(crate) enum Change {
     InsertImage(super::wireframe::Frame),
     RemoveImage(super::wireframe::Frame),
+    SavedNote(String),
     Type(String),
     Append(String),
     Replace(String),
@@ -764,6 +810,7 @@ fn change_section(work: &mut Work, key: &str, change: Change) -> Result<Section>
         watch.clear_pending();
     }
     match change {
+        Change::SavedNote(path) => part.saved_note = Some(path),
         Change::InsertImage(frame) => {
             ensure!(part.kind() == "Task", "Select a task");
             if !part.images.contains(&frame) {
@@ -1599,6 +1646,46 @@ pub(crate) mod tests {
         assert_eq!(part.body, "");
         assert_eq!(part.history.len(), 30);
         assert_eq!(part.history.last().context("undo")?.body, "version 34");
+        Ok(())
+    }
+
+    #[test]
+    fn chat_remembers_only_confirmed_saves_in_this_brief() -> Result<()> {
+        assert!(save_request(
+            "Could you store back to the brain these questions in this layout?"
+        ));
+        assert!(!save_request(
+            "Where did you actually save that in the brain?"
+        ));
+        assert!(!save_request("Don't save to my brain"));
+        let mut jobs = vec![result("one", "question", "Template")];
+        let id = jobs[0].work.id;
+        combine(&mut jobs, id)?;
+        let mut question = result("one", "question", "");
+        add_context(&mut question, &jobs);
+        assert!(
+            !question
+                .note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("confirmed earlier")
+        );
+        let key = jobs[0].work.sections[0].key.clone();
+        let path = "notes/Interview.md";
+        change_section(&mut jobs[0].work, &key, Change::SavedNote(path.into()))?;
+        let jobs: Vec<Job> = serde_json::from_slice(&serde_json::to_vec(&jobs)?)?;
+        for (key, category, expected) in [
+            ("one", "question", true),
+            ("two", "question", false),
+            ("one", "recap", false),
+        ] {
+            let mut next = result(key, category, "");
+            add_context(&mut next, &jobs);
+            assert_eq!(
+                next.note.as_deref().is_some_and(|text| text.contains(path)),
+                expected
+            );
+        }
         Ok(())
     }
 

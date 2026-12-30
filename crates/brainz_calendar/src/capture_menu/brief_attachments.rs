@@ -755,6 +755,9 @@ fn transcripts_and_extra_links_expand_independently(cx: &mut gpui::TestAppContex
         cx.notify();
     });
     cx.run_until_parked();
+    let edge = cx.debug_bounds("contents-edge").expect("contents edge");
+    cx.simulate_mouse_move(edge.center(), None, Default::default());
+    cx.run_until_parked();
     assert!(cx.debug_bounds("transcript-link-0").is_none());
     for (selector, visible) in [
         ("transcript-toggle", true),

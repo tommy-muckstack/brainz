@@ -103,6 +103,8 @@ pub struct Suggestion {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Section {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) saved_note: Option<String>,
     // In chat these are the previews for this turn. On the task they are
     // snapshots explicitly inserted by the user, independent of chat history.
     #[cfg(target_os = "macos")]

@@ -60,6 +60,36 @@ fn request_summary(arguments: &str) -> String {
     lines.join("\n")
 }
 
+pub(super) fn open_document(
+    root: &Path,
+    target: &Path,
+    layout: Option<Vec<u8>>,
+    cx: &mut App,
+) -> Result<()> {
+    let path = checked_target(root, target)?;
+    let (window, workspace) =
+        workspace_for(root, cx).context("Open this Brain in Brainz first.")?;
+    window.update(cx, |_, window, cx| {
+        window.activate_window();
+        workspace.update(cx, |workspace, cx| {
+            let opened =
+                workspace.open_abs_path(path, workspace::OpenOptions::default(), window, cx);
+            if let Some(layout) = layout {
+                cx.spawn(async move |_, _| match opened.await {
+                    Ok(_) => {
+                        crate::desktop::dispatch(crate::desktop::RESUME, &layout);
+                    }
+                    Err(error) => log::error!("Failed to resume the project file: {error}"),
+                })
+                .detach();
+            } else {
+                opened.detach_and_log_err(cx);
+            }
+        });
+    })?;
+    Ok(())
+}
+
 fn workspace_for(
     brain: &Path,
     cx: &App,
@@ -301,28 +331,7 @@ impl MenuView {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let root = self.brain.as_deref().context("Open this Brain first.")?;
-        let path = checked_target(root, target)?;
-        let (window, workspace) =
-            workspace_for(root, cx).context("Open this Brain in Brainz first.")?;
-        window.update(cx, |_, window, cx| {
-            window.activate_window();
-            workspace.update(cx, |workspace, cx| {
-                let opened =
-                    workspace.open_abs_path(path, workspace::OpenOptions::default(), window, cx);
-                if let Some(layout) = layout {
-                    cx.spawn(async move |_, _| match opened.await {
-                        Ok(_) => {
-                            crate::desktop::dispatch(crate::desktop::RESUME, &layout);
-                        }
-                        Err(error) => log::error!("Failed to resume the project file: {error}"),
-                    })
-                    .detach();
-                } else {
-                    opened.detach_and_log_err(cx);
-                }
-            });
-        })?;
-        Ok(())
+        open_document(root, target, layout, cx)
     }
 
     fn project_row(&self, cx: &Context<Self>) -> impl IntoElement {

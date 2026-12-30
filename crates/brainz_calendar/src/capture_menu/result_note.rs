@@ -1944,6 +1944,9 @@ impl Render for ResultNote {
             )
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
+                if this.picker_key(&key.key, window, cx) {
+                    return;
+                }
                 if this
                     .brief
                     .as_ref()
@@ -2263,7 +2266,17 @@ mod tests {
         cx.simulate_resize(gpui::size(px(1080.), px(700.)));
         cx.run_until_parked();
         assert!(cx.debug_bounds("document-formatting").is_some());
+        let document = cx.debug_bounds("brief-document-editor").expect("document");
+        assert!(cx.debug_bounds("brief-contents").is_none());
+        let edge = cx.debug_bounds("contents-edge").expect("left edge");
+        assert!(edge.right() <= document.left());
+        cx.simulate_mouse_move(edge.center(), None, Default::default());
+        cx.run_until_parked();
         let tab = cx.debug_bounds("brief-live-tab").expect("Live in contents");
+        cx.simulate_mouse_move(tab.center(), None, Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("brief-contents").is_some());
+        assert_eq!(cx.debug_bounds("brief-document-editor"), Some(document));
         cx.simulate_click(tab.center(), Default::default());
         cx.run_until_parked();
         assert!(cx.debug_bounds("live-highlights").is_some());
@@ -2282,9 +2295,18 @@ mod tests {
         assert!(cx.debug_bounds("ask-next").is_some());
         assert!(cx.debug_bounds("probe-question-0").is_some());
         let next = cx.debug_bounds("next-probe").expect("next question");
+        cx.simulate_mouse_move(next.center(), None, Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("brief-contents").is_none());
         cx.simulate_click(next.center(), Default::default());
         cx.run_until_parked();
         assert!(cx.debug_bounds("probe-question-1").is_some());
+        let document = cx
+            .debug_bounds("brief-document-editor")
+            .expect("document with live panel");
+        cx.simulate_mouse_move(edge.center(), None, Default::default());
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("brief-document-editor"), Some(document));
         for selector in ["brief-speaker", "assign-speaker", "quote-speaker"] {
             let label = cx.debug_bounds(selector).expect("clickable speaker");
             cx.simulate_click(label.center(), Default::default());
@@ -2313,7 +2335,7 @@ mod tests {
         let question = "Please revise the summary to add a sentence about what changed during the first quarter and what we should do next.";
         let source = "team/wiki/strategy/attachments/a-long-user-guide-file-2026-12-18.md";
         let reply = format!(
-            "I found **the overview** and the guide.\n\n## Details\n\n{}\n\n**Sources**\n- `{source}`\n- `team/docs/overview.md`",
+            "I found **the overview** and the guide.\n\n## Details\n\n{}\n\n| Time | Question |\n| --- | --- |\n| 0–3 | How do you use AI? |\n\n**Sources**\n- `{source}`\n- `team/docs/overview.md`",
             "- **Review** the guide before starting.\n".repeat(14)
         );
         let work = serde_json::from_value(serde_json::json!({
@@ -2350,6 +2372,28 @@ mod tests {
         let body = cx
             .debug_bounds("paper-chat-markdown")
             .expect("rendered reply");
+        for (button, expected) in [
+            ("copy-chat-question", question),
+            ("copy-chat-reply", reply.as_str()),
+        ] {
+            let bounds = cx.debug_bounds(button).expect("copy button");
+            cx.simulate_click(bounds.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+        let save_button = cx.debug_bounds("save-chat-reply").expect("save control");
+        cx.simulate_click(save_button.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("save-brain-panel").is_some());
+        let cancel = cx.debug_bounds("cancel-brain-save").expect("cancel save");
+        cx.simulate_click(cancel.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("save-brain-panel").is_none());
         let first = cx.debug_bounds("paper-source-0").expect("first source");
         let second = cx.debug_bounds("paper-source-1").expect("second source");
         assert!(body.size.height > px(0.) && body.bottom() <= first.top());
@@ -2388,6 +2432,42 @@ mod tests {
         cx.run_until_parked();
         let expanded = cx.debug_bounds("paper-chat-markdown").expect("full reply");
         assert!(expanded.size.height > body.size.height);
+        let start = gpui::point(expanded.left() + px(15.), expanded.top() + px(10.));
+        let bottom = gpui::point(start.x + px(48.), panel.bottom() - px(5.));
+        let top = gpui::point(start.x, panel.top() + px(5.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(bottom, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        for _ in 0..4 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+        let moved = cx
+            .debug_bounds("paper-chat-markdown")
+            .expect("scrolled reply");
+        assert!(
+            moved.top() < expanded.top(),
+            "expected scroll down {moved:?} {expanded:?}"
+        );
+        cx.dispatch_action(markdown::CopyAsMarkdown);
+        cx.run_until_parked();
+        assert!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .is_some_and(|text| text.contains("overview") && text.contains("Review"))
+        );
+        cx.simulate_mouse_move(top, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        for _ in 0..4 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+        let returned = cx
+            .debug_bounds("paper-chat-markdown")
+            .expect("scrolled back");
+        assert!(returned.top() > moved.top());
+        cx.simulate_mouse_up(top, MouseButton::Left, Default::default());
+        cx.run_until_parked();
         note.read_with(cx, |note, cx| {
             assert_eq!(note.editor.read(cx).text(cx), report)
         });
@@ -3035,6 +3115,35 @@ mod tests {
         cx: &'a mut gpui::TestAppContext,
     ) -> (Entity<ResultNote>, &'a mut gpui::VisualTestContext) {
         open_section("live:prep:a", body, cx)
+    }
+
+    #[gpui::test]
+    fn contents_can_stay_open_and_chat_does_not_move_on_hover(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = open_brief("## Agenda\n- Review", cx);
+        cx.run_until_parked();
+        let toggle = cx.debug_bounds("ICON-ListTree").expect("contents button");
+        cx.simulate_click(toggle.center(), Default::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_move(gpui::point(px(600.), px(300.)), None, Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("brief-contents").is_some());
+        cx.simulate_click(toggle.center(), Default::default());
+        cx.run_until_parked();
+        let chat = cx.debug_bounds("toggle-result-chat").expect("chat");
+        cx.simulate_click(chat.center(), Default::default());
+        cx.run_until_parked();
+        let panel = cx.debug_bounds("result-conversation").expect("chat panel");
+        let edge = cx.debug_bounds("contents-edge").expect("edge");
+        cx.simulate_mouse_move(edge.center(), None, Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("brief-contents").is_some());
+        assert_eq!(cx.debug_bounds("result-conversation"), Some(panel));
+        cx.simulate_mouse_move(panel.center(), None, Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("brief-contents").is_none());
+        cx.simulate_resize(gpui::size(px(500.), px(650.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("contents-edge").is_none());
     }
 
     #[gpui::test]

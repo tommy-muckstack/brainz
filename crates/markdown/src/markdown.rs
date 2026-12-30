@@ -133,6 +133,7 @@ pub struct MarkdownStyle {
     pub list_spacing: Pixels,
     /// Horizontal (`x`) and vertical (`y`) padding of table cells
     pub table_cell_padding: Point<Pixels>,
+    pub table_header_background: Option<Hsla>,
     pub height_is_multiple_of_line_height: bool,
     pub prevent_mouse_interaction: bool,
     pub table_columns_min_size: bool,
@@ -164,6 +165,7 @@ impl Default for MarkdownStyle {
             paragraph_line_height: rems(1.3).into(),
             list_spacing: px(0.),
             table_cell_padding: point(px(4.), px(2.)),
+            table_header_background: None,
             height_is_multiple_of_line_height: false,
             prevent_mouse_interaction: false,
             table_columns_min_size: false,
@@ -1761,6 +1763,7 @@ pub struct MarkdownElement {
     image_resolver: Option<Box<dyn Fn(&str, &App) -> Option<ImageSource>>>,
     show_root_block_markers: bool,
     autoscroll: AutoscrollBehavior,
+    selection_scroll: Option<ScrollHandle>,
     /// Test-only hook to observe the laid-out text when this element is
     /// rendered beneath a view, where the layout state isn't otherwise
     /// reachable.
@@ -1841,6 +1844,10 @@ fn copy_formatted(html: &str, plain: &str, cx: &mut App) {
         // only used on the main thread, within this call.
         unsafe {
             let pasteboard: id = NSPasteboard::generalPasteboard(nil);
+            if pasteboard == nil {
+                cx.write_to_clipboard(ClipboardItem::new_string(plain.to_owned()));
+                return;
+            }
             pasteboard.clearContents();
             let html_type = ns_string("public.html");
             let html = ns_string(html);
@@ -2030,6 +2037,7 @@ impl MarkdownElement {
             image_resolver: None,
             show_root_block_markers: false,
             autoscroll: AutoscrollBehavior::Propagate,
+            selection_scroll: None,
             #[cfg(test)]
             on_render: None,
         }
@@ -2137,6 +2145,12 @@ impl MarkdownElement {
 
     pub fn scroll_handle(mut self, scroll_handle: ScrollHandle) -> Self {
         self.autoscroll = AutoscrollBehavior::Controlled(scroll_handle);
+        self
+    }
+
+    /// Keep extending a selection while the pointer rests at the edge of a scrollable parent.
+    pub fn selection_scroll_handle(mut self, handle: ScrollHandle) -> Self {
+        self.selection_scroll = Some(handle);
         self
     }
 
@@ -2865,6 +2879,35 @@ impl MarkdownElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<()> {
+        if let Some(scroll) = &self.selection_scroll
+            && self.markdown.read(cx).selection.pending
+            && (self.markdown.read(cx).has_selection()
+                || self.markdown.read(cx).autoscroll_request.is_some())
+        {
+            let pointer = window.mouse_position();
+            let viewport = scroll.bounds();
+            let margin = px(26.).min(viewport.size.height / 4.);
+            let delta = (viewport.top() + margin - pointer.y).max(px(0.))
+                - (pointer.y - viewport.bottom() + margin).max(px(0.));
+            let offset = scroll.offset();
+            let next = (offset.y + (delta * 0.35).clamp(px(-18.), px(18.)))
+                .clamp(-scroll.max_offset().y, px(0.));
+            // Mouse events stop when the pointer is stationary. Recompute the
+            // selection against each newly scrolled layout until release.
+            self.markdown.update(cx, |markdown, _| {
+                if markdown.autoscroll_request.take().is_some() || delta != px(0.) {
+                    let index = rendered_text
+                        .source_index_for_position(pointer)
+                        .unwrap_or_else(|index| index);
+                    markdown.selection.set_head(index, rendered_text);
+                }
+            });
+            if next != offset.y {
+                scroll.set_offset(point(offset.x, next));
+                window.request_animation_frame();
+            }
+            return Some(());
+        }
         let autoscroll_index = self
             .markdown
             .update(cx, |markdown, _| markdown.autoscroll_request.take())?;
@@ -3568,14 +3611,24 @@ impl Element for MarkdownElement {
                                     .when(!is_header, |cell| cell.border_t_1())
                                     .when(col_index > 0, |cell| cell.border_l_1())
                                     .border_color(colors.border)
-                                    .when(is_header, |cell| cell.bg(colors.element_background));
+                                    .when(is_header, |cell| {
+                                        cell.bg(self
+                                            .style
+                                            .table_header_background
+                                            .unwrap_or(colors.element_background))
+                                    });
                             } else {
                                 cell_div = cell_div
                                     .when(row_index > 0, |cell| cell.border_t_1())
                                     .border_color(colors.border_variant)
                                     .px(self.style.table_cell_padding.x)
                                     .py(self.style.table_cell_padding.y)
-                                    .when(is_header, |cell| cell.bg(colors.surface_background));
+                                    .when(is_header, |cell| {
+                                        cell.bg(self
+                                            .style
+                                            .table_header_background
+                                            .unwrap_or(colors.surface_background))
+                                    });
                             }
 
                             cell_div = match alignment {

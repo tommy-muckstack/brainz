@@ -123,10 +123,19 @@ fn paper_style(window: &Window, cx: &App) -> MarkdownStyle {
     style.code_block.text.font_size = Some(px(12.).into());
     style.block_quote_border_color = rgb(0xb2c2dd).into();
     style.rule_color = rgb(RULE).into();
+    style.table_header_background = Some(rgb(0xe7edf6).into());
+    style.chat_tables = false;
+    style.table_cell_padding = gpui::point(px(7.), px(5.));
     style
 }
 
-pub(super) fn answer(key: &str, text: &str, window: &mut Window, cx: &mut App) -> AnyElement {
+pub(super) fn answer(
+    key: &str,
+    text: &str,
+    scroll: &ScrollHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let state = window.use_keyed_state(
         SharedString::from(format!("paper-reply-{key}")),
         cx,
@@ -144,13 +153,13 @@ pub(super) fn answer(key: &str, text: &str, window: &mut Window, cx: &mut App) -
                 .min_w_0()
                 .debug_selector(|| "paper-chat-markdown".into())
                 .child(
-                    MarkdownElement::new(reply.body.clone(), paper_style(window, cx)).on_url_click(
-                        |url, _, cx| {
+                    MarkdownElement::new(reply.body.clone(), paper_style(window, cx))
+                        .selection_scroll_handle(scroll.clone())
+                        .on_url_click(|url, _, cx| {
                             if let Some(link) = dot_work::external(&url) {
                                 cx.open_url(link.as_str());
                             }
-                        },
-                    ),
+                        }),
                 ),
         );
     }

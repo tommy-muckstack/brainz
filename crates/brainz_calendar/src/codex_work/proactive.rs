@@ -374,7 +374,7 @@ pub(super) fn terms(text: &str) -> HashSet<String> {
         .collect()
 }
 
-pub(super) fn preferences_for(brain: &Path) -> Result<BrainConfig> {
+pub(crate) fn preferences_for(brain: &Path) -> Result<BrainConfig> {
     match brain.join(CONFIG_FILE).symlink_metadata() {
         Ok(_) => Ok(toml::from_str::<BrainConfig>(
             &read(&brain.join(CONFIG_FILE)).context("Could not read Brain preferences")?,
@@ -874,6 +874,35 @@ fn fresh_cross_brain_search_observes_each_roots_exclusions() -> Result<()> {
     Ok(())
 }
 
+pub(super) fn requested_notes(brain: &Path, query: &str) -> Result<Option<String>> {
+    if query.contains(".md") {
+        let files = notes(brain, &preferences_for(brain)?);
+        let mut matches = files
+            .iter()
+            .filter_map(|(_, path)| {
+                let name = path.to_str()?;
+                let offset = query.find(name)?;
+                let before = query.get(..offset)?.chars().next_back();
+                let after = query.get(offset + name.len()..)?.chars().next();
+                if before.is_some_and(|c| !c.is_whitespace() && !"\"'(`".contains(c))
+                    || after.is_some_and(|c| c.is_alphanumeric() || "/_-".contains(c))
+                {
+                    return None;
+                }
+                let text = read(&brain.join(path))?;
+                Some(format!(
+                    "{name}\n{}",
+                    text.chars().take(24000).collect::<String>()
+                ))
+            })
+            .take(3)
+            .collect::<Vec<_>>();
+        matches.sort();
+        return Ok((!matches.is_empty()).then(|| matches.join("\n\n")));
+    }
+    matching_notes(brain, query)
+}
+
 pub(crate) fn matching_notes(brain: &Path, question: &str) -> Result<Option<String>> {
     let mut text = matching_excerpts(brain, question)?.join("\n\n");
     text.truncate(text.floor_char_boundary(5000));
@@ -882,6 +911,23 @@ pub(crate) fn matching_notes(brain: &Path, question: &str) -> Result<Option<Stri
 
 pub(crate) fn matching_excerpts(brain: &Path, question: &str) -> Result<Vec<String>> {
     excerpts(brain, question, 4)
+}
+
+pub(crate) fn selected_markdown(brain: &Path, name: &str) -> Result<String> {
+    let relative = brainz_templates::relative_path(name)?;
+    let root = brain.canonicalize()?;
+    ensure!(
+        notes(&root, &preferences_for(&root)?)
+            .iter()
+            .any(|(_, path)| path == &relative),
+        "This note is no longer available."
+    );
+    let text = read(&root.join(relative)).context("Could not read this note.")?;
+    ensure!(
+        !text.trim().is_empty() && !text.contains('\0') && text.len() <= 65536,
+        "Choose a nonempty note under 64 KB."
+    );
+    Ok(text)
 }
 
 pub(crate) fn search_picker(brain: &Path, query: &str) -> Result<Vec<String>> {

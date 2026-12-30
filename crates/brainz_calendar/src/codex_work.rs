@@ -2349,6 +2349,10 @@ async fn execute_pass(
             .as_array_mut()
             .context("Invalid response schema")?
             .push(json!("replace_selection"));
+        stage.push_str(" Brainz can save a complete reply locally via Save to Brain. Only report an earlier save if the supplied context includes a confirmed local save. Give its exact relative path. Never claim a new save, commit or sync yourself.");
+        if meeting::save_request(&meeting::request_title(job)) {
+            stage.push_str(" For a requested Brain file, return the finished Markdown note only, with a clear # title, preserving the requested layout, tables and questions. For a reusable template, remove private individual details. Brainz will offer a separate file save for review. Do not replace the brief. Set replace_selection false.");
+        }
         stage.push_str(" Answer chat questions directly in 60 words or fewer by default. Lead with the answer. Use short Markdown bullets for options and bold only the key words. Skip restating the question, introductions, recaps and unsolicited next steps. Keep citations compact and at the end. Preserve requested detail, complete drafts, reports and document edits.");
         stage.push_str(" Set replace_selection true only when the user asks to edit, transform or draft the current content and result is the complete ready-to-use replacement. Return just that content, preserving relevant facts and edits. For questions, image or wireframe requests, uncertainty, incomplete input, suggested edits, explicit chat-only requests or tool status, set it false. Never infer personal opinions or interview feedback from job titles.");
     }
