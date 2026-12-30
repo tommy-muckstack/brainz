@@ -468,6 +468,9 @@ fn combine(jobs: &mut Vec<Job>, id: Uuid) -> Result<Uuid> {
         part.key = incoming.work.prep_key.clone().context("Missing request")?;
         part.title = incoming.work.title.clone();
     } else if let Some(proactive::Origin::FollowUp(_, pattern)) = &incoming.automatic {
+        if super::commitments::is_draft(&incoming) {
+            part.draft = Some(super::follow_through::Draft::new(&incoming, &part.body));
+        }
         part.feedback_pattern = Some(pattern.clone());
         part.key = format!("live:draft:{id}");
         part.title = incoming.work.title.clone();
@@ -658,6 +661,8 @@ pub(crate) enum Change {
     },
     Restore(usize),
     Done(bool),
+    Received(super::follow_through::Handoff),
+    Reviewed(super::follow_through::Review),
     AddNotes,
     Monitor(super::ownership::Change),
     TrackDecision {
@@ -769,6 +774,27 @@ fn change_section(work: &mut Work, key: &str, change: Change) -> Result<Section>
             ensure!(part.kind() == "Task", "Select a task");
             part.images.retain(|item| item != &frame);
         }
+        Change::Received(expected) => {
+            let item = part
+                .handoffs
+                .iter_mut()
+                .find(|item| **item == expected && !item.delivered)
+                .context("Commitment changed")?;
+            item.received = !item.received;
+        }
+        Change::Reviewed(review) => {
+            ensure!(
+                !part.done
+                    && part
+                        .draft
+                        .as_ref()
+                        .is_some_and(|draft| draft.review.is_none()),
+                "Draft already reviewed"
+            );
+            let updated = part.draft.as_mut().context("Missing draft")?;
+            updated.review = Some(review);
+            updated.reviewed_at = Some(Utc::now());
+        }
         Change::Monitor(action) => super::ownership::change(part, action)?,
         Change::Type(text) if text != part.body => {
             checkpoint(part, "You", true);
@@ -805,6 +831,7 @@ fn change_section(work: &mut Work, key: &str, change: Change) -> Result<Section>
         }
         _ => {}
     }
+    super::follow_through::track_completion(part, Utc::now());
     if part.done
         && let Some(watch) = &mut part.watch
     {

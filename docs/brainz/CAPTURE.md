@@ -194,6 +194,53 @@ itself creates no alert.
 
 Both leave the checkbox open. Check it when the work is done.
 
+### Reviewing follow-through
+
+Expand **Work** in the avatar. The active card says **Needs approval** when
+there is a specific operation to authorize and **Needs a decision** for a
+question. Open **Follow-through** (labeled **Ready for review** when drafts
+are available) to see private work, replies and impact for the current
+project. This panel adds no notification.
+
+- **Review** opens the draft in the original brief. **Used**, **Saved 15m**
+  and **Saved 30m** record that the draft was useful. Only the timed choices
+  add to the self-reported savings estimate. **Skip** removes it from review.
+  None of these choices completes the underlying task.
+- One skipped draft or two revised drafts make Brainz ask first next time.
+  Two skips suppress similar drafts. These signals last 30 days. Explicit
+  rules take precedence. **Reset learning** clears the learned preferences.
+- **Waiting on others** requires a named speaker's own promise to deliver
+  something to you. Hover for the quote. Brainz checks later recaps from the
+  same series for a matching delivery. Confirm with **Received**. No reminder
+  is sent to the speaker. The next brief can compare the last six meetings'
+  commitments with new evidence. Unnamed speakers stay out of this list.
+- **Impact** counts private drafts, reviews, reported savings and completed
+  personal recap checkboxes from the last 30 days. Completion time runs from
+  meeting start to check-off. Reopening a checkbox removes that completion.
+  The to-do rate counts Add choices among Add and Dismiss across this Brain.
+  The revenue count covers retained findings with your validation feedback.
+  These figures stay local. They do not estimate revenue or score employees.
+
+**Research after meetings** in **Crew settings → Connector access** is
+optional. With **Meeting follow-ups** enabled, a verified investigation can
+use up to three supported reads from connectors you set to **Auto-read**.
+Examples include Jira issues, saved analytics reports and email searches.
+Review-only connectors are excluded. Ordinary ticket and message drafts
+remain tool-free. Private repository excerpts stay out of the tool-calling
+step.
+
+After three similar report or analysis requests in 30 days, the panel can
+offer **Schedule weekly report**. Confirm to draft one private report on
+Fridays from 3 PM local time while Brainz is running. It uses matching notes
+across the paired Brain with **Brain notes → Auto-read** enabled. It skips
+empty or unchanged evidence. Use **Stop weekly report** to turn it off.
+
+For commercial signals, open **Crew settings → Product discovery** and choose
+a focus and sources. A **Revenue** finding needs three independent records,
+explicit commercial language in at least two, and a second review for
+materiality and contradictory evidence. Mark it **Validated** or **Ruled
+out** when you have checked the hypothesis.
+
 ### Where the note goes
 
 Paired meetings start with **Share notes and transcript** checked. The

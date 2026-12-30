@@ -867,7 +867,7 @@ impl TodoView {
                             );
                             write_board_text(&board, &output)?;
                         }
-                        return commitments::dismiss(&brain, &suggestion.title);
+                        return commitments::resolve(&brain, &suggestion.title, add);
                     }
                     let text = std::fs::read_to_string(&suggestions)
                         .with_context(|| format!("reading {}", suggestions.display()))?;

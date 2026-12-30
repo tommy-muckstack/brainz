@@ -1,4 +1,6 @@
 use super::*;
+#[path = "follow_through.rs"]
+mod follow_through_ui;
 use crate::{
     avatar_projects::{Change, checked_target},
     dot_work::{Status, Work},
@@ -1230,6 +1232,12 @@ impl MenuView {
                     }
                 })),
         );
+        panel=panel.child(action("connected-followups","Research after meetings")
+            .toggle_state(self.background.connected_followups)
+            .tooltip(ui::Tooltip::text("Allow up to three Auto-read lookups for a verified analysis task when Meeting follow-ups is on."))
+            .on_click(cx.listener(|this,_,_,cx|{
+                if this.same_brain(cx){this.apply_preference(proactive::Choice::ConnectedFollowups,cx);}
+            })));
         for (index, path) in self.meeting_repositories.iter().enumerate() {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             let selected = self.background.meeting_repositories.contains(path);
@@ -1382,7 +1390,7 @@ impl MenuView {
         use proactive::Choice;
         let prefs = &self.background.preferences;
         v_flex()
-            .child(small("Drafts appear in Ready. Questions go to Needs you."))
+            .child(small("Review drafts and track replies in Follow-through."))
             .child(
                 h_flex()
                     .gap_1()
@@ -1533,9 +1541,13 @@ impl MenuView {
         let mut header = h_flex()
             .gap_1()
             .child(
-                Label::new("Needs you")
-                    .size(LabelSize::Small)
-                    .color(Color::Accent),
+                Label::new(if work.approval.is_some() {
+                    "Needs approval"
+                } else {
+                    "Needs a decision"
+                })
+                .size(LabelSize::Small)
+                .color(Color::Accent),
             )
             .child(div().flex_1());
         if decisions.len() > 1 {
@@ -2141,6 +2153,9 @@ impl MenuView {
         }
         if !self.dot_expanded {
             return panel;
+        }
+        if codex && self.brain.is_some() && !self.composing && !self.background_edit {
+            panel = panel.child(self.follow_through_panel(&tasks, cx));
         }
         panel = panel.children(self.decision_history(&tasks, cx));
         if self.prep_in_crew()
@@ -2816,6 +2831,70 @@ mod tests {
     use super::*;
     use crate::avatar_projects::Projects;
     use std::{cell::Cell, rc::Rc};
+
+    #[gpui::test]
+    fn follow_through_fits_the_flyout_and_respects_project_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let directory = tempfile::tempdir().expect("test directory");
+        let (menu, cx) = cx.add_window_view(|window, cx| {
+            MenuView::new(
+                None,
+                vec![],
+                vec![],
+                vec![],
+                directory.path().into(),
+                false,
+                false,
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(MENU_WIDTH, MENU_HEIGHT));
+        cx.run_until_parked();
+        menu.update(cx,|menu,cx|{
+            let now=chrono::Utc::now();
+            let item=serde_json::json!({"id":uuid::Uuid::new_v4(),"title":"Pilot","status":"ready","milestone":"Complete","updated_at":now,"project_id":"growth",
+                "meeting":{"title":"Pilot","calendar":"Work","start":now,"key":"pilot"},
+                "sections":[
+                  {"key":"live:recap:1","title":"Recap","body":"## Action items","done":false,
+                  "handoffs":[{"owner":"Rosa","task":"Export checklist","quote":"I'll send you the export checklist.","received":false,"delivered":false}]},
+                  {"key":"live:draft:1","title":"Private draft · File the missing export issue","body":"Export issue draft","done":false,
+                  "draft":{"created":now,"autonomous":true,"original":"hash","sources":[]}}
+                ]});
+            menu.brain=Some(directory.path().to_owned());
+            menu.dot_inbox=Some(serde_json::from_value(serde_json::json!({"version":1,"mode":"codex","items":[item]})).expect("inbox"));
+            menu.dot_online=true;
+            menu.dot_expanded=true;
+            menu.show_follow_through=true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for name in [
+            "follow-through-ready",
+            "follow-through-waiting",
+            "follow-through-impact",
+        ] {
+            let bounds = cx.debug_bounds(name).expect("panel section");
+            assert!(bounds.left() >= px(0.) && bounds.right() <= MENU_WIDTH);
+        }
+        menu.update(cx, |menu, cx| {
+            menu.projects.selected = Some("other".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("follow-through-ready").is_none());
+        assert!(cx.debug_bounds("follow-through-waiting").is_none());
+        assert!(cx.debug_bounds("follow-through-impact").is_some());
+    }
 
     #[gpui::test]
     fn decision_queue_keeps_the_review_target_and_reaches_every_task(

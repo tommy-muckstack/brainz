@@ -3228,6 +3228,9 @@ impl ResultNote {
             ownership::Category::Launch => {
                 "Verify eligibility, rollout, data freshness, denominator and guardrails against connected evidence. Prepare an outcome report."
             }
+            ownership::Category::Revenue => {
+                "Cross-check the commercial evidence against current account and product records. Separate verified financial facts from hypotheses. Draft a small validation plan with a measure and a stop condition. Never contact customers or change records."
+            }
             ownership::Category::Strategy => {
                 "Check dependencies, commitments and capacity. Draft a roadmap change for review and name the tradeoff."
             }
@@ -3672,7 +3675,11 @@ impl ResultNote {
                     }
                     if !part.done {
                         let mut outcomes = h_flex().gap_1();
-                        for (worked, label) in [(true, "Worked"), (false, "Didn’t work")] {
+                        for (worked, label) in if finding.category == ownership::Category::Revenue {
+                            [(true, "Validated"), (false, "Ruled out")]
+                        } else {
+                            [(true, "Worked"), (false, "Didn’t work")]
+                        } {
                             outcomes = outcomes.child(
                                 button(label, label, finding.outcome(index, worked))
                                     .toggle_state(watch.outcome(finding) == Some(worked)),

@@ -116,6 +116,14 @@ pub struct Section {
     pub(crate) prior_turns: Vec<(String, Option<String>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) commitments: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) resolutions: Vec<(String, DateTime<Utc>)>,
+    #[cfg(target_os = "macos")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) handoffs: Vec<crate::codex_work::follow_through::Handoff>,
+    #[cfg(target_os = "macos")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) draft: Option<crate::codex_work::follow_through::Draft>,
     #[serde(skip)]
     pub(crate) replace_selection: bool,
     #[cfg(target_os = "macos")]

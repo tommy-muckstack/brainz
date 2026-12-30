@@ -360,7 +360,7 @@ pub fn init(avatar: fn(&mut App) -> Option<AnyWindowHandle>, cx: &mut App) {
                     Err(error) => log::warn!("brainz: avatar calendar refresh failed: {error:#}"),
                 }
             }
-            if (prefs.prep || prefs.followups)
+            if (prefs.prep || prefs.followups || prefs.weekly_topic.is_some())
                 && let Some((brain, root)) = pair
             {
                 cx.background_spawn(async move {
@@ -1540,6 +1540,7 @@ pub struct MenuView {
     dot_editor: Entity<Editor>,
     dot_expanded: bool,
     show_decisions: bool,
+    show_follow_through: bool,
     observing: Option<uuid::Uuid>,
     dot_error: Option<String>,
     dot_feedback: Option<&'static str>,
@@ -1835,6 +1836,7 @@ impl MenuView {
             dot_editor,
             dot_expanded: !section_collapsed("work", cx),
             show_decisions: false,
+            show_follow_through: false,
             observing: None,
             dot_error: None,
             dot_feedback: None,

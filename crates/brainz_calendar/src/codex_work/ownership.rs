@@ -88,6 +88,7 @@ pub(crate) enum Category {
     Discovery,
     Quality,
     Strategy,
+    Revenue,
 }
 
 impl Category {
@@ -99,6 +100,7 @@ impl Category {
             Self::Discovery => "Discovery",
             Self::Quality => "QA",
             Self::Strategy => "Roadmap",
+            Self::Revenue => "Revenue",
         }
     }
 }
@@ -280,7 +282,37 @@ impl Proposal {
             .iter()
             .filter(|citation| !citation.reference)
             .count() as i32;
-        let priority = (direct && vote >= 0) || demand + i32::from(vote) >= 3;
+        let priority = if self.category == Category::Revenue {
+            let commercial = evidence
+                .iter()
+                .filter(|citation| {
+                    !citation.reference
+                        && normalize(&citation.quote).split_whitespace().any(|word| {
+                            matches!(
+                                word,
+                                "renew"
+                                    | "renewal"
+                                    | "renewals"
+                                    | "churn"
+                                    | "upgrade"
+                                    | "upgrades"
+                                    | "expansion"
+                                    | "downgrade"
+                                    | "cancellation"
+                                    | "cancel"
+                                    | "revenue"
+                                    | "paid"
+                                    | "conversion"
+                                    | "arr"
+                                    | "mrr"
+                            )
+                        })
+                })
+                .count();
+            commercial >= 2 && demand >= 3 && vote >= 0
+        } else {
+            (direct && vote >= 0) || demand + i32::from(vote) >= 3
+        };
         Some(Finding {
             category: self.category,
             theme: self.theme,
@@ -739,6 +771,7 @@ launch: check verified rollout, eligible vs exposed population, event freshness,
 customer: tie a specific request to an account. Only draft customer outreach if that account's access is confirmed. Otherwise prepare an internal verification request.
 discovery: identify repeating friction and missing segments. Draft a past-behavior interview question and a cheap test between two explanations.
 quality: turn acceptance gaps into staging steps with synthetic data, expected vs actual, edge case and local evidence needed. Label unrun checks.
+revenue: look for recurring customer friction connected to explicit renewal risk, paid conversion loss, or a concrete expansion request. Require three independent records and quote explicit commercial evidence in at least two. Distinguish measured outcomes from hypotheses. Never estimate dollars, infer willingness to pay or equate usage with payment. Draft one small validation step with a success measure and counterevidence.
 strategy: compare priorities with confirmed constraints. Draft a cut, delay or no-build alternative and what it would displace.
 For a concrete UI improvement give a task and success criterion in the draft and produce a clickable prototype automatically. Include an end screen without choices and a path to completion from every screen. Use plain labels and flows with synthetic examples, 2-6 reachable screens, up to 3 labelled choices per screen pointing to zero-based screen indexes. Plain text only, no links, code or identifiers. Otherwise prototype is []. Keep theme under 80 characters, draft under 900 characters."#;
 
@@ -1167,6 +1200,38 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn revenue_needs_independent_commercial_evidence() -> Result<()> {
+        let mut sources = evidence(3);
+        let mut weak = finding(3);
+        weak.category = Category::Revenue;
+        assert!(
+            !weak
+                .verify(&sources, &HashMap::new())
+                .context("proposal")?
+                .priority
+        );
+        let mut strong = finding(3);
+        strong.category = Category::Revenue;
+        for (index, (source, reference)) in sources
+            .iter_mut()
+            .zip(&mut strong.evidence)
+            .take(2)
+            .enumerate()
+        {
+            let quote = format!("Account {index} may cancel at renewal due to missing export");
+            source.text.push_str(&format!("\n{quote}"));
+            reference.quote = quote;
+        }
+        assert!(
+            strong
+                .verify(&sources, &HashMap::new())
+                .context("proposal")?
+                .priority
+        );
+        Ok(())
     }
 
     fn queue(root: &Path, jobs: Vec<Job>) -> Result<Queue> {
