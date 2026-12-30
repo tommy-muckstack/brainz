@@ -2943,10 +2943,13 @@ mod tests {
             })
         };
         open("Agenda.md", host_cx).await.expect("agenda");
+        let mut event = crate::capture_menu::tests::event("codex", chrono::Local::now(), 30, false);
+        event.attendees = 1;
+        event.has_other_attendees = Some(true);
         let (menu, menu_cx) = cx.add_window_view(|window, cx| {
             MenuView::new(
                 Some(brain.clone()),
-                vec![],
+                vec![event],
                 vec![],
                 vec![],
                 brain.join("dot-work"),

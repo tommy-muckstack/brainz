@@ -101,6 +101,15 @@ struct Capture {
     captured: DateTime<Local>,
 }
 
+impl CaptureKind {
+    fn can_trash(self, path: &Path) -> bool {
+        match self {
+            Self::Screenshot => screenshot_file(path),
+            Self::Recording => path.is_absolute() && path.ends_with("Screen.mp4"),
+        }
+    }
+}
+
 fn screenshot_file(path: &Path) -> bool {
     path.is_absolute()
         && path
@@ -2911,8 +2920,6 @@ impl MenuView {
                 let group = SharedString::from(format!("brainz-capture-tile-{index}"));
                 let file = capture.file.clone();
                 let selected_for_trash = self.confirm_trash.as_ref() == Some(&file);
-                let screenshot_can_trash =
-                    capture.kind == CaptureKind::Screenshot && screenshot_file(&file);
                 let file_name = file
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned());
@@ -2974,27 +2981,29 @@ impl MenuView {
                             .p_0p5()
                             .rounded_md()
                             .bg(colors.elevated_surface_background)
-                            .when(screenshot_can_trash, |this| {
+                            .when(capture.kind.can_trash(&file), |this| {
+                                let target = file.clone();
                                 this.child(
-                                    IconButton::new(
-                                        ("brainz-capture-trash", index),
-                                        IconName::Trash,
-                                    )
-                                    .icon_size(IconSize::XSmall)
-                                    .tab_index(0_isize)
-                                    .aria_label(format!("Move {} to Trash", capture.title))
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if !this.trashing {
-                                                this.confirm_trash = this
-                                                    .captures
-                                                    .get(index)
-                                                    .map(|capture| capture.file.clone());
-                                                cx.notify();
-                                            }
-                                        },
-                                    )),
+                                    div()
+                                        .debug_selector(move || format!("capture-trash-{index}"))
+                                        .child(
+                                            IconButton::new(
+                                                ("brainz-capture-trash", index),
+                                                IconName::Trash,
+                                            )
+                                            .icon_size(IconSize::XSmall)
+                                            .tab_index(0_isize)
+                                            .aria_label(format!("Move {} to Trash", capture.title))
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if !this.trashing {
+                                                        this.confirm_trash = Some(target.clone());
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            ),
+                                        ),
                                 )
                             })
                             .child(
@@ -3081,19 +3090,23 @@ impl MenuView {
                                             ),
                                         )
                                         .child(
-                                            Button::new(
-                                                ("brainz-capture-trash-confirm", index),
-                                                "Trash",
-                                            )
-                                            .size(ButtonSize::Compact)
-                                            .tab_index(0_isize)
-                                            .disabled(self.trashing)
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.trash_screenshot(cx);
-                                                }),
-                                            ),
+                                            div()
+                                                .debug_selector(move || {
+                                                    format!("confirm-trash-{index}")
+                                                })
+                                                .child(
+                                                    Button::new(
+                                                        ("brainz-capture-trash-confirm", index),
+                                                        "Trash",
+                                                    )
+                                                    .size(ButtonSize::Compact)
+                                                    .tab_index(0_isize)
+                                                    .disabled(self.trashing)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.trash_capture(cx);
+                                                    })),
+                                                ),
                                         ),
                                 ),
                         )
@@ -3236,7 +3249,8 @@ impl MenuView {
                         )
                     })
                     .when(
-                        screenshot_can_trash
+                        capture.kind == CaptureKind::Screenshot
+                            && screenshot_file(&capture.file)
                             && capture.ocr_text.is_some()
                             && self
                                 .dot_inbox
@@ -3274,7 +3288,7 @@ impl MenuView {
             }))
     }
 
-    fn trash_screenshot(&mut self, cx: &mut Context<Self>) {
+    fn trash_capture(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.confirm_trash.clone() else {
             return;
         };
@@ -3282,7 +3296,7 @@ impl MenuView {
             || !self
                 .captures
                 .iter()
-                .any(|capture| capture.file == path && capture.kind == CaptureKind::Screenshot)
+                .any(|capture| capture.file == path && capture.kind.can_trash(&path))
         {
             return;
         }
@@ -3294,14 +3308,13 @@ impl MenuView {
             let result = cx
                 .background_spawn(async move {
                     anyhow::ensure!(
-                        screenshot_file(&check_path)
-                            && filesystem
-                                .metadata(&check_path)
-                                .await?
-                                .is_some_and(|metadata| !metadata.is_symlink
-                                    && !metadata.is_dir
-                                    && !metadata.is_fifo),
-                        "This is no longer a screenshot file",
+                        filesystem
+                            .metadata(&check_path)
+                            .await?
+                            .is_some_and(|metadata| !metadata.is_symlink
+                                && !metadata.is_dir
+                                && !metadata.is_fifo),
+                        "This is no longer a regular capture file",
                     );
                     filesystem
                         .trash(&check_path, fs::RemoveOptions::default())
@@ -3318,7 +3331,7 @@ impl MenuView {
                         this.error = None;
                     }
                     Err(error) => {
-                        this.error = Some(format!("Couldn't move screenshot to Trash: {error:#}"))
+                        this.error = Some(format!("Couldn't move capture to Trash: {error:#}"))
                     }
                 }
                 cx.notify();
@@ -5907,12 +5920,13 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn trash_requires_a_confirmed_screenshot_and_preserves_related_files(
+    async fn trash_requires_confirmation_and_preserves_audio_and_related_files(
         cx: &mut gpui::TestAppContext,
     ) {
         let filesystem = fs::FakeFs::new(cx.executor());
         filesystem.insert_tree("/sample", serde_json::json!({
-            "shot.png": "disposable", "thumbnail.png": "preview", "shot.md": "export", "clip.mov": "recording"
+            "shot.png": "disposable", "thumbnail.png": "preview", "shot.md": "export", "Meeting.m4a": "audio",
+            "Screen.mp4": "video", "Text.md": "transcript", "Poster.png": "poster"
         })).await;
         cx.update(|cx| {
             let settings = settings::SettingsStore::test(cx);
@@ -5920,12 +5934,23 @@ mod tests {
             cx.set_global(db::AppDatabase::test_new());
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             editor::init(cx);
+            cx.set_reduce_motion(true);
             <dyn Fs>::set_global(filesystem.clone(), cx);
         });
         let directory = tempfile::tempdir().expect("temporary Dot application data");
         let shot = PathBuf::from("/sample/shot.png");
-        let clip = PathBuf::from("/sample/clip.mov");
+        let clip = PathBuf::from("/sample/Meeting.m4a");
+        let video = PathBuf::from("/sample/Screen.mp4");
         let captures = vec![
+            Capture {
+                transcript: None,
+                ocr_text: None,
+                kind: CaptureKind::Recording,
+                file: video.clone(),
+                thumbnail: None,
+                title: "Screen recording".into(),
+                captured: at(9, 10),
+            },
             Capture {
                 transcript: None,
                 ocr_text: None,
@@ -5963,13 +5988,33 @@ mod tests {
         assert!(cx.debug_bounds("section-stickies").is_some());
         assert!(cx.debug_bounds("section-captures").is_some());
         menu.update(cx, |menu, cx| {
-            menu.trash_screenshot(cx);
+            menu.trash_capture(cx);
             assert!(!menu.trashing);
             menu.confirm_trash = Some(clip.clone());
-            menu.trash_screenshot(cx);
+            menu.trash_capture(cx);
             assert!(!menu.trashing);
+            menu.confirm_trash = None;
+        });
+        assert!(cx.debug_bounds("capture-trash-2").is_none());
+        let trash = cx
+            .debug_bounds("capture-trash-0")
+            .expect("video trash button");
+        cx.simulate_click(trash.center(), Default::default());
+        cx.run_until_parked();
+        assert!(filesystem.is_file(&video).await);
+        menu.read_with(cx, |menu, _| {
+            assert_eq!(menu.confirm_trash.as_ref(), Some(&video))
+        });
+        let confirm = cx
+            .debug_bounds("confirm-trash-0")
+            .expect("confirm video trash");
+        cx.simulate_click(confirm.center(), Default::default());
+        cx.run_until_parked();
+        assert!(!filesystem.is_file(&video).await);
+        assert!(filesystem.is_file(&shot).await);
+        menu.update(cx, |menu, cx| {
             menu.confirm_trash = Some(shot.clone());
-            menu.trash_screenshot(cx);
+            menu.trash_capture(cx);
         });
         cx.run_until_parked();
         menu.read_with(cx, |menu, _| {
@@ -5985,14 +6030,25 @@ mod tests {
         for path in [
             "/sample/thumbnail.png",
             "/sample/shot.md",
-            "/sample/clip.mov",
+            "/sample/Meeting.m4a",
+            "/sample/Poster.png",
+            "/sample/Text.md",
         ] {
             assert!(filesystem.is_file(Path::new(path)).await);
         }
     }
 
     #[test]
-    fn only_absolute_screenshot_paths_can_be_trashed() {
+    fn trash_accepts_only_absolute_screenshots_and_screen_recordings() {
+        assert!(CaptureKind::Recording.can_trash(Path::new("/sample/Screen.mp4")));
+        for path in [
+            "Screen.mp4",
+            "/sample/Meeting.m4a",
+            "/sample/export.mp4",
+            "/sample/clip.mov",
+        ] {
+            assert!(!CaptureKind::Recording.can_trash(Path::new(path)));
+        }
         assert!(screenshot_file(Path::new("/tmp/sample.PNG")));
         for path in [
             "../sample.png",

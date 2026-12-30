@@ -37,6 +37,11 @@ editor clears the previous text and reads the edited image again.
 
 ## Find and reuse captures
 
+In the avatar drawer, click the trash icon on a screenshot or screen video,
+then choose **Trash** to move the file to the Mac Trash. **Cancel** keeps it.
+Transcripts, thumbnails and exported copies stay in place. This control
+doesn’t appear on meeting audio.
+
 Open **Captures → View all** in the avatar drawer to see every retained
 capture for the current Brain. Unpaired captures have their own local library.
 Filter by shots, videos or meetings. Press **⌘F** to search by date, title,
@@ -150,6 +155,21 @@ The preview appears below the current line. Click it to reveal the full-size
 PNG in Finder or hover and choose × to remove it from the document. These
 copies stay on this Mac. To send an image with a question, use the chat
 composer. Removing a preview keeps the file available for undo.
+
+### Acting on a recap
+
+For shared recordings, the built-in worker uses the saved notes and transcript
+to write a recap in the meeting brief, even if you skipped meeting prep.
+Under **Action items**, mark a task as yours with `- [ ] me: Write the launch plan`.
+The recap offers one shortcut at a time for eligible open tasks. The shortcut
+itself creates no alert.
+
+- **Draft in chat** fills in a prompt you can edit before submitting.
+- For a task such as `- [ ] me: File a Jira ticket for video playback`,
+  **Prepare Jira ticket** starts a connected task in Work with that line.
+  Review the proposed issue in **Needs you** before it goes to Jira.
+
+Both leave the checkbox open. Check it when the work is done.
 
 ### Where the note goes
 

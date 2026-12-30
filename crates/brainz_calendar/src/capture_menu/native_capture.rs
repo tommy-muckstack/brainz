@@ -541,10 +541,9 @@ pub(crate) fn recording_text(brain: &Path, id: Uuid) -> Option<String> {
     read_private(&path, 1_000_000).filter(|text| !text.trim().is_empty())
 }
 
-/// Starts the recap as soon as the meeting note is in the Brain, so the
-/// summary, decisions and action items are waiting instead of a button to
-/// press. Recordings kept on this Mac only get no recap.
-fn start_recap(
+/// Only the bridge can open and update the shared note by path. The
+/// built-in worker needs the recording evidence attached to its brief.
+fn start_bridge_recap(
     brain: &Path,
     title: &str,
     guests: &[String],
@@ -563,6 +562,9 @@ fn start_recap(
         Some(brain),
     )?;
     let (root, mode) = projects.route(dot_work::root());
+    if mode != dot_work::Mode::Bridge {
+        return Ok(false);
+    }
     let instruction = super::recap_instruction(
         title,
         &start.format("%a %b %-d, %-I:%M %p").to_string(),
@@ -622,11 +624,6 @@ fn link_recording(
     meeting.duration_seconds = entry.duration_seconds;
     let notes = read_private(&folder.join("Notes.md"), 256_000).unwrap_or_default();
     codex_work::snapshot(&root)?;
-    // Check before attaching. Attaching creates a notes-only document even
-    // when no Brief was requested or prepared.
-    let has_brief = codex_work::meeting::recording_brief(&root, &meeting.key)?
-        .0
-        .is_some();
     // capture.json stores duration, but only active.json has the live caption flag.
     // Use the saved transcript immediately, before the full audio pass finishes.
     let scorecard = meeting
@@ -642,7 +639,7 @@ fn link_recording(
             coach.finish(&text)
         });
     codex_work::meeting::attach_recording(&root, meeting.clone(), notes, scorecard)?;
-    Ok(has_brief.then_some((root, meeting)))
+    Ok(Some((root, meeting)))
 }
 
 fn recap_evidence(folder: &Path) -> Option<String> {
@@ -1219,7 +1216,7 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
                     if let Some((root, linked)) = link_recording(brain,meeting,file).log_err().flatten() {
                         recapped = recap_brief(root, brain, linked, file, &executor).log_err().is_some();
                     } else if let Some((title, guests, start)) = &recap {
-                        recapped = start_recap(brain, title, guests, *start, file)
+                        recapped = start_bridge_recap(brain, title, guests, *start, file)
                             .log_err()
                             .unwrap_or(false);
                     }
