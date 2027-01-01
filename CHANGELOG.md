@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.147 (2027-01-01)
+
 ### Added
 
 - Work while I'm away: choose up to four suggested tasks and Brainz prepares private drafts for you to review. It never posts, sends or files anything from this list.
