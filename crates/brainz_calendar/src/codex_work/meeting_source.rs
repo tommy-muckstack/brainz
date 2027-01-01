@@ -30,10 +30,72 @@ fn retry_notes(request: &str) -> bool {
     )
 }
 
+fn brain_search(text: &str) -> bool {
+    let text = text.to_lowercase().replace('’', "'");
+    if !proactive::search_allowed(&text)
+        || [
+            "do not ",
+            "don't ",
+            "never ",
+            "without ",
+            "no access",
+            "no connectors",
+            "where did you save",
+            "where did you actually save",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase))
+    {
+        return false;
+    }
+    // "Save this so we can pull from it next time" asks for a write,
+    // not a search of the interviewer's other notes.
+    if meeting::save_request(&text)
+        && ![
+            "search ",
+            "look up ",
+            "read ",
+            "pull from my brain",
+            "pull from the brain",
+            "find in ",
+            "retrieve ",
+        ]
+        .iter()
+        .any(|verb| text.contains(verb))
+    {
+        return false;
+    }
+    let words = super::commitments::normalized(&text);
+    let has = |keywords: &[&str]| {
+        words
+            .split_whitespace()
+            .any(|word| keywords.contains(&word))
+    };
+    (has(&["brain", "brainz"]) || text.contains(".md"))
+        && has(&[
+            "read",
+            "search",
+            "lookup",
+            "check",
+            "pull",
+            "find",
+            "use",
+            "fetch",
+            "retrieve",
+            "consult",
+            "look",
+            "load",
+            "open",
+            "summarize",
+            "compare",
+        ])
+}
+
 fn query(job: &Job) -> Option<String> {
     // A deliberate request can supply evidence to a text-only lead. Never give
     // reviewers, automatic prompts or generated instructions a way to opt in.
-    if job.automatic.is_some()
+    if job.work.away.is_some()
+        || job.automatic.is_some()
         || job.monitor.is_some()
         || job.actions()
         || job.connector_task
@@ -54,6 +116,9 @@ fn query(job: &Job) -> Option<String> {
     } else {
         &first
     };
+    if meeting::manual(job) && brain_search(latest) && proactive::search_allowed(&first) {
+        return Some(latest.clone());
+    }
     let text = latest.to_lowercase();
     let request = format!("{first} {latest}").to_lowercase();
     if [
@@ -260,6 +325,9 @@ pub(super) fn prepare(root: &Path, job: &mut Job) -> Result<Option<Answer>> {
             ..Default::default()
         }));
     };
+    if meeting::manual(job) && brain_search(&request) {
+        return supply(job, None, &request, access, native_capture::recording_text);
+    }
     let mut linked = job.work.meeting.as_ref();
     if let Some(id) = linked.and_then(meeting::task_id) {
         if proactive::time_off_subject(&request).is_none()
@@ -334,7 +402,9 @@ fn supply(
         }));
     }
     job.tools.approved = None;
-    let notes = if let Some(name) = proactive::time_off_subject(&query) {
+    let notes = if event.is_none() && meeting::manual(job) && brain_search(&query) {
+        proactive::requested_notes(brain, &query)
+    } else if let Some(name) = proactive::time_off_subject(&query) {
         proactive::time_off_notes(brain, &name)
     } else {
         proactive::matching_notes(brain, &query)
@@ -525,6 +595,65 @@ mod tests {
         assert!(query(&job).is_some());
         job.monitor = Some(Uuid::new_v4());
         assert!(query(&job).is_none());
+    }
+
+    #[test]
+    fn requested_brain_files_use_the_notes_grant_without_a_transcript() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let brain = directory.path().canonicalize()?;
+        let name = "AI PM Interview Template.md";
+        std::fs::write(
+            brain.join(name),
+            "Ask about internal evaluation thresholds.",
+        )?;
+        std::fs::write(brain.join("Private.md"), "Other meeting text.")?;
+        let request = format!("Read {name} from my Brain.");
+        let mut job = worker(&request);
+        job.brain = Some(brain.clone());
+        job.work.prep_key = Some("live:question:one".into());
+        job.work.meeting = brief("Interview", 45).work.meeting;
+        assert_eq!(query(&job), Some(request.clone()));
+        let call = supply(
+            &mut job,
+            None,
+            &request,
+            grants::Access::Review,
+            |_, _| unreachable!(),
+        )?
+        .and_then(|answer| answer.call)
+        .context("approval")?;
+        assert!(job.tools.meeting_context.is_none());
+        tools::review(&mut job, call)?;
+        job.tools.approve()?;
+        assert!(
+            supply(
+                &mut job,
+                None,
+                &request,
+                grants::Access::Review,
+                |_, _| unreachable!()
+            )?
+            .is_none()
+        );
+        let evidence = job
+            .tools
+            .meeting_context
+            .as_deref()
+            .context("missing evidence")?;
+        assert!(
+            evidence.contains(name)
+                && evidence.contains("evaluation thresholds")
+                && !evidence.contains("Other meeting")
+        );
+        assert!(!serde_json::to_string(&job)?.contains("evaluation thresholds"));
+        assert!(brain_search("Pull the interview template from my Brain"));
+        assert!(!brain_search("Do not search my Brain"));
+        assert!(!brain_search(
+            "Store back to the brain these questions so we can pull from it next time."
+        ));
+        assert!(proactive::requested_notes(&brain, "Read ../Private.md")?.is_none());
+        assert!(proactive::requested_notes(&brain, "Read missing.md")?.is_none());
+        Ok(())
     }
 
     #[test]

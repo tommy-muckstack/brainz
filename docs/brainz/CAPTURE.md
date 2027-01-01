@@ -37,6 +37,11 @@ editor clears the previous text and reads the edited image again.
 
 ## Find and reuse captures
 
+In the avatar drawer, click the trash icon on a screenshot or screen video,
+then choose **Trash** to move the file to the Mac Trash. **Cancel** keeps it.
+Transcripts, thumbnails and exported copies stay in place. This control
+doesn’t appear on meeting audio.
+
 Open **Captures → View all** in the avatar drawer to see every retained
 capture for the current Brain. Unpaired captures have their own local library.
 Filter by shots, videos or meetings. Press **⌘F** to search by date, title,
@@ -150,6 +155,123 @@ The preview appears below the current line. Click it to reveal the full-size
 PNG in Finder or hover and choose × to remove it from the document. These
 copies stay on this Mac. To send an image with a question, use the chat
 composer. Removing a preview keeps the file available for undo.
+
+### Acting on a recap
+
+For shared recordings, the built-in worker uses the saved notes and transcript
+to write a recap in the meeting brief, even if you skipped meeting prep.
+With Codex selected, this uses your existing sign-in. The worker reads
+through the end of the supplied transcript for corrections, cancellations
+and work completed on the call. A meeting can produce zero suggestions.
+
+Brainz checks each proposed personal task against a quote from your own
+speech or explicitly marked notes. **To-Do → Suggested** shows up to two
+from a call and three total from the last seven days. Hover over the meeting
+name for the quote. **Add** writes the task to your board. **Dismiss** hides
+the matching suggestion for 30 days. Neither action changes the recap.
+
+Under **Crew settings → Connector access**, **Brain notes → Auto-read**
+allows relevant excerpts from the paired Brain. Select **Meeting context**
+for each additional attached repository you want to include, such as
+`personal`. The worker uses these excerpts to recognize terms and skip
+duplicate or completed work. A task still needs evidence from the call.
+
+Enable **Crew settings → Background work → Meeting follow-ups** to let
+Brainz prepare a private draft for the first verified task in a new recap
+when it can produce a concrete deliverable. This respects quiet hours,
+the daily limit and your review preferences. Drafting cannot send a
+message or create a ticket.
+
+You can also mark a task as yours under **Action items** with
+`- [ ] me: Write the launch plan`.
+The recap offers one shortcut at a time for eligible open tasks. The shortcut
+itself creates no alert.
+
+- **Draft in chat** fills in a prompt you can edit before submitting.
+- For a task such as `- [ ] me: File a Jira ticket for video playback`,
+  **Prepare Jira ticket** starts a connected task in Work with that line.
+  Review the proposed issue in **Needs you** before it goes to Jira.
+
+Both leave the checkbox open. Check it when the work is done.
+
+### Work while I’m away
+
+Open **Work → Work while I’m away** to review up to 12 suggestions. Brainz
+starts with open **Today** items in priority order, then checks verified
+personal commitments from the last seven days in the selected project.
+It looks for work it can draft, such as an analysis, a launch update or
+a ticket description. It skips matching active work and recent results.
+
+Choose up to four items and select **Let Brainz work**. Brainz checks the
+list again and applies your daily worker limit. You can close the drawer.
+Leave Brainz running and your Mac awake. Expand **Away work** to review
+the latest batch. Each result also appears in Work.
+
+The worker receives the selected item and its source context. With
+**Auto-read** for Brain notes, it can also use matching excerpts from the
+paired Brain. These drafts leave the board and meeting checkboxes alone.
+Brainz does not post, send or file anything for this batch.
+
+### Teach Brainz once
+
+Open **Crew settings → Teach Brainz once** to save, edit or remove a
+topic and instruction. You can also start from a correction typed in a
+task chat or while steering a task. Review the text and choose **Save
+instruction**. Saving leaves the original message unsent.
+
+For example, use the topic `trial conversion` and the instruction
+“Exclude internal accounts. Compare mature cohorts by acquisition channel.”
+All topic words must match the task title or request. The worker receives
+up to three matching instructions, most specific first. A direct request
+takes priority. These preferences stay on this Mac for this Brain and
+do not grant access to any source. Meeting recaps and monitors skip them.
+
+### Reviewing follow-through
+
+Expand **Work** in the avatar. The active card says **Needs approval** when
+there is a specific operation to authorize and **Needs a decision** for a
+question. Open **Follow-through** (labeled **Ready for review** when drafts
+are available) to see private work, replies and impact for the current
+project. This panel adds no notification.
+
+- **Review** opens the draft in the original brief. **Used**, **Saved 15m**
+  and **Saved 30m** record that the draft was useful. Only the timed choices
+  add to the self-reported savings estimate. **Skip** removes it from review.
+  None of these choices completes the underlying task.
+- One skipped draft or two revised drafts make Brainz ask first next time.
+  Two skips suppress similar drafts. These signals last 30 days. Explicit
+  rules take precedence. **Reset learning** clears the learned preferences.
+- **Waiting on others** requires a named speaker's own promise to deliver
+  something to you. Hover for the quote. Brainz checks later recaps from the
+  same series for a matching delivery. Confirm with **Received**. No reminder
+  is sent to the speaker. The next brief can compare the last six meetings'
+  commitments with new evidence. Unnamed speakers stay out of this list.
+- **Impact** counts private drafts, reviews, reported savings and completed
+  personal recap checkboxes from the last 30 days. Completion time runs from
+  meeting start to check-off. Reopening a checkbox removes that completion.
+  The to-do rate counts Add choices among Add and Dismiss across this Brain.
+  The revenue count covers retained findings with your validation feedback.
+  These figures stay local. They do not estimate revenue or score employees.
+
+**Research after meetings** in **Crew settings → Connector access** is
+optional. With **Meeting follow-ups** enabled, a verified investigation can
+use up to three supported reads from connectors you set to **Auto-read**.
+Examples include Jira issues, saved analytics reports and email searches.
+Review-only connectors are excluded. Ordinary ticket and message drafts
+remain tool-free. Private repository excerpts stay out of the tool-calling
+step.
+
+After three similar report or analysis requests in 30 days, the panel can
+offer **Schedule weekly report**. Confirm to draft one private report on
+Fridays from 3 PM local time while Brainz is running. It uses matching notes
+across the paired Brain with **Brain notes → Auto-read** enabled. It skips
+empty or unchanged evidence. Use **Stop weekly report** to turn it off.
+
+For commercial signals, open **Crew settings → Product discovery** and choose
+a focus and sources. A **Revenue** finding needs three independent records,
+explicit commercial language in at least two, and a second review for
+materiality and contradictory evidence. Mark it **Validated** or **Ruled
+out** when you have checked the hypothesis.
 
 ### Where the note goes
 

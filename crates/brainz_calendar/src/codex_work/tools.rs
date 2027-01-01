@@ -309,6 +309,9 @@ pub(super) async fn discover(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
         !local || job.tools.approved.is_none(),
         "Capture workspace changed"
     );
+    if super::follow_through::investigation(job) {
+        super::integrations::discover(root, job, &mut catalog).await?;
+    }
     if job.actions() {
         if !job.product_research() {
             catalog.extend(super::actions::catalog());
@@ -602,12 +605,18 @@ pub(super) async fn interview_context(
 
 async fn discover_remote(root: &Path, job: &mut Job) -> Result<Vec<Value>> {
     let market = job.market_topic().is_some();
+    let research = super::follow_through::investigation(job)
+        .then(|| super::grants::Grants::load_for(root, job.provider))
+        .transpose()?;
     // Recruiting tools are available only through invitation-bound lookups.
     let enabled = |name: &str| {
         !matches!(
             crate::mcp::connector_key(name).as_str(),
             "greenhouse" | "brighthire"
         ) && (!market || super::market::source(name))
+            && research
+                .as_ref()
+                .is_none_or(|grants| grants.access(name) == Some(super::grants::Access::Research))
     };
     if job.slack_draft() || !job.tools.servers.iter().any(|name| enabled(name)) {
         return Ok(Vec::new());

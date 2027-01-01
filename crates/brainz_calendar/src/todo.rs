@@ -378,6 +378,7 @@ pub(crate) fn suggestions_relative(board: &str) -> String {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Suggestion {
+    pub(crate) meeting: Option<(String, String)>,
     /// The trimmed line, so Add and Delete remove exactly this one.
     pub(crate) raw: String,
     pub(crate) title: String,
@@ -389,6 +390,7 @@ fn parse_suggestions(text: &str) -> Vec<Suggestion> {
             let raw = line.trim();
             let title = raw.strip_prefix("- [ ] ")?.trim();
             (!title.is_empty()).then(|| Suggestion {
+                meeting: None,
                 raw: raw.to_owned(),
                 title: title.to_owned(),
             })
@@ -783,12 +785,24 @@ impl TodoView {
             let (result, loops, file_missing, suggestions) = cx
                 .background_spawn(async move {
                     let file_missing = !path.exists();
-                    (
-                        load_board(&path),
-                        load_loops(&repo),
-                        file_missing,
-                        load_suggestions(&suggestions_path),
-                    )
+                    let board = load_board(&path);
+                    let suggestions = load_suggestions(&suggestions_path);
+                    #[cfg(target_os = "macos")]
+                    let suggestions = {
+                        let mut suggestions = suggestions;
+                        if let Ok(board) = &board
+                            && let Some(reviewed) = crate::codex_work::commitments::suggestions(
+                                &repo,
+                                board,
+                                &suggestions,
+                            )
+                            .log_err()
+                        {
+                            suggestions.extend(reviewed);
+                        }
+                        suggestions
+                    };
+                    (board, load_loops(&repo), file_missing, suggestions)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -826,12 +840,35 @@ impl TodoView {
         cx.notify();
         let board = self.path.clone();
         let suggestions = self.suggestions_path.clone();
+        #[cfg(target_os = "macos")]
+        let brain = self.repo.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
                     let _serialised = BOARD_LOCK
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    #[cfg(target_os = "macos")]
+                    if suggestion.meeting.is_some() {
+                        use crate::codex_work::commitments;
+                        let text = read_board_text(&board)?;
+                        let current = parse_board(&text);
+                        let available = commitments::suggestions(
+                            &brain,
+                            &current,
+                            &load_suggestions(&suggestions),
+                        )?;
+                        anyhow::ensure!(available.contains(&suggestion), STALE_BOARD);
+                        if add {
+                            let output = open_loops::insert_board_line(
+                                &text,
+                                &format!("- [ ] {}", suggestion.title),
+                                true,
+                            );
+                            write_board_text(&board, &output)?;
+                        }
+                        return commitments::resolve(&brain, &suggestion.title, add);
+                    }
                     let text = std::fs::read_to_string(&suggestions)
                         .with_context(|| format!("reading {}", suggestions.display()))?;
                     let remaining = remove_suggestion(&text, &suggestion.raw)?;
@@ -878,7 +915,19 @@ impl TodoView {
         for (ix, suggestion) in self.suggestions.iter().enumerate() {
             tiles.push(suggestion_tile(
                 ("brainz-todo-suggested", ix),
-                source(IconName::Sparkle, "Suggested".into(), Color::Accent),
+                if let Some((meeting, quote)) = &suggestion.meeting {
+                    div()
+                        .id(("recap-evidence", ix))
+                        .tooltip(Tooltip::text(format!("{meeting}\n“{quote}”")))
+                        .child(source(
+                            IconName::BrainzCalendar,
+                            meeting.clone(),
+                            Color::Accent,
+                        ))
+                        .into_any_element()
+                } else {
+                    source(IconName::Sparkle, "Suggested".into(), Color::Accent)
+                },
                 markdown::markdown_to_plain_text(&suggestion.title),
                 None,
                 Button::new(("brainz-todo-suggested-add", ix), "Add")
@@ -887,11 +936,18 @@ impl TodoView {
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.resolve_suggestion(ix, true, cx)),
                     ),
-                Button::new(("brainz-todo-suggested-delete", ix), "Delete")
-                    .label_size(LabelSize::Small)
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.resolve_suggestion(ix, false, cx)),
-                    ),
+                Button::new(
+                    ("brainz-todo-suggested-delete", ix),
+                    if suggestion.meeting.is_some() {
+                        "Dismiss"
+                    } else {
+                        "Delete"
+                    },
+                )
+                .label_size(LabelSize::Small)
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.resolve_suggestion(ix, false, cx)),
+                ),
                 cx,
             ));
         }

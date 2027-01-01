@@ -565,10 +565,27 @@ occurrence. The calendar label opens the meeting day. A recording without
 a unique calendar match has its own ad hoc brief. For a separate conversation,
 select the dotted **+**, type a title and choose **New topic**.
 
-The brief opens as a light document. Use **Contents** to jump to headings,
-notes, questions and follow-ups. Select text or use the pencil to open
-formatting tools. On small screens the outline and chat take the place of
-the page. Use their toolbar controls to return to the document.
+Move the pointer to the left edge of the brief to show **Contents**.
+Move away to hide it. The page and chat stay in place. The top-left
+button keeps the outline open until you toggle it again. On small screens
+the toolbar can switch between the page, outline and chat.
+
+In chat, drag a selection to the top or bottom edge to keep scrolling.
+Use **Copy** beside the author for the complete Markdown reply, including
+folded text, tables and sources. Questions also have a copy button.
+
+- **Find in Brain** searches the paired Brain by name or text. Click a
+  result to attach the note to your next message. You can remove it
+  before sending. Attach up to four files totaling 64 KB.
+- You can also ask “Pull the interview template from my Brain” or
+  “Read `Notes/Interview.md`”. This uses the Brain notes connector and
+  its read approval settings. Search results can be excerpts.
+- **Save to Brain** beneath a reply proposes an editable Markdown path.
+  Asking chat to save a new note also brings up the file controls. Review
+  the reply and choose **Create file**. If a file already exists, review
+  it and choose **Append**, **Replace file** or **Rename**. Save unsaved
+  editor changes first. The chat shows the verified local path. Click it
+  to open the file. Your usual Brain sync settings still apply.
 
 - **Ask Brainz** opens chat. Press Enter to ask or Shift-Enter for a new
   line. A solo question includes the selected section and recent items

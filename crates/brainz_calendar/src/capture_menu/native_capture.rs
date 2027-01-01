@@ -541,10 +541,9 @@ pub(crate) fn recording_text(brain: &Path, id: Uuid) -> Option<String> {
     read_private(&path, 1_000_000).filter(|text| !text.trim().is_empty())
 }
 
-/// Starts the recap as soon as the meeting note is in the Brain, so the
-/// summary, decisions and action items are waiting instead of a button to
-/// press. Recordings kept on this Mac only get no recap.
-fn start_recap(
+/// Only the bridge can open and update the shared note by path. The
+/// built-in worker needs the recording evidence attached to its brief.
+fn start_bridge_recap(
     brain: &Path,
     title: &str,
     guests: &[String],
@@ -563,6 +562,9 @@ fn start_recap(
         Some(brain),
     )?;
     let (root, mode) = projects.route(dot_work::root());
+    if mode != dot_work::Mode::Bridge {
+        return Ok(false);
+    }
     let instruction = super::recap_instruction(
         title,
         &start.format("%a %b %-d, %-I:%M %p").to_string(),
@@ -622,11 +624,6 @@ fn link_recording(
     meeting.duration_seconds = entry.duration_seconds;
     let notes = read_private(&folder.join("Notes.md"), 256_000).unwrap_or_default();
     codex_work::snapshot(&root)?;
-    // Check before attaching. Attaching creates a notes-only document even
-    // when no Brief was requested or prepared.
-    let has_brief = codex_work::meeting::recording_brief(&root, &meeting.key)?
-        .0
-        .is_some();
     // capture.json stores duration, but only active.json has the live caption flag.
     // Use the saved transcript immediately, before the full audio pass finishes.
     let scorecard = meeting
@@ -642,7 +639,7 @@ fn link_recording(
             coach.finish(&text)
         });
     codex_work::meeting::attach_recording(&root, meeting.clone(), notes, scorecard)?;
-    Ok(has_brief.then_some((root, meeting)))
+    Ok(Some((root, meeting)))
 }
 
 fn recap_evidence(folder: &Path) -> Option<String> {
@@ -1220,7 +1217,7 @@ fn trigger_named(kind: Kind, meeting: Option<dot_work::MeetingRef>, cx: &mut App
                     if let Some((root, linked)) = link_recording(brain,meeting,file).log_err().flatten() {
                         recapped = recap_brief(root, brain, linked, file, &executor).log_err().is_some();
                     } else if let Some((title, guests, start)) = &recap {
-                        recapped = start_recap(brain, title, guests, *start, file)
+                        recapped = start_bridge_recap(brain, title, guests, *start, file)
                             .log_err()
                             .unwrap_or(false);
                     }
@@ -1649,7 +1646,18 @@ impl<'a> Request<'a> {
         if !(18..=240).contains(&phrase.chars().count()) || phrase.contains(['\n', '\r']) {
             return None;
         }
+        if matches!(kind, "Task" | "Suggest") && codex_work::commitments::setup(phrase) {
+            return None;
+        }
         let lower = phrase.to_lowercase();
+        // Wait for the rest of the conversation before acting on a promise.
+        if kind == "Task"
+            && ["i'll ", "i’ll ", "i will ", "let me ", "i need to "]
+                .iter()
+                .any(|prefix| lower.starts_with(prefix))
+        {
+            return None;
+        }
         let category = match kind {
             "Lookup" => "research",
             "Calendar" => "calendar",
@@ -2839,6 +2847,9 @@ mod tests {
     fn only_a_bounded_local_task_can_prefill_a_review() {
         assert!(Request::parse("What is our deadline?").is_none());
         assert!(Request::parse("Task: draft").is_none());
+        assert!(Request::parse("Task: I’ll file a Jira ticket for export.").is_none());
+        assert!(Request::parse("Task: Can you share your screen now?").is_none());
+        assert!(Request::parse("Task: Can you file a Jira ticket for export?").is_some());
         assert!(
             Request::parse("Task: Draft a status update for the checkout rollout.")
                 .is_some_and(|request| request.actionable(false, false))

@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Added
+
+- Work while I'm away: choose up to four suggested tasks and Brainz prepares private drafts for you to review. It never posts, sends or files anything from this list.
+- Recaps suggest up to two to-dos per call, each backed by your own words. Add or dismiss them in your To-Do.
+- Follow-through shows drafts to review, what others promised you and the time you report saving.
+- Teach Brainz once: save an instruction for a topic and Brainz uses it on matching tasks.
+- Find Brain notes from a meeting brief's chat, attach them and save replies back to your Brain.
+- Move screen videos to the Trash from the avatar.
+- Optional research after meetings, using only connectors you set to Auto-read. It's off until you turn it on.
+
+### Improved
+
+- Brief contents stay hidden until you point at the left edge.
+- Selecting text in chat keeps scrolling at the edges, and every reply has a Copy button.
+- Shared recordings get a recap even if you skipped the meeting prep.
+
+### Fixed
+
+- Phrases like “let me share my screen” no longer turn into tasks.
+
 ## 0.1.146 (2026-12-24)
 
 ### Added

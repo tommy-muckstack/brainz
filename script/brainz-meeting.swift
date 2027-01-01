@@ -24,8 +24,15 @@ struct MeetingSignals {
                                        "review ", "share ", "send ", "follow up on ", "create ", "file ", "make a "]
     private static let research = ["look into ", "look up ", "check ", "find ", "pull ", "verify ", "get the "]
 
+    private static func inCallSetup(_ line: String) -> Bool {
+        let text = line.lowercased()
+        return ["share my screen", "share your screen", "share the screen", "sharing my screen",
+                "stop sharing", "unmute", "mute myself", "mute yourself", "turn on my camera",
+                "turn on your camera", "pull up my screen"].contains(where: text.contains)
+    }
+
     static func isTask(_ line: String, speaker: String) -> Bool {
-        guard (18...240).contains(line.count), line.split(separator: " ").count >= 5,
+        guard !inCallSetup(line), (18...240).contains(line.count), line.split(separator: " ").count >= 5,
               let request = request(line, speaker: speaker) else { return false }
         return (deliverables + research).contains(where: request.hasPrefix)
     }
@@ -36,7 +43,7 @@ struct MeetingSignals {
             line.split(whereSeparator: { ".!?\n".contains($0) }).map { $0.trimmingCharacters(in: .whitespaces) }
         }.filter { line in
             let text = line.lowercased()
-            return (14...300).contains(text.count) && seen.insert(text).inserted &&
+            return !inCallSetup(line) && (14...300).contains(text.count) && seen.insert(text).inserted &&
                 (isTask(line, speaker: "Me") || isTask(line, speaker: "Call") ||
                  ["we agreed", "we decided", "the decision", "next step", "deadline", "due by", "let’s go with", "let's go with"].contains(where: text.contains))
         }
@@ -67,7 +74,7 @@ struct MeetingSignals {
         // Only strip conversational lead-ins for factual questions. Keep the
         // stricter speaker, punctuation and prefix checks for starting work.
         let task = complete && Self.isTask(line, speaker: speaker)
-        let suggest = complete && ["we need to ", "we should ", "let's ", "can we "].contains { prefix in
+        let suggest = complete && !Self.inCallSetup(line) && ["we need to ", "we should ", "let's ", "can we "].contains { prefix in
             lower.hasPrefix(prefix) && Self.deliverables.contains(where: lower.dropFirst(prefix.count).hasPrefix)
         }
         if let prefix = ["so, ", "okay, ", "hey brainz, ", "brainz, ", "so "].first(where: lower.hasPrefix) {

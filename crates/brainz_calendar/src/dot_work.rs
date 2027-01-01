@@ -103,6 +103,8 @@ pub struct Suggestion {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Section {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) saved_note: Option<String>,
     // In chat these are the previews for this turn. On the task they are
     // snapshots explicitly inserted by the user, independent of chat history.
     #[cfg(target_os = "macos")]
@@ -114,6 +116,16 @@ pub struct Section {
     pub(crate) images: Vec<crate::codex_work::wireframe::Frame>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) prior_turns: Vec<(String, Option<String>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) commitments: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) resolutions: Vec<(String, DateTime<Utc>)>,
+    #[cfg(target_os = "macos")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) handoffs: Vec<crate::codex_work::follow_through::Handoff>,
+    #[cfg(target_os = "macos")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) draft: Option<crate::codex_work::follow_through::Draft>,
     #[serde(skip)]
     pub(crate) replace_selection: bool,
     #[cfg(target_os = "macos")]
@@ -158,6 +170,8 @@ impl Section {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Work {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) away: Option<(Uuid, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) task_avatar: Option<(String, String)>,
     // Derived from the queue's plan. Scheduling slots and connector labels can

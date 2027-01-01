@@ -29,11 +29,9 @@ fn prior_notes<'a>(
                 && job.work.status == Status::Ready
                 && job.work.series_key.as_deref() == Some(series)
                 && job.work.meeting.as_ref().is_some_and(|m| m.start < start)
-                && job
-                    .work
-                    .sections
-                    .iter()
-                    .any(|part| part.kind() == "Notes" && !part.body.trim().is_empty())
+                && job.work.sections.iter().any(|part| {
+                    matches!(part.kind(), "Notes" | "Recap") && !part.body.trim().is_empty()
+                })
         })
         .map(|job| &job.work)
         .collect::<Vec<_>>();
@@ -122,7 +120,11 @@ pub(super) async fn gather(root: &Path, job: &Job, local: Option<&String>) -> Re
         let queue = queues.get(root).context("Missing queue")?;
         let mut seen = HashSet::new();
         let mut total = 0;
-        for work in prior_notes(&queue.jobs, series, meeting.start) {
+        let history = prior_notes(&queue.jobs, series, meeting.start);
+        if let Some(progress) = super::follow_through::continuity(&history) {
+            context.push(progress);
+        }
+        for work in history {
             let Some(prior) = &work.meeting else { continue };
             for part in work.sections.iter().filter(|s| s.kind() == "Notes") {
                 let text = part.body.trim();

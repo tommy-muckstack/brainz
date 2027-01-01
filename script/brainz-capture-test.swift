@@ -759,6 +759,16 @@ struct CaptureChecks {
             var quiet = MeetingSignals()
             precondition(quiet.next(fragment, speaker: "Call", now: now) == nil)
         }
+        let setup = ["I need to share my screen.", "I'll share my screen with you now.",
+                     "Can you share your screen please?", "Let me share my screen for a second.",
+                     "We should share the screen right now."]
+        precondition(MeetingSignals.highlights(setup).isEmpty)
+        for line in setup {
+            var meeting = MeetingSignals()
+            precondition(meeting.next(line, speaker: "Me", now: now, final: true) == nil)
+            precondition(meeting.next(line, speaker: "Call", now: now, final: true) == nil)
+        }
+        precondition(MeetingSignals.isTask("I'll file a Jira ticket for the screen sharing bug", speaker: "Me"))
         var speech = MeetingSignals()
         let factual = "So, what's our checkout conversion rate"
         precondition(speech.next(factual, speaker: "Call", now: now) == nil)
